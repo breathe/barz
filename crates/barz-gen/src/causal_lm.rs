@@ -1,0 +1,76 @@
+//! The seam generation drives: a causal language model on some runtime, with one sequence's
+//! KV cache.
+//!
+//! Causal: the output at each position depends only on the tokens at and before it. That is
+//! what lets a cache be appended to (earlier entries never change), cut back to any position
+//! (nothing earlier depended on what goes), and asked for the next token's logits given all
+//! before it. Models that are not causal (bidirectional encoders, embedding models) cannot
+//! reuse a cache this way and get a trait of their own.
+//!
+//! A `CausalLm` is a model loaded on a runtime, with the state of one sequence: the tokens
+//! its cache holds, at positions `0..position()`. What it takes to run the model (embedders,
+//! masks, chunked prefill, cache buffers) stays inside it. What the model means (its chat
+//! format, stop tokens, image placement) does not belong here: that is the model family's.
+//!
+//! The contract, shaped by what LiteRT-LM bundles and transformers both offer:
+//!
+//! - `prefill` appends tokens to the cache and yields no logits (a bundle's prefill
+//!   signatures have none);
+//! - `decode` appends one token and yields the logits for the token after it;
+//! - `truncate` forgets every position from some point on. Positions are absolute (RoPE),
+//!   so a cache can be cut back but never shifted.
+//!
+//! So getting the logits after a run of tokens is: prefill all but the last, decode the last.
+//! [`crate::session::Session`] does that bookkeeping.
+
+use crate::tokenizer::TokenId;
+use std::fmt;
+
+/// What went wrong running a causal LM.
+#[derive(Debug)]
+pub enum Error {
+    /// The runtime failed.
+    Runtime(Box<dyn std::error::Error + Send + Sync>),
+    /// More positions than the cache has.
+    ContextFull { needed: usize, max: usize },
+    /// A request that does not fit: truncating past the position, an id past the vocabulary.
+    Invalid(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Runtime(e) => write!(f, "causal LM: {e}"),
+            Error::ContextFull { needed, max } => {
+                write!(f, "the context holds {max} positions; {needed} are needed")
+            }
+            Error::Invalid(what) => f.write_str(what),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// One sequence's KV cache on a runtime.
+pub trait CausalLm {
+    /// The positions the cache holds at most.
+    fn max_positions(&self) -> usize;
+
+    /// The size of the logits `decode` returns.
+    fn vocab_size(&self) -> usize;
+
+    /// The number of positions the cache holds now, which is the position of the next token.
+    fn position(&self) -> usize;
+
+    /// Forgets every position from `position` on. Fails past [`CausalLm::position`].
+    fn truncate(&mut self, position: usize) -> Result<()>;
+
+    /// Appends `tokens` to the cache. No logits.
+    fn prefill(&mut self, tokens: &[TokenId]) -> Result<()>;
+
+    /// Appends `token` and returns the logits for the token after it, valid until the next
+    /// call on this causal LM.
+    fn decode(&mut self, token: TokenId) -> Result<&[f32]>;
+}

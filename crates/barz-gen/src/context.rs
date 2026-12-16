@@ -4,7 +4,8 @@
 //! policy chose is rendered to tokens; whatever the cache already holds of that, as a common
 //! prefix, is kept, and the rest is rewound and prefilled. An ordinary turn keeps everything
 //! and prefills only the new message; a trimmed history or a switch to another conversation
-//! keeps less. There are no separate "incremental" and "replay" modes.
+//! keeps less. There are no separate "incremental" and "replay" modes. [`crate::session::Session`]
+//! applies it.
 
 /// How to bring a cache holding one token sequence to hold another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

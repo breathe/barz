@@ -56,8 +56,8 @@ enums as plain constants so a value a later LiteRT adds cannot be undefined beha
 `barz-litert`, safe wrappers over it (environment, model and signatures, compiled model,
 tensor buffers with typed, checked locks), tested on the CPU and the Metal GPU; `barz-infer`,
 pure inference behind the `Runtime` and `Session` traits, with LiteRT as its first runtime;
-the tokenizer in `barz-gen` (below); and `barz_agent::context::plan` (the KV planning rule
-below).
+the tokenizer in `barz-gen` (below); and `barz_gen::session::Session` over the `CausalLm` seam, with
+`barz_gen::context::plan` (the KV planning rule below).
 
 ## Tokenizer
 
@@ -92,27 +92,55 @@ There are two kinds of backend, and the trait has to serve both:
 For the second kind, each model family's architecture is written once against a small
 tensor-ops trait and runs on any of them.
 
-The seam generation drives, roughly:
+The seam generation drives is `barz_gen::causal_lm::CausalLm` (**built**): a causal
+language model on a runtime, with one sequence's KV cache. Causal means each position
+depends only on those before it, which is what lets a cache be appended to, cut back, and
+asked for the next token's logits; non-causal models (embedders) get a trait of their own.
 
 ```rust
-trait Backend {
-    type Kv;                                                       // opaque KV state
-    fn encode_image(&mut self, pixels: &Tensor) -> Tensor;         // vision tower
-    fn prefill(&mut self, kv: &mut Self::Kv, at: Pos, inputs: &[Input]) -> Logits;
-    fn decode(&mut self, kv: &mut Self::Kv, token: TokenId) -> Logits;
-    fn truncate(&mut self, kv: &mut Self::Kv, to: Pos);            // rewind
-    fn snapshot(&self, kv: &Self::Kv) -> Option<Self::Kv>;         // optional prefix reuse
+pub trait CausalLm {
+    fn max_positions(&self) -> usize;
+    fn vocab_size(&self) -> usize;
+    fn position(&self) -> usize;                        // positions the cache holds
+    fn truncate(&mut self, position: usize) -> Result<()>;
+    fn prefill(&mut self, tokens: &[TokenId]) -> Result<()>;  // appends; no logits
+    fn decode(&mut self, token: TokenId) -> Result<&[f32]>;   // appends; next token's logits
 }
 ```
 
-`Input` is a run of token ids or of image embeddings. RoPE positions are absolute, so a KV
-cache can be rewound but never shifted.
+Its shape comes from both kinds of runtime. A LiteRT-LM bundle's prefill signatures return
+no logits and its cache is indexed by absolute position, hidden past the current one by a
+mask, so truncating is setting the position back. transformers' `forward` takes a cache,
+which `DynamicCache.crop()` truncates. RoPE positions are absolute, so a cache can be cut
+back but never shifted.
 
-- **LiteRT:** the prefill, decode and vision signatures of a `.litertlm` bundle.
-- **Transformers:** `get_image_features`, and `forward(inputs_embeds=…,
-  past_key_values=DynamicCache)` with `DynamicCache.crop()` as `truncate`.
+`barz_gen::session::Session` (**built**) keeps a `CausalLm`'s cache in step with the tokens
+it should hold: given the whole sequence wanted, it keeps the shared prefix
+(`barz_gen::context::plan`), truncates the rest, prefills all new tokens but the last and
+decodes the last for its logits. Generation (`Session::generate`, with a seeded
+`Sampler`) is the same loop for every runtime and model. Its tests run it against a toy
+model whose logits hash the whole cache: any sequence of appends, trims and switches gives
+the logits of a fresh cache, at the cost of the new positions only.
 
-The trait gets its final shape when the second backend lands, not before.
+**Designed:** images as inputs (an `Input` of token ids or image embeddings, at positions
+like any token), prefix snapshots, and optional capabilities some models have: speculative
+decoding (Gemma 4 bundles carry a draft model's verify signature), and caches that cannot
+truncate past a sliding window (the model reports how far back it can go; the session
+re-prefills from there).
+
+### What differs between models, and where it lives
+
+| What | Where | Gemma 4 and Qwen, for example |
+|---|---|---|
+| How to run the model on a runtime | an implementation of `CausalLm` per runtime and family | Gemma 4 on LiteRT: embedder, per-layer embeddings, mask, chunked prefill; transformers: generic |
+| What the model means, on any runtime | a family module (`barz_gen::models::gemma4`, …) | chat format, start and stop tokens, where images go, tool-call syntax and its grammar, thinking channel |
+| Values shipped with the model | read from its files, not code | stop tokens and sampler defaults (LiteRT-LM metadata, `generation_config.json`), context length, vocabulary |
+| The loop | `Session`, once | prefill, decode, sample, stop, cache in step |
+
+Chat templates ship as Jinja; barz runs no Jinja engine (decided). Each family renders its
+format in Rust, checked string-exact against `apply_chat_template` on the model's own
+template, so the renderer also knows which tokens each message became, which the
+conversation layer needs.
 
 ## The reference backend and the oracle
 
@@ -159,7 +187,7 @@ API with an entry point for each special case. barz keeps all of it once, in
    - with hysteresis: once over the budget it trims to about 65% of it, so the turns after
      are incremental again instead of rebuilding each time.
 4. **The KV rule.** The cache holds exactly the tokens it was given. Each turn renders the
-   window and plans (`barz_agent::context::plan`, built): keep the longest common prefix,
+   window and plans (`barz_gen::context::plan`, built): keep the longest common prefix,
    rewind the rest, prefill what follows. An ordinary turn keeps everything; a trimmed
    history keeps the part before the cut; a tool result is an append; switching an engine
    between conversations keeps their shared system prompt.

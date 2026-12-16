@@ -1,0 +1,170 @@
+//! Choosing the next token from logits: greedily, or by sampling with temperature, top-k and
+//! top-p from a seeded generator, so a run is reproducible from its seed.
+
+use crate::tokenizer::TokenId;
+
+/// How to choose a token.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sampler {
+    /// The highest logit (the lowest id among equals).
+    Greedy,
+    /// Sample from the softmax of logits / `temperature`, restricted to the `top_k` most likely
+    /// tokens (0: no limit) and then to the fewest whose probability reaches `top_p`.
+    Random {
+        temperature: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
+    },
+}
+
+/// A sampler's state: the generator a `Random` sampler draws from.
+#[derive(Debug, Clone)]
+pub struct SamplerState {
+    sampler: Sampler,
+    rng: SplitMix64,
+}
+
+impl SamplerState {
+    pub fn new(sampler: Sampler) -> Self {
+        let seed = match sampler {
+            Sampler::Random { seed, .. } => seed,
+            Sampler::Greedy => 0,
+        };
+        SamplerState {
+            sampler,
+            rng: SplitMix64(seed),
+        }
+    }
+
+    /// The next token. `logits` must not be empty.
+    pub fn sample(&mut self, logits: &[f32]) -> TokenId {
+        match self.sampler {
+            Sampler::Greedy => argmax(logits),
+            Sampler::Random {
+                temperature,
+                top_k,
+                top_p,
+                ..
+            } => {
+                if temperature <= 0.0 {
+                    return argmax(logits);
+                }
+                // Candidates by logit, highest first (lowest id among equals).
+                let mut order: Vec<usize> = (0..logits.len()).collect();
+                order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+                if top_k > 0 {
+                    order.truncate(top_k);
+                }
+                let top = logits[order[0]];
+                let mut probs: Vec<f64> = order
+                    .iter()
+                    .map(|&i| (((logits[i] - top) / temperature) as f64).exp())
+                    .collect();
+                let total: f64 = probs.iter().sum();
+                probs.iter_mut().for_each(|p| *p /= total);
+                let mut kept = 0;
+                let mut mass = 0.0;
+                for p in &probs {
+                    kept += 1;
+                    mass += p;
+                    if mass >= f64::from(top_p) {
+                        break;
+                    }
+                }
+                let draw = self.rng.next_f64() * mass;
+                let mut acc = 0.0;
+                for (i, p) in probs[..kept].iter().enumerate() {
+                    acc += p;
+                    if draw < acc {
+                        return order[i] as TokenId;
+                    }
+                }
+                order[kept - 1] as TokenId
+            }
+        }
+    }
+}
+
+fn argmax(logits: &[f32]) -> TokenId {
+    let mut best = 0;
+    for (i, &l) in logits.iter().enumerate() {
+        if l > logits[best] {
+            best = i;
+        }
+    }
+    best as TokenId
+}
+
+/// SplitMix64: small, fast, and the same sequence on every platform for a seed.
+#[derive(Debug, Clone)]
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in [0, 1).
+    fn next_f64(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greedy_takes_the_highest_and_the_lowest_id_among_equals() {
+        let mut s = SamplerState::new(Sampler::Greedy);
+        assert_eq!(s.sample(&[0.1, 3.0, -1.0, 3.0]), 1);
+    }
+
+    #[test]
+    fn top_k_one_is_greedy_whatever_the_temperature() {
+        let mut s = SamplerState::new(Sampler::Random {
+            temperature: 5.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 7,
+        });
+        for _ in 0..100 {
+            assert_eq!(s.sample(&[0.0, 1.0, 0.5]), 1);
+        }
+    }
+
+    #[test]
+    fn top_p_keeps_only_the_tokens_reaching_it() {
+        // Probabilities ~0.84, ~0.11, ~0.04: top_p 0.8 keeps only the first.
+        let mut s = SamplerState::new(Sampler::Random {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.8,
+            seed: 1,
+        });
+        for _ in 0..200 {
+            assert_eq!(s.sample(&[3.0, 1.0, 0.0]), 0);
+        }
+    }
+
+    #[test]
+    fn a_seed_reproduces_its_draws_and_samples_the_distribution() {
+        let draw = |seed| {
+            let mut s = SamplerState::new(Sampler::Random {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                seed,
+            });
+            (0..1000).map(|_| s.sample(&[0.0, 0.0])).collect::<Vec<_>>()
+        };
+        assert_eq!(draw(42), draw(42));
+        let ones = draw(42).iter().filter(|&&t| t == 1).count();
+        assert!((400..600).contains(&ones), "{ones} of 1000 for two equal logits");
+    }
+}
