@@ -190,7 +190,8 @@ Hugging Face path (`python -m litert_torch.generative.export_hf`, extensions `ge
 `packages.litert-torch-tiny` converts a residual MLP with closed-form weights
 (`tiny/convert.py`) and writes torch's outputs beside it; barz-infer's `converted` test runs
 it (`BARZ_CONVERTED_TESTDATA`) on the CPU (within 1e-5 of torch) and the GPU (2e-3).
-`nix build --rebuild` reproduces its bytes.
+`nix build --rebuild` reproduces its bytes, and the `.tflite` is the same on both systems
+(torch's reference outputs differ in the last bits between them).
 
 ## Build
 
