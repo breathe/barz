@@ -143,7 +143,10 @@ mod tests {
         // 1 + 2^-8 sits halfway between 1 and 1 + 2^-7: ties go to the even, 1.
         assert_eq!(BF16::from_f32(1.0 + 1.0 / 256.0).to_f32(), 1.0);
         // Just above halfway rounds up.
-        assert_eq!(BF16::from_f32(1.0 + 1.0 / 256.0 + 1.0 / 65536.0).to_f32(), 1.0 + 1.0 / 128.0);
+        assert_eq!(
+            BF16::from_f32(1.0 + 1.0 / 256.0 + 1.0 / 65536.0).to_f32(),
+            1.0 + 1.0 / 128.0
+        );
         assert!(BF16::from_f32(f32::NAN).to_f32().is_nan());
     }
 }
