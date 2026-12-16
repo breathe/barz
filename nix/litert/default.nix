@@ -3,9 +3,9 @@
 # Built from source with CMake. Every dependency CMake would download is a pinned source in
 # ./sources.nix, handed over as a directory, and FetchContent is told never to download.
 #
-# CPU through XNNPACK everywhere; GPU on macOS through Google's prebuilt Metal accelerator,
-# installed beside the library, where the runtime looks for it. Linux's WebGPU accelerator
-# is next (docs/design.md, "Build").
+# CPU through XNNPACK everywhere; GPU through Google's prebuilt accelerator of the same
+# release, installed beside the library, where the runtime looks for it: Metal on macOS,
+# WebGPU (Dawn over Vulkan) on Linux.
 {
   lib,
   stdenv,
@@ -15,6 +15,8 @@
   python3,
   pkg-config,
   fixDarwinDylibNames,
+  patchelf,
+  vulkan-loader,
   runCommand,
 }:
 let
@@ -100,7 +102,8 @@ stdenv.mkDerivation {
     python3
     pkg-config
   ]
-  ++ lib.optionals stdenv.hostPlatform.isDarwin [ fixDarwinDylibNames ];
+  ++ lib.optionals stdenv.hostPlatform.isDarwin [ fixDarwinDylibNames ]
+  ++ lib.optionals stdenv.hostPlatform.isLinux [ patchelf ];
 
   cmakeDir = "../litert";
   cmakeBuildDir = "_build";
@@ -159,11 +162,28 @@ stdenv.mkDerivation {
     runHook postInstall
   '';
 
-  # The vendor binary is signed and has no room in its header for a store install name, so
-  # it goes in after fixup, unmodified; it already names itself @rpath.
-  postFixup = lib.optionalString (accelerator != null) ''
-    install -Dm555 ${accelerator} "$out/lib/${accelerator.name}"
-  '';
+  # macOS: the vendor binary is signed and has no room in its header for a store install
+  # name, so it goes in after fixup, unmodified; it already names itself @rpath.
+  #
+  # Linux: the WebGPU accelerator links only glibc (C++ and Dawn are inside it), and Dawn
+  # dlopens libvulkan.so.1 at run time, which glibc looks up in the caller's RUNPATH. So the
+  # RUNPATH names this glibc and nixpkgs' Vulkan loader; the loader finds the host's drivers
+  # (ICDs) under /run/opengl-driver, as on NixOS.
+  postFixup = lib.optionalString (accelerator != null) (
+    ''
+      install -Dm555 ${accelerator} "$out/lib/${accelerator.name}"
+    ''
+    + lib.optionalString stdenv.hostPlatform.isLinux ''
+      chmod u+w "$out/lib/${accelerator.name}"
+      patchelf --set-rpath ${
+        lib.makeLibraryPath [
+          stdenv.cc.libc
+          vulkan-loader
+        ]
+      } "$out/lib/${accelerator.name}"
+      chmod u-w "$out/lib/${accelerator.name}"
+    ''
+  );
 
   passthru = {
     inherit sources flatc;
