@@ -1,12 +1,14 @@
 //! Safe wrappers over LiteRT's C API: an [`Environment`], a [`Model`] loaded in it, a
-//! [`CompiledModel`] made from both for a set of [`Accelerators`], and [`TensorBuffer`]s
+//! [`CompiledModel`] made from it for a set of [`Accelerators`], and [`TensorBuffer`]s
 //! that carry its inputs and outputs.
 //!
-//! Ownership follows the C API's own rules, as lifetimes: a model borrows its environment,
-//! a compiled model borrows the model and the environment, and a buffer borrows the
-//! environment that allocated it. Locking a buffer yields a guard that derefs to a typed
-//! slice; writing needs `&mut`, and [`CompiledModel::run`] takes its outputs as `&mut`, so
-//! no slice of an output can be alive while the runtime writes it.
+//! Ownership follows the C API's own rules. The environment is a shared handle: each model
+//! and buffer holds one, so it outlives them. A compiled model takes ownership of its model,
+//! which LiteRT reads from for as long as the compiled model lives.
+//!
+//! Locking a buffer yields a guard that derefs to a typed slice; writing needs `&mut`, and
+//! [`CompiledModel::run`] takes its outputs as `&mut`, so no slice of an output can be alive
+//! while the runtime writes it.
 //!
 //! None of these types is `Send` or `Sync` yet: the C API does not say which of its objects
 //! may move between threads, and barz decides that when it needs to.
@@ -16,7 +18,7 @@
 //! # fn main() -> barz_litert::Result<()> {
 //! let env = Environment::new()?;
 //! let model = Model::from_file(&env, "simple_model.tflite")?;
-//! let compiled = CompiledModel::new(&env, &model, Accelerators::GPU)?;
+//! let compiled = CompiledModel::new(model, Accelerators::GPU)?;
 //! let mut a = compiled.input_buffer(0, 0)?;
 //! let mut b = compiled.input_buffer(0, 1)?;
 //! let mut out = compiled.output_buffer(0, 0)?;
@@ -39,4 +41,4 @@ pub use compiled::{Accelerators, CompiledModel};
 pub use environment::Environment;
 pub use error::{Error, Result};
 pub use model::{Model, Signature, TensorInfo};
-pub use types::{Element, ElementType, TensorType};
+pub use types::{BF16, Element, ElementType, F16, TensorType};

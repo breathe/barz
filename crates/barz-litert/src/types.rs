@@ -101,3 +101,49 @@ element! {
     u8 => UInt8, u16 => UInt16, u32 => UInt32, u64 => UInt64,
     f32 => Float32, f64 => Float64,
 }
+
+/// An IEEE 754 half-precision float, as its bits (Rust has no stable `f16` yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct F16(pub u16);
+
+/// A bfloat16, as its bits: the top half of an `f32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct BF16(pub u16);
+
+impl BF16 {
+    /// The nearest bfloat16, rounding half to even (NaN stays NaN).
+    pub fn from_f32(x: f32) -> Self {
+        let bits = x.to_bits();
+        if x.is_nan() {
+            return BF16((bits >> 16) as u16 | 0x40);
+        }
+        let round = 0x7fff + ((bits >> 16) & 1);
+        BF16((bits.wrapping_add(round) >> 16) as u16)
+    }
+
+    /// Exactly, as an `f32`.
+    pub fn to_f32(self) -> f32 {
+        f32::from_bits((self.0 as u32) << 16)
+    }
+}
+
+element! { F16 => Float16, BF16 => BFloat16 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_rounds_to_nearest_even_and_back_exactly() {
+        for x in [0.0f32, -0.0, 1.0, -2.5, 3.140625, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(BF16::from_f32(x).to_f32(), x, "{x} is exact in bfloat16");
+        }
+        // 1 + 2^-8 sits halfway between 1 and 1 + 2^-7: ties go to the even, 1.
+        assert_eq!(BF16::from_f32(1.0 + 1.0 / 256.0).to_f32(), 1.0);
+        // Just above halfway rounds up.
+        assert_eq!(BF16::from_f32(1.0 + 1.0 / 256.0 + 1.0 / 65536.0).to_f32(), 1.0 + 1.0 / 128.0);
+        assert!(BF16::from_f32(f32::NAN).to_f32().is_nan());
+    }
+}

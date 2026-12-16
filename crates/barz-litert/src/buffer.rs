@@ -8,12 +8,13 @@ use std::ptr;
 
 /// Memory holding one tensor, allocated by LiteRT in a form an accelerator can use.
 #[derive(Debug)]
-pub struct TensorBuffer<'env> {
+pub struct TensorBuffer {
     pub(crate) raw: sys::LiteRtTensorBuffer,
-    pub(crate) _env: PhantomData<&'env Environment>,
+    // The environment that allocated it, kept alive with it.
+    pub(crate) _env: Environment,
 }
 
-impl TensorBuffer<'_> {
+impl TensorBuffer {
     /// The tensor's element type and shape.
     pub fn tensor_type(&self) -> Result<TensorType> {
         let mut ty = unsafe { std::mem::zeroed::<sys::LiteRtRankedTensorType>() };
@@ -77,7 +78,7 @@ impl TensorBuffer<'_> {
     }
 }
 
-impl Drop for TensorBuffer<'_> {
+impl Drop for TensorBuffer {
     fn drop(&mut self) {
         unsafe { sys::LiteRtDestroyTensorBuffer(self.raw) }
     }

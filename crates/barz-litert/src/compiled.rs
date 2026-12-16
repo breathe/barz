@@ -1,9 +1,7 @@
 use crate::buffer::TensorBuffer;
-use crate::environment::Environment;
 use crate::error::{Error, Result, call};
 use crate::model::Model;
 use barz_litert_sys as sys;
-use std::marker::PhantomData;
 use std::ops::BitOr;
 use std::ptr;
 
@@ -24,17 +22,17 @@ impl BitOr for Accelerators {
     }
 }
 
-/// A model compiled for its accelerators, ready to run.
+/// A model compiled for its accelerators, ready to run. It owns the model, which LiteRT
+/// reads from as long as the compiled model lives (fields drop in order: this one first).
 #[derive(Debug)]
-pub struct CompiledModel<'a> {
+pub struct CompiledModel {
     raw: sys::LiteRtCompiledModel,
-    env: &'a Environment,
-    model: &'a Model<'a>,
+    model: Model,
 }
 
-impl<'a> CompiledModel<'a> {
+impl CompiledModel {
     /// Compiles `model` to run on `accelerators`.
-    pub fn new(env: &'a Environment, model: &'a Model<'a>, accelerators: Accelerators) -> Result<Self> {
+    pub fn new(model: Model, accelerators: Accelerators) -> Result<Self> {
         let mut options = ptr::null_mut();
         unsafe { call!(LiteRtCreateOptions(&mut options))? };
         // The options stay the caller's: destroyed whether or not compiling succeeds.
@@ -42,52 +40,43 @@ impl<'a> CompiledModel<'a> {
             let mut raw = ptr::null_mut();
             unsafe {
                 call!(LiteRtSetOptionsHardwareAccelerators(options, accelerators.0))?;
-                call!(LiteRtCreateCompiledModel(env.raw, model.raw, options, &mut raw))?;
+                call!(LiteRtCreateCompiledModel(model.env.raw(), model.raw, options, &mut raw))?;
             }
             Ok(raw)
         })();
         unsafe { sys::LiteRtDestroyOptions(options) };
-        Ok(CompiledModel {
-            raw: compiled?,
-            env,
-            model,
-        })
+        Ok(CompiledModel { raw: compiled?, model })
     }
 
     /// The model this was compiled from.
-    pub fn model(&self) -> &'a Model<'a> {
-        self.model
+    pub fn model(&self) -> &Model {
+        &self.model
     }
 
     /// A buffer for input `index` of `signature`, laid out as this compiled model needs it.
-    pub fn input_buffer(&self, signature: usize, index: usize) -> Result<TensorBuffer<'a>> {
+    pub fn input_buffer(&self, signature: usize, index: usize) -> Result<TensorBuffer> {
         self.buffer(signature, index, true)
     }
 
     /// A buffer for output `index` of `signature`, laid out as this compiled model needs it.
-    pub fn output_buffer(&self, signature: usize, index: usize) -> Result<TensorBuffer<'a>> {
+    pub fn output_buffer(&self, signature: usize, index: usize) -> Result<TensorBuffer> {
         self.buffer(signature, index, false)
     }
 
     /// A buffer for every input of `signature`, in order.
-    pub fn input_buffers(&self, signature: usize) -> Result<Vec<TensorBuffer<'a>>> {
+    pub fn input_buffers(&self, signature: usize) -> Result<Vec<TensorBuffer>> {
         let n = self.model.signature(signature)?.inputs.len();
         (0..n).map(|i| self.input_buffer(signature, i)).collect()
     }
 
     /// A buffer for every output of `signature`, in order.
-    pub fn output_buffers(&self, signature: usize) -> Result<Vec<TensorBuffer<'a>>> {
+    pub fn output_buffers(&self, signature: usize) -> Result<Vec<TensorBuffer>> {
         let n = self.model.signature(signature)?.outputs.len();
         (0..n).map(|i| self.output_buffer(signature, i)).collect()
     }
 
     /// Runs `signature`, reading `inputs` and writing `outputs`, each in the signature's order.
-    pub fn run(
-        &self,
-        signature: usize,
-        inputs: &[&TensorBuffer<'_>],
-        outputs: &mut [&mut TensorBuffer<'_>],
-    ) -> Result<()> {
+    pub fn run(&self, signature: usize, inputs: &[&TensorBuffer], outputs: &mut [&mut TensorBuffer]) -> Result<()> {
         let sig = self.model.signature(signature)?;
         if inputs.len() != sig.inputs.len() || outputs.len() != sig.outputs.len() {
             return Err(Error::Invalid(format!(
@@ -113,7 +102,7 @@ impl<'a> CompiledModel<'a> {
         }
     }
 
-    fn buffer(&self, signature: usize, index: usize, input: bool) -> Result<TensorBuffer<'a>> {
+    fn buffer(&self, signature: usize, index: usize, input: bool) -> Result<TensorBuffer> {
         let ty = self.model.raw_tensor_type(signature, index, input)?;
         // The requirements stay the compiled model's.
         let mut requirements = ptr::null_mut();
@@ -135,17 +124,20 @@ impl<'a> CompiledModel<'a> {
                 ))?;
             }
             call!(LiteRtCreateManagedTensorBufferFromRequirements(
-                self.env.raw,
+                self.model.env.raw(),
                 &ty,
                 requirements,
                 &mut raw
             ))?;
         }
-        Ok(TensorBuffer { raw, _env: PhantomData })
+        Ok(TensorBuffer {
+            raw,
+            _env: self.model.env.clone(),
+        })
     }
 }
 
-impl Drop for CompiledModel<'_> {
+impl Drop for CompiledModel {
     fn drop(&mut self) {
         unsafe { sys::LiteRtDestroyCompiledModel(self.raw) }
     }

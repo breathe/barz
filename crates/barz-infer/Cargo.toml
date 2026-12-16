@@ -1,12 +1,17 @@
 [package]
 name = "barz-infer"
-description = "Pure inference: load a model, inspect its inputs and outputs, run it; the Backend trait"
+description = "Pure inference: load a model, inspect its inputs and outputs, run it, on any runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[dependencies]
+[features]
+default = ["litert"]
+# The LiteRT runtime (barz_infer::litert).
+litert = ["dep:barz-litert"]
 
+[dependencies]
+barz-litert = { workspace = true, optional = true }
 
 [lints]
 workspace = true

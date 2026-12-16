@@ -26,6 +26,9 @@ dependencies = [
 [[package]]
 name = "barz-infer"
 version = "0.0.1"
+dependencies = [
+ "barz-litert",
+]
 
 [[package]]
 name = "barz-litert"

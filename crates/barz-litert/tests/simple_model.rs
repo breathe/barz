@@ -16,8 +16,8 @@ fn float2() -> TensorType {
     }
 }
 
-fn add(model: &Model<'_>, env: &Environment, accelerators: Accelerators) -> Vec<f32> {
-    let compiled = CompiledModel::new(env, model, accelerators).unwrap();
+fn add(model: Model, accelerators: Accelerators) -> Vec<f32> {
+    let compiled = CompiledModel::new(model, accelerators).unwrap();
     let mut inputs = compiled.input_buffers(0).unwrap();
     let mut outputs = compiled.output_buffers(0).unwrap();
     inputs[0].write::<f32>().unwrap().copy_from_slice(&[1.0, 2.0]);
@@ -46,14 +46,14 @@ fn reads_the_signature() {
 fn adds_on_the_cpu() {
     let env = Environment::new().unwrap();
     let model = Model::from_file(&env, model_path()).unwrap();
-    assert_eq!(add(&model, &env, Accelerators::CPU), [11.0, 22.0]);
+    assert_eq!(add(model, Accelerators::CPU), [11.0, 22.0]);
 }
 
 #[test]
 fn adds_from_a_model_in_memory() {
     let env = Environment::new().unwrap();
     let model = Model::from_bytes(&env, std::fs::read(model_path()).unwrap()).unwrap();
-    assert_eq!(add(&model, &env, Accelerators::CPU), [11.0, 22.0]);
+    assert_eq!(add(model, Accelerators::CPU), [11.0, 22.0]);
 }
 
 #[cfg(target_os = "macos")]
@@ -61,14 +61,14 @@ fn adds_from_a_model_in_memory() {
 fn adds_on_the_metal_gpu() {
     let env = Environment::new().unwrap();
     let model = Model::from_file(&env, model_path()).unwrap();
-    assert_eq!(add(&model, &env, Accelerators::GPU), [11.0, 22.0]);
+    assert_eq!(add(model, Accelerators::GPU), [11.0, 22.0]);
 }
 
 #[test]
 fn refuses_the_wrong_element_type() {
     let env = Environment::new().unwrap();
     let model = Model::from_file(&env, model_path()).unwrap();
-    let compiled = CompiledModel::new(&env, &model, Accelerators::CPU).unwrap();
+    let compiled = CompiledModel::new(model, Accelerators::CPU).unwrap();
     let mut buffer = compiled.input_buffer(0, 0).unwrap();
     assert!(matches!(buffer.write::<i32>(), Err(Error::Invalid(_))));
     assert_eq!(buffer.tensor_type().unwrap(), float2());
@@ -79,7 +79,7 @@ fn refuses_out_of_range_indices_and_counts() {
     let env = Environment::new().unwrap();
     let model = Model::from_file(&env, model_path()).unwrap();
     assert!(matches!(model.signature(1), Err(Error::Invalid(_))));
-    let compiled = CompiledModel::new(&env, &model, Accelerators::CPU).unwrap();
+    let compiled = CompiledModel::new(model, Accelerators::CPU).unwrap();
     assert!(matches!(compiled.input_buffer(0, 2), Err(Error::Invalid(_))));
     let input = compiled.input_buffer(0, 0).unwrap();
     let mut output = compiled.output_buffer(0, 0).unwrap();

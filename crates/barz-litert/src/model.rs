@@ -3,17 +3,17 @@ use crate::error::{Error, Result, call};
 use crate::types::TensorType;
 use barz_litert_sys as sys;
 use std::ffi::{CStr, CString};
-use std::marker::PhantomData;
 use std::path::Path;
 use std::ptr;
 
-/// A model loaded into an environment, not yet compiled for an accelerator.
+/// A model loaded into an environment, not yet compiled for an accelerator. It keeps its
+/// environment alive; compiling it hands it to the [`CompiledModel`](crate::CompiledModel).
 #[derive(Debug)]
-pub struct Model<'env> {
+pub struct Model {
     pub(crate) raw: sys::LiteRtModel,
     // Kept alive while LiteRT reads from it, for a model made from a buffer.
     _bytes: Option<Vec<u8>>,
-    _env: PhantomData<&'env Environment>,
+    pub(crate) env: Environment,
 }
 
 /// One of a model's signatures: an entry point, with named inputs and outputs.
@@ -31,27 +31,27 @@ pub struct TensorInfo {
     pub ty: TensorType,
 }
 
-impl<'env> Model<'env> {
+impl Model {
     /// Loads a model from a `.tflite` file.
-    pub fn from_file(env: &'env Environment, path: impl AsRef<Path>) -> Result<Self> {
+    pub fn from_file(env: &Environment, path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let c_path = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| Error::Invalid(format!("model path {} holds a NUL byte", path.display())))?;
         let mut raw = ptr::null_mut();
-        unsafe { call!(LiteRtCreateModelFromFile(env.raw, c_path.as_ptr(), &mut raw))? };
+        unsafe { call!(LiteRtCreateModelFromFile(env.raw(), c_path.as_ptr(), &mut raw))? };
         Ok(Model {
             raw,
             _bytes: None,
-            _env: PhantomData,
+            env: env.clone(),
         })
     }
 
     /// Loads a model from its bytes, which the model keeps.
-    pub fn from_bytes(env: &'env Environment, bytes: Vec<u8>) -> Result<Self> {
+    pub fn from_bytes(env: &Environment, bytes: Vec<u8>) -> Result<Self> {
         let mut raw = ptr::null_mut();
         unsafe {
             call!(LiteRtCreateModelFromBuffer(
-                env.raw,
+                env.raw(),
                 bytes.as_ptr().cast(),
                 bytes.len(),
                 &mut raw
@@ -60,7 +60,7 @@ impl<'env> Model<'env> {
         Ok(Model {
             raw,
             _bytes: Some(bytes),
-            _env: PhantomData,
+            env: env.clone(),
         })
     }
 
@@ -128,7 +128,7 @@ impl<'env> Model<'env> {
     }
 }
 
-impl Drop for Model<'_> {
+impl Drop for Model {
     fn drop(&mut self) {
         unsafe { sys::LiteRtDestroyModel(self.raw) }
     }
