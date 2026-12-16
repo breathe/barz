@@ -139,9 +139,11 @@ fn simple_model_adds_on_the_cpu() {
     assert_eq!(add(LiteRtHwAccelerators::kLiteRtHwAcceleratorCpu), [11.0, 22.0]);
 }
 
-/// The flake installs Google's prebuilt Metal accelerator beside libLiteRt on macOS.
-#[cfg(target_os = "macos")]
+/// The flake installs Google's prebuilt accelerator beside libLiteRt: Metal on macOS, WebGPU
+/// (over Vulkan, with the host's driver) on Linux. Where no GPU device is visible, as inside
+/// a provable check on Linux, Vulkan may offer Mesa's llvmpipe instead, a software device.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn simple_model_adds_on_the_metal_gpu() {
+fn simple_model_adds_on_the_gpu() {
     assert_eq!(add(LiteRtHwAccelerators::kLiteRtHwAcceleratorGpu), [11.0, 22.0]);
 }

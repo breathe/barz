@@ -178,6 +178,17 @@ in
       url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/v2.4.2/litert/prebuilt/macos_arm64/libLiteRtMetalAccelerator.dylib";
       sha256 = "5531feca4ff0e2c67628e09d635a6f79da74534e88b7a3d262efa5dcda59e95d";
     };
+    x86_64-linux = fetchurl {
+      name = "libLiteRtWebGpuAccelerator.so";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/v2.4.2/litert/prebuilt/linux_x86_64/libLiteRtWebGpuAccelerator.so";
+      sha256 = "b67f193ae6eb8ad3a15349f54aba696c97d6f981c92bc2eb1096cbe9e2835b25";
+    };
+    # Not yet run: no aarch64-linux machine checks barz.
+    aarch64-linux = fetchurl {
+      name = "libLiteRtWebGpuAccelerator.so";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/v2.4.2/litert/prebuilt/linux_arm64/libLiteRtWebGpuAccelerator.so";
+      sha256 = "5f271fa4a36f9dd8d1f8514971b2e80f46bd92b1066509cdd9c0716723d6091a";
+    };
   };
   tensorflow_headers = runCommand "litert-dep-tensorflow-headers-${tensorflowRef}" { } (
     lib.concatMapStrings (
