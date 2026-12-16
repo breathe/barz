@@ -246,7 +246,10 @@ models/
   letting the exporter infer it from the checkpoint.
 
 **Built:** `packages.gemma-4-e2b-it-litertlm` (`models/conversions/gemma-4-e2b-it.nix`), in a
-build with no network: a 2.8 GB `.litertlm` of 14 sections. What it holds, read back with
+build with no network: a 2.8 GB `.litertlm` of 14 sections, reproducible byte for byte
+(`nix build --rebuild`). The conversion itself is deterministic; the builder's random
+bundle uuid is the one thing replaced, with one derived from the bundle's bytes
+(`fix_uuid.py`). What it holds, read back with
 Google's `litert-lm-peek`:
 
 - LiteRT-LM metadata: start token 2, stop tokens 1, 50, 106, sampler top-p 0.95 at

@@ -6,7 +6,10 @@
 #   (`dynamic_wi4b32_afp32`, the exporter's default for this target);
 # - the LiteRT-LM metadata (start and stop tokens, default sampler, model type), which the
 #   exporter would fetch from LiteRT-LM's `main` branch at conversion time, is pinned here
-#   at one commit instead.
+#   at one commit instead;
+# - the bundle's uuid, which the builder makes random, is derived from its bytes instead
+#   (fix_uuid.py), so the same inputs give the same file. The export log, which has
+#   timings, stays in the build log (`nix log`) rather than the output.
 {
   fetchurl,
   runCommand,
@@ -34,10 +37,9 @@ runCommand "gemma-4-e2b-it-litertlm"
       --task=image_text_to_text \
       --target=cpu_gpu \
       --litert_lm_llm_metadata_override=${metadata} \
-      2>&1 | grep -v '^W[0-9]* ' | tee "$TMPDIR/export.log"
+      2>&1 | grep -v '^W[0-9]* '
     mkdir -p "$out"
     find "$TMPDIR/export" -maxdepth 2 -type f -printf '%P %s\n' > "$out/export-files.txt"
-    cp "$TMPDIR/export.log" "$out/"
     find "$TMPDIR/export" -maxdepth 2 -name '*.litertlm' -exec cp {} "$out/" \;
-    ls "$out"/*.litertlm > /dev/null
+    python3 ${./fix_uuid.py} "$out"/model.litertlm
   ''
