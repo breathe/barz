@@ -55,7 +55,7 @@ fn runs_by_name_in_any_order() {
     assert!(matches!(missing, Err(Error::Invalid(_))));
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn runs_on_the_gpu() {
     let mut session = load(Device::Gpu);

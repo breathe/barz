@@ -56,9 +56,9 @@ fn adds_from_a_model_in_memory() {
     assert_eq!(add(model, Accelerators::CPU), [11.0, 22.0]);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn adds_on_the_metal_gpu() {
+fn adds_on_the_gpu() {
     let env = Environment::new().unwrap();
     let model = Model::from_file(&env, model_path()).unwrap();
     assert_eq!(add(model, Accelerators::GPU), [11.0, 22.0]);
