@@ -117,16 +117,13 @@ fn embeds_with_weights_mapped_from_the_bundle() {
     assert_eq!(embed(&embedder, 2), bos, "the same token embeds the same");
 }
 
-/// Open: on the Metal GPU, compiling the embedder with its weights mapped crashes inside
-/// Google's prebuilt accelerator. Setting up the external weights as GPU constants
-/// (`ml_drift::SharedMemoryManager::CreateSharedTensor`, under
-/// `DelegateKernel::InitializeExternalSharedConstantTensors`) fails, and building that
-/// error's status then dereferences null (`absl::status_internal::StatusRep::Clone`). The
-/// CPU path runs with the same mapped weights. What the GPU path needs that LiteRT-LM gives
-/// it is yet to be found.
+/// The GPU reads mapped weights through the runtime's weight loader, a C++ object it calls
+/// into, so its accelerator must be built from the runtime's own source. With v2.4.2's
+/// accelerators (built in October, before the loader's methods stopped returning
+/// absl::Status) this crashed inside the accelerator; LiteRT is now pinned where its
+/// accelerators were rebuilt (nix/litert/sources.nix).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "crashes in the prebuilt GPU accelerator's external-weights path; see the comment"]
 fn embeds_on_the_gpu_as_on_the_cpu() {
     if absent("BARZ_GEMMA4_BUNDLE") {
         return;

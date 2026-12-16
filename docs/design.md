@@ -57,9 +57,12 @@ uses it. `barz-litertlm` reads bundles: it maps the file once, verifies the head
 `flatc` generates from LiteRT-LM's pinned schema, and hands LiteRT each model's graph as a
 slice of the mapping (`Model::from_shared`) and its weights as groups of the same file. Its
 test compiles Gemma 4's embedder and decoder this way, the decoder reading the embedder's
-weights, and embeds tokens on the CPU. On the Metal GPU, compiling with mapped weights
-crashes inside Google's prebuilt accelerator (its external-weights path fails, and its error
-path dereferences null); that test is ignored until found.
+weights, and embeds tokens on the CPU and on the Metal GPU alike. The GPU accelerators are
+Google's prebuilt binaries, and they call into the runtime's weight loader as a C++ object,
+so they must come from the same source as the runtime: LiteRT is pinned at the main-branch
+commit where Google last rebuilt them (`nix/litert/sources.nix`), not at the v2.4.2 tag,
+whose October accelerators predate a change to the loader's methods and crashed calling
+them.
 
 LiteRT loads its accelerators only from a directory it is given (else by bare file name,
 through the caller's library search path). `barz_litert::Environment::new()` gives it the
@@ -309,7 +312,7 @@ it (`BARZ_CONVERTED_TESTDATA`) on the CPU (within 1e-5 of torch) and the GPU (2e
   on `aarch64-darwin`'s; `x86_64-linux`'s pass on max-framework but are not yet shared with
   the gate (designed: `passKeys` through the binary cache, as nix-code would).
 - **LiteRT** (built and tested on `aarch64-darwin` and `x86_64-linux`; `aarch64-linux` not yet): `packages.litert`,
-  v2.4.2 from source with CMake (`nix/litert/`). Every dependency its CMake would download
+  from source (at the commit of Google's 2026-12-02 accelerator rebuild, just before v2.4.2) with CMake (`nix/litert/`). Every dependency its CMake would download
   is pinned in `nix/litert/sources.nix` and handed over as a directory, with FetchContent
   disconnected. TFLite is in LiteRT's tree since 2.4; of TensorFlow it needs only 11
   headers, each fetched by the sha256 LiteRT names. The library references nothing in the

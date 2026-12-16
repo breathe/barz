@@ -1,8 +1,15 @@
-# Sources of LiteRT v2.4.2 and of every dependency its CMake build would download while
-# configuring, each at the revision that release names (tflite/tools/cmake/modules,
+# Sources of LiteRT and of every dependency its CMake build would download while
+# configuring, each at the revision LiteRT names (tflite/tools/cmake/modules,
 # litert/CMakeLists.txt, XNNPACK's cmake/). A Nix build has no network, so they are fetched
-# here, pinned by hash, and handed to CMake as directories. To move LiteRT, re-read those
-# pins at the new release and change them together.
+# here, pinned by hash, and handed to CMake as directories.
+#
+# LiteRT is pinned at a commit of its main branch where Google refreshed its prebuilt GPU
+# accelerators (2026-12-02, "Update prebuilt binaries of LiteRT"), not at a release tag:
+# the accelerators are binaries that call into the runtime through C++ objects (its weight
+# loader), so they must be built from the source the runtime is. The v2.4.2 tag ships
+# accelerators from October, before the weight loader's methods stopped returning
+# absl::Status, and the Metal one crashes calling them. To move LiteRT, move to another
+# such commit, re-read every pin there, and change them together.
 {
   fetchzip,
   fetchurl,
@@ -79,10 +86,12 @@ let
   ];
 in
 {
-  version = "2.4.2";
+  # The commit, as Nix versions name an unreleased revision.
+  version = "2.4.2-unstable-2026-12-02";
+  commit = "0bc51c511bc91ddc60f52f7b8d3940653198956b";
   litert =
-    src "litert" "https://github.com/google-ai-edge/LiteRT/archive/refs/tags/v2.4.2.tar.gz"
-      "sha256-kOtEiydocIBLkxM0j/xW01tmVz/7DoRoNMEaz/mgeRE=";
+    src "litert" "https://github.com/google-ai-edge/LiteRT/archive/0bc51c511bc91ddc60f52f7b8d3940653198956b.tar.gz"
+      "sha256-279BmhFi7Gv8iyKDEc1i8AULtDMwSI781NlXNxD5Tfs=";
   "abseil-cpp" =
     src "abseil-cpp" "https://github.com/abseil/abseil-cpp/archive/refs/tags/20260526.0.tar.gz"
       "sha256-O9ClnGm4WSTX3g1Q2VYTMhUtGG52XBwxzgHtWW9WSG0=";
@@ -146,8 +155,8 @@ in
       "sha256-drdsTSvhhsWqit94G0Nkg5obCp3UaC5F/1/ZwjOmots=";
   xnnpack =
     src "xnnpack"
-      "https://github.com/google/XNNPACK/archive/8bf8d33a7285af155dd52ba7e280b63980c32472.tar.gz"
-      "sha256-mViRKLrVs3NrR8DiFzS2wQok/uC28bodKMAaeo3dUR4=";
+      "https://github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.tar.gz"
+      "sha256-LoucjZ9+fbzm8rw0LNLnXzPWXg3JGGcHYMRCOJqNPEY=";
   # pthreadpool downloads FXdiv at `master`; FXdiv is archived, and this is its last commit.
   fxdiv =
     src "fxdiv"
@@ -175,19 +184,19 @@ in
   accelerators = {
     aarch64-darwin = fetchurl {
       name = "libLiteRtMetalAccelerator.dylib";
-      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/v2.4.2/litert/prebuilt/macos_arm64/libLiteRtMetalAccelerator.dylib";
-      sha256 = "5531feca4ff0e2c67628e09d635a6f79da74534e88b7a3d262efa5dcda59e95d";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/macos_arm64/libLiteRtMetalAccelerator.dylib";
+      sha256 = "ae0d4d300aacf702deb1fa0f9e02bf7afda42baeff51490e134bec9bf83f8fbc";
     };
     x86_64-linux = fetchurl {
       name = "libLiteRtWebGpuAccelerator.so";
-      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/v2.4.2/litert/prebuilt/linux_x86_64/libLiteRtWebGpuAccelerator.so";
-      sha256 = "b67f193ae6eb8ad3a15349f54aba696c97d6f981c92bc2eb1096cbe9e2835b25";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/linux_x86_64/libLiteRtWebGpuAccelerator.so";
+      sha256 = "c4343e7fa26a382432a48add27339f7a4b5d30502b3cca65a474bf6bcfc22d1e";
     };
     # Not yet run: no aarch64-linux machine checks barz.
     aarch64-linux = fetchurl {
       name = "libLiteRtWebGpuAccelerator.so";
-      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/v2.4.2/litert/prebuilt/linux_arm64/libLiteRtWebGpuAccelerator.so";
-      sha256 = "5f271fa4a36f9dd8d1f8514971b2e80f46bd92b1066509cdd9c0716723d6091a";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/linux_arm64/libLiteRtWebGpuAccelerator.so";
+      sha256 = "43e1837068ac28a4b786c21f2b70c6e6676e8a044e24f195162c22317eb4d39a";
     };
   };
   tensorflow_headers = runCommand "litert-dep-tensorflow-headers-${tensorflowRef}" { } (
