@@ -245,6 +245,28 @@ models/
   one commit and passes it, and states the task (text and images, not audio) instead of
   letting the exporter infer it from the checkpoint.
 
+**Built:** `packages.gemma-4-e2b-it-litertlm` (`models/conversions/gemma-4-e2b-it.nix`), in a
+build with no network: a 2.8 GB `.litertlm` of 14 sections. What it holds, read back with
+Google's `litert-lm-peek`:
+
+- LiteRT-LM metadata: start token 2, stop tokens 1, 50, 106, sampler top-p 0.95 at
+  temperature 1.0, `max_num_tokens` 4096 (the exporter's default for this target, though
+  the cache holds 32,771 positions), Gemma 4's image, audio and tool-call markers, and a
+  Jinja prompt template;
+- the tokenizer, zlib-compressed: byte-identical to the published `tokenizer.json`;
+- TFLite models with their weights in separate sections: `prefill_decode` (signatures
+  `prefill_128`, `prefill_1024` without logits, `decode` with `logits[1, 1, 262144]`; inputs
+  `embeddings[…, 1536]`, `per_layer_embeddings[…, 35, 256]`, `input_pos`, a mask over a
+  32,771-position cache, `param_tensor`, and the KV cache as 30 tensors), `embedder`,
+  `per_layer_embedder`, `vision_encoder`, `vision_adapter`, `end_of_vision`.
+
+The exporter's Gemma 4 defaults also name another repository's chat template
+(`litert-community/gemma-4-E2B-it-litert-lm`); offline it falls back to the tokenizer's.
+Either way the bundle's prompt template is the one in the pinned LiteRT-LM metadata, which
+is not the template of Gemma 4's own release: it writes an image as `\n\n<|image|>\n\n`
+where the release writes `<|image|>`, handles tool results differently, and strips no
+thinking. barz renders the release's template (above) and does not read the bundle's.
+
 **Built:** `packages.litert-torch` (`aarch64-darwin`, `x86_64-linux`;
 `models/converters/litert-torch/`), litert-torch 0.11.1, Google's PyTorch → LiteRT converter
 (formerly ai-edge-torch), as a Python environment. nixpkgs gives torch, jax, transformers and
