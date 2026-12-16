@@ -144,8 +144,6 @@
               # macOS: /usr/bin/git is an xcrun shim, which the shell's Apple SDK settings break.
               pkgs.git
             ];
-            # The private binary cache `provable build`, `gate` and `admit` use.
-            PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
           }
         );
       });
@@ -162,11 +160,10 @@
 
       provable.homes = [ "CARGO_HOME" ];
 
-      # Built once per change and pushed to the binary cache, which each machine names
-      # (PROVABLE_BINARY_CACHE): the cache is the org's own and private.
       # The org's private binary cache, nix-code's too. provable reaches it only as these
-      # named authorities, which a machine holds in its own routes file (PROVABLE_AUTHORITIES,
-      # set by the machine's configuration); its URL is the shell's PROVABLE_BINARY_CACHE.
+      # named authorities, which a machine holds in its own routes file; each machine gives
+      # the cache's URL and its routes file in its ~/.config/provable/machine.json (written by
+      # its configuration), or PROVABLE_BINARY_CACHE as a deliberate per-machine override.
       provable.binaryCache = {
         publicKeys = [
           "m5-max-toast-build-1:uHf1KcNWBuq1v4+GXp6KslPsFmCAGI9+ldHvHjdzY+4="
