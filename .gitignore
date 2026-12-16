@@ -1,4 +1,5 @@
 /target
 /.provable
 /result*
-/.claude/
+/.claude/*
+!/.claude/settings.json
