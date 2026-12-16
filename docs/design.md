@@ -178,7 +178,12 @@ models/
   headers, each fetched by the sha256 LiteRT names. The library references nothing in the
   store and exports the C API barz calls. On macOS, Google's prebuilt Metal accelerator of
   the same release is installed beside it (pinned by its Git LFS sha256), and a GPU run
-  passes inside a provable check. Linux's WebGPU accelerator is next. A `provable.builds`
+  passes inside a provable check. On Linux it is the WebGPU accelerator (Dawn over Vulkan),
+  its RUNPATH set to glibc and nixpkgs' Vulkan loader, which reads the host's drivers from
+  /run/opengl-driver. On max-framework (Radeon 8060S, Mesa RADV) a GPU run outside
+  confinement selects the Radeon; inside a provable check `/dev/dri` is hidden, so Dawn
+  falls back to Mesa's llvmpipe (software Vulkan), and the test passes there without the
+  GPU. A `provable.builds`
   entry, so it is built once per change and taken from the cache after.
 - **A channel** (designed): `main` offers LiteRT, barz and the converted models, for other
   repositories to take.
