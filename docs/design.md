@@ -177,6 +177,21 @@ models/
 - The binary cache is always the org's own, private one. A public user of barz builds the
   conversions with their own HF token.
 
+**Built:** `packages.litert-torch` (`aarch64-darwin`, `x86_64-linux`;
+`models/converters/litert-torch/`), litert-torch 0.11.1, Google's PyTorch → LiteRT converter
+(formerly ai-edge-torch), as a Python environment. nixpkgs gives torch, jax, transformers and
+the rest from cache.nixos.org; the Google packages nixpkgs lacks or has at another version
+(litert-torch, litert-converter, ai-edge-litert 2.4.1, litert-quantizer, litert-lm-builder,
+xdsl) are PyPI's wheels pinned by sha256 in `wheels.nix`, the two native ones Google's
+binaries for CPython 3.14 (no aarch64-linux wheel exists). Gemma 4 goes through its
+Hugging Face path (`python -m litert_torch.generative.export_hf`, extensions `gemma4` and
+`gemma4_unified`), not yet run. Its output is a flatbuffer of schema 3 with
+`min_runtime_version` 2.9.0, which barz's LiteRT 2.4.2 runs.
+`packages.litert-torch-tiny` converts a residual MLP with closed-form weights
+(`tiny/convert.py`) and writes torch's outputs beside it; barz-infer's `converted` test runs
+it (`BARZ_CONVERTED_TESTDATA`) on the CPU (within 1e-5 of torch) and the GPU (2e-3).
+`nix build --rebuild` reproduces its bytes.
+
 ## Build
 
 - **The flake** (built): Rust toolchain for `aarch64-darwin`, `x86_64-linux` and
