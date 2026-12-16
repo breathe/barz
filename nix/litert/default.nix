@@ -107,8 +107,10 @@ stdenv.mkDerivation {
   enableParallelBuilding = true;
 
   preConfigure = ''
-    cmakeFlagsArray+=("-DCMAKE_CXX_FLAGS=${cxxFlags}")
     deps="$PWD/_deps_src"
+    # ML Drift's headers include fp16.h, and LiteRT's OpenCL sources (built on Linux)
+    # include ML Drift's without putting FP16 on the include path.
+    cmakeFlagsArray+=("-DCMAKE_CXX_FLAGS=${cxxFlags} -isystem $deps/fp16_headers/include")
     mkdir -p "$deps"
     ${lib.concatMapStrings copyIn allCopied}
     ${lib.concatMapStrings (name: ''
