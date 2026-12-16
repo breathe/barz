@@ -56,8 +56,30 @@ enums as plain constants so a value a later LiteRT adds cannot be undefined beha
 `barz-litert`, safe wrappers over it (environment, model and signatures, compiled model,
 tensor buffers with typed, checked locks), tested on the CPU and the Metal GPU; `barz-infer`,
 pure inference behind the `Runtime` and `Session` traits, with LiteRT as its first runtime;
-and
-`barz_agent::context::plan` (the KV planning rule below).
+the tokenizer in `barz-gen` (below); and `barz_agent::context::plan` (the KV planning rule
+below).
+
+## Tokenizer
+
+**Built.** `barz_gen::tokenizer`, in Rust, for the two formats models ship. Each file
+records its own rules (algorithm, normalization, whitespace handling, byte fallback, special
+tokens); the tokenizer takes them from the file and refuses at load any it does not
+implement, so nothing in the code or the environment decides how text is encoded.
+
+- SentencePiece BPE (`.model`): merges whatever adjacent pair forms the highest-scoring
+  piece, falls back to bytes after merging. Checked token for token against Google's
+  SentencePiece on models Google's trainer made, under Gemma-like settings and under
+  SentencePiece's defaults (`nix/testdata/spm.nix`).
+- Hugging Face `tokenizer.json` BPE: merges listed pairs by rank, falls back to bytes before
+  merging. Checked token for token against Hugging Face's tokenizers on Gemma 4's own
+  tokenizer, with transformers' `AutoTokenizer` required to agree when the reference is made
+  (`nix/testdata/gemma4-tokenizer.nix`): plain text, many scripts, byte fallback, and chat
+  text with Gemma 4's turn, tool and image tokens.
+
+Gemma 4 ships only `tokenizer.json`. Its rules, as the file states them: no dummy prefix, no
+whitespace collapsing, spaces replaced by `▁`, a pre-tokenizer that splits on spaces after
+they are already gone (so the whole text is one BPE span), byte fallback, and 24 special
+tokens matched whole in the raw text.
 
 ## Backends
 
@@ -170,12 +192,16 @@ models/
 - Conversions run on CPU with deterministic settings, and `nix build --rebuild` confirms
   their bytes are stable. Content-addressed derivations would then let a converter update
   that changes no bytes leave the accuracy checks' keys alone.
-- Gated checkpoints (Gemma) need an HF token to fetch; it is a named provable credential,
-  never a value in the flake.
+- A gated checkpoint needs an HF token to fetch; it is a named provable credential, never a
+  value in the flake. Gemma 4 is not gated (Apache-2.0), so it needs none.
 - Conversion derivations declare a `bigmem` system feature, so they run only on machines
   with the memory for them.
-- The binary cache is always the org's own, private one. A public user of barz builds the
-  conversions with their own HF token.
+- The binary cache is always the org's own, private one.
+- Every input a converter would otherwise decide for itself is stated in the recipe. For
+  Gemma 4, litert-torch fetches LiteRT-LM metadata (start and stop tokens, default sampler)
+  from LiteRT-LM's moving `main` branch at conversion time; the recipe pins that file at
+  one commit and passes it, and states the task (text and images, not audio) instead of
+  letting the exporter infer it from the checkpoint.
 
 **Built:** `packages.litert-torch` (`aarch64-darwin`, `x86_64-linux`;
 `models/converters/litert-torch/`), litert-torch 0.11.1, Google's PyTorch → LiteRT converter

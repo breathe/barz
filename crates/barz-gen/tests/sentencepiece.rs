@@ -21,7 +21,7 @@ fn lines(name: &str) -> Vec<String> {
 }
 
 fn load(model: &str) -> Tokenizer {
-    Tokenizer::from_bytes(&std::fs::read(testdata().join(format!("{model}.model"))).unwrap()).unwrap()
+    Tokenizer::from_sentencepiece(&std::fs::read(testdata().join(format!("{model}.model"))).unwrap()).unwrap()
 }
 
 /// Every input encodes to Google's ids and decodes to Google's text.
@@ -85,7 +85,7 @@ fn keeps_user_defined_symbols_whole() {
 
 #[test]
 fn refuses_what_it_does_not_implement() {
-    let err = Tokenizer::from_bytes(b"not a model").unwrap_err();
+    let err = Tokenizer::from_sentencepiece(b"not a model").unwrap_err();
     assert!(matches!(err, Error::Model(_)), "{err}");
     assert!(matches!(
         load("gemma_like").decode(&[u32::MAX]),

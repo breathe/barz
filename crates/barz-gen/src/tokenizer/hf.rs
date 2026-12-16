@@ -1,0 +1,445 @@
+//! A Hugging Face `tokenizer.json` with a BPE model, as Hugging Face's tokenizers runs it:
+//!
+//! 1. added tokens are split out of the raw text, the longest at the leftmost position;
+//! 2. the rest is normalized (only `Replace` of one string by another is supported);
+//! 3. pre-tokenized (only `Split` on a string is supported);
+//! 4. each piece is split into characters, a character the vocabulary lacks becoming its
+//!    UTF-8 bytes (byte fallback) or the unknown token, and adjacent symbols are merged by
+//!    the rank of the pair in the merge list (lowest first, the leftmost among equals);
+//! 5. decoding replaces strings back, joins byte tokens into UTF-8, and concatenates.
+//!
+//! Each stage accepts only the forms it implements and refuses the rest at load.
+
+use super::{Error, TokenId};
+use serde_json::Value;
+use std::collections::{BinaryHeap, HashMap};
+
+#[derive(Debug, Clone)]
+pub(crate) struct HfBpe {
+    vocab: HashMap<String, TokenId>,
+    tokens: Vec<String>,
+    /// (left, right) → (rank, merged).
+    merges: HashMap<(TokenId, TokenId), (u32, TokenId)>,
+    /// Added tokens, longest first, matched whole in the raw text.
+    added: Vec<(String, TokenId)>,
+    unk: Option<TokenId>,
+    fuse_unk: bool,
+    /// The id of `<0xXX>` for each byte, when the model falls back to bytes.
+    bytes: Option<[TokenId; 256]>,
+    /// The normalizer's `Replace`: (pattern, content).
+    replace: Option<(String, String)>,
+    /// The pre-tokenizer's `Split` on a string, the delimiter kept with the piece before it.
+    split: Option<String>,
+    /// The decoder's `Replace`: (pattern, content).
+    decode_replace: Option<(String, String)>,
+}
+
+fn bad(what: impl Into<String>) -> Error {
+    Error::Model(what.into())
+}
+
+fn field<'a>(v: &'a Value, key: &str) -> &'a Value {
+    v.get(key).unwrap_or(&Value::Null)
+}
+
+fn string_pattern(v: &Value, what: &str) -> Result<String, Error> {
+    field(v, "String")
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| bad(format!("{what}: only string patterns are supported, not {v}")))
+}
+
+fn refuse(stage: &str, v: &Value) -> Error {
+    bad(format!(
+        "{stage} {}, which barz's tokenizer does not implement",
+        serde_json::to_string(v).unwrap_or_default()
+    ))
+}
+
+impl HfBpe {
+    pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, Error> {
+        let json: Value = serde_json::from_slice(bytes).map_err(|e| bad(format!("not JSON: {e}")))?;
+
+        let model = field(&json, "model");
+        if field(model, "type") != "BPE" {
+            return Err(refuse("model", field(model, "type")));
+        }
+        // Options that change encoding, each accepted only absent or at its neutral value.
+        for (key, neutral) in [
+            ("dropout", Value::from(0.0)),
+            ("continuing_subword_prefix", Value::from("")),
+            ("end_of_word_suffix", Value::from("")),
+            ("ignore_merges", Value::from(false)),
+        ] {
+            let v = field(model, key);
+            if !v.is_null() && *v != neutral {
+                return Err(refuse(&format!("BPE {key}"), v));
+            }
+        }
+
+        let mut vocab = HashMap::new();
+        let mut tokens: Vec<String> = Vec::new();
+        let entries = field(model, "vocab")
+            .as_object()
+            .ok_or_else(|| bad("BPE vocab is not an object"))?;
+        for (token, id) in entries {
+            let id = id_of(id)?;
+            vocab.insert(token.clone(), id);
+            place(&mut tokens, id, token)?;
+        }
+
+        let mut added = Vec::new();
+        for a in field(&json, "added_tokens").as_array().into_iter().flatten() {
+            let content = field(a, "content")
+                .as_str()
+                .ok_or_else(|| bad("added token without content"))?;
+            let id = id_of(field(a, "id"))?;
+            for flag in ["single_word", "lstrip", "rstrip", "normalized"] {
+                if field(a, flag) == true {
+                    return Err(refuse(&format!("added token {content:?} with {flag}"), field(a, flag)));
+                }
+            }
+            vocab.insert(content.to_owned(), id);
+            place(&mut tokens, id, content)?;
+            added.push((content.to_owned(), id));
+        }
+        added.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+
+        let mut merges = HashMap::new();
+        let list = field(model, "merges")
+            .as_array()
+            .ok_or_else(|| bad("BPE merges is not a list"))?;
+        for (rank, m) in list.iter().enumerate() {
+            let (left, right) = match m {
+                Value::Array(pair) if pair.len() == 2 => (pair[0].as_str(), pair[1].as_str()),
+                Value::String(s) => match s.split_once(' ') {
+                    Some((l, r)) => (Some(l), Some(r)),
+                    None => (None, None),
+                },
+                _ => (None, None),
+            };
+            let (Some(left), Some(right)) = (left, right) else {
+                return Err(bad(format!("merge {rank} is not a pair: {m}")));
+            };
+            let id = |s: &str| {
+                vocab
+                    .get(s)
+                    .copied()
+                    .ok_or_else(|| bad(format!("merge {rank} names {s:?}, not in the vocabulary")))
+            };
+            let merged = id(&format!("{left}{right}"))?;
+            let rank = u32::try_from(rank).map_err(|_| bad("more than 2^32 merges"))?;
+            merges.entry((id(left)?, id(right)?)).or_insert((rank, merged));
+        }
+
+        let unk = match field(model, "unk_token") {
+            Value::Null => None,
+            Value::String(s) => Some(
+                *vocab
+                    .get(s)
+                    .ok_or_else(|| bad(format!("unk_token {s:?} not in the vocabulary")))?,
+            ),
+            other => return Err(refuse("unk_token", other)),
+        };
+        let bytes = if field(model, "byte_fallback") == true {
+            let mut ids = [0; 256];
+            for (b, id) in ids.iter_mut().enumerate() {
+                let piece = format!("<0x{b:02X}>");
+                *id = *vocab
+                    .get(&piece)
+                    .ok_or_else(|| bad(format!("byte_fallback without {piece}")))?;
+            }
+            Some(ids)
+        } else {
+            None
+        };
+
+        let normalizer = field(&json, "normalizer");
+        let replace = match field(normalizer, "type").as_str() {
+            None if normalizer.is_null() => None,
+            Some("Replace") => Some((
+                string_pattern(field(normalizer, "pattern"), "normalizer Replace")?,
+                field(normalizer, "content")
+                    .as_str()
+                    .ok_or_else(|| bad("normalizer Replace without content"))?
+                    .to_owned(),
+            )),
+            _ => return Err(refuse("normalizer", normalizer)),
+        };
+
+        let pre = field(&json, "pre_tokenizer");
+        let split = match field(pre, "type").as_str() {
+            None if pre.is_null() => None,
+            Some("Split") if field(pre, "behavior") == "MergedWithPrevious" && field(pre, "invert") == false => {
+                Some(string_pattern(field(pre, "pattern"), "pre_tokenizer Split")?)
+            }
+            _ => return Err(refuse("pre_tokenizer", pre)),
+        };
+
+        // A post-processor that adds nothing: the single template is the sequence alone.
+        let post = field(&json, "post_processor");
+        let adds_nothing = post.is_null()
+            || (field(post, "type") == "TemplateProcessing"
+                && field(post, "single")
+                    .as_array()
+                    .is_some_and(|s| s.len() == 1 && s[0].get("Sequence").is_some()));
+        if !adds_nothing {
+            return Err(refuse("post_processor", post));
+        }
+
+        let decoder = field(&json, "decoder");
+        let steps: Vec<&Value> = match field(decoder, "type").as_str() {
+            Some("Sequence") => field(decoder, "decoders").as_array().into_iter().flatten().collect(),
+            _ => vec![decoder],
+        };
+        let mut decode_replace = None;
+        let mut order = Vec::new();
+        for step in steps {
+            match field(step, "type").as_str() {
+                Some("Replace") if decode_replace.is_none() => {
+                    decode_replace = Some((
+                        string_pattern(field(step, "pattern"), "decoder Replace")?,
+                        field(step, "content")
+                            .as_str()
+                            .ok_or_else(|| bad("decoder Replace without content"))?
+                            .to_owned(),
+                    ));
+                    order.push("Replace");
+                }
+                Some(t @ ("ByteFallback" | "Fuse")) if !order.contains(&t) => order.push(t),
+                _ => return Err(refuse("decoder", decoder)),
+            }
+        }
+        if order != ["Replace", "ByteFallback", "Fuse"] {
+            return Err(refuse("decoder", decoder));
+        }
+
+        if tokens.iter().any(String::is_empty) {
+            return Err(bad("the ids are not contiguous"));
+        }
+
+        Ok(HfBpe {
+            vocab,
+            tokens,
+            merges,
+            added,
+            unk,
+            fuse_unk: field(model, "fuse_unk") == true,
+            bytes,
+            replace,
+            split,
+            decode_replace,
+        })
+    }
+
+    pub(crate) fn vocab_size(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub(crate) fn piece_to_id(&self, piece: &str) -> Option<TokenId> {
+        self.vocab.get(piece).copied()
+    }
+
+    pub(crate) fn id_to_piece(&self, id: TokenId) -> Result<&str, Error> {
+        self.tokens
+            .get(id as usize)
+            .map(String::as_str)
+            .ok_or(Error::UnknownId(id))
+    }
+
+    pub(crate) fn encode(&self, text: &str) -> Vec<TokenId> {
+        let mut ids = Vec::new();
+        let mut rest = text;
+        let mut plain = String::new();
+        while !rest.is_empty() {
+            if let Some((token, id)) = self.added.iter().find(|(t, _)| rest.starts_with(t.as_str())) {
+                self.encode_plain(&plain, &mut ids);
+                plain.clear();
+                ids.push(*id);
+                rest = &rest[token.len()..];
+            } else {
+                let c = rest.chars().next().expect("not empty");
+                plain.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+        self.encode_plain(&plain, &mut ids);
+        ids
+    }
+
+    /// Normalizes, pre-tokenizes and runs BPE on text holding no added token.
+    fn encode_plain(&self, text: &str, ids: &mut Vec<TokenId>) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = match &self.replace {
+            Some((pattern, content)) => text.replace(pattern.as_str(), content),
+            None => text.to_owned(),
+        };
+        match &self.split {
+            Some(delimiter) if !delimiter.is_empty() => {
+                let mut start = 0;
+                for (at, d) in normalized.match_indices(delimiter.as_str()) {
+                    self.bpe(&normalized[start..at + d.len()], ids);
+                    start = at + d.len();
+                }
+                self.bpe(&normalized[start..], ids);
+            }
+            _ => self.bpe(&normalized, ids),
+        }
+    }
+
+    fn bpe(&self, word: &str, ids: &mut Vec<TokenId>) {
+        if word.is_empty() {
+            return;
+        }
+        // Symbols: (id, prev, next, removed).
+        let mut symbols: Vec<(TokenId, Option<usize>, Option<usize>, bool)> = Vec::new();
+        let push = |symbols: &mut Vec<(TokenId, Option<usize>, Option<usize>, bool)>, id| {
+            let i = symbols.len();
+            if i > 0 {
+                symbols[i - 1].2 = Some(i);
+            }
+            symbols.push((id, i.checked_sub(1), None, false));
+        };
+        let mut unknown_before = false;
+        let mut buf = [0u8; 4];
+        for c in word.chars() {
+            let s = c.encode_utf8(&mut buf);
+            if let Some(&id) = self.vocab.get(&*s) {
+                push(&mut symbols, id);
+                unknown_before = false;
+            } else if let Some(bytes) = &self.bytes {
+                for b in s.bytes() {
+                    push(&mut symbols, bytes[b as usize]);
+                }
+                unknown_before = false;
+            } else if let Some(unk) = self.unk {
+                if !(self.fuse_unk && unknown_before) {
+                    push(&mut symbols, unk);
+                }
+                unknown_before = true;
+            }
+        }
+
+        // Lowest rank first; among equal ranks, the leftmost.
+        #[derive(PartialEq, Eq)]
+        struct Merge {
+            rank: u32,
+            pos: usize,
+            merged: TokenId,
+        }
+        impl Ord for Merge {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                other.rank.cmp(&self.rank).then(other.pos.cmp(&self.pos))
+            }
+        }
+        impl PartialOrd for Merge {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        let mut queue: BinaryHeap<Merge> = symbols
+            .windows(2)
+            .enumerate()
+            .filter_map(|(pos, w)| {
+                self.merges
+                    .get(&(w[0].0, w[1].0))
+                    .map(|&(rank, merged)| Merge { rank, pos, merged })
+            })
+            .collect();
+        while let Some(top) = queue.pop() {
+            let (id, prev, next, removed) = symbols[top.pos];
+            let Some(next) = next else { continue };
+            if removed {
+                continue;
+            }
+            // Expired: the pair at this position is no longer the one queued.
+            if self
+                .merges
+                .get(&(id, symbols[next].0))
+                .is_none_or(|&(_, m)| m != top.merged)
+            {
+                continue;
+            }
+            let after = symbols[next].2;
+            symbols[top.pos] = (top.merged, prev, after, false);
+            symbols[next].3 = true;
+            if let Some(a) = after {
+                symbols[a].1 = Some(top.pos);
+            }
+            if let Some(p) = prev
+                && let Some(&(rank, merged)) = self.merges.get(&(symbols[p].0, top.merged))
+            {
+                queue.push(Merge { rank, pos: p, merged });
+            }
+            if let Some(a) = after
+                && let Some(&(rank, merged)) = self.merges.get(&(top.merged, symbols[a].0))
+            {
+                queue.push(Merge {
+                    rank,
+                    pos: top.pos,
+                    merged,
+                });
+            }
+        }
+        ids.extend(symbols.iter().filter(|s| !s.3).map(|s| s.0));
+    }
+
+    pub(crate) fn decode(&self, ids: &[TokenId]) -> Result<String, Error> {
+        let mut text = String::new();
+        let mut pending = Vec::new();
+        let flush = |text: &mut String, pending: &mut Vec<u8>| {
+            if !pending.is_empty() {
+                match std::str::from_utf8(pending) {
+                    Ok(s) => text.push_str(s),
+                    // Hugging Face's ByteFallback: a run that is not UTF-8 is one U+FFFD per byte.
+                    Err(_) => text.extend(std::iter::repeat_n('\u{FFFD}', pending.len())),
+                }
+                pending.clear();
+            }
+        };
+        for &id in ids {
+            let token = self.id_to_piece(id)?;
+            let token = match &self.decode_replace {
+                Some((pattern, content)) => token.replace(pattern.as_str(), content),
+                None => token.to_owned(),
+            };
+            match byte_of(&token) {
+                Some(b) if self.bytes.is_some() => pending.push(b),
+                _ => {
+                    flush(&mut text, &mut pending);
+                    text.push_str(&token);
+                }
+            }
+        }
+        flush(&mut text, &mut pending);
+        Ok(text)
+    }
+}
+
+fn id_of(v: &Value) -> Result<TokenId, Error> {
+    v.as_u64()
+        .and_then(|n| TokenId::try_from(n).ok())
+        .ok_or_else(|| bad(format!("{v} is not a token id")))
+}
+
+/// Puts `token` at `id` in the id-ordered token list. An id may carry the same text twice
+/// (a vocabulary entry repeated as an added token), never two texts.
+fn place(tokens: &mut Vec<String>, id: TokenId, token: &str) -> Result<(), Error> {
+    let i = id as usize;
+    if tokens.len() <= i {
+        tokens.resize(i + 1, String::new());
+    }
+    if !tokens[i].is_empty() && tokens[i] != token {
+        return Err(bad(format!("id {id} is both {:?} and {token:?}", tokens[i])));
+    }
+    tokens[i] = token.to_owned();
+    Ok(())
+}
+
+/// The byte of a `<0xXX>` token.
+fn byte_of(token: &str) -> Option<u8> {
+    let hex = token.strip_prefix("<0x")?.strip_suffix('>')?;
+    (hex.len() == 2).then(|| u8::from_str_radix(hex, 16).ok()).flatten()
+}

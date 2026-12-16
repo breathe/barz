@@ -42,6 +42,11 @@
           litert-torch-tiny = pkgs.callPackage ./models/converters/litert-torch/tiny {
             inherit litert-torch;
           };
+          # Gemma 4 E2B, text and images, as a LiteRT-LM bundle (models/conversions/).
+          gemma-4-e2b-it-litertlm = pkgs.callPackage ./models/conversions/gemma-4-e2b-it.nix {
+            inherit litert-torch;
+            gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+          };
         };
       shellEnv =
         pkgs:
@@ -56,6 +61,11 @@
         // pkgs.lib.optionalAttrs (converters pkgs ? litert-torch-tiny) {
           # A module litert-torch converted, with torch's outputs, read by barz-infer's tests.
           BARZ_CONVERTED_TESTDATA = (converters pkgs).litert-torch-tiny;
+          # Gemma 4's tokenizer, and Hugging Face's encodings of the tokenizer's test inputs.
+          BARZ_GEMMA4_TOKENIZER_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-tokenizer.nix {
+            inherit (converters pkgs) litert-torch;
+            gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+          };
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # Every binary finds libLiteRt at run time. (macOS: by its absolute install name.)
@@ -96,6 +106,8 @@
         pkgs:
         {
           litert = litert pkgs;
+          # Gemma 4 E2B as Google publishes it, every file pinned (models/sources/).
+          gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
         }
         // converters pkgs
       );
