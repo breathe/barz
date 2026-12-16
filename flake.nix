@@ -29,11 +29,13 @@
       system = pkgs: pkgs.stdenv.hostPlatform.system;
 
       litert = pkgs: pkgs.callPackage ./nix/litert { };
-      litertEnv = pkgs: {
+      shellEnv = pkgs: {
         # barz-litert-sys links against this LiteRT (its build.rs reads the variable).
         LITERT_LIB_DIR = "${litert pkgs}/lib";
         # LiteRT's own small test models, read by the tests at run time.
         BARZ_LITERT_TESTDATA = (litert pkgs).testdata;
+        # SentencePiece models and Google's encodings of the tokenizer's test inputs.
+        BARZ_SPM_TESTDATA = pkgs.callPackage ./nix/testdata/spm.nix { };
       }
       // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         # Every binary finds libLiteRt at run time. (macOS: by its absolute install name.)
@@ -46,7 +48,7 @@
       toolchain =
         pkgs:
         pkgs.mkShell (
-          litertEnv pkgs
+          shellEnv pkgs
           // {
             packages = [
               pkgs.cargo
@@ -78,12 +80,14 @@
         checks = toolchain pkgs;
         # The toolchain, plus provable to run the checks and rust-analyzer for editors.
         default = pkgs.mkShell (
-          litertEnv pkgs
+          shellEnv pkgs
           // {
           inputsFrom = [ (toolchain pkgs) ];
           packages = [
             provable.packages.${system pkgs}.provable
             pkgs.rust-analyzer
+            # macOS: /usr/bin/git is an xcrun shim, which the shell's Apple SDK settings break.
+            pkgs.git
           ];
           }
         );

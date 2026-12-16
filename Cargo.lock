@@ -19,9 +19,6 @@ dependencies = [
 [[package]]
 name = "barz-gen"
 version = "0.0.1"
-dependencies = [
- "barz-infer",
-]
 
 [[package]]
 name = "barz-infer"

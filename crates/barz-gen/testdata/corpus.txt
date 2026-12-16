@@ -1,0 +1,48 @@
+The runtime loads a model, compiles it for the device, and runs one signature at a time.
+A tokenizer turns text into pieces, and pieces into the numbers a model was trained on.
+Each piece has a score; pairs of pieces merge when their union is in the vocabulary.
+The highest scoring pair merges first, and among equal scores the leftmost pair wins.
+When no pair can merge any longer, every remaining piece is looked up by its text.
+A piece the vocabulary does not hold falls back to its bytes, one token for each byte.
+Spaces become the lower one eighth block before anything else happens to the text.
+<start_of_turn>user
+What is the capital of France?<end_of_turn>
+<start_of_turn>model
+The capital of France is Paris.<end_of_turn>
+<start_of_turn>user
+How many legs does a spider have?<end_of_turn>
+<start_of_turn>model
+A spider has eight legs.<end_of_turn>
+Numbers such as 1, 22, 333, 4096 and 65536 appear in logs, versions and sizes.
+In 2026 the build took 412 seconds on 32 cores and 125 gigabytes of memory.
+Version 2.4.2 replaced version 2.2.0, and the accelerator moved with the runtime.
+def add(a, b):
+    return a + b
+for i in range(10):
+    print(i * i)
+let x = vec![1, 2, 3];
+fn main() { println!("hello, world"); }
+{"name": "barz", "version": "0.0.1", "license": "MIT OR BSD-3-Clause"}
+The quick brown fox jumps over the lazy dog while the dog sleeps in the sun.
+She sells sea shells by the sea shore, and the shells she sells are surely sea shells.
+How much wood would a woodchuck chuck if a woodchuck could chuck wood?
+Peter Piper picked a peck of pickled peppers; where is the peck Peter Piper picked?
+Le renard brun rapide saute par-dessus le chien paresseux.
+Der schnelle braune Fuchs springt über den faulen Hund.
+El veloz zorro marrón salta sobre el perro perezoso.
+Ça va très bien, merci beaucoup. Où est la gare ? À demain !
+Größe, Straße, Mädchen, Übung, schön, müde, Käse.
+Café, naïve, résumé, coöperate, façade, jalapeño.
+東京は日本の首都です。今日はいい天気ですね。
+北京是中国的首都。我喜欢学习语言。
+서울은 한국의 수도입니다.
+Москва — столица России. Привет, как дела?
+Αθήνα είναι η πρωτεύουσα της Ελλάδας.
+The model reads the prompt, fills its cache, and then decodes one token after another.
+A conversation keeps its history; the oldest turns are dropped when the budget runs out.
+Tools are called with arguments that a grammar keeps well formed, every time.
+Retrieval adds context that matters now and is gone again after the turn.
+The quick brown fox jumps over the lazy dog. The quick brown fox jumps again.
+Tokens, tokenizers, tokenization, tokenized, retokenize, detokenize.
+Running, runner, runs, ran, run; compile, compiled, compiler, compiling.
+Accelerate, accelerator, acceleration, accelerated; render, renderer, rendering.
