@@ -4,7 +4,9 @@
 //! next (docs/design.md, "Generation").
 
 pub mod causal_lm;
+pub mod chat;
 pub mod context;
+pub mod models;
 pub mod sampler;
 pub mod session;
 pub mod tokenizer;

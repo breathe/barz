@@ -2,7 +2,7 @@
 //! out = in0 + in1, float[2].
 
 use barz_infer::litert::LiteRt;
-use barz_infer::{DType, Device, Error, Runtime, Session, Tensor};
+use barz_infer::{DType, Device, Error, LoadedModel, Runtime, Tensor};
 use std::path::PathBuf;
 
 fn model_path() -> PathBuf {
@@ -11,7 +11,7 @@ fn model_path() -> PathBuf {
     PathBuf::from(dir).join("simple_model.tflite")
 }
 
-fn load(device: Device) -> Box<dyn Session> {
+fn load(device: Device) -> Box<dyn LoadedModel> {
     LiteRt::new().unwrap().load(&model_path(), device).unwrap()
 }
 
@@ -21,8 +21,8 @@ fn f32s(values: &[f32]) -> Tensor {
 
 #[test]
 fn describes_the_model() {
-    let session = load(Device::Cpu);
-    let info = session.info();
+    let model = load(Device::Cpu);
+    let info = model.info();
     assert_eq!(info.signatures.len(), 1);
     let sig = &info.signatures[0];
     assert_eq!((sig.inputs.len(), sig.outputs.len()), (2, 1));
@@ -34,38 +34,38 @@ fn describes_the_model() {
 
 #[test]
 fn runs_on_the_cpu_and_reuses_its_buffers() {
-    let mut session = load(Device::Cpu);
-    let out = session.run(0, &[f32s(&[1.0, 2.0]), f32s(&[10.0, 20.0])]).unwrap();
+    let mut model = load(Device::Cpu);
+    let out = model.run(0, &[f32s(&[1.0, 2.0]), f32s(&[10.0, 20.0])]).unwrap();
     assert_eq!(out, [f32s(&[11.0, 22.0])]);
     // A second run writes the same buffers with new values.
-    let out = session.run(0, &[f32s(&[3.0, 4.0]), f32s(&[30.0, 40.0])]).unwrap();
+    let out = model.run(0, &[f32s(&[3.0, 4.0]), f32s(&[30.0, 40.0])]).unwrap();
     assert_eq!(out[0].as_slice::<f32>(), Some(&[33.0, 44.0][..]));
 }
 
 #[test]
 fn runs_by_name_in_any_order() {
-    let mut session = load(Device::Cpu);
-    let sig = session.info().signatures[0].clone();
+    let mut model = load(Device::Cpu);
+    let sig = model.info().signatures[0].clone();
     let (a, b) = (sig.inputs[0].name.as_str(), sig.inputs[1].name.as_str());
-    let out = session
+    let out = model
         .run_named(&sig.key, &[(b, f32s(&[10.0, 20.0])), (a, f32s(&[1.0, 2.0]))])
         .unwrap();
     assert_eq!(out, [(sig.outputs[0].name.clone(), f32s(&[11.0, 22.0]))]);
-    let missing = session.run_named(&sig.key, &[(a, f32s(&[1.0, 2.0])), ("nope", f32s(&[1.0, 2.0]))]);
+    let missing = model.run_named(&sig.key, &[(a, f32s(&[1.0, 2.0])), ("nope", f32s(&[1.0, 2.0]))]);
     assert!(matches!(missing, Err(Error::Invalid(_))));
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn runs_on_the_gpu() {
-    let mut session = load(Device::Gpu);
-    let out = session.run(0, &[f32s(&[1.0, 2.0]), f32s(&[10.0, 20.0])]).unwrap();
+    let mut model = load(Device::Gpu);
+    let out = model.run(0, &[f32s(&[1.0, 2.0]), f32s(&[10.0, 20.0])]).unwrap();
     assert_eq!(out, [f32s(&[11.0, 22.0])]);
 }
 
 #[test]
 fn refuses_inputs_that_do_not_fit() {
-    let mut session = load(Device::Cpu);
+    let mut model = load(Device::Cpu);
     let ints = Tensor::new(vec![2], vec![1i32, 2]).unwrap();
     let three = f32s(&[1.0, 2.0, 3.0]);
     for inputs in [
@@ -73,9 +73,9 @@ fn refuses_inputs_that_do_not_fit() {
         vec![ints, f32s(&[1.0, 2.0])],
         vec![three, f32s(&[1.0, 2.0])],
     ] {
-        assert!(matches!(session.run(0, &inputs), Err(Error::Invalid(_))), "{inputs:?}");
+        assert!(matches!(model.run(0, &inputs), Err(Error::Invalid(_))), "{inputs:?}");
     }
-    assert!(matches!(session.run(1, &[]), Err(Error::Invalid(_))));
+    assert!(matches!(model.run(1, &[]), Err(Error::Invalid(_))));
 }
 
 #[test]

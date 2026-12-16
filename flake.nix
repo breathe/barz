@@ -66,6 +66,11 @@
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
+          # Gemma 4's chat template rendering barz's test conversations, via transformers.
+          BARZ_GEMMA4_CHAT_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-chat.nix {
+            inherit (converters pkgs) litert-torch;
+            gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+          };
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # Every binary finds libLiteRt at run time. (macOS: by its absolute install name.)

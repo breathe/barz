@@ -1,0 +1,83 @@
+[
+  {"name": "one user message", "messages": [{"role": "user", "content": "Hello!"}]},
+  {"name": "generation prompt", "add_generation_prompt": true,
+   "messages": [{"role": "user", "content": "  What is 2+2?\n"}]},
+  {"name": "system and turns", "add_generation_prompt": true, "messages": [
+    {"role": "system", "content": "\n You are terse. \n"},
+    {"role": "user", "content": "Hi"},
+    {"role": "assistant", "content": "Hello."},
+    {"role": "user", "content": "Bye"}]},
+  {"name": "developer role", "messages": [
+    {"role": "developer", "content": "Rules."}, {"role": "user", "content": "ok"}]},
+  {"name": "system as parts", "messages": [
+    {"role": "system", "content": [{"type": "text", "text": " one "}, {"type": "image"}, {"type": "text", "text": "two"}]},
+    {"role": "user", "content": "x"}]},
+  {"name": "a later system message", "messages": [
+    {"role": "user", "content": "a"}, {"role": "system", "content": "mid"}, {"role": "user", "content": "b"}]},
+  {"name": "thinking on", "enable_thinking": true, "add_generation_prompt": true,
+   "messages": [{"role": "user", "content": "Think about it."}]},
+  {"name": "reasoning kept only after the last user", "messages": [
+    {"role": "user", "content": "q1"},
+    {"role": "assistant", "content": "a1", "reasoning": "old thoughts"},
+    {"role": "user", "content": "q2"},
+    {"role": "assistant", "content": "a2", "reasoning": "new thoughts"}]},
+  {"name": "thinking in content is cut out", "messages": [
+    {"role": "user", "content": "q"},
+    {"role": "assistant", "content": "<|channel>thought\nhmm<channel|>  The answer.  "}]},
+  {"name": "images and audio", "add_generation_prompt": true, "messages": [
+    {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": " What is this? "}, {"type": "audio"}, {"type": "video"}, {"type": "image_url"}]}]},
+  {"name": "consecutive assistant messages continue one turn", "messages": [
+    {"role": "user", "content": "q"},
+    {"role": "assistant", "content": "part one"},
+    {"role": "assistant", "content": "part two"}]},
+  {"name": "tools declared", "add_generation_prompt": true,
+   "tools": [
+     {"type": "function", "function": {"name": "get_weather", "description": "Weather for a city.",
+       "parameters": {"type": "object", "required": ["city"], "properties": {
+         "city": {"type": "string", "description": "City name"},
+         "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+         "Days": {"type": "integer", "description": "How many days", "nullable": true},
+         "tags": {"type": "array", "items": {"type": "string", "description": "a tag"}},
+         "points": {"type": "array", "items": {"type": "object", "required": ["x"], "properties": {"x": {"type": "number"}, "y": {"type": "number"}}}},
+         "options": {"type": "object", "required": ["fast"], "properties": {"fast": {"type": "boolean"}, "depth": {"type": "integer"}}}}},
+       "response": {"type": "object", "description": "The forecast."}}},
+     {"type": "function", "function": {"name": "no_params", "description": "Takes nothing."}},
+     {"type": "function", "function": {"name": "untyped", "description": "No type.", "parameters": {"properties": {"a": {"type": "string"}}}}}
+   ],
+   "messages": [{"role": "user", "content": "Weather in Paris?"}]},
+  {"name": "tool call and OpenAI-style results", "add_generation_prompt": true,
+   "tools": [{"type": "function", "function": {"name": "get_weather", "description": "d", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+   "messages": [
+     {"role": "user", "content": "Weather in Paris and Rome?"},
+     {"role": "assistant", "content": "", "tool_calls": [
+       {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris", "Z": null, "b": true, "list": [1, 2.5, "x", [3e-7]], "Nested": {"k": 1e20, "a": -0.0}}}},
+       {"id": "c2", "type": "function", "function": {"name": "get_time", "arguments": {"city": "Rome"}}}]},
+     {"role": "tool", "tool_call_id": "c1", "content": "{\"temp\": 21}"},
+     {"role": "tool", "tool_call_id": "c2", "content": [{"type": "text", "text": "12:00"}, {"type": "image"}]},
+     {"role": "assistant", "content": "Paris is 21 degrees."}]},
+  {"name": "tool results without ids take the last call's name", "messages": [
+     {"role": "user", "content": "q"},
+     {"role": "assistant", "tool_calls": [
+       {"function": {"name": "first", "arguments": {}}},
+       {"function": {"name": "second", "arguments": null}}]},
+     {"role": "tool", "content": "r1"},
+     {"role": "tool", "name": "explicit", "content": null}]},
+  {"name": "a tool call awaiting its result", "add_generation_prompt": true, "messages": [
+     {"role": "user", "content": "q"},
+     {"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "f", "arguments": {"a": 1}}}]}]},
+  {"name": "tool results ending the conversation, thinking on", "enable_thinking": true, "add_generation_prompt": true, "messages": [
+     {"role": "user", "content": "q"},
+     {"role": "assistant", "reasoning": "need data", "tool_calls": [{"id": "x", "function": {"name": "f", "arguments": {"a": "b"}}}]},
+     {"role": "tool", "tool_call_id": "x", "content": "data"}]},
+  {"name": "preserve thinking on tool calls", "preserve_thinking": true, "messages": [
+     {"role": "user", "content": "q"},
+     {"role": "assistant", "reasoning": "kept", "tool_calls": [{"id": "x", "function": {"name": "f", "arguments": {}}}]},
+     {"role": "tool", "tool_call_id": "x", "content": "r"},
+     {"role": "user", "content": "q2"}]},
+  {"name": "legacy tool_responses on the assistant message", "messages": [
+     {"role": "user", "content": "q"},
+     {"role": "assistant", "content": "done", "tool_calls": [{"function": {"name": "f", "arguments": {"x": 1}}}],
+      "tool_responses": [{"name": "f", "response": {"ok": true, "Count": 3}}, {"response": "plain"}]}]},
+  {"name": "whitespace Python strips and Rust keeps", "messages": [
+     {"role": "user", "content": "\u001f text \u001c"}]}
+]

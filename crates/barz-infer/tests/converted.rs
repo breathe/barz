@@ -29,11 +29,11 @@ fn read_f32s(name: &str) -> Vec<f32> {
 }
 
 fn max_abs_error(device: Device) -> f32 {
-    let mut session = LiteRt::new()
+    let mut model = LiteRt::new()
         .unwrap()
         .load(&testdata().join("tiny.tflite"), device)
         .unwrap();
-    let sig = &session.info().signatures[0];
+    let sig = &model.info().signatures[0];
     assert_eq!((sig.inputs.len(), sig.outputs.len()), (1, 1));
     assert_eq!(sig.inputs[0].dtype, Some(DType::F32));
     assert_eq!(sig.inputs[0].shape, [Some(BATCH), Some(D_IN)]);
@@ -41,7 +41,7 @@ fn max_abs_error(device: Device) -> f32 {
 
     let input = Tensor::new(vec![BATCH, D_IN], read_f32s("input.f32")).unwrap();
     let expected = read_f32s("expected.f32");
-    let out = session.run(0, &[input]).unwrap();
+    let out = model.run(0, &[input]).unwrap();
     let got = out[0].as_slice::<f32>().unwrap();
     assert_eq!(got.len(), expected.len());
     let err = got

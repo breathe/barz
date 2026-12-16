@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::info::{ModelInfo, SignatureInfo, TensorSpec};
 use crate::tensor::{DType, Tensor, TensorData};
-use crate::{Device, Runtime, Session};
+use crate::{Device, LoadedModel, Runtime};
 use barz_litert as lrt;
 use std::collections::HashMap;
 use std::path::Path;
@@ -33,7 +33,7 @@ impl Runtime for LiteRt {
         "litert"
     }
 
-    fn load(&self, path: &Path, device: Device) -> Result<Box<dyn Session>> {
+    fn load(&self, path: &Path, device: Device) -> Result<Box<dyn LoadedModel>> {
         let model = lrt::Model::from_file(&self.env, path).map_err(runtime_error)?;
         let info = ModelInfo {
             signatures: model
@@ -48,7 +48,7 @@ impl Runtime for LiteRt {
             Device::Gpu => lrt::Accelerators::GPU | lrt::Accelerators::CPU,
         };
         let compiled = lrt::CompiledModel::new(model, accelerators).map_err(runtime_error)?;
-        Ok(Box::new(LiteRtSession {
+        Ok(Box::new(LiteRtModel {
             compiled,
             info,
             buffers: HashMap::new(),
@@ -58,14 +58,14 @@ impl Runtime for LiteRt {
 
 /// A compiled model, with the buffers of each signature it has run, made once and reused.
 #[derive(Debug)]
-struct LiteRtSession {
+struct LiteRtModel {
     // Each signature's input and output buffers, made on its first run.
     buffers: HashMap<usize, (Vec<lrt::TensorBuffer>, Vec<lrt::TensorBuffer>)>,
     compiled: lrt::CompiledModel,
     info: ModelInfo,
 }
 
-impl Session for LiteRtSession {
+impl LoadedModel for LiteRtModel {
     fn info(&self) -> &ModelInfo {
         &self.info
     }

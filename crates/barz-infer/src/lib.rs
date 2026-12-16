@@ -2,17 +2,17 @@
 //! run it. Every runtime barz supports offers this, and models that are not language
 //! models stop here.
 //!
-//! A [`Runtime`] loads a model onto a [`Device`] and returns a [`Session`]; a session
+//! A [`Runtime`] loads a model onto a [`Device`] and returns a [`LoadedModel`], which
 //! describes the model ([`ModelInfo`]) and runs its signatures on owned [`Tensor`]s.
 //!
 //! ```no_run
 //! use barz_infer::{Device, Runtime, Tensor};
 //! # fn main() -> barz_infer::Result<()> {
 //! let runtime = barz_infer::litert::LiteRt::new()?;
-//! let mut session = runtime.load("simple_model.tflite".as_ref(), Device::Gpu)?;
+//! let mut model = runtime.load("simple_model.tflite".as_ref(), Device::Gpu)?;
 //! let a = Tensor::new(vec![2], vec![1.0f32, 2.0])?;
 //! let b = Tensor::new(vec![2], vec![10.0f32, 20.0])?;
-//! let out = session.run(0, &[a, b])?;
+//! let out = model.run(0, &[a, b])?;
 //! assert_eq!(out[0].as_slice::<f32>(), Some(&[11.0, 22.0][..]));
 //! # Ok(()) }
 //! ```
@@ -49,11 +49,11 @@ pub trait Runtime {
     fn name(&self) -> &'static str;
 
     /// Loads the model at `path` to run on `device`.
-    fn load(&self, path: &Path, device: Device) -> Result<Box<dyn Session>>;
+    fn load(&self, path: &Path, device: Device) -> Result<Box<dyn LoadedModel>>;
 }
 
 /// A model loaded by a runtime, ready to run.
-pub trait Session {
+pub trait LoadedModel {
     /// The model's signatures and their tensors.
     fn info(&self) -> &ModelInfo;
 
