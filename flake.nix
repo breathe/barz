@@ -3,7 +3,8 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    provable.url = "git+https://github.com/breathe/provable";
+    # The repository is private, so it is fetched over SSH with the key each machine has.
+    provable.url = "git+ssh://git@github.com/breathe/provable";
     provable.inputs.nixpkgs.follows = "nixpkgs";
   };
 
@@ -24,20 +25,31 @@
       forSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       system = pkgs: pkgs.stdenv.hostPlatform.system;
 
+      litert = pkgs: pkgs.callPackage ./nix/litert { };
+      litertEnv = pkgs: {
+        # barz-litert-sys links against this LiteRT (its build.rs reads the variable).
+        LITERT_LIB_DIR = "${litert pkgs}/lib";
+        # LiteRT's own small test models, read by the tests at run time.
+        BARZ_LITERT_TESTDATA = (litert pkgs).testdata;
+      };
+
       # What the checks run with. provable is not in it, so a new provable does not make
-      # every check run again. LiteRT, the model converters and the Python oracle join this
-      # as they land (docs/design.md, "Build").
+      # every check run again. The model converters and the Python oracle join this as they
+      # land (docs/design.md, "Build").
       toolchain =
         pkgs:
-        pkgs.mkShell {
-          packages = [
-            pkgs.cargo
-            pkgs.rustc
-            pkgs.rustfmt
-            pkgs.clippy
-            pkgs.cargo-nextest
-          ];
-        };
+        pkgs.mkShell (
+          litertEnv pkgs
+          // {
+            packages = [
+              pkgs.cargo
+              pkgs.rustc
+              pkgs.rustfmt
+              pkgs.clippy
+              pkgs.cargo-nextest
+            ];
+          }
+        );
 
       # Only what the crates read, so editing docs or Nix files builds nothing.
       cargoSrc = nixpkgs.lib.fileset.toSource {
@@ -52,19 +64,22 @@
     in
     {
       packages = forSystems (pkgs: {
-        litert = pkgs.callPackage ./nix/litert { };
+        litert = litert pkgs;
       });
 
       devShells = forSystems (pkgs: {
         checks = toolchain pkgs;
         # The toolchain, plus provable to run the checks and rust-analyzer for editors.
-        default = pkgs.mkShell {
+        default = pkgs.mkShell (
+          litertEnv pkgs
+          // {
           inputsFrom = [ (toolchain pkgs) ];
           packages = [
             provable.packages.${system pkgs}.provable
             pkgs.rust-analyzer
           ];
-        };
+          }
+        );
       });
 
       # `fmt`, `clippy`, `compile`, and `tests.<binary>` for each test binary.

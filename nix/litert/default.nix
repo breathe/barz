@@ -3,8 +3,9 @@
 # Built from source with CMake. Every dependency CMake would download is a pinned source in
 # ./sources.nix, handed over as a directory, and FetchContent is told never to download.
 #
-# CPU (XNNPACK) only for now. GPU on macOS needs Google's prebuilt Metal accelerator beside
-# the library, and on Linux the WebGPU one; both are next (docs/design.md, "Build").
+# CPU through XNNPACK everywhere; GPU on macOS through Google's prebuilt Metal accelerator,
+# installed beside the library, where the runtime looks for it. Linux's WebGPU accelerator
+# is next (docs/design.md, "Build").
 {
   lib,
   stdenv,
@@ -14,9 +15,11 @@
   python3,
   pkg-config,
   fixDarwinDylibNames,
+  runCommand,
 }:
 let
   sources = callPackage ./sources.nix { };
+  accelerator = sources.accelerators.${stdenv.hostPlatform.system} or null;
 
   # flatc, run on the build host: it generates LiteRT's and ML Drift's schema headers.
   flatc = stdenv.mkDerivation {
@@ -154,7 +157,21 @@ stdenv.mkDerivation {
     runHook postInstall
   '';
 
-  passthru = { inherit sources flatc; };
+  # The vendor binary is signed and has no room in its header for a store install name, so
+  # it goes in after fixup, unmodified; it already names itself @rpath.
+  postFixup = lib.optionalString (accelerator != null) ''
+    install -Dm555 ${accelerator} "$out/lib/${accelerator.name}"
+  '';
+
+  passthru = {
+    inherit sources flatc;
+    # LiteRT's own small test models, for barz's tests: simple_model.tflite adds two
+    # float[2] inputs (test vectors in litert/test/testdata/simple_model_test_vectors.h).
+    testdata = runCommand "litert-testdata-${sources.version}" { } ''
+      mkdir -p "$out"
+      cp ${sources.litert}/litert/test/testdata/simple_model.tflite "$out/"
+    '';
+  };
 
   meta = {
     description = "LiteRT C API runtime (libLiteRt), built from source";
