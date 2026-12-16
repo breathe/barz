@@ -91,9 +91,19 @@ stdenv.mkDerivation {
   src = sources.litert;
 
   # The example applications download models while configuring; the runtime needs none of
-  # them.
+  # them. barz's one C entry point (barz_external_weights.cc) is compiled into libLiteRt
+  # with the rest of the runtime, from this same source.
   postPatch = ''
     rm -rf tensor/examples/segmentation tensor/examples/gemma3
+    # Outside litert/c, whose sources LiteRT checks against a manifest.
+    mkdir -p litert/barz
+    cp ${./barz_external_weights.cc} litert/barz/barz_external_weights.cc
+    cat >> litert/c/CMakeLists.txt <<'EOF'
+
+    # barz: external weights by group, through a C entry point (nix/litert).
+    target_sources(litert_runtime_c_api_shared_lib PRIVATE
+        ''${CMAKE_CURRENT_SOURCE_DIR}/../barz/barz_external_weights.cc)
+    EOF
   '';
 
   nativeBuildInputs = [
