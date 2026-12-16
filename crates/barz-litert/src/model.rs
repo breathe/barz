@@ -3,16 +3,19 @@ use crate::error::{Error, Result, call};
 use crate::types::TensorType;
 use barz_litert_sys as sys;
 use std::ffi::{CStr, CString};
+use std::ops::Range;
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
 
 /// A model loaded into an environment, not yet compiled for an accelerator. It keeps its
 /// environment alive; compiling it hands it to the [`CompiledModel`](crate::CompiledModel).
 #[derive(Debug)]
 pub struct Model {
     pub(crate) raw: sys::LiteRtModel,
-    // Kept alive while LiteRT reads from it, for a model made from a buffer.
-    _bytes: Option<Vec<u8>>,
+    // What holds the bytes LiteRT reads from, for a model made from memory: kept alive with
+    // the model.
+    _bytes: Option<Box<dyn std::any::Any>>,
     pub(crate) env: Environment,
 }
 
@@ -59,7 +62,36 @@ impl Model {
         };
         Ok(Model {
             raw,
-            _bytes: Some(bytes),
+            _bytes: Some(Box::new(bytes)),
+            env: env.clone(),
+        })
+    }
+
+    /// Loads a model from `range` of bytes that `owner` holds, without copying them: a
+    /// section of a memory-mapped LiteRT-LM bundle, say. The model keeps `owner` alive; what
+    /// `owner.as_ref()` returns must stay at the same place, unchanged, while it lives (as a
+    /// memory map of a file nobody writes to does).
+    pub fn from_shared<O: AsRef<[u8]> + 'static>(
+        env: &Environment,
+        owner: Arc<O>,
+        range: Range<usize>,
+    ) -> Result<Self> {
+        let bytes = (*owner)
+            .as_ref()
+            .get(range.clone())
+            .ok_or_else(|| Error::Invalid(format!("model bytes {range:?} of {}", (*owner).as_ref().len())))?;
+        let mut raw = ptr::null_mut();
+        unsafe {
+            call!(LiteRtCreateModelFromBuffer(
+                env.raw(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                &mut raw
+            ))?
+        };
+        Ok(Model {
+            raw,
+            _bytes: Some(Box::new(owner)),
             env: env.clone(),
         })
     }

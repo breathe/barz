@@ -19,6 +19,7 @@
 #include <string>
 #include <utility>
 
+#include "litert/barz/barz_external_weights.h"
 #include "litert/c/litert_common.h"
 #include "litert/cc/internal/scoped_file.h"
 #include "litert/cc/internal/scoped_weight_source.h"

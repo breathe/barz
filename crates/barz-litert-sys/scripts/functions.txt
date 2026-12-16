@@ -44,3 +44,4 @@ LiteRtLockTensorBuffer
 LiteRtRunCompiledModel
 LiteRtSetOptionsHardwareAccelerators
 LiteRtUnlockTensorBuffer
+LiteRtBarzSetOptionsExternalWeights

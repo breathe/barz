@@ -8,9 +8,20 @@ use barz_gen::chat::{Content, Conversation, Message, Part, Role, ToolCall, ToolR
 use barz_gen::models::gemma4;
 use serde_json::Value;
 
+/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
+/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
+/// so; `provable check` always runs it.
+fn absent(var: &str) -> bool {
+    let absent = std::env::var_os(var).is_none();
+    if absent {
+        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
+    }
+    absent
+}
+
 fn testdata() -> std::path::PathBuf {
     std::env::var("BARZ_GEMMA4_CHAT_TESTDATA")
-        .expect("BARZ_GEMMA4_CHAT_TESTDATA names the Gemma 4 chat references; the flake's shell sets it")
+        .expect("BARZ_GEMMA4_CHAT_TESTDATA names the Gemma 4 chat references; the checks' shell sets it")
         .into()
 }
 
@@ -84,6 +95,9 @@ fn message(m: &Value) -> Message {
 
 #[test]
 fn renders_every_case_as_gemma4s_template_does() {
+    if absent("BARZ_GEMMA4_CHAT_TESTDATA") {
+        return;
+    }
     let read =
         |name| -> Value { serde_json::from_str(&std::fs::read_to_string(testdata().join(name)).unwrap()).unwrap() };
     let (cases, expected) = (read("cases.json"), read("expected.json"));

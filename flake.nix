@@ -48,6 +48,8 @@
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
         };
+      # What every shell carries: light, so the development shell, loaded before each command,
+      # is quick to realise.
       shellEnv =
         pkgs:
         {
@@ -58,7 +60,18 @@
           # SentencePiece models and Google's encodings of the tokenizer's test inputs.
           BARZ_SPM_TESTDATA = pkgs.callPackage ./nix/testdata/spm.nix { };
         }
-        // pkgs.lib.optionalAttrs (converters pkgs ? litert-torch-tiny) {
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # Every binary finds libLiteRt at run time. (macOS: by its absolute install name.)
+          RUSTFLAGS = "-C link-arg=-Wl,-rpath,${litert pkgs}/lib";
+        };
+
+      # Test data made with the converters, or converted models: heavy to realise (the
+      # converter environment is ~4 GB, a Gemma 4 bundle 2.8 GB), so only the checks' shell
+      # carries it. Tests that read it skip, saying so, where it is not set; `provable run
+      # <check>` runs one in the checks' shell.
+      testEnv =
+        pkgs:
+        pkgs.lib.optionalAttrs (converters pkgs ? litert-torch-tiny) {
           # A module litert-torch converted, with torch's outputs, read by barz-infer's tests.
           BARZ_CONVERTED_TESTDATA = (converters pkgs).litert-torch-tiny;
           # Gemma 4's tokenizer, and Hugging Face's encodings of the tokenizer's test inputs.
@@ -66,24 +79,23 @@
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
+          # Gemma 4 E2B converted to a LiteRT-LM bundle (model.litertlm), read by the tests.
+          BARZ_GEMMA4_BUNDLE = (converters pkgs).gemma-4-e2b-it-litertlm;
           # Gemma 4's chat template rendering barz's test conversations, via transformers.
           BARZ_GEMMA4_CHAT_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-chat.nix {
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
-        }
-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          # Every binary finds libLiteRt at run time. (macOS: by its absolute install name.)
-          RUSTFLAGS = "-C link-arg=-Wl,-rpath,${litert pkgs}/lib";
         };
 
-      # What the checks run with. provable is not in it, so a new provable does not make
-      # every check run again. The Python oracle joins this as it lands (docs/design.md,
-      # "Build"); of the converters, only their outputs do (BARZ_CONVERTED_TESTDATA).
+      # What the checks run with: the toolchain, and all the test data. provable is not in
+      # it, so a new provable does not make every check run again. Of the converters, only
+      # their outputs are (testEnv).
       toolchain =
         pkgs:
         pkgs.mkShell (
           shellEnv pkgs
+          // testEnv pkgs
           // {
             packages = [
               pkgs.cargo
@@ -111,6 +123,8 @@
         pkgs:
         {
           litert = litert pkgs;
+          # The flatc LiteRT is built with, which also generates barz's FlatBuffers readers.
+          flatc = (litert pkgs).flatc;
           # Gemma 4 E2B as Google publishes it, every file pinned (models/sources/).
           gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
         }
@@ -130,6 +144,8 @@
               # macOS: /usr/bin/git is an xcrun shim, which the shell's Apple SDK settings break.
               pkgs.git
             ];
+            # The private binary cache `provable build`, `gate` and `admit` use.
+            PROVABLE_BINARY_CACHE = "s3://nix-cache?endpoint=http://max-framework:9000&region=us-east-1&profile=nix-cache";
           }
         );
       });
@@ -148,10 +164,28 @@
 
       # Built once per change and pushed to the binary cache, which each machine names
       # (PROVABLE_BINARY_CACHE): the cache is the org's own and private.
+      # The org's private binary cache, nix-code's too. provable reaches it only as these
+      # named authorities, which a machine holds in its own routes file (PROVABLE_AUTHORITIES,
+      # set by the machine's configuration); its URL is the shell's PROVABLE_BINARY_CACHE.
+      provable.binaryCache = {
+        publicKeys = [
+          "m5-max-toast-build-1:uHf1KcNWBuq1v4+GXp6KslPsFmCAGI9+ldHvHjdzY+4="
+          "max-framework-build-1:FVUoVHxNExNOvGs3NNL/aGX6iwuu0FeldvE7pePaYI4="
+        ];
+        readAuthority = "nix-cache-read";
+        writeAuthority = "nix-cache-write";
+        signAuthority = "nix-cache-sign";
+      };
+
+      # Built once per change, pushed to the binary cache and read back; at a clean commit
+      # provable's lock holds their outputs as the store's garbage-collection roots. Every root
+      # barz keeps is provable's: these, the shells it loads, and the outputs of passes. The
+      # Gemma 4 sources (10 GB of weights) and the bundle are here so that neither is
+      # collected and fetched or converted again.
       provable.builds = forSystems (
         pkgs:
         {
-          inherit (self.packages.${system pkgs}) litert;
+          inherit (self.packages.${system pkgs}) litert gemma-4-e2b-it-hf;
         }
         // converters pkgs
       );

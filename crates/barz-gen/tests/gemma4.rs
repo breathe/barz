@@ -9,9 +9,20 @@ use barz_gen::tokenizer::Tokenizer;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
+/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
+/// so; `provable check` always runs it.
+fn absent(var: &str) -> bool {
+    let absent = std::env::var_os(var).is_none();
+    if absent {
+        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
+    }
+    absent
+}
+
 fn testdata() -> PathBuf {
     PathBuf::from(std::env::var("BARZ_GEMMA4_TOKENIZER_TESTDATA").expect(
-        "BARZ_GEMMA4_TOKENIZER_TESTDATA names Gemma 4's tokenizer and its reference encodings; the flake's shell sets it",
+        "BARZ_GEMMA4_TOKENIZER_TESTDATA names Gemma 4's tokenizer and its reference encodings; the checks' shell sets it",
     ))
 }
 
@@ -29,6 +40,9 @@ fn lines(name: &str) -> Vec<String> {
 
 #[test]
 fn matches_hugging_face_on_every_input() {
+    if absent("BARZ_GEMMA4_TOKENIZER_TESTDATA") {
+        return;
+    }
     let t = &*TOKENIZER;
     let (inputs, ids, decoded) = (lines("inputs.txt"), lines("ids"), lines("decoded"));
     assert_eq!((ids.len(), decoded.len()), (inputs.len(), inputs.len()));
@@ -64,6 +78,9 @@ fn matches_hugging_face_on_every_input() {
 
 #[test]
 fn knows_gemma4s_turn_and_tool_tokens() {
+    if absent("BARZ_GEMMA4_TOKENIZER_TESTDATA") {
+        return;
+    }
     let t = &*TOKENIZER;
     for (token, id) in [
         ("<bos>", 2),

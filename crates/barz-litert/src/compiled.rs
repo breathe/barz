@@ -1,6 +1,7 @@
 use crate::buffer::TensorBuffer;
 use crate::error::{Error, Result, call};
 use crate::model::Model;
+use crate::weights::ExternalWeights;
 use barz_litert_sys as sys;
 use std::ops::BitOr;
 use std::ptr;
@@ -33,13 +34,28 @@ pub struct CompiledModel {
 impl CompiledModel {
     /// Compiles `model` to run on `accelerators`.
     pub fn new(model: Model, accelerators: Accelerators) -> Result<Self> {
+        Self::compile(model, accelerators, None)
+    }
+
+    /// Compiles `model` to run on `accelerators`, reading its external weights (the groups
+    /// its tensors name) from `weights`: LiteRT maps those sections of the file rather than
+    /// copying them, and one section can serve several models.
+    pub fn with_external_weights(model: Model, accelerators: Accelerators, weights: &ExternalWeights) -> Result<Self> {
+        Self::compile(model, accelerators, Some(weights))
+    }
+
+    fn compile(model: Model, accelerators: Accelerators, weights: Option<&ExternalWeights>) -> Result<Self> {
         let mut options = ptr::null_mut();
         unsafe { call!(LiteRtCreateOptions(&mut options))? };
-        // The options stay the caller's: destroyed whether or not compiling succeeds.
+        // The options stay the caller's: destroyed whether or not compiling succeeds. A
+        // weight file set on them passes to the compiled model, which closes it.
         let compiled = (|| {
             let mut raw = ptr::null_mut();
             unsafe {
                 call!(LiteRtSetOptionsHardwareAccelerators(options, accelerators.0))?;
+                if let Some(weights) = weights {
+                    weights.set_on(options)?;
+                }
                 call!(LiteRtCreateCompiledModel(model.env.raw(), model.raw, options, &mut raw))?;
             }
             Ok(raw)

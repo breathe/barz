@@ -720,4 +720,12 @@ unsafe extern "C" {
         buffer_size: *mut usize,
     ) -> LiteRtStatus::Type;
     pub fn LiteRtDestroyTensorBufferRequirements(requirements: LiteRtTensorBufferRequirements);
+    pub fn LiteRtBarzSetOptionsExternalWeights(
+        options: LiteRtOptions,
+        path: *const ::core::ffi::c_char,
+        num_groups: usize,
+        group_names: *const *const ::core::ffi::c_char,
+        offsets: *const u64,
+        lengths: *const u64,
+    ) -> LiteRtStatus::Type;
 }

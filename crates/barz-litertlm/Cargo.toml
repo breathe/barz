@@ -1,0 +1,16 @@
+[package]
+name = "barz-litertlm"
+description = "LiteRT-LM bundles (.litertlm): their sections, mapped, and models compiled from them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+barz-litert.workspace = true
+# Pinned to the flatc that generated src/litertlm_header_schema_generated.rs.
+flatbuffers = "=25.9.23"
+memmap2 = "0.9"
+miniz_oxide = "0.9"
+
+[lints]
+workspace = true

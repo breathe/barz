@@ -98,6 +98,7 @@ stdenv.mkDerivation {
     # Outside litert/c, whose sources LiteRT checks against a manifest.
     mkdir -p litert/barz
     cp ${./barz_external_weights.cc} litert/barz/barz_external_weights.cc
+    cp ${./barz_external_weights.h} litert/barz/barz_external_weights.h
     cat >> litert/c/CMakeLists.txt <<'EOF'
 
     # barz: external weights by group, through a C entry point (nix/litert).

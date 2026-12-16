@@ -35,6 +35,7 @@ mod environment;
 mod error;
 mod model;
 mod types;
+mod weights;
 
 pub use buffer::{ReadLock, TensorBuffer, WriteLock};
 pub use compiled::{Accelerators, CompiledModel};
@@ -42,3 +43,4 @@ pub use environment::Environment;
 pub use error::{Error, Result};
 pub use model::{Model, Signature, TensorInfo};
 pub use types::{BF16, Element, ElementType, F16, TensorType};
+pub use weights::{ExternalWeights, WeightGroup};

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
   "crates/barz-litert-sys",
   "crates/barz-litert",
+  "crates/barz-litertlm",
   "crates/barz-infer",
   "crates/barz-gen",
   "crates/barz-agent",
@@ -17,6 +18,7 @@ license = "MIT OR BSD-3-Clause"
 [workspace.dependencies]
 barz-litert-sys = { path = "crates/barz-litert-sys" }
 barz-litert = { path = "crates/barz-litert" }
+barz-litertlm = { path = "crates/barz-litertlm" }
 barz-infer = { path = "crates/barz-infer" }
 barz-gen = { path = "crates/barz-gen" }
 barz-agent = { path = "crates/barz-agent" }

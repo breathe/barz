@@ -5,6 +5,10 @@
   Code the `SessionStart` hook in `.claude/settings.json` writes the line that loads it
   (`provable shell-env --deferred`) before each Bash command, so run `cargo`, `provable` and
   the rest directly. Elsewhere: `provable shell -- <command>`.
+- The development shell stays light: test data made with the model converters (and converted
+  models such as the Gemma 4 bundle) is only in the checks' shell (`flake.nix`, `testEnv`).
+  A plain `cargo test` skips the tests that read it, printing why; `provable check` runs them,
+  and `provable run <check>` runs one by hand in the checks' shell.
 - `provable check` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
   `tests.*`) and reuses a pass until something they read changes. Records are in
   `.provable/`.
@@ -13,6 +17,11 @@
   file left unstaged after checking is a commit the passes do not cover.
 - On macOS, Claude Code's sandbox blocks Metal: the GPU tests (`*gpu*`) crash inside it
   with SIGSEGV. Run `provable check` outside the sandbox when those must run.
+- Garbage-collection roots come only from provable: the lock `provable build` writes for
+  `provable.builds` (pushed to the private binary cache first), the shells it loads, and the
+  outputs of passes. Never `nix build` with an out-link or `--add-root`; an output nothing
+  of provable's holds is collected (the Gemma 4 weights were, and took a 10 GB fetch to get
+  back). `nix build --no-link` is fine for looking at something.
 - Nix only sees files Git tracks: `git add` a new file before building.
 - `x86_64-linux` is checked on `max-framework` (`ssh max-framework`; its login shell is
   fish, so run `bash -s`). Push with `git push max-framework main`: its checkout updates in

@@ -9,6 +9,17 @@ use barz_infer::litert::LiteRt;
 use barz_infer::{DType, Device, Runtime, Tensor};
 use std::path::PathBuf;
 
+/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
+/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
+/// so; `provable check` always runs it.
+fn absent(var: &str) -> bool {
+    let absent = std::env::var_os(var).is_none();
+    if absent {
+        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
+    }
+    absent
+}
+
 const BATCH: usize = 2;
 const D_IN: usize = 16;
 const D_OUT: usize = 8;
@@ -17,7 +28,7 @@ const TOLERANCE: f32 = 1e-5;
 
 fn testdata() -> PathBuf {
     let dir = std::env::var("BARZ_CONVERTED_TESTDATA")
-        .expect("BARZ_CONVERTED_TESTDATA names the converted test model; the flake's shell sets it");
+        .expect("BARZ_CONVERTED_TESTDATA names the converted test model; the checks' shell sets it");
     PathBuf::from(dir)
 }
 
@@ -55,6 +66,9 @@ fn max_abs_error(device: Device) -> f32 {
 
 #[test]
 fn matches_torch_on_the_cpu() {
+    if absent("BARZ_CONVERTED_TESTDATA") {
+        return;
+    }
     let err = max_abs_error(Device::Cpu);
     assert!(err <= TOLERANCE, "max abs error {err:e} > {TOLERANCE:e}");
 }
@@ -63,6 +77,9 @@ fn matches_torch_on_the_cpu() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn matches_torch_on_the_gpu() {
+    if absent("BARZ_CONVERTED_TESTDATA") {
+        return;
+    }
     const GPU_TOLERANCE: f32 = 2e-3;
     let err = max_abs_error(Device::Gpu);
     assert!(err <= GPU_TOLERANCE, "max abs error {err:e} > {GPU_TOLERANCE:e}");

@@ -45,6 +45,22 @@ made, never per run.
 buffers. Generation does not go through it: the `Backend` seam below keeps state such as
 the KV cache on the device.
 
+**External weights and bundles (built).** A LiteRT-LM bundle keeps each TFLite model's large
+weights in sections of its own, named as external buffer groups, so a weight two models
+share (Gemma 4's token embedding table, read by the embedder and by the decoder's output
+projection) is stored once. LiteRT's weight loader maps those sections instead of copying
+them, but offers the option only in C++ and as internal (it writes C++ objects into its
+options struct, valid only for a caller built from the runtime's own source). barz compiles
+one C function into libLiteRt from that same source, `LiteRtBarzSetOptionsExternalWeights`
+(`nix/litert/barz_external_weights.cc`), and `barz_litert::CompiledModel::with_external_weights`
+uses it. `barz-litertlm` reads bundles: it maps the file once, verifies the header with code
+`flatc` generates from LiteRT-LM's pinned schema, and hands LiteRT each model's graph as a
+slice of the mapping (`Model::from_shared`) and its weights as groups of the same file. Its
+test compiles Gemma 4's embedder and decoder this way, the decoder reading the embedder's
+weights, and embeds tokens on the CPU. On the Metal GPU, compiling with mapped weights
+crashes inside Google's prebuilt accelerator (its external-weights path fails, and its error
+path dereferences null); that test is ignored until found.
+
 LiteRT loads its accelerators only from a directory it is given (else by bare file name,
 through the caller's library search path). `barz_litert::Environment::new()` gives it the
 directory of the libLiteRt barz linked, where the flake installs them; an application that
