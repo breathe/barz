@@ -7,8 +7,11 @@ fn main() {
          the flake's development shell sets it (nix develop, or provable shell)",
     );
     println!("cargo::rustc-link-search=native={dir}");
+    // Exported as `LITERT_LIB_DIR`: the accelerators sit beside the library, and LiteRT
+    // finds them only through a directory it is given.
+    println!("cargo::rustc-env=LITERT_LIB_DIR={dir}");
     println!("cargo::rustc-link-lib=dylib=LiteRt");
-    // Found at run time without an environment: the library's own directory is recorded.
-    // macOS already finds it by its install name; Linux needs the rpath.
-    println!("cargo::rustc-link-arg=-Wl,-rpath,{dir}");
+    // macOS finds libLiteRt by its install name, an absolute store path. On Linux a binary
+    // needs an rpath, and link arguments here reach only this crate's own targets, so the
+    // flake's shell gives every binary one (RUSTFLAGS).
 }

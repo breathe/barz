@@ -31,6 +31,10 @@
         LITERT_LIB_DIR = "${litert pkgs}/lib";
         # LiteRT's own small test models, read by the tests at run time.
         BARZ_LITERT_TESTDATA = (litert pkgs).testdata;
+      }
+      // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        # Every binary finds libLiteRt at run time. (macOS: by its absolute install name.)
+        RUSTFLAGS = "-C link-arg=-Wl,-rpath,${litert pkgs}/lib";
       };
 
       # What the checks run with. provable is not in it, so a new provable does not make

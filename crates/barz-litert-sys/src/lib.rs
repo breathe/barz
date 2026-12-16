@@ -16,3 +16,7 @@
 #![allow(clippy::all)]
 
 include!("bindings.rs");
+
+/// The directory of the libLiteRt this crate was linked against, where the flake also
+/// installs LiteRT's accelerators. An application that ships LiteRT elsewhere names its own.
+pub const LITERT_LIB_DIR: &str = env!("LITERT_LIB_DIR");

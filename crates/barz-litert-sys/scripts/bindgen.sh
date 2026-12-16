@@ -15,7 +15,6 @@ allow="$(grep -v '^#' "$here/scripts/functions.txt" | grep . | paste -sd'|' -)"
     --allowlist-function "^($allow)$" \
     --allowlist-var '^(LITERT_[A-Z_]+|kLiteRt[A-Za-z0-9_]+)$' \
     --allowlist-type '^LiteRtHwAccelerators$' \
-    --rustified-non-exhaustive-enum '^LiteRt(Status|ElementType|TensorBufferType|TensorBufferLockMode|AnyType|EnvOptionTag|HwAccelerators|DelegatePrecision)$' \
     --default-enum-style moduleconsts \
     --no-doc-comments \
     --use-core \

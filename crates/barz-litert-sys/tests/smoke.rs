@@ -7,7 +7,7 @@ use barz_litert_sys::*;
 use std::ffi::CString;
 use std::ptr;
 
-fn ok(status: LiteRtStatus, what: &str) {
+fn ok(status: LiteRtStatus::Type, what: &str) {
     assert_eq!(status, LiteRtStatus::kLiteRtStatusOk, "{what}");
 }
 
@@ -18,11 +18,22 @@ fn model_path() -> CString {
 }
 
 /// Compiles the model for `accelerators` and returns its output for inputs [1, 2] and [10, 20].
-fn add(accelerators: LiteRtHwAccelerators) -> Vec<f32> {
+fn add(accelerators: LiteRtHwAccelerators::Type) -> Vec<f32> {
     let inputs: [[f32; 2]; 2] = [[1.0, 2.0], [10.0, 20.0]];
     unsafe {
+        // LiteRT loads accelerators from the directory it is given, else by bare file name.
+        let dir = CString::new(LITERT_LIB_DIR).unwrap();
+        let option = LiteRtEnvOption {
+            tag: LiteRtEnvOptionTag::kLiteRtEnvOptionTagRuntimeLibraryDir,
+            value: LiteRtAny {
+                type_: LiteRtAnyType::kLiteRtAnyTypeString,
+                __bindgen_anon_1: LiteRtAny__bindgen_ty_1 {
+                    str_value: dir.as_ptr(),
+                },
+            },
+        };
         let mut env = ptr::null_mut();
-        ok(LiteRtCreateEnvironment(0, ptr::null(), &mut env), "create environment");
+        ok(LiteRtCreateEnvironment(1, &option, &mut env), "create environment");
         let mut model = ptr::null_mut();
         ok(
             LiteRtCreateModelFromFile(env, model_path().as_ptr(), &mut model),
@@ -32,7 +43,7 @@ fn add(accelerators: LiteRtHwAccelerators) -> Vec<f32> {
         let mut options = ptr::null_mut();
         ok(LiteRtCreateOptions(&mut options), "create options");
         ok(
-            LiteRtSetOptionsHardwareAccelerators(options, accelerators as LiteRtHwAcceleratorSet),
+            LiteRtSetOptionsHardwareAccelerators(options, accelerators),
             "set accelerators",
         );
         let mut compiled = ptr::null_mut();

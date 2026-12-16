@@ -66,7 +66,7 @@ pub struct LiteRtTensorBufferRequirementsT {
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct LiteRtAny {
-    pub type_: LiteRtAnyType,
+    pub type_: LiteRtAnyType::Type,
     pub __bindgen_anon_1: LiteRtAny__bindgen_ty_1,
 }
 #[repr(C)]
@@ -80,13 +80,13 @@ pub struct LiteRtLayout {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct LiteRtRankedTensorType {
-    pub element_type: LiteRtElementType,
+    pub element_type: LiteRtElementType::Type,
     pub layout: LiteRtLayout,
 }
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct LiteRtEnvOption {
-    pub tag: LiteRtEnvOptionTag,
+    pub tag: LiteRtEnvOptionTag::Type,
     pub value: LiteRtAny,
 }
 pub const LITERT_BUILD_CONFIG_DISABLE_GPU: u32 = 0;
@@ -159,184 +159,6 @@ const _: () = {
     ["Offset of field: LiteRtEnvOption::tag"][::core::mem::offset_of!(LiteRtEnvOption, tag) - 0usize];
     ["Offset of field: LiteRtEnvOption::value"][::core::mem::offset_of!(LiteRtEnvOption, value) - 8usize];
 };
-#[repr(u32)]
-#[non_exhaustive]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum LiteRtStatus {
-    kLiteRtStatusOk = 0,
-    kLiteRtStatusErrorInvalidArgument = 1,
-    kLiteRtStatusErrorMemoryAllocationFailure = 2,
-    kLiteRtStatusErrorRuntimeFailure = 3,
-    kLiteRtStatusErrorMissingInputTensor = 4,
-    kLiteRtStatusErrorUnsupported = 5,
-    kLiteRtStatusErrorNotFound = 6,
-    kLiteRtStatusErrorTimeoutExpired = 7,
-    kLiteRtStatusErrorWrongVersion = 8,
-    kLiteRtStatusErrorUnknown = 9,
-    kLiteRtStatusErrorAlreadyExists = 10,
-    kLiteRtStatusErrorFailedPrecondition = 11,
-    kLiteRtStatusCancelled = 100,
-    kLiteRtStatusErrorFileIO = 500,
-    kLiteRtStatusErrorInvalidFlatbuffer = 501,
-    kLiteRtStatusErrorDynamicLoading = 502,
-    kLiteRtStatusErrorSerialization = 503,
-    kLiteRtStatusErrorCompilation = 504,
-    kLiteRtStatusErrorIndexOOB = 1000,
-    kLiteRtStatusErrorInvalidIrType = 1001,
-    kLiteRtStatusErrorInvalidGraphInvariant = 1002,
-    kLiteRtStatusErrorGraphModification = 1003,
-    kLiteRtStatusErrorInvalidToolConfig = 1500,
-    kLiteRtStatusLegalizeNoMatch = 2000,
-    kLiteRtStatusErrorInvalidLegalization = 2001,
-    kLiteRtStatusPatternNoMatch = 3000,
-    kLiteRtStatusInvalidTransformation = 3001,
-    kLiteRtStatusErrorUnsupportedRuntimeVersion = 4000,
-    kLiteRtStatusErrorUnsupportedCompilerVersion = 4001,
-    kLiteRtStatusErrorIncompatibleByteCodeVersion = 4002,
-    kLiteRtStatusErrorUnsupportedOpShapeInferer = 5000,
-    kLiteRtStatusErrorShapeInferenceFailed = 5001,
-}
-#[repr(i32)]
-#[non_exhaustive]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum LiteRtHwAccelerators {
-    kLiteRtHwAcceleratorNone = 0,
-    kLiteRtHwAcceleratorCpu = 1,
-    kLiteRtHwAcceleratorGpu = 2,
-    kLiteRtHwAcceleratorNpu = 4,
-    _kLiteRtHwAcceleratorNegativeDummy = -1,
-}
-#[repr(u32)]
-#[non_exhaustive]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum LiteRtTensorBufferLockMode {
-    kLiteRtTensorBufferLockModeRead = 0,
-    kLiteRtTensorBufferLockModeWrite = 1,
-    kLiteRtTensorBufferLockModeReadWrite = 2,
-}
-#[repr(u32)]
-#[non_exhaustive]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum LiteRtAnyType {
-    kLiteRtAnyTypeNone = 0,
-    kLiteRtAnyTypeBool = 1,
-    kLiteRtAnyTypeInt = 2,
-    kLiteRtAnyTypeReal = 3,
-    kLiteRtAnyTypeString = 8,
-    kLiteRtAnyTypeVoidPtr = 9,
-}
-#[repr(u32)]
-#[non_exhaustive]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum LiteRtElementType {
-    kLiteRtElementTypeNone = 0,
-    kLiteRtElementTypeBool = 6,
-    kLiteRtElementTypeInt2 = 20,
-    kLiteRtElementTypeInt4 = 18,
-    kLiteRtElementTypeInt8 = 9,
-    kLiteRtElementTypeInt16 = 7,
-    kLiteRtElementTypeInt32 = 2,
-    kLiteRtElementTypeInt64 = 4,
-    kLiteRtElementTypeUInt4 = 21,
-    kLiteRtElementTypeUInt8 = 3,
-    kLiteRtElementTypeUInt16 = 17,
-    kLiteRtElementTypeUInt32 = 16,
-    kLiteRtElementTypeUInt64 = 13,
-    kLiteRtElementTypeFloat8E4M3FN = 22,
-    kLiteRtElementTypeFloat8E5M2 = 23,
-    kLiteRtElementTypeFloat16 = 10,
-    kLiteRtElementTypeBFloat16 = 19,
-    kLiteRtElementTypeFloat32 = 1,
-    kLiteRtElementTypeFloat64 = 11,
-    kLiteRtElementTypeComplex64 = 8,
-    kLiteRtElementTypeComplex128 = 12,
-    kLiteRtElementTypeTfResource = 14,
-    kLiteRtElementTypeTfString = 5,
-    kLiteRtElementTypeTfVariant = 15,
-}
-#[repr(u32)]
-#[non_exhaustive]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum LiteRtEnvOptionTag {
-    kLiteRtEnvOptionTagCompilerPluginLibraryDir = 0,
-    kLiteRtEnvOptionTagDispatchLibraryDir = 1,
-    kLiteRtEnvOptionTagOpenClDeviceId = 2,
-    kLiteRtEnvOptionTagOpenClPlatformId = 3,
-    kLiteRtEnvOptionTagOpenClContext = 4,
-    kLiteRtEnvOptionTagOpenClCommandQueue = 5,
-    kLiteRtEnvOptionTagEglDisplay = 6,
-    kLiteRtEnvOptionTagEglContext = 7,
-    kLiteRtEnvOptionTagWebGpuDevice = 8,
-    kLiteRtEnvOptionTagWebGpuQueue = 9,
-    kLiteRtEnvOptionTagMetalDevice = 10,
-    kLiteRtEnvOptionTagMetalCommandQueue = 11,
-    kLiteRtEnvOptionTagVulkanEnvironment = 12,
-    kLiteRtEnvOptionTagCallbackOnGpuEnvDestroy = 14,
-    kLiteRtEnvOptionTagCallbackUserDataOnGpuEnvDestroy = 15,
-    kLiteRtEnvOptionTagMagicNumberConfigs = 16,
-    kLiteRtEnvOptionTagMagicNumberVerifications = 17,
-    kLiteRtEnvOptionTagCompilerCacheDir = 18,
-    kLiteRtEnvOptionTagWebGpuInstance = 19,
-    kLiteRtEnvOptionTagWebGpuProcs = 20,
-    kLiteRtEnvOptionTagCustomTensorBufferHandlers_deprecated = 21,
-    kLiteRtEnvOptionTagRuntimeLibraryDir = 22,
-    kLiteRtEnvOptionTagSystemRuntimeHandle = 23,
-    kLiteRtEnvOptionTagAutoRegisterAccelerators = 24,
-    kLiteRtEnvOptionTagMinLoggerSeverity = 25,
-    kLiteRtEnvOptionTagCompilerCacheMaxConfigsPerModel = 26,
-    kLiteRtEnvOptionTagCompilerCacheMaxTotalSize = 27,
-    kLiteRtEnvOptionTagContext = 28,
-    kLiteRtEnvOptionTagWebGpuFlushCallback = 29,
-    kLiteRtEnvOptionTagSystemGpuAcceleratorHandle = 30,
-    kLiteRtEnvOptionTagRuntimeAbiVersion = 31,
-    kLiteRtEnvOptionTagVulkanInstance = 32,
-    kLiteRtEnvOptionTagVulkanPhysicalDevice = 33,
-    kLiteRtEnvOptionTagVulkanDevice = 34,
-    kLiteRtEnvOptionTagVulkanQueue = 35,
-    kLiteRtEnvOptionTagVulkanQueueFamilyIndex = 36,
-    kLiteRtEnvOptionTagNull = 255,
-}
-#[repr(u32)]
-#[non_exhaustive]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub enum LiteRtTensorBufferType {
-    kLiteRtTensorBufferTypeUnknown = 0,
-    kLiteRtTensorBufferTypeHostMemory = 1,
-    kLiteRtTensorBufferTypeAhwb = 2,
-    kLiteRtTensorBufferTypeIon = 3,
-    kLiteRtTensorBufferTypeDmaBuf = 4,
-    kLiteRtTensorBufferTypeFastRpc = 5,
-    kLiteRtTensorBufferTypeGlBuffer = 6,
-    kLiteRtTensorBufferTypeGlTexture = 7,
-    kLiteRtTensorBufferTypeOpenClBuffer = 10,
-    kLiteRtTensorBufferTypeOpenClBufferFp16 = 11,
-    kLiteRtTensorBufferTypeOpenClTexture = 12,
-    kLiteRtTensorBufferTypeOpenClTextureFp16 = 13,
-    kLiteRtTensorBufferTypeOpenClBufferPacked = 14,
-    kLiteRtTensorBufferTypeOpenClImageBuffer = 15,
-    kLiteRtTensorBufferTypeOpenClImageBufferFp16 = 16,
-    kLiteRtTensorBufferTypeWebGpuBuffer = 20,
-    kLiteRtTensorBufferTypeWebGpuBufferFp16 = 21,
-    kLiteRtTensorBufferTypeWebGpuTexture = 22,
-    kLiteRtTensorBufferTypeWebGpuTextureFp16 = 23,
-    kLiteRtTensorBufferTypeWebGpuImageBuffer = 24,
-    kLiteRtTensorBufferTypeWebGpuImageBufferFp16 = 25,
-    kLiteRtTensorBufferTypeWebGpuBufferPacked = 26,
-    kLiteRtTensorBufferTypeMetalBuffer = 30,
-    kLiteRtTensorBufferTypeMetalBufferFp16 = 31,
-    kLiteRtTensorBufferTypeMetalTexture = 32,
-    kLiteRtTensorBufferTypeMetalTextureFp16 = 33,
-    kLiteRtTensorBufferTypeMetalBufferPacked = 34,
-    kLiteRtTensorBufferTypeVulkanBuffer = 40,
-    kLiteRtTensorBufferTypeVulkanBufferFp16 = 41,
-    kLiteRtTensorBufferTypeVulkanTexture = 42,
-    kLiteRtTensorBufferTypeVulkanTextureFp16 = 43,
-    kLiteRtTensorBufferTypeVulkanImageBuffer = 44,
-    kLiteRtTensorBufferTypeVulkanImageBufferFp16 = 45,
-    kLiteRtTensorBufferTypeVulkanBufferPacked = 46,
-    kLiteRtTensorBufferTypeUserCustomBuffer = 100,
-    kLiteRtTensorBufferTypeUserCustomBufferEnd = 199,
-}
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union LiteRtAny__bindgen_ty_1 {
@@ -557,114 +379,281 @@ impl LiteRtLayout {
         __bindgen_bitfield_unit
     }
 }
-impl LiteRtTensorBufferType {
-    pub const kLiteRtTensorBufferTypeOpenVINOTensorBuffer: LiteRtTensorBufferType =
-        LiteRtTensorBufferType::kLiteRtTensorBufferTypeUserCustomBuffer;
+pub mod LiteRtStatus {
+    pub type Type = ::core::ffi::c_uint;
+    pub const kLiteRtStatusOk: Type = 0;
+    pub const kLiteRtStatusErrorInvalidArgument: Type = 1;
+    pub const kLiteRtStatusErrorMemoryAllocationFailure: Type = 2;
+    pub const kLiteRtStatusErrorRuntimeFailure: Type = 3;
+    pub const kLiteRtStatusErrorMissingInputTensor: Type = 4;
+    pub const kLiteRtStatusErrorUnsupported: Type = 5;
+    pub const kLiteRtStatusErrorNotFound: Type = 6;
+    pub const kLiteRtStatusErrorTimeoutExpired: Type = 7;
+    pub const kLiteRtStatusErrorWrongVersion: Type = 8;
+    pub const kLiteRtStatusErrorUnknown: Type = 9;
+    pub const kLiteRtStatusErrorAlreadyExists: Type = 10;
+    pub const kLiteRtStatusErrorFailedPrecondition: Type = 11;
+    pub const kLiteRtStatusCancelled: Type = 100;
+    pub const kLiteRtStatusErrorFileIO: Type = 500;
+    pub const kLiteRtStatusErrorInvalidFlatbuffer: Type = 501;
+    pub const kLiteRtStatusErrorDynamicLoading: Type = 502;
+    pub const kLiteRtStatusErrorSerialization: Type = 503;
+    pub const kLiteRtStatusErrorCompilation: Type = 504;
+    pub const kLiteRtStatusErrorIndexOOB: Type = 1000;
+    pub const kLiteRtStatusErrorInvalidIrType: Type = 1001;
+    pub const kLiteRtStatusErrorInvalidGraphInvariant: Type = 1002;
+    pub const kLiteRtStatusErrorGraphModification: Type = 1003;
+    pub const kLiteRtStatusErrorInvalidToolConfig: Type = 1500;
+    pub const kLiteRtStatusLegalizeNoMatch: Type = 2000;
+    pub const kLiteRtStatusErrorInvalidLegalization: Type = 2001;
+    pub const kLiteRtStatusPatternNoMatch: Type = 3000;
+    pub const kLiteRtStatusInvalidTransformation: Type = 3001;
+    pub const kLiteRtStatusErrorUnsupportedRuntimeVersion: Type = 4000;
+    pub const kLiteRtStatusErrorUnsupportedCompilerVersion: Type = 4001;
+    pub const kLiteRtStatusErrorIncompatibleByteCodeVersion: Type = 4002;
+    pub const kLiteRtStatusErrorUnsupportedOpShapeInferer: Type = 5000;
+    pub const kLiteRtStatusErrorShapeInferenceFailed: Type = 5001;
+}
+pub mod LiteRtHwAccelerators {
+    pub type Type = ::core::ffi::c_int;
+    pub const kLiteRtHwAcceleratorNone: Type = 0;
+    pub const kLiteRtHwAcceleratorCpu: Type = 1;
+    pub const kLiteRtHwAcceleratorGpu: Type = 2;
+    pub const kLiteRtHwAcceleratorNpu: Type = 4;
+    pub const _kLiteRtHwAcceleratorNegativeDummy: Type = -1;
+}
+pub mod LiteRtTensorBufferLockMode {
+    pub type Type = ::core::ffi::c_uint;
+    pub const kLiteRtTensorBufferLockModeRead: Type = 0;
+    pub const kLiteRtTensorBufferLockModeWrite: Type = 1;
+    pub const kLiteRtTensorBufferLockModeReadWrite: Type = 2;
+}
+pub mod LiteRtAnyType {
+    pub type Type = ::core::ffi::c_uint;
+    pub const kLiteRtAnyTypeNone: Type = 0;
+    pub const kLiteRtAnyTypeBool: Type = 1;
+    pub const kLiteRtAnyTypeInt: Type = 2;
+    pub const kLiteRtAnyTypeReal: Type = 3;
+    pub const kLiteRtAnyTypeString: Type = 8;
+    pub const kLiteRtAnyTypeVoidPtr: Type = 9;
+}
+pub mod LiteRtElementType {
+    pub type Type = ::core::ffi::c_uint;
+    pub const kLiteRtElementTypeNone: Type = 0;
+    pub const kLiteRtElementTypeBool: Type = 6;
+    pub const kLiteRtElementTypeInt2: Type = 20;
+    pub const kLiteRtElementTypeInt4: Type = 18;
+    pub const kLiteRtElementTypeInt8: Type = 9;
+    pub const kLiteRtElementTypeInt16: Type = 7;
+    pub const kLiteRtElementTypeInt32: Type = 2;
+    pub const kLiteRtElementTypeInt64: Type = 4;
+    pub const kLiteRtElementTypeUInt4: Type = 21;
+    pub const kLiteRtElementTypeUInt8: Type = 3;
+    pub const kLiteRtElementTypeUInt16: Type = 17;
+    pub const kLiteRtElementTypeUInt32: Type = 16;
+    pub const kLiteRtElementTypeUInt64: Type = 13;
+    pub const kLiteRtElementTypeFloat8E4M3FN: Type = 22;
+    pub const kLiteRtElementTypeFloat8E5M2: Type = 23;
+    pub const kLiteRtElementTypeFloat16: Type = 10;
+    pub const kLiteRtElementTypeBFloat16: Type = 19;
+    pub const kLiteRtElementTypeFloat32: Type = 1;
+    pub const kLiteRtElementTypeFloat64: Type = 11;
+    pub const kLiteRtElementTypeComplex64: Type = 8;
+    pub const kLiteRtElementTypeComplex128: Type = 12;
+    pub const kLiteRtElementTypeTfResource: Type = 14;
+    pub const kLiteRtElementTypeTfString: Type = 5;
+    pub const kLiteRtElementTypeTfVariant: Type = 15;
+}
+pub mod LiteRtEnvOptionTag {
+    pub type Type = ::core::ffi::c_uint;
+    pub const kLiteRtEnvOptionTagCompilerPluginLibraryDir: Type = 0;
+    pub const kLiteRtEnvOptionTagDispatchLibraryDir: Type = 1;
+    pub const kLiteRtEnvOptionTagOpenClDeviceId: Type = 2;
+    pub const kLiteRtEnvOptionTagOpenClPlatformId: Type = 3;
+    pub const kLiteRtEnvOptionTagOpenClContext: Type = 4;
+    pub const kLiteRtEnvOptionTagOpenClCommandQueue: Type = 5;
+    pub const kLiteRtEnvOptionTagEglDisplay: Type = 6;
+    pub const kLiteRtEnvOptionTagEglContext: Type = 7;
+    pub const kLiteRtEnvOptionTagWebGpuDevice: Type = 8;
+    pub const kLiteRtEnvOptionTagWebGpuQueue: Type = 9;
+    pub const kLiteRtEnvOptionTagMetalDevice: Type = 10;
+    pub const kLiteRtEnvOptionTagMetalCommandQueue: Type = 11;
+    pub const kLiteRtEnvOptionTagVulkanEnvironment: Type = 12;
+    pub const kLiteRtEnvOptionTagCallbackOnGpuEnvDestroy: Type = 14;
+    pub const kLiteRtEnvOptionTagCallbackUserDataOnGpuEnvDestroy: Type = 15;
+    pub const kLiteRtEnvOptionTagMagicNumberConfigs: Type = 16;
+    pub const kLiteRtEnvOptionTagMagicNumberVerifications: Type = 17;
+    pub const kLiteRtEnvOptionTagCompilerCacheDir: Type = 18;
+    pub const kLiteRtEnvOptionTagWebGpuInstance: Type = 19;
+    pub const kLiteRtEnvOptionTagWebGpuProcs: Type = 20;
+    pub const kLiteRtEnvOptionTagCustomTensorBufferHandlers_deprecated: Type = 21;
+    pub const kLiteRtEnvOptionTagRuntimeLibraryDir: Type = 22;
+    pub const kLiteRtEnvOptionTagSystemRuntimeHandle: Type = 23;
+    pub const kLiteRtEnvOptionTagAutoRegisterAccelerators: Type = 24;
+    pub const kLiteRtEnvOptionTagMinLoggerSeverity: Type = 25;
+    pub const kLiteRtEnvOptionTagCompilerCacheMaxConfigsPerModel: Type = 26;
+    pub const kLiteRtEnvOptionTagCompilerCacheMaxTotalSize: Type = 27;
+    pub const kLiteRtEnvOptionTagContext: Type = 28;
+    pub const kLiteRtEnvOptionTagWebGpuFlushCallback: Type = 29;
+    pub const kLiteRtEnvOptionTagSystemGpuAcceleratorHandle: Type = 30;
+    pub const kLiteRtEnvOptionTagRuntimeAbiVersion: Type = 31;
+    pub const kLiteRtEnvOptionTagVulkanInstance: Type = 32;
+    pub const kLiteRtEnvOptionTagVulkanPhysicalDevice: Type = 33;
+    pub const kLiteRtEnvOptionTagVulkanDevice: Type = 34;
+    pub const kLiteRtEnvOptionTagVulkanQueue: Type = 35;
+    pub const kLiteRtEnvOptionTagVulkanQueueFamilyIndex: Type = 36;
+    pub const kLiteRtEnvOptionTagNull: Type = 255;
 }
 pub mod _bindgen_ty_1 {
     pub type Type = ::core::ffi::c_uint;
     pub const kLiteRtSchedulingInfoGroupIdSize: Type = 16;
+}
+pub mod LiteRtTensorBufferType {
+    pub type Type = ::core::ffi::c_uint;
+    pub const kLiteRtTensorBufferTypeUnknown: Type = 0;
+    pub const kLiteRtTensorBufferTypeHostMemory: Type = 1;
+    pub const kLiteRtTensorBufferTypeAhwb: Type = 2;
+    pub const kLiteRtTensorBufferTypeIon: Type = 3;
+    pub const kLiteRtTensorBufferTypeDmaBuf: Type = 4;
+    pub const kLiteRtTensorBufferTypeFastRpc: Type = 5;
+    pub const kLiteRtTensorBufferTypeGlBuffer: Type = 6;
+    pub const kLiteRtTensorBufferTypeGlTexture: Type = 7;
+    pub const kLiteRtTensorBufferTypeOpenClBuffer: Type = 10;
+    pub const kLiteRtTensorBufferTypeOpenClBufferFp16: Type = 11;
+    pub const kLiteRtTensorBufferTypeOpenClTexture: Type = 12;
+    pub const kLiteRtTensorBufferTypeOpenClTextureFp16: Type = 13;
+    pub const kLiteRtTensorBufferTypeOpenClBufferPacked: Type = 14;
+    pub const kLiteRtTensorBufferTypeOpenClImageBuffer: Type = 15;
+    pub const kLiteRtTensorBufferTypeOpenClImageBufferFp16: Type = 16;
+    pub const kLiteRtTensorBufferTypeWebGpuBuffer: Type = 20;
+    pub const kLiteRtTensorBufferTypeWebGpuBufferFp16: Type = 21;
+    pub const kLiteRtTensorBufferTypeWebGpuTexture: Type = 22;
+    pub const kLiteRtTensorBufferTypeWebGpuTextureFp16: Type = 23;
+    pub const kLiteRtTensorBufferTypeWebGpuImageBuffer: Type = 24;
+    pub const kLiteRtTensorBufferTypeWebGpuImageBufferFp16: Type = 25;
+    pub const kLiteRtTensorBufferTypeWebGpuBufferPacked: Type = 26;
+    pub const kLiteRtTensorBufferTypeMetalBuffer: Type = 30;
+    pub const kLiteRtTensorBufferTypeMetalBufferFp16: Type = 31;
+    pub const kLiteRtTensorBufferTypeMetalTexture: Type = 32;
+    pub const kLiteRtTensorBufferTypeMetalTextureFp16: Type = 33;
+    pub const kLiteRtTensorBufferTypeMetalBufferPacked: Type = 34;
+    pub const kLiteRtTensorBufferTypeVulkanBuffer: Type = 40;
+    pub const kLiteRtTensorBufferTypeVulkanBufferFp16: Type = 41;
+    pub const kLiteRtTensorBufferTypeVulkanTexture: Type = 42;
+    pub const kLiteRtTensorBufferTypeVulkanTextureFp16: Type = 43;
+    pub const kLiteRtTensorBufferTypeVulkanImageBuffer: Type = 44;
+    pub const kLiteRtTensorBufferTypeVulkanImageBufferFp16: Type = 45;
+    pub const kLiteRtTensorBufferTypeVulkanBufferPacked: Type = 46;
+    pub const kLiteRtTensorBufferTypeUserCustomBuffer: Type = 100;
+    pub const kLiteRtTensorBufferTypeOpenVINOTensorBuffer: Type = 100;
+    pub const kLiteRtTensorBufferTypeUserCustomBufferEnd: Type = 199;
 }
 unsafe extern "C" {
     pub fn LiteRtCreateEnvironment(
         num_options: ::core::ffi::c_int,
         options: *const LiteRtEnvOption,
         environment: *mut LiteRtEnvironment,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtDestroyEnvironment(environment: LiteRtEnvironment);
     pub fn LiteRtGetRankedTensorType(
         tensor: LiteRtTensor,
         ranked_tensor_type: *mut LiteRtRankedTensorType,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetSignatureKey(
         signature: LiteRtSignature,
         signature_key: *mut *const ::core::ffi::c_char,
-    ) -> LiteRtStatus;
-    pub fn LiteRtGetNumSignatureInputs(signature: LiteRtSignature, num_inputs: *mut LiteRtParamIndex) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
+    pub fn LiteRtGetNumSignatureInputs(
+        signature: LiteRtSignature,
+        num_inputs: *mut LiteRtParamIndex,
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetSignatureInputName(
         signature: LiteRtSignature,
         input_idx: LiteRtParamIndex,
         input_name: *mut *const ::core::ffi::c_char,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetSignatureInputTensorByIndex(
         signature: LiteRtSignature,
         input_idx: LiteRtParamIndex,
         tensor: *mut LiteRtTensor,
-    ) -> LiteRtStatus;
-    pub fn LiteRtGetNumSignatureOutputs(signature: LiteRtSignature, num_outputs: *mut LiteRtParamIndex)
-    -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
+    pub fn LiteRtGetNumSignatureOutputs(
+        signature: LiteRtSignature,
+        num_outputs: *mut LiteRtParamIndex,
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetSignatureOutputName(
         signature: LiteRtSignature,
         output_idx: LiteRtParamIndex,
         output_name: *mut *const ::core::ffi::c_char,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetSignatureOutputTensorByIndex(
         signature: LiteRtSignature,
         output_idx: LiteRtParamIndex,
         tensor: *mut LiteRtTensor,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtCreateModelFromFile(
         environment: LiteRtEnvironment,
         filename: *const ::core::ffi::c_char,
         model: *mut LiteRtModel,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtCreateModelFromBuffer(
         environment: LiteRtEnvironment,
         buffer_addr: *const ::core::ffi::c_void,
         buffer_size: usize,
         model: *mut LiteRtModel,
-    ) -> LiteRtStatus;
-    pub fn LiteRtGetNumModelSignatures(model: LiteRtModel, num_signatures: *mut LiteRtParamIndex) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
+    pub fn LiteRtGetNumModelSignatures(model: LiteRtModel, num_signatures: *mut LiteRtParamIndex)
+    -> LiteRtStatus::Type;
     pub fn LiteRtGetModelSignature(
         model: LiteRtModel,
         signature_index: LiteRtParamIndex,
         signature: *mut LiteRtSignature,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtDestroyModel(model: LiteRtModel);
-    pub fn LiteRtCreateOptions(options: *mut LiteRtOptions) -> LiteRtStatus;
+    pub fn LiteRtCreateOptions(options: *mut LiteRtOptions) -> LiteRtStatus::Type;
     pub fn LiteRtDestroyOptions(options: LiteRtOptions);
     pub fn LiteRtSetOptionsHardwareAccelerators(
         options: LiteRtOptions,
         hardware_accelerators: LiteRtHwAcceleratorSet,
-    ) -> LiteRtStatus;
-    pub fn LiteRtAddOpaqueOptions(options: LiteRtOptions, opaque_options: LiteRtOpaqueOptions) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
+    pub fn LiteRtAddOpaqueOptions(options: LiteRtOptions, opaque_options: LiteRtOpaqueOptions) -> LiteRtStatus::Type;
     pub fn LiteRtCreateOpaqueOptions(
         payload_identifier: *const ::core::ffi::c_char,
         payload_data: *mut ::core::ffi::c_void,
         payload_destructor: ::core::option::Option<unsafe extern "C" fn(payload_data: *mut ::core::ffi::c_void)>,
         options: *mut LiteRtOpaqueOptions,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtCreateCompiledModel(
         environment: LiteRtEnvironment,
         model: LiteRtModel,
         compilation_options: LiteRtOptions,
         compiled_model: *mut LiteRtCompiledModel,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetCompiledModelInputBufferRequirements(
         compiled_model: LiteRtCompiledModel,
         signature_index: LiteRtParamIndex,
         input_index: LiteRtParamIndex,
         buffer_requirements: *mut LiteRtTensorBufferRequirements,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetCompiledModelOutputBufferRequirements(
         compiled_model: LiteRtCompiledModel,
         signature_index: LiteRtParamIndex,
         output_index: LiteRtParamIndex,
         buffer_requirements: *mut LiteRtTensorBufferRequirements,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetCompiledModelInputTensorLayout(
         compiled_model: LiteRtCompiledModel,
         signature_index: LiteRtParamIndex,
         input_index: LiteRtParamIndex,
         layout: *mut LiteRtLayout,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetCompiledModelOutputTensorLayouts(
         compiled_model: LiteRtCompiledModel,
         signature_index: LiteRtParamIndex,
         num_layouts: usize,
         layouts: *mut LiteRtLayout,
         update_allocation: bool,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtRunCompiledModel(
         compiled_model: LiteRtCompiledModel,
         signature_index: LiteRtParamIndex,
@@ -672,7 +661,7 @@ unsafe extern "C" {
         input_buffers: *mut LiteRtTensorBuffer,
         num_output_buffers: usize,
         output_buffers: *mut LiteRtTensorBuffer,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtDestroyCompiledModel(compiled_model: LiteRtCompiledModel);
     pub fn LiteRtCreateTensorBufferFromHostMemory(
         tensor_type: *const LiteRtRankedTensorType,
@@ -680,55 +669,55 @@ unsafe extern "C" {
         host_buffer_size: usize,
         deallocator: LiteRtHostMemoryDeallocator,
         buffer: *mut LiteRtTensorBuffer,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetTensorBufferHostMemory(
         tensor_buffer: LiteRtTensorBuffer,
         host_memory_addr: *mut *mut ::core::ffi::c_void,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtCreateManagedTensorBuffer(
         env: LiteRtEnvironment,
-        buffer_type: LiteRtTensorBufferType,
+        buffer_type: LiteRtTensorBufferType::Type,
         tensor_type: *const LiteRtRankedTensorType,
         buffer_size: usize,
         buffer: *mut LiteRtTensorBuffer,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtCreateManagedTensorBufferFromRequirements(
         env: LiteRtEnvironment,
         tensor_type: *const LiteRtRankedTensorType,
         requirements: LiteRtTensorBufferRequirements,
         buffer: *mut LiteRtTensorBuffer,
-    ) -> LiteRtStatus;
-    pub fn LiteRtDuplicateTensorBuffer(tensor_buffer: LiteRtTensorBuffer) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
+    pub fn LiteRtDuplicateTensorBuffer(tensor_buffer: LiteRtTensorBuffer) -> LiteRtStatus::Type;
     pub fn LiteRtGetTensorBufferType(
         tensor_buffer: LiteRtTensorBuffer,
-        buffer_type: *mut LiteRtTensorBufferType,
-    ) -> LiteRtStatus;
+        buffer_type: *mut LiteRtTensorBufferType::Type,
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetTensorBufferTensorType(
         tensor_buffer: LiteRtTensorBuffer,
         tensor_type: *mut LiteRtRankedTensorType,
-    ) -> LiteRtStatus;
-    pub fn LiteRtGetTensorBufferSize(tensor_buffer: LiteRtTensorBuffer, size: *mut usize) -> LiteRtStatus;
-    pub fn LiteRtHasTensorBufferEvent(tensor_buffer: LiteRtTensorBuffer, has_event: *mut bool) -> LiteRtStatus;
-    pub fn LiteRtClearTensorBufferEvent(tensor_buffer: LiteRtTensorBuffer) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
+    pub fn LiteRtGetTensorBufferSize(tensor_buffer: LiteRtTensorBuffer, size: *mut usize) -> LiteRtStatus::Type;
+    pub fn LiteRtHasTensorBufferEvent(tensor_buffer: LiteRtTensorBuffer, has_event: *mut bool) -> LiteRtStatus::Type;
+    pub fn LiteRtClearTensorBufferEvent(tensor_buffer: LiteRtTensorBuffer) -> LiteRtStatus::Type;
     pub fn LiteRtLockTensorBuffer(
         tensor_buffer: LiteRtTensorBuffer,
         host_mem_addr: *mut *mut ::core::ffi::c_void,
-        lock_mode: LiteRtTensorBufferLockMode,
-    ) -> LiteRtStatus;
-    pub fn LiteRtUnlockTensorBuffer(buffer: LiteRtTensorBuffer) -> LiteRtStatus;
+        lock_mode: LiteRtTensorBufferLockMode::Type,
+    ) -> LiteRtStatus::Type;
+    pub fn LiteRtUnlockTensorBuffer(buffer: LiteRtTensorBuffer) -> LiteRtStatus::Type;
     pub fn LiteRtDestroyTensorBuffer(buffer: LiteRtTensorBuffer);
     pub fn LiteRtGetNumTensorBufferRequirementsSupportedBufferTypes(
         requirements: LiteRtTensorBufferRequirements,
         num_types: *mut ::core::ffi::c_int,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetTensorBufferRequirementsSupportedTensorBufferType(
         requirements: LiteRtTensorBufferRequirements,
         type_index: ::core::ffi::c_int,
-        type_: *mut LiteRtTensorBufferType,
-    ) -> LiteRtStatus;
+        type_: *mut LiteRtTensorBufferType::Type,
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtGetTensorBufferRequirementsBufferSize(
         requirements: LiteRtTensorBufferRequirements,
         buffer_size: *mut usize,
-    ) -> LiteRtStatus;
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtDestroyTensorBufferRequirements(requirements: LiteRtTensorBufferRequirements);
 }
