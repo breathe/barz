@@ -1,0 +1,16 @@
+[package]
+name = "barz-cli"
+description = "The barz command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+barz-agent.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "barz"
+path = "src/main.rs"

@@ -1,0 +1,12 @@
+[package]
+name = "barz-agent"
+description = "Conversation, history policy, tools and retrieval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+barz-gen.workspace = true
+
+[lints]
+workspace = true

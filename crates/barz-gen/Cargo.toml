@@ -1,0 +1,12 @@
+[package]
+name = "barz-gen"
+description = "Generation: tokenizer, sampler, grammar, model families"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+barz-infer.workspace = true
+
+[lints]
+workspace = true

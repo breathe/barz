@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+  "crates/barz-litert-sys",
+  "crates/barz-litert",
+  "crates/barz-infer",
+  "crates/barz-gen",
+  "crates/barz-agent",
+  "crates/barz-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "MIT OR BSD-3-Clause"
+
+[workspace.dependencies]
+barz-litert-sys = { path = "crates/barz-litert-sys" }
+barz-litert = { path = "crates/barz-litert" }
+barz-infer = { path = "crates/barz-infer" }
+barz-gen = { path = "crates/barz-gen" }
+barz-agent = { path = "crates/barz-agent" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
