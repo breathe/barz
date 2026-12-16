@@ -168,8 +168,10 @@ models/
 ## Build
 
 - **The flake** (built): Rust toolchain for `aarch64-darwin`, `x86_64-linux` and
-  `aarch64-linux`; provable's `fmt`, `clippy`, `compile` and `tests` checks gate `main`.
-- **LiteRT** (built on `aarch64-darwin`; Linux written, not yet built): `packages.litert`,
+  `aarch64-linux`; provable's `fmt`, `clippy`, `compile` and `tests` checks. `main` is gated
+  on `aarch64-darwin`'s; `x86_64-linux`'s pass on max-framework but are not yet shared with
+  the gate (designed: `passKeys` through the binary cache, as nix-code would).
+- **LiteRT** (built and tested on `aarch64-darwin` and `x86_64-linux`; `aarch64-linux` not yet): `packages.litert`,
   v2.4.2 from source with CMake (`nix/litert/`). Every dependency its CMake would download
   is pinned in `nix/litert/sources.nix` and handed over as a directory, with FetchContent
   disconnected. TFLite is in LiteRT's tree since 2.4; of TensorFlow it needs only 11

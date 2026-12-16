@@ -20,8 +20,11 @@
         "aarch64-linux"
         "aarch64-darwin"
       ];
-      # The systems a commit must have passed on before it lands.
-      mainSystems = systems;
+      # The systems a commit must have passed on before it lands. A gate reads only its own
+      # machine's passes until the target shares them (passKeys, through the binary cache), so
+      # this is the gating Mac's system. x86_64-linux passes on max-framework, by hand for now;
+      # no aarch64-linux machine checks barz yet.
+      mainSystems = [ "aarch64-darwin" ];
       forSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       system = pkgs: pkgs.stdenv.hostPlatform.system;
 
