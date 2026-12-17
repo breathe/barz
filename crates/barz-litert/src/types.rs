@@ -129,7 +129,28 @@ impl BF16 {
     }
 }
 
-element! { F16 => Float16, BF16 => BFloat16 }
+/// A boolean as LiteRT stores one: a byte, 0 false and anything else true (a Rust `bool`
+/// cannot hold the other bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct Bool(pub u8);
+
+impl Bool {
+    pub const FALSE: Self = Bool(0);
+    pub const TRUE: Self = Bool(1);
+
+    pub fn get(self) -> bool {
+        self.0 != 0
+    }
+}
+
+impl From<bool> for Bool {
+    fn from(b: bool) -> Self {
+        Bool(b as u8)
+    }
+}
+
+element! { F16 => Float16, BF16 => BFloat16, Bool => Bool }
 
 #[cfg(test)]
 mod tests {

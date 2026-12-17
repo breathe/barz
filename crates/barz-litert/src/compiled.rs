@@ -118,6 +118,45 @@ impl CompiledModel {
         }
     }
 
+    /// Runs `signature` like [`CompiledModel::run`], but a buffer may be both an input and an
+    /// output (a KV cache that the model reads and updates in place), which `run`'s borrows
+    /// forbid.
+    ///
+    /// # Safety
+    ///
+    /// No lock ([`TensorBuffer::read`], [`TensorBuffer::write`]) on any of these buffers may be
+    /// alive during the call: the runtime writes the outputs.
+    pub unsafe fn run_aliased(
+        &self,
+        signature: usize,
+        inputs: &[&TensorBuffer],
+        outputs: &[&TensorBuffer],
+    ) -> Result<()> {
+        let sig = self.model.signature(signature)?;
+        if inputs.len() != sig.inputs.len() || outputs.len() != sig.outputs.len() {
+            return Err(Error::Invalid(format!(
+                "signature {:?} takes {} inputs and {} outputs, given {} and {}",
+                sig.key,
+                sig.inputs.len(),
+                sig.outputs.len(),
+                inputs.len(),
+                outputs.len()
+            )));
+        }
+        let mut ins: Vec<_> = inputs.iter().map(|b| b.raw).collect();
+        let mut outs: Vec<_> = outputs.iter().map(|b| b.raw).collect();
+        unsafe {
+            call!(LiteRtRunCompiledModel(
+                self.raw,
+                signature,
+                ins.len(),
+                ins.as_mut_ptr(),
+                outs.len(),
+                outs.as_mut_ptr(),
+            ))
+        }
+    }
+
     fn buffer(&self, signature: usize, index: usize, input: bool) -> Result<TensorBuffer> {
         let ty = self.model.raw_tensor_type(signature, index, input)?;
         // The requirements stay the compiled model's.

@@ -1,4 +1,5 @@
-//! Gemma 4: its chat format.
+//! Gemma 4: its chat format, and (with the `litert` feature) its LiteRT-LM bundles on LiteRT
+//! ([`litert`]).
 //!
 //! [`render`] writes a [`Conversation`] exactly as Gemma 4's own chat template
 //! (`chat_template.jinja`, Google's "canonical" template of 2026-07-09) does, checked
@@ -20,6 +21,9 @@
 //! - a turn ends `<turn|>\n`, except a model turn continued by the next message, a tool call
 //!   left without its result (which ends `<|tool_response>`, for the result to follow), and
 //!   tool results that end the conversation with no content after them.
+
+#[cfg(feature = "litert")]
+pub mod litert;
 
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool};
 use crate::models::py;

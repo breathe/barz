@@ -15,8 +15,19 @@ pub struct Environment(Rc<Inner>);
 #[derive(Debug)]
 struct Inner {
     raw: sys::LiteRtEnvironment,
-    // Kept for the environment's life, in case LiteRT holds on to the pointer.
+    // Kept for the environment's life, in case LiteRT holds on to the pointers.
     _runtime_library_dir: CString,
+    _magic_numbers: Option<(Vec<u64>, Vec<CString>)>,
+}
+
+/// A size a model was exported with as a placeholder (a "magic number", such as a prime
+/// for the KV cache's length), and the size to compile it with instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MagicNumber {
+    pub magic: i64,
+    pub target: i64,
+    /// Only signatures whose names start with this; every signature where `None`.
+    pub signature_prefix: Option<String>,
 }
 
 /// The least severe LiteRT log message printed (LiteRT's `LiteRtLogSeverity`).
@@ -40,6 +51,8 @@ pub struct EnvironmentOptions {
     /// LiteRT's log level. It is the process's: LiteRT sets it on its default logger. `None`
     /// leaves it as it is.
     pub min_log_severity: Option<LogSeverity>,
+    /// Placeholder sizes to replace when models compile in this environment.
+    pub magic_numbers: Vec<MagicNumber>,
 }
 
 impl Default for EnvironmentOptions {
@@ -49,6 +62,7 @@ impl Default for EnvironmentOptions {
         EnvironmentOptions {
             runtime_library_dir: PathBuf::from(sys::LITERT_LIB_DIR),
             min_log_severity: None,
+            magic_numbers: Vec::new(),
         }
     }
 }
@@ -92,6 +106,20 @@ impl Environment {
                 },
             });
         }
+        let magic_numbers = (!options.magic_numbers.is_empty())
+            .then(|| magic_number_configs(&options.magic_numbers))
+            .transpose()?;
+        if let Some((configs, _)) = &magic_numbers {
+            raw_options.push(sys::LiteRtEnvOption {
+                tag: sys::LiteRtEnvOptionTag::kLiteRtEnvOptionTagMagicNumberConfigs,
+                value: sys::LiteRtAny {
+                    type_: sys::LiteRtAnyType::kLiteRtAnyTypeVoidPtr,
+                    __bindgen_anon_1: sys::LiteRtAny__bindgen_ty_1 {
+                        ptr_value: configs.as_ptr().cast(),
+                    },
+                },
+            });
+        }
         let mut raw = ptr::null_mut();
         unsafe {
             call!(LiteRtCreateEnvironment(
@@ -103,6 +131,7 @@ impl Environment {
         Ok(Environment(Rc::new(Inner {
             raw,
             _runtime_library_dir: c_dir,
+            _magic_numbers: magic_numbers,
         })))
     }
 
@@ -115,4 +144,36 @@ impl Drop for Inner {
     fn drop(&mut self) {
         unsafe { sys::LiteRtDestroyEnvironment(self.raw) }
     }
+}
+
+/// LiteRT's `LiteRtMagicNumberConfigs`: a count, then that many configs (a flexible array
+/// member), laid out in a buffer of `u64`s so it is 8-byte aligned. Returns it with the
+/// prefix strings its configs point to.
+fn magic_number_configs(numbers: &[MagicNumber]) -> Result<(Vec<u64>, Vec<CString>)> {
+    use std::mem::{align_of, size_of};
+    const _: () = assert!(align_of::<sys::LiteRtMagicNumberConfig>() <= align_of::<u64>());
+    let prefixes = numbers
+        .iter()
+        .map(|n| n.signature_prefix.as_deref().map(CString::new).transpose())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::Invalid("a magic number's signature prefix holds a NUL byte".into()))?;
+    let header = std::mem::offset_of!(sys::LiteRtMagicNumberConfigs, configs);
+    let bytes = header + numbers.len() * size_of::<sys::LiteRtMagicNumberConfig>();
+    let mut buffer = vec![0u64; bytes.div_ceil(size_of::<u64>())];
+    let base = buffer.as_mut_ptr().cast::<u8>();
+    // Safety: the buffer holds `bytes` bytes, 8-byte aligned, which the header and every
+    // config fit at the offsets the struct's layout gives.
+    unsafe {
+        let configs = base.cast::<sys::LiteRtMagicNumberConfigs>();
+        (*configs).num_configs = numbers.len() as i64;
+        let first = base.add(header).cast::<sys::LiteRtMagicNumberConfig>();
+        for (i, (n, prefix)) in numbers.iter().zip(&prefixes).enumerate() {
+            first.add(i).write(sys::LiteRtMagicNumberConfig {
+                magic_number: n.magic,
+                target_number: n.target,
+                signature_prefix: prefix.as_ref().map_or(ptr::null(), |p| p.as_ptr()),
+            });
+        }
+    }
+    Ok((buffer, prefixes.into_iter().flatten().collect()))
 }

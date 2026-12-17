@@ -55,7 +55,11 @@ one C function into libLiteRt from that same source, `LiteRtBarzSetOptionsExtern
 (`nix/litert/barz_external_weights.cc`), and `barz_litert::CompiledModel::with_external_weights`
 uses it. `barz-litertlm` reads bundles: it maps the file once, verifies the header with code
 `flatc` generates from LiteRT-LM's pinned schema, and hands LiteRT each model's graph as a
-slice of the mapping (`Model::from_shared`) and its weights as groups of the same file. Its
+private, copy-on-write map of its section (`Model::from_buffer`) and its weights as groups
+of the same file. The graph's map is private and writable because LiteRT rewrites sizes in
+a graph in place when its environment replaces a magic number (the KV cache's length, below):
+only the pages written are copied, and the file and other models loaded from it stay as they
+were. Its
 test compiles Gemma 4's embedder and decoder this way, the decoder reading the embedder's
 weights, and embeds tokens on the CPU and on the Metal GPU alike. The GPU accelerators are
 Google's prebuilt binaries, and they call into the runtime's weight loader as a C++ object,
@@ -140,6 +144,21 @@ decodes the last for its logits. Generation (`Session::generate`, with a seeded
 `Sampler`) is the same loop for every runtime and model. Its tests run it against a toy
 model whose logits hash the whole cache: any sequence of appends, trims and switches gives
 the logits of a fresh cache, at the cost of the new positions only.
+
+`barz_gen::models::gemma4::litert::Gemma4LiteRt` (**built**, CPU) is Gemma 4 from a LiteRT-LM
+bundle as a `CausalLm`. It runs the embedder and per-layer embedder for each token, then the
+decoder's `prefill_128`/`prefill_1024` (the shortest that takes the rest, padded rows fully
+masked; near the cache's end, `decode` one position at a time) or `decode` (logits). One set
+of cache buffers (`kv_cache_k_{L}`, `kv_cache_v_{L}`, 15 layers for E2B, zeroed so a masked
+slot holds no NaN) is every signature's input and output at once
+(`CompiledModel::run_aliased`, `unsafe`: no lock may be alive). The cache length is the
+exported placeholder 32771, replaced by the context length asked for through LiteRT's magic
+numbers (`EnvironmentOptions::magic_numbers`) and checked on the compiled mask. Its test
+(`crates/barz-gen/tests/gemma4_litert.rs`) renders a question with `gemma4::render`, tokenizes
+it with the bundle's tokenizer and generates greedily through `Session`: "Paris", then
+`<turn|>`. Chunked prefill agrees with decoding each token. On the GPU, LiteRT-LM passes no
+cache inputs (its kernels keep the cache and `param_tensor` says where to write); that mode is
+next.
 
 **Designed:** images as inputs (an `Input` of token ids or image embeddings, at positions
 like any token), prefix snapshots, and optional capabilities some models have: speculative

@@ -26,6 +26,8 @@ dependencies = [
 name = "barz-gen"
 version = "0.0.1"
 dependencies = [
+ "barz-litert",
+ "barz-litertlm",
  "serde_json",
 ]
 

@@ -3,8 +3,8 @@
 //!
 //! A [`Bundle`] maps the file once and verifies its header (the layout LiteRT-LM's
 //! `schema/core/litertlm_header_schema.fbs` defines, read by code `flatc` generates from it).
-//! Nothing is copied: a TFLite graph is handed to LiteRT as a slice of the mapping
-//! ([`Bundle::model`]), and its weights stay in their sections, which LiteRT maps itself
+//! Nothing is copied: a TFLite graph is handed to LiteRT as a private, copy-on-write map of
+//! its section ([`Bundle::model`]), and its weights stay in their sections, which LiteRT maps itself
 //! ([`Bundle::external_weights`]). A weight several models share is stored, and mapped,
 //! once.
 //!
@@ -21,12 +21,11 @@ mod litertlm_header_schema_generated;
 
 use barz_litert::{Environment, ExternalWeights, Model, WeightGroup};
 use litertlm_header_schema_generated::litert::lm::schema as fb;
-use memmap2::Mmap;
+use memmap2::{Mmap, MmapOptions};
 use std::fmt;
 use std::fs::File;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// The major version of the format this reader knows.
 pub const MAJOR_VERSION: u32 = 1;
@@ -124,7 +123,8 @@ impl Section {
 #[derive(Debug)]
 pub struct Bundle {
     path: PathBuf,
-    map: Arc<Mmap>,
+    file: File,
+    map: Mmap,
     pub version: (u32, u32, u32),
     pub metadata: Vec<(String, Value)>,
     pub sections: Vec<Section>,
@@ -143,7 +143,8 @@ impl Bundle {
         let (version, metadata, sections) = parse(&map)?;
         Ok(Bundle {
             path,
-            map: Arc::new(map),
+            file,
+            map,
             version,
             metadata,
             sections,
@@ -166,13 +167,23 @@ impl Bundle {
             .find(|s| s.kind == kind && model_type.is_none_or(|t| s.model_type() == Some(t)))
     }
 
-    /// The TFLite model `model_type` (as `tf_lite_prefill_decode`), loaded from the mapping
-    /// without copying it.
+    /// The TFLite model `model_type` (as `tf_lite_prefill_decode`), loaded without copying it
+    /// from a private, copy-on-write map of its section: LiteRT rewrites sizes in a graph in
+    /// place when its environment replaces magic numbers, which copies the few pages written
+    /// and leaves the file, and every other model loaded from it, as they were.
     pub fn model(&self, env: &Environment, model_type: &str) -> Result<Model> {
         let section = self
             .section(SectionType::TfliteModel, Some(model_type))
             .ok_or_else(|| format(format!("no TFLite model {model_type}")))?;
-        Ok(Model::from_shared(env, self.map.clone(), section.range.clone())?)
+        // Safety: the file is not to change while the bundle or its models live (`open`).
+        let map = unsafe {
+            MmapOptions::new()
+                .offset(section.range.start as u64)
+                .len(section.range.len())
+                .map_copy(&self.file)
+        }
+        .map_err(|e| Error::Io(self.path.clone(), e))?;
+        Ok(Model::from_buffer(env, map)?)
     }
 
     /// Where model `model_type`'s external weights are: its own weights section as

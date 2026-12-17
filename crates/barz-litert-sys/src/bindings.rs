@@ -19,6 +19,9 @@ pub struct __BindgenBitfieldUnit<Storage> {
     storage: Storage,
 }
 #[repr(C)]
+#[derive(Default)]
+pub struct __IncompleteArrayField<T>(::core::marker::PhantomData<T>, [T; 0]);
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct LiteRtCompiledModelT {
     _unused: [u8; 0],
@@ -89,6 +92,19 @@ pub struct LiteRtEnvOption {
     pub tag: LiteRtEnvOptionTag::Type,
     pub value: LiteRtAny,
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LiteRtMagicNumberConfig {
+    pub magic_number: i64,
+    pub target_number: i64,
+    pub signature_prefix: *const ::core::ffi::c_char,
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct LiteRtMagicNumberConfigs {
+    pub num_configs: i64,
+    pub configs: __IncompleteArrayField<LiteRtMagicNumberConfig>,
+}
 pub const LITERT_BUILD_CONFIG_DISABLE_GPU: u32 = 0;
 pub const LITERT_BUILD_CONFIG_DISABLE_NPU: u32 = 1;
 pub const LITERT_HAS_SYNC_FENCE_SUPPORT: u32 = 0;
@@ -158,6 +174,26 @@ const _: () = {
     ["Alignment of LiteRtEnvOption"][::core::mem::align_of::<LiteRtEnvOption>() - 8usize];
     ["Offset of field: LiteRtEnvOption::tag"][::core::mem::offset_of!(LiteRtEnvOption, tag) - 0usize];
     ["Offset of field: LiteRtEnvOption::value"][::core::mem::offset_of!(LiteRtEnvOption, value) - 8usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LiteRtMagicNumberConfig"][::core::mem::size_of::<LiteRtMagicNumberConfig>() - 24usize];
+    ["Alignment of LiteRtMagicNumberConfig"][::core::mem::align_of::<LiteRtMagicNumberConfig>() - 8usize];
+    ["Offset of field: LiteRtMagicNumberConfig::magic_number"]
+        [::core::mem::offset_of!(LiteRtMagicNumberConfig, magic_number) - 0usize];
+    ["Offset of field: LiteRtMagicNumberConfig::target_number"]
+        [::core::mem::offset_of!(LiteRtMagicNumberConfig, target_number) - 8usize];
+    ["Offset of field: LiteRtMagicNumberConfig::signature_prefix"]
+        [::core::mem::offset_of!(LiteRtMagicNumberConfig, signature_prefix) - 16usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of LiteRtMagicNumberConfigs"][::core::mem::size_of::<LiteRtMagicNumberConfigs>() - 8usize];
+    ["Alignment of LiteRtMagicNumberConfigs"][::core::mem::align_of::<LiteRtMagicNumberConfigs>() - 8usize];
+    ["Offset of field: LiteRtMagicNumberConfigs::num_configs"]
+        [::core::mem::offset_of!(LiteRtMagicNumberConfigs, num_configs) - 0usize];
+    ["Offset of field: LiteRtMagicNumberConfigs::configs"]
+        [::core::mem::offset_of!(LiteRtMagicNumberConfigs, configs) - 8usize];
 };
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -293,6 +329,33 @@ where
             };
             unsafe { Self::raw_set_bit(this, index + bit_offset, val_bit_is_set) };
         }
+    }
+}
+impl<T> __IncompleteArrayField<T> {
+    #[inline]
+    pub const fn new() -> Self {
+        __IncompleteArrayField(::core::marker::PhantomData, [])
+    }
+    #[inline]
+    pub fn as_ptr(&self) -> *const T {
+        self as *const _ as *const T
+    }
+    #[inline]
+    pub fn as_mut_ptr(&mut self) -> *mut T {
+        self as *mut _ as *mut T
+    }
+    #[inline]
+    pub unsafe fn as_slice(&self, len: usize) -> &[T] {
+        unsafe { ::core::slice::from_raw_parts(self.as_ptr(), len) }
+    }
+    #[inline]
+    pub unsafe fn as_mut_slice(&mut self, len: usize) -> &mut [T] {
+        unsafe { ::core::slice::from_raw_parts_mut(self.as_mut_ptr(), len) }
+    }
+}
+impl<T> ::core::fmt::Debug for __IncompleteArrayField<T> {
+    fn fmt(&self, fmt: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        fmt.write_str("__IncompleteArrayField")
     }
 }
 impl LiteRtLayout {

@@ -1,0 +1,480 @@
+//! Gemma 4 on LiteRT: the text models of a LiteRT-LM bundle as a [`CausalLm`].
+//!
+//! A bundle splits the model in three. The embedder maps a token to its embedding
+//! (`[1, 1, 1536]` for E2B), the per-layer embedder to its per-layer embeddings
+//! (`[1, 1, 35, 256]`), and the decoder takes both, for a run of positions, and returns the
+//! next token's logits. The decoder has signatures `prefill_{S}` (S rows, no logits) and
+//! `decode` (one row, logits), each with these inputs:
+//!
+//! - `embeddings`, `per_layer_embeddings`: the rows' embeddings; rows past the tokens given
+//!   are padding;
+//! - `input_pos[S]`: each row's absolute position;
+//! - `mask[1, 1, S, C]` (booleans): row `q` attends to cache slot `k` when the row is a token
+//!   and `k <= position + q`;
+//! - `param_tensor[1, 1, 1, 7]`: `{start, end, end, 0, 0, 0, 0}`, the slots the run writes
+//!   (read by the GPU's kernels);
+//! - `kv_cache_k_{L}`, `kv_cache_v_{L}`: the cache of each layer that keeps one (15 of
+//!   E2B's 35; the rest reuse theirs), C slots long, V transposed. They are outputs too:
+//!   the decoder writes the rows' keys and values into them in place.
+//!
+//! So one set of cache buffers serves every signature, passed as both input and output, and
+//! the cache is indexed by absolute position: truncating is moving the position back, since
+//! the mask hides every slot past it. C is a placeholder in the exported model (the prime
+//! [`EXPORTED_CACHE_LENGTH`]), replaced when the model compiles by the context length asked
+//! for (LiteRT's "magic numbers").
+//!
+//! Only the CPU, for now: on the GPU, LiteRT-LM passes no cache inputs (its kernels keep the
+//! cache themselves and `param_tensor` says where to write), which this does not do yet.
+
+use crate::causal_lm::{CausalLm, Error, Result};
+use crate::tokenizer::TokenId;
+use barz_litert::{
+    Accelerators, Bool, CompiledModel, Environment, EnvironmentOptions, MagicNumber, Signature, TensorBuffer,
+};
+use barz_litertlm::Bundle;
+use std::collections::HashMap;
+
+const DECODER: &str = "tf_lite_prefill_decode";
+const EMBEDDER: &str = "tf_lite_embedder";
+const PER_LAYER_EMBEDDER: &str = "tf_lite_per_layer_embedder";
+
+/// The cache length the bundle's models were exported with, a placeholder replaced when they
+/// compile (LiteRT-LM's converter uses this prime so that no other size equals it).
+pub const EXPORTED_CACHE_LENGTH: i64 = 32771;
+
+/// How to load Gemma 4 from a bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// The positions the cache holds: the context length. Its memory grows with it (E2B's
+    /// cache is 36 KiB a position in f32).
+    pub max_positions: usize,
+    /// The environment's options; the cache length is added to its magic numbers.
+    pub environment: EnvironmentOptions,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            max_positions: 4096,
+            environment: EnvironmentOptions::default(),
+        }
+    }
+}
+
+/// Gemma 4's text models from a LiteRT-LM bundle, on LiteRT's CPU, with one sequence's cache.
+#[derive(Debug)]
+pub struct Gemma4LiteRt {
+    embedder: TokenModel,
+    per_layer_embedder: TokenModel,
+    decoder: CompiledModel,
+    decode: Step,
+    /// The prefill signatures, shortest first.
+    prefills: Vec<Step>,
+    /// The cache: one buffer per `kv_cache_*` tensor, named in `Step::inputs`.
+    cache: Vec<TensorBuffer>,
+    max_positions: usize,
+    position: usize,
+    logits: Vec<f32>,
+}
+
+/// A model that maps one token to one tensor: the embedder, the per-layer embedder.
+#[derive(Debug)]
+struct TokenModel {
+    compiled: CompiledModel,
+    input: TensorBuffer,
+    output: TensorBuffer,
+    /// Floats in the output.
+    width: usize,
+}
+
+impl TokenModel {
+    fn load(bundle: &Bundle, env: &Environment, model_type: &str) -> Result<Self> {
+        let model = bundle.model(env, model_type).map_err(runtime)?;
+        let weights = bundle.external_weights(model_type);
+        let compiled = CompiledModel::with_external_weights(model, Accelerators::CPU, &weights).map_err(runtime)?;
+        let input = compiled.input_buffer(0, 0).map_err(runtime)?;
+        let output = compiled.output_buffer(0, 0).map_err(runtime)?;
+        let width = output.tensor_type().map_err(runtime)?.dims.iter().product::<i32>() as usize;
+        Ok(TokenModel {
+            compiled,
+            input,
+            output,
+            width,
+        })
+    }
+
+    /// Runs the model on `token` and copies its output into `out`.
+    fn run(&mut self, token: TokenId, out: &mut [f32]) -> Result<()> {
+        self.input.write::<i32>().map_err(runtime)?[0] = token as i32;
+        self.compiled
+            .run(0, &[&self.input], &mut [&mut self.output])
+            .map_err(runtime)?;
+        out.copy_from_slice(&self.output.read::<f32>().map_err(runtime)?);
+        Ok(())
+    }
+}
+
+/// What a decoder signature's tensor is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Embeddings,
+    PerLayerEmbeddings,
+    Positions,
+    Mask,
+    Params,
+    Logits,
+    /// One of the cache's buffers.
+    Cache(usize),
+    /// An output this does not read, written to a buffer of its own.
+    Unread(usize),
+}
+
+/// A decoder signature and the buffers of its own (all but the cache).
+#[derive(Debug)]
+struct Step {
+    signature: usize,
+    /// Rows: positions per run.
+    rows: usize,
+    inputs: Vec<Slot>,
+    outputs: Vec<Slot>,
+    embeddings: TensorBuffer,
+    per_layer_embeddings: TensorBuffer,
+    positions: TensorBuffer,
+    mask: TensorBuffer,
+    params: TensorBuffer,
+    logits: Option<TensorBuffer>,
+    unread: Vec<TensorBuffer>,
+}
+
+impl Step {
+    /// Binds signature `index`'s tensors by name, making the cache's buffers when it is the
+    /// first to name them.
+    fn new(
+        decoder: &CompiledModel,
+        index: usize,
+        sig: &Signature,
+        cache_names: &mut HashMap<String, usize>,
+        cache: &mut Vec<TensorBuffer>,
+    ) -> Result<Self> {
+        let mut own = HashMap::new();
+        let mut inputs = Vec::new();
+        for (i, t) in sig.inputs.iter().enumerate() {
+            let slot = match t.name.as_str() {
+                "embeddings" => Slot::Embeddings,
+                "per_layer_embeddings" => Slot::PerLayerEmbeddings,
+                "input_pos" => Slot::Positions,
+                "mask" => Slot::Mask,
+                "param_tensor" => Slot::Params,
+                name if name.starts_with("kv_cache_") => {
+                    let next = cache.len();
+                    let slot = *cache_names.entry(name.to_string()).or_insert(next);
+                    if slot == next {
+                        let mut buffer = decoder.input_buffer(index, i).map_err(runtime)?;
+                        // Zeroed: a masked slot weighs nothing only if it holds no NaN.
+                        buffer.write::<f32>().map_err(runtime)?.fill(0.0);
+                        cache.push(buffer);
+                    }
+                    Slot::Cache(slot)
+                }
+                name => return Err(invalid(format!("decoder signature {:?}: an input {name:?}", sig.key))),
+            };
+            if !matches!(slot, Slot::Cache(_)) {
+                own.insert(slot_key(slot), decoder.input_buffer(index, i).map_err(runtime)?);
+            }
+            inputs.push(slot);
+        }
+        let mut outputs = Vec::new();
+        let mut logits = None;
+        let mut unread = Vec::new();
+        for (i, t) in sig.outputs.iter().enumerate() {
+            outputs.push(match t.name.as_str() {
+                "logits" => {
+                    logits = Some(decoder.output_buffer(index, i).map_err(runtime)?);
+                    Slot::Logits
+                }
+                name if name.starts_with("kv_cache_") => match cache_names.get(name) {
+                    Some(&slot) => Slot::Cache(slot),
+                    None => {
+                        return Err(invalid(format!(
+                            "decoder signature {:?}: the cache output {name:?} is no input",
+                            sig.key
+                        )));
+                    }
+                },
+                _ => {
+                    unread.push(decoder.output_buffer(index, i).map_err(runtime)?);
+                    Slot::Unread(unread.len() - 1)
+                }
+            });
+        }
+        let mut take = |slot: Slot| {
+            own.remove(slot_key(slot))
+                .ok_or_else(|| invalid(format!("decoder signature {:?} has no {slot:?} input", sig.key)))
+        };
+        let positions = take(Slot::Positions)?;
+        let rows = positions.tensor_type().map_err(runtime)?.dims.iter().product::<i32>() as usize;
+        Ok(Step {
+            signature: index,
+            rows,
+            embeddings: take(Slot::Embeddings)?,
+            per_layer_embeddings: take(Slot::PerLayerEmbeddings)?,
+            positions,
+            mask: take(Slot::Mask)?,
+            params: take(Slot::Params)?,
+            inputs,
+            outputs,
+            logits,
+            unread,
+        })
+    }
+
+    /// Writes this step's inputs for `tokens` at positions `position..`, the rows past them
+    /// padding (zero embeddings, fully masked).
+    fn fill(
+        &mut self,
+        embedder: &mut TokenModel,
+        per_layer_embedder: &mut TokenModel,
+        tokens: &[TokenId],
+        position: usize,
+        cache_length: usize,
+    ) -> Result<()> {
+        debug_assert!(tokens.len() <= self.rows && position + self.rows <= cache_length);
+        {
+            let mut rows = self.embeddings.write::<f32>().map_err(runtime)?;
+            rows.fill(0.0);
+            for (row, &token) in rows.chunks_exact_mut(embedder.width).zip(tokens) {
+                embedder.run(token, row)?;
+            }
+        }
+        {
+            let mut rows = self.per_layer_embeddings.write::<f32>().map_err(runtime)?;
+            rows.fill(0.0);
+            for (row, &token) in rows.chunks_exact_mut(per_layer_embedder.width).zip(tokens) {
+                per_layer_embedder.run(token, row)?;
+            }
+        }
+        for (q, p) in self.positions.write::<i32>().map_err(runtime)?.iter_mut().enumerate() {
+            *p = (position + q) as i32;
+        }
+        let mut mask = self.mask.write::<Bool>().map_err(runtime)?;
+        for (q, row) in mask.chunks_exact_mut(cache_length).enumerate() {
+            let attends = if q < tokens.len() { position + q + 1 } else { 0 };
+            row[..attends].fill(Bool::TRUE);
+            row[attends..].fill(Bool::FALSE);
+        }
+        let end = (position + tokens.len()) as i32;
+        self.params
+            .write::<i32>()
+            .map_err(runtime)?
+            .copy_from_slice(&[position as i32, end, end, 0, 0, 0, 0]);
+        Ok(())
+    }
+
+    /// Runs this step, reading and updating `cache` in place.
+    fn run(&self, decoder: &CompiledModel, cache: &[TensorBuffer]) -> Result<()> {
+        let own = |slot: Slot| -> &TensorBuffer {
+            match slot {
+                Slot::Embeddings => &self.embeddings,
+                Slot::PerLayerEmbeddings => &self.per_layer_embeddings,
+                Slot::Positions => &self.positions,
+                Slot::Mask => &self.mask,
+                Slot::Params => &self.params,
+                Slot::Logits => self.logits.as_ref().expect("bound in new"),
+                Slot::Cache(i) => &cache[i],
+                Slot::Unread(i) => &self.unread[i],
+            }
+        };
+        let inputs: Vec<_> = self.inputs.iter().map(|&s| own(s)).collect();
+        let outputs: Vec<_> = self.outputs.iter().map(|&s| own(s)).collect();
+        // Safety: no lock on any buffer is alive: `fill` and `logits` release theirs before
+        // they return, and `&self` keeps them from being called during the run.
+        unsafe { decoder.run_aliased(self.signature, &inputs, &outputs) }.map_err(runtime)
+    }
+}
+
+/// The key a step's own input is kept under while binding.
+fn slot_key(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Embeddings => "embeddings",
+        Slot::PerLayerEmbeddings => "per_layer_embeddings",
+        Slot::Positions => "input_pos",
+        Slot::Mask => "mask",
+        Slot::Params => "param_tensor",
+        _ => unreachable!("not an input of the step's own"),
+    }
+}
+
+impl Gemma4LiteRt {
+    /// Compiles `bundle`'s embedder, per-layer embedder and decoder, their weights mapped
+    /// from the bundle, with a cache of `options.max_positions`, emptied.
+    pub fn load(bundle: &Bundle, options: Options) -> Result<Self> {
+        let Options {
+            max_positions,
+            mut environment,
+        } = options;
+        if max_positions == 0 || max_positions as i64 >= EXPORTED_CACHE_LENGTH {
+            return Err(invalid(format!(
+                "a context of {max_positions} positions; Gemma 4 takes 1 to {}",
+                EXPORTED_CACHE_LENGTH - 1
+            )));
+        }
+        environment.magic_numbers.push(MagicNumber {
+            magic: EXPORTED_CACHE_LENGTH,
+            target: max_positions as i64,
+            signature_prefix: None,
+        });
+        let env = Environment::with_options(environment).map_err(runtime)?;
+        let embedder = TokenModel::load(bundle, &env, EMBEDDER)?;
+        let per_layer_embedder = TokenModel::load(bundle, &env, PER_LAYER_EMBEDDER)?;
+        let model = bundle.model(&env, DECODER).map_err(runtime)?;
+        let signatures = model.signatures().map_err(runtime)?;
+        let decoder = CompiledModel::with_external_weights(model, Accelerators::CPU, &bundle.external_weights(DECODER))
+            .map_err(runtime)?;
+
+        let (mut cache_names, mut cache) = (HashMap::new(), Vec::new());
+        let mut decode = None;
+        let mut prefills = Vec::new();
+        for (index, sig) in signatures.iter().enumerate() {
+            if sig.key == "decode" {
+                decode = Some(Step::new(&decoder, index, sig, &mut cache_names, &mut cache)?);
+            } else if sig.key.starts_with("prefill_") {
+                prefills.push(Step::new(&decoder, index, sig, &mut cache_names, &mut cache)?);
+            }
+        }
+        let decode = decode.ok_or_else(|| invalid("the decoder has no decode signature"))?;
+        prefills.sort_by_key(|s| s.rows);
+        if decode.rows != 1 || decode.logits.is_none() {
+            return Err(invalid("the decode signature takes one row and returns logits"));
+        }
+        // The cache length the mask has after compiling: the magic number, replaced.
+        let mask_dims = decode.mask.tensor_type().map_err(runtime)?.dims;
+        if mask_dims.last().map(|&d| d as usize) != Some(max_positions) {
+            return Err(invalid(format!(
+                "the decode mask is {mask_dims:?} after compiling, not {max_positions} long: \
+                 the bundle was not exported with a cache of {EXPORTED_CACHE_LENGTH}"
+            )));
+        }
+        let vocab_size = decode
+            .logits
+            .as_ref()
+            .expect("checked")
+            .tensor_type()
+            .map_err(runtime)?
+            .dims
+            .iter()
+            .product::<i32>() as usize;
+        Ok(Gemma4LiteRt {
+            embedder,
+            per_layer_embedder,
+            decoder,
+            decode,
+            prefills,
+            cache,
+            max_positions,
+            position: 0,
+            logits: vec![0.0; vocab_size],
+        })
+    }
+
+    fn check(&self, tokens: &[TokenId]) -> Result<()> {
+        if self.position + tokens.len() > self.max_positions {
+            return Err(Error::ContextFull {
+                needed: self.position + tokens.len(),
+                max: self.max_positions,
+            });
+        }
+        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.logits.len()) {
+            return Err(invalid(format!(
+                "token {t} is past the vocabulary of {}",
+                self.logits.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Runs `decode` on `token` at the current position, leaving its logits in its buffer.
+    fn decode_step(&mut self, token: TokenId) -> Result<()> {
+        let (position, length) = (self.position, self.max_positions);
+        self.decode.fill(
+            &mut self.embedder,
+            &mut self.per_layer_embedder,
+            &[token],
+            position,
+            length,
+        )?;
+        self.decode.run(&self.decoder, &self.cache)?;
+        self.position += 1;
+        Ok(())
+    }
+}
+
+impl CausalLm for Gemma4LiteRt {
+    fn max_positions(&self) -> usize {
+        self.max_positions
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.logits.len()
+    }
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn truncate(&mut self, position: usize) -> Result<()> {
+        if position > self.position {
+            return Err(invalid(format!(
+                "truncating to {position}, past the cache's {}",
+                self.position
+            )));
+        }
+        // The slots past it stay as they are, hidden by the mask until rewritten.
+        self.position = position;
+        Ok(())
+    }
+
+    fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
+        self.check(tokens)?;
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            // The shortest prefill taking the rest at once, or else the longest; only those
+            // whose padded rows stay inside the cache.
+            let fits = |s: &&Step| self.position + s.rows <= self.max_positions;
+            let pick = self
+                .prefills
+                .iter()
+                .position(|s| fits(&s) && s.rows >= rest.len())
+                .or_else(|| self.prefills.iter().rposition(|s| fits(&s)));
+            let Some(i) = pick else {
+                // Too near the cache's end for any prefill: one position at a time.
+                self.decode_step(rest[0])?;
+                rest = &rest[1..];
+                continue;
+            };
+            let (position, length) = (self.position, self.max_positions);
+            let step = &mut self.prefills[i];
+            let (now, later) = rest.split_at(rest.len().min(step.rows));
+            step.fill(&mut self.embedder, &mut self.per_layer_embedder, now, position, length)?;
+            step.run(&self.decoder, &self.cache)?;
+            self.position += now.len();
+            rest = later;
+        }
+        Ok(())
+    }
+
+    fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
+        self.check(&[token])?;
+        self.decode_step(token)?;
+        let logits = self.decode.logits.as_ref().expect("checked in load");
+        self.logits.copy_from_slice(&logits.read::<f32>().map_err(runtime)?);
+        Ok(&self.logits)
+    }
+}
+
+fn runtime(e: impl std::error::Error + Send + Sync + 'static) -> Error {
+    Error::Runtime(Box::new(e))
+}
+
+fn invalid(what: impl Into<String>) -> Error {
+    Error::Invalid(what.into())
+}

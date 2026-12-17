@@ -3,10 +3,8 @@ use crate::error::{Error, Result, call};
 use crate::types::TensorType;
 use barz_litert_sys as sys;
 use std::ffi::{CStr, CString};
-use std::ops::Range;
 use std::path::Path;
 use std::ptr;
-use std::sync::Arc;
 
 /// A model loaded into an environment, not yet compiled for an accelerator. It keeps its
 /// environment alive; compiling it hands it to the [`CompiledModel`](crate::CompiledModel).
@@ -51,47 +49,31 @@ impl Model {
 
     /// Loads a model from its bytes, which the model keeps.
     pub fn from_bytes(env: &Environment, bytes: Vec<u8>) -> Result<Self> {
-        let mut raw = ptr::null_mut();
-        unsafe {
-            call!(LiteRtCreateModelFromBuffer(
-                env.raw(),
-                bytes.as_ptr().cast(),
-                bytes.len(),
-                &mut raw
-            ))?
-        };
-        Ok(Model {
-            raw,
-            _bytes: Some(Box::new(bytes)),
-            env: env.clone(),
-        })
+        Self::from_buffer(env, bytes)
     }
 
-    /// Loads a model from `range` of bytes that `owner` holds, without copying them: a
-    /// section of a memory-mapped LiteRT-LM bundle, say. The model keeps `owner` alive; what
-    /// `owner.as_ref()` returns must stay at the same place, unchanged, while it lives (as a
-    /// memory map of a file nobody writes to does).
-    pub fn from_shared<O: AsRef<[u8]> + 'static>(
-        env: &Environment,
-        owner: Arc<O>,
-        range: Range<usize>,
-    ) -> Result<Self> {
-        let bytes = (*owner)
-            .as_ref()
-            .get(range.clone())
-            .ok_or_else(|| Error::Invalid(format!("model bytes {range:?} of {}", (*owner).as_ref().len())))?;
+    /// Loads a model from the bytes `buffer` holds, without copying them: a private,
+    /// copy-on-write map of a section of a LiteRT-LM bundle, say. The model keeps `buffer`.
+    ///
+    /// The bytes must be writable: LiteRT rewrites sizes in them in place when its
+    /// environment replaces magic numbers (despite taking them as `const`). A private map
+    /// copies only the pages it writes, and the file stays as it was.
+    pub fn from_buffer<B: AsMut<[u8]> + 'static>(env: &Environment, buffer: B) -> Result<Self> {
+        // Boxed first, so bytes `B` holds inline stay where LiteRT is told they are.
+        let mut buffer = Box::new(buffer);
+        let bytes = (*buffer).as_mut();
         let mut raw = ptr::null_mut();
         unsafe {
             call!(LiteRtCreateModelFromBuffer(
                 env.raw(),
-                bytes.as_ptr().cast(),
+                bytes.as_mut_ptr().cast_const().cast(),
                 bytes.len(),
                 &mut raw
             ))?
         };
         Ok(Model {
             raw,
-            _bytes: Some(Box::new(owner)),
+            _bytes: Some(buffer),
             env: env.clone(),
         })
     }

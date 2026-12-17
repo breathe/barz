@@ -14,7 +14,7 @@ allow="$(grep -v '^#' "$here/scripts/functions.txt" | grep . | paste -sd'|' -)"
     "$here/scripts/litert.h" \
     --allowlist-function "^($allow)$" \
     --allowlist-var '^(LITERT_[A-Z_]+|kLiteRt[A-Za-z0-9_]+)$' \
-    --allowlist-type '^LiteRtHwAccelerators$' \
+    --allowlist-type '^(LiteRtHwAccelerators|LiteRtMagicNumberConfig|LiteRtMagicNumberConfigs)$' \
     --default-enum-style moduleconsts \
     --no-doc-comments \
     --use-core \
