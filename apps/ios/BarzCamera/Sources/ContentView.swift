@@ -229,22 +229,21 @@ struct ContentView: View {
                         .focused($typing)
                         .submitLabel(.send)
                         .onSubmit(send)
+                    // Beside the field while typing: a way to put the keyboard away. (It was
+                    // a bar on the keyboard itself, which the screen did not make room for:
+                    // the bar lay over the field and the last line above it.)
+                    if typing {
+                        Button {
+                            typing = false
+                        } label: {
+                            Image(systemName: "keyboard.chevron.compact.down").font(.title3)
+                        }
+                        .accessibilityLabel("Hide the keyboard")
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: hasPhoto ? .leading : .center)
             .padding(12)
-        }
-        .toolbar {
-            // Above the keyboard: a way to put it away.
-            ToolbarItemGroup(placement: .keyboard) {
-                Spacer()
-                Button {
-                    typing = false
-                } label: {
-                    Image(systemName: "keyboard.chevron.compact.down")
-                }
-                .accessibilityLabel("Hide the keyboard")
-            }
         }
         .sheet(isPresented: $showingEvents) {
             NavigationStack {
