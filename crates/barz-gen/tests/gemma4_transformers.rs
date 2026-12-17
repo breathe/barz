@@ -204,7 +204,7 @@ fn the_live_model_is_the_reference_and_measures_the_bundle() {
 
     // 3. In lockstep with the bundle on LiteRT's CPU.
     let bundle = Bundle::open(path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
-    let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
     let mut barz = Gemma4LiteRt::load(
         &bundle,
         Options {

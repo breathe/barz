@@ -506,3 +506,9 @@ Each entry: the decision, why, and what it rests on. Newest last.
 - **Tests are run by hand with nextest**, as the checks run them: plain `cargo test` runs
   tests on threads of one process, where two GPU tests' captures of standard error hung each
   other.
+- **A model's stages list only what it can show.** Google's bundle's int8 cache is scaled
+  inside the model, so Gemma 4 on LiteRT offers its embeddings alone there. In lockstep with
+  transformers over the chat text, its embeddings are 0.51 from the original's (barz's
+  conversion: 0.12, its int4 tables) and its per-layer embeddings 0.95: those are stored
+  unscaled, about 1/18 of barz's size, and at a cosine of 0.86–0.91 from barz's; its token
+  embeddings are at 0.88–0.91. Its tables, not only its rounding, differ.

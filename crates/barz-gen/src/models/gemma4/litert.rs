@@ -631,10 +631,18 @@ impl Gemma4LiteRt {
 /// decoder computes between them stays inside the compiled model.
 impl Stages for Gemma4LiteRt {
     fn stages(&self) -> Vec<String> {
+        // A quantized cache (Google's published bundle: int8, scaled inside the model) shows
+        // nothing comparable, so only the embeddings are offered then.
+        let readable = self
+            .cache
+            .buffers
+            .iter()
+            .all(|b| b.tensor_type().is_ok_and(|t| t.element == ElementType::Float32));
         let mut layers: Vec<usize> = self
             .cache
             .names
             .keys()
+            .filter(|_| readable)
             .filter_map(|name| name.strip_prefix("kv_cache_k_")?.parse().ok())
             .collect();
         layers.sort_unstable();
