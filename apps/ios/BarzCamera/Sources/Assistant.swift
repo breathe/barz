@@ -90,4 +90,7 @@ final class Assistant {
     }
 
     func stopTracking() { barz_stop_tracking(handle) }
+
+    /// Turns the model's thinking on or off, from its next turn.
+    func setThinking(_ on: Bool) { barz_set_thinking(handle, on) }
 }

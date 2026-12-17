@@ -157,26 +157,31 @@ fn session(device: &str) {
     send("Find the cup.", None);
     let calls = told.named("tool_call", from);
     assert!(
-        !calls.is_empty() && calls.iter().all(|c| c["name"] == "draw_box"),
+        !calls.is_empty() && calls.iter().all(|c| c["name"] == "detect_objects"),
         "{calls:?}"
     );
+    // The tool asked the model on the side, in the model's own terms, and says what it
+    // asked and was answered.
+    let asked = &told.named("detect", from)[0];
+    assert!(asked["question"].as_str().unwrap().starts_with("Detect "), "{asked}");
+    assert!(asked["answer"].as_str().unwrap().contains("box_2d"), "{asked}");
     let boxes = told.named("boxes", from);
     assert_eq!(boxes.len(), 1, "told once, after the turn");
     let drawn = boxes[0]["boxes"].as_array().unwrap();
-    assert_eq!(drawn.len(), calls.len());
+    assert!(!drawn.is_empty());
     let edge = |b: &Value, key: &str| b[key].as_f64().unwrap();
     let cup = &drawn[0];
-    // The cup itself spans about x 0.28 to 0.68 and y 0.05 to 0.72. How well the model's
-    // box covers it moves with the wording of the prompt and the tools (an overlap of 0.65
-    // of their union at best, 0.39 after one tool's description changed), so what is asked
-    // is that the box is on the cup, not that it is tight.
+    // The cup itself spans about x 0.28 to 0.68 and y 0.05 to 0.72 (by eye). Asked in its
+    // own terms the model boxes it closely: on the M5's GPU 0.283 to 0.713 by 0.043 to 0.713,
+    // an overlap of 0.90 of their union. (Written as a tool's four arguments the same model's
+    // box overlapped 0.72 at best, and 0.39 after one tool's description changed.)
     let (x0, y0, x1, y1) = (edge(cup, "x0"), edge(cup, "y0"), edge(cup, "x1"), edge(cup, "y1"));
     let shared = (x1.min(0.68) - x0.max(0.28)).max(0.0) * (y1.min(0.72) - y0.max(0.05)).max(0.0);
     let overlap = shared / ((x1 - x0) * (y1 - y0) + 0.40 * 0.67 - shared);
     eprintln!("the cup's box overlaps the cup by {overlap:.2} of their union");
     assert!(
-        overlap > 0.3,
-        "the box is on the cup: {cup}, an overlap of {overlap:.2}"
+        overlap > 0.75,
+        "the box is the cup's: {cup}, an overlap of {overlap:.2}"
     );
     // The second turn reused the photo from the cache.
     let end = &told.named("turn_end", from)[0];
@@ -186,7 +191,7 @@ fn session(device: &str) {
     let from = told.lines.len();
     send("Now track it.", None);
     let calls = told.named("tool_call", from);
-    assert!(calls.iter().any(|c| c["name"] == "track"), "{calls:?}");
+    assert!(calls.iter().any(|c| c["name"] == "track_objects"), "{calls:?}");
     let tracking = told.named("tracking", from);
     assert_eq!(tracking.len(), 1);
     assert_eq!(tracking[0]["on"], true);
@@ -251,32 +256,41 @@ fn session(device: &str) {
     assert!(!unsafe { barz_track_frame(barz, coffee.2.as_ptr(), coffee.0, coffee.1) });
 
     // A new photo, and asked at once to track a thing nobody has found yet: the model
-    // takes the steps itself, a box drawn on the spoon and then the tracker, thinking
-    // between them. Nothing in barz reads the user's words or does a step for it. (Without
-    // thinking it stops after its first call, as the original model in float32 does.) The
-    // spoon's bowl is the photo's lower right of centre.
+    // calls track_objects for the spoon, which has it detected (the same question to the
+    // model as detect_objects asks, into the same state) and follows it. Nothing in barz
+    // reads the user's words: the model named the thing.
     let from = told.lines.len();
     send("Track the spoon.", Some(&coffee));
     let calls = told.named("tool_call", from);
-    let names: Vec<&str> = calls.iter().map(|c| c["name"].as_str().unwrap()).collect();
-    let drew = names.iter().position(|n| *n == "draw_box");
-    let tracked = names.iter().rposition(|n| *n == "track");
-    assert!(drew.is_some() && drew < tracked, "draw_box, then track: {names:?}");
-    assert!(!told.named("thinking", from).is_empty(), "it thought on the way");
-    let call = &calls[drew.unwrap()];
-    let centre = |low: &str, high: &str| {
-        (call["arguments"][low].as_f64().unwrap() + call["arguments"][high].as_f64().unwrap()) / 2000.0
-    };
-    let (x, y) = (centre("x_min", "x_max"), centre("y_min", "y_max"));
-    // Placed loosely: the box's middle is in the photo's right half, about the spoon's
-    // height (on the M5's GPU it sat to the spoon's right, its middle at 0.75, 0.58).
+    let track = calls
+        .iter()
+        .rfind(|c| c["name"] == "track_objects")
+        .unwrap_or_else(|| panic!("{calls:?}"));
     assert!(
-        (0.45..0.9).contains(&x) && (0.3..0.85).contains(&y),
-        "the spoon at ({x:.2}, {y:.2})"
+        track["arguments"]["what"].as_str().unwrap().contains("spoon"),
+        "{track}"
+    );
+    let asked = &told.named("detect", from)[0];
+    assert!(asked["question"].as_str().unwrap().contains("spoon"), "{asked}");
+    assert!(
+        told.named("thinking", from).is_empty(),
+        "thinking is off unless asked for"
     );
     let tracking = told.named("tracking", from);
     assert_eq!(tracking.last().unwrap()["on"], true, "{tracking:?}");
-    assert_eq!(told.named("boxes", from)[0]["boxes"].as_array().unwrap().len(), 1);
+    // The spoon lies from its handle at the top right of the cup to its bowl on the saucer:
+    // about x 0.53 to 0.69, y 0.16 to 0.81.
+    let shown = told.named("boxes", from);
+    let spoon = &shown.last().unwrap()["boxes"][0];
+    let (x, y) = (
+        (edge(spoon, "x0") + edge(spoon, "x1")) / 2.0,
+        (edge(spoon, "y0") + edge(spoon, "y1")) / 2.0,
+    );
+    eprintln!("the spoon's box: {spoon}");
+    assert!(
+        (0.5..0.75).contains(&x) && (0.3..0.7).contains(&y),
+        "the spoon at ({x:.2}, {y:.2})"
+    );
     unsafe { barz_stop_tracking(barz) };
 
     unsafe { barz_close(barz) };

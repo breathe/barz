@@ -135,6 +135,26 @@ struct ContentView: View {
                     .font(.footnote)
                     .lineLimit(2)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                // The model's two speeds, from barz's last timed round.
+                if let read = model.prefillPerSecond, let write = model.decodePerSecond {
+                    VStack(alignment: .trailing, spacing: 0) {
+                        Text(String(format: "read %.0f/s", read))
+                        Text(String(format: "write %.0f/s", write))
+                    }
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel(
+                        String(format: "Reading %.0f inputs a second, writing %.0f tokens a second", read, write))
+                }
+                // Thinking, on or off: the brain is filled while it is on.
+                Button {
+                    model.setThinking(!model.thinking)
+                } label: {
+                    Image(systemName: model.thinking ? "brain.fill" : "brain")
+                        .foregroundStyle(model.thinking ? Color.accentColor : Color.secondary)
+                }
+                .disabled(model.busy || model.phase == .loading)
+                .accessibilityLabel(model.thinking ? "Thinking is on. Turn it off." : "Thinking is off. Turn it on.")
                 Button {
                     typing = false
                     showingEvents = true

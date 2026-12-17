@@ -19,7 +19,13 @@
 //! - `text`: more of the answer (`delta`);
 //! - `tool_call`, `tool_result`: a tool the model called, its arguments, what it returned;
 //! - `context_rebuilt`: the cache could not be kept as it was;
+//! - `detect`: `detect_objects` asked the model on the side: the question, the answer as the
+//!   model wrote it, how many boxes it held, and the milliseconds;
+//! - `round`: a round's end: what it reused, ran and wrote, the milliseconds reading the
+//!   prompt and writing, and the two speeds those give (`prefill_per_s`, `decode_per_s`;
+//!   null for a round too short to time);
 //! - `turn_end`: the turn's milliseconds, and what it reused, ran and generated;
+//! - `thinking_set`: thinking was turned on or off;
 //! - `boxes`: the boxes now drawn, after a turn that changed them;
 //! - `tracking`: following began (`on`, with the reference's keypoints) or ended, and why;
 //! - `track_frame`: one later frame: where each box is, by what, and the milliseconds the
@@ -28,7 +34,7 @@
 
 use crate::record::{Recorder, SCHEMA};
 use barz_agent::gemma4::Gemma4;
-use barz_agent::{Agent, AgentOptions, Event, Image, Rebuild};
+use barz_agent::{Agent, AgentOptions, Ask, Event, Image, Rebuild};
 use barz_gen::chat::Tool;
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
 use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
@@ -38,7 +44,7 @@ use barz_infer::{LoadedModel, Runtime, Tensor};
 use barz_litert::{Accelerators, CompileOptions, EnvironmentOptions, GpuOptions, GpuPrecision, LogSeverity};
 use barz_litertlm::Bundle;
 use barz_track::{By, Features, Rect, Settings, Tracker};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -50,23 +56,10 @@ const NET_HEIGHT: usize = 480;
 const NET_WIDTH: usize = 640;
 const NET_CHANNELS: usize = 64;
 
-const SYSTEM: &str = "You look at one photo with the user. When asked to find, show or point at things, call \
-                      draw_box once for each thing found. Coordinates are integers from 0 to 1000, relative to the \
-                      image: y from the top, x from the left. When asked to track or follow the boxes, call track.";
-
-/// The tokens the model may think before each answer or tool call, unless the configuration
-/// says otherwise. Measured on the M5's GPU over the test's four turns (tokens written a
-/// turn; whether asked to track a thing not yet found it found it first; how much of the
-/// cup its box covered):
-///
-///   no bound   187, 512, 155, 351   chained   0.72
-///   192        187, 302, 155, 344   chained   0.72
-///   96         120, 209, 110, 384   chained   0.39
-///   32          56, 115,  49,  83   stopped after one call   0.39
-///
-/// The model works out where a thing is while it thinks, so a thought cut short costs the
-/// box before it costs the plan. 192 is the least that cost nothing.
-const THINKING_TOKENS: usize = 192;
+const SYSTEM: &str = "You look at one photo with the user. To find, show or point at things, call detect_objects \
+                      with what to look for. To track or follow things, they must be detected: call \
+                      detect_objects for them first if they are not, and then call track_objects. Act without \
+                      asking the user first.";
 
 /// How an assistant is opened.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,7 +95,7 @@ impl Config {
     /// `tracker_device` (`"gpu"` or `"cpu"`; the last two default to `device`),
     /// `max_positions` (4096), `image_tokens` (280), `max_tokens` (768), `thinking` (false
     /// for none, true for as much as the model likes, or the most tokens before each answer
-    /// or call; 192), `events`, `xnnpack_weight_cache`. A key it does not know is refused: a
+    /// or call; false), `events`, `xnnpack_weight_cache`. A key it does not know is refused: a
     /// misspelt setting is not left to act as its default.
     pub fn from_json(text: &str) -> Result<Config, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("the configuration: {e}"))?;
@@ -143,7 +136,12 @@ impl Config {
         };
         let on_gpu = gpu("device", true)?;
         let (thinking, thinking_tokens) = match object.get("thinking") {
-            None | Some(Value::Null) => (true, Some(THINKING_TOKENS)),
+            // Off unless asked for. With the tools as they are the model takes most requests
+            // in their steps without it, in a second or two; thinking takes all of them,
+            // in three to sixteen (the M5's GPU, twelve requests: examples/requests.rs). A
+            // bound on it is not the default either: a thought closed for the model went on
+            // as its answer, in a session on a phone.
+            None | Some(Value::Null) => (false, None),
             Some(Value::Bool(on)) => (*on, None),
             Some(n) => match n.as_u64() {
                 Some(tokens) if tokens > 0 => (true, Some(tokens as usize)),
@@ -341,7 +339,7 @@ pub struct Assistant {
     /// Whether boxes are being followed, where the tools can read it.
     on: Rc<Cell<bool>>,
     /// The photo the conversation is about.
-    photo: Option<Image>,
+    photo: Rc<RefCell<Option<Image>>>,
     features: Option<FeatureModel>,
     following: Option<Following>,
 }
@@ -357,13 +355,90 @@ impl std::fmt::Debug for Assistant {
     }
 }
 
-fn thousandths(arguments: &Map<String, Value>, key: &str) -> f64 {
-    arguments
-        .get(key)
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0)
-        .clamp(0.0, 1000.0)
-        / 1000.0
+/// A name as it is compared: lower case, without a leading article, a plural's `s` or
+/// punctuation at its ends.
+fn plain(name: &str) -> String {
+    let name = name.trim().trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let name = ["the ", "a ", "an ", "that ", "this ", "those ", "these "]
+        .iter()
+        .find_map(|article| name.strip_prefix(article))
+        .unwrap_or(&name);
+    name.strip_suffix('s').unwrap_or(name).to_string()
+}
+
+/// Whether a detected thing's `label` is what `what` names: the same name, or one within the
+/// other ("spoon" and "the silver spoon").
+fn same_thing(label: &str, what: &str) -> bool {
+    let (label, what) = (plain(label), plain(what));
+    !label.is_empty() && !what.is_empty() && (label.contains(&what) || what.contains(&label))
+}
+
+/// Whether `what` names no one thing but all that is detected: nothing, "it", "everything".
+fn refers_to_all(what: &str) -> bool {
+    const ALL: [&str; 13] = [
+        "",
+        "it",
+        "them",
+        "that",
+        "those",
+        "these",
+        "this",
+        "everything",
+        "all",
+        "all of them",
+        "the boxes",
+        "the objects",
+        "the things",
+    ];
+    let what = plain(what);
+    ALL.iter().any(|all| plain(all) == what)
+}
+
+/// The question that has the model box `what`. "Detect the cup." alone is answered with
+/// boxes; an unusual thing to detect ("the three ornaments on the tree") was answered in
+/// prose instead, on a phone, so the form is asked for too.
+fn detect_question(what: &str) -> String {
+    let what = what.trim().trim_end_matches('.');
+    format!("Detect {what}. Answer with a JSON list of box_2d and label.")
+}
+
+/// The boxes in a model's answer to "Detect …": Gemma 4's own form, a JSON list of
+/// `{"box_2d": [top, left, bottom, right], "label": …}` in thousandths of the image, which it
+/// may fence as code or put words before. Anything in the list that is not that is left out;
+/// an answer with no such list has no boxes.
+fn boxes_in(answer: &str) -> Vec<LabelledBox> {
+    let (Some(open), Some(close)) = (answer.find('['), answer.rfind(']')) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&answer[open..=close.max(open)]) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let edges: Vec<f64> = item
+                .get("box_2d")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_f64)
+                .map(|edge| edge.clamp(0.0, 1000.0) / 1000.0)
+                .collect();
+            let &[top, left, bottom, right] = edges.as_slice() else {
+                return None;
+            };
+            Some(LabelledBox {
+                label: item
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                x0: left.min(right),
+                y0: top.min(bottom),
+                x1: left.max(right),
+                y1: top.max(bottom),
+            })
+        })
+        .collect()
 }
 
 fn function(name: &str, description: &str, properties: Value, required: &[&str]) -> Tool {
@@ -484,72 +559,141 @@ impl Assistant {
         let turn = Rc::new(Cell::new(0));
         let track_asked = Rc::new(Cell::new(false));
         let on = Rc::new(Cell::new(false));
-        let edge = |what: &str| json!({"type": "integer", "description": what});
-        // Two tools, each doing one thing and saying what it needs: `draw_box` puts a box on
-        // the photo, `track` follows the boxes there are. Asked to track a thing not yet
-        // found, the model has to take two steps, and it is its thinking that gets it there
-        // (`Config::thinking`): `track` answers that nothing is boxed, the model reasons that
-        // it must draw the box first, and does, then tracks. Nothing here reads the user's
-        // words or does a step for the model.
-        let (boxes, now, followed, asked) = (drawn.clone(), turn.clone(), on.clone(), track_asked.clone());
-        agent.tool(
-            function(
-                "draw_box",
-                "Draws a labelled box on the photo around one thing.",
-                json!({
-                    "label": {"type": "string", "description": "What is in the box."},
-                    "y_min": edge("Top edge, 0 to 1000."),
-                    "x_min": edge("Left edge, 0 to 1000."),
-                    "y_max": edge("Bottom edge, 0 to 1000."),
-                    "x_max": edge("Right edge, 0 to 1000."),
-                }),
-                &["label", "y_min", "x_min", "y_max", "x_max"],
-            ),
-            move |arguments| {
+        let photo: Rc<RefCell<Option<Image>>> = Rc::new(RefCell::new(None));
+        // Two tools and one state between them: the things detected. `detect_objects` makes
+        // it; `track_objects` follows the things in it that it is asked to, by name, and a
+        // thing it is asked to follow that is not there yet it has detected first, by the
+        // same detection, into the same state. So what is detected has one maker and one
+        // place, and a request to track is one call whether or not the thing was found
+        // before. (With `track_objects` answering instead that the thing is not detected, for
+        // the model to detect it and track again, the model without thinking stopped at that
+        // answer: 5 of 14 requests done, examples/requests.rs. A tool that takes the thing's
+        // name is, to this model, the one call to make.)
+        //
+        // The boxes are the model's own, but not written as a tool's arguments: Gemma 4 asked
+        // to "detect" a thing answers in a form it was trained on, a list of `box_2d` (top,
+        // left, bottom, right, in thousandths) with labels, and places them far better so
+        // (the cup, which spans 0.28 to 0.68 by 0.05 to 0.72: 0.277 to 0.687 by 0.042 to
+        // 0.732 by the original model, against 0.25 to 0.65 by 0.10 to 0.65 at best as four
+        // arguments). So the tool asks the model that, on the side (`barz_agent::Ask`).
+        //
+        // Finds `what` in the photo by asking the model, and draws what it found: the labels,
+        // or why there are none.
+        let detect = {
+            let (boxes, now, shown, told) = (drawn.clone(), turn.clone(), photo.clone(), recorder.clone());
+            move |what: &str, model: &mut dyn Ask| -> Result<Vec<String>, String> {
+                let photo = shown.borrow().clone().ok_or("there is no photo")?;
+                let question = detect_question(what);
+                let start = Instant::now();
+                let answer = model.ask(&question, &[photo], 256).map_err(|e| e.to_string())?;
+                let found = boxes_in(&answer);
+                told.borrow_mut().emit(
+                    "detect",
+                    json!({
+                        "turn": now.get(),
+                        "question": question,
+                        "answer": answer,
+                        "found": found.len(),
+                        "detect_ms": (start.elapsed().as_secs_f64() * 1e3).round(),
+                    }),
+                );
                 let mut drawn = boxes.borrow_mut();
-                // The first box of a turn replaces what earlier turns drew.
+                // The first detection of a turn replaces what earlier turns drew.
                 if drawn.turn != now.get() {
                     drawn.turn = now.get();
                     drawn.boxes.clear();
                 }
-                let (xa, xb) = (thousandths(arguments, "x_min"), thousandths(arguments, "x_max"));
-                let (ya, yb) = (thousandths(arguments, "y_min"), thousandths(arguments, "y_max"));
-                drawn.boxes.push(LabelledBox {
-                    label: arguments
-                        .get("label")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    x0: xa.min(xb),
-                    y0: ya.min(yb),
-                    x1: xa.max(xb),
-                    y1: ya.max(yb),
-                });
+                let labels: Vec<String> = found.iter().map(|b| b.label.clone()).collect();
+                drawn.boxes.extend(found);
+                Ok(labels)
+            }
+        };
+        let detect = Rc::new(detect);
+        let find = detect.clone();
+        let (followed, asked) = (on.clone(), track_asked.clone());
+        agent.tool_asking(
+            function(
+                "detect_objects",
+                "Finds things in the photo and draws a labelled box around each one found. What it finds \
+                 stays detected, for track_objects to follow.",
                 json!({
-                    "drawn": true,
-                    "boxes_on_photo": drawn.boxes.len(),
-                    "tracking": followed.get() || asked.get(),
-                })
+                    "what": {
+                        "type": "string",
+                        "description": "What to look for, as the user said it: \"the cup\", \"the chairs\".",
+                    },
+                }),
+                &["what"],
+            ),
+            move |arguments, model| {
+                let what = arguments.get("what").and_then(Value::as_str).unwrap_or_default().trim();
+                match detect(what, model) {
+                    Ok(labels) if labels.is_empty() => {
+                        json!({"detected": "nothing", "reason": format!("{what} was not found in the photo")})
+                    }
+                    Ok(labels) => json!({
+                        "detected": labels.join(", "),
+                        "tracking": match followed.get() || asked.get() {
+                            true => "on",
+                            false => "off; track_objects follows what is detected",
+                        },
+                    }),
+                    Err(reason) => json!({"detected": "nothing", "reason": reason}),
+                }
             },
         );
         let (asked, boxes, can_track) = (track_asked.clone(), drawn.clone(), features.is_some());
-        agent.tool(
+        agent.tool_asking(
             function(
-                "track",
-                "Switches the camera back to live video and keeps the drawn boxes on their things. A thing \
-                 must have a box before it can be tracked: call draw_box for it first.",
-                json!({}),
-                &[],
+                "track_objects",
+                "Follows things in live video: switches the camera back to live and keeps a box on each \
+                 as the camera moves. It follows the detected things named, and detects first any that \
+                 are not detected yet.",
+                json!({
+                    "what": {
+                        "type": "string",
+                        "description": "What to follow, by name: \"the cup\". \"everything\" for all \
+                                        that is detected.",
+                    },
+                }),
+                &["what"],
             ),
-            move |_| {
+            move |arguments, model| {
                 if !can_track {
-                    return json!({"tracking": false, "reason": "no tracker is loaded"});
+                    return json!({"tracking": "off", "reason": "no tracker is loaded"});
                 }
-                if boxes.borrow().boxes.is_empty() {
-                    return json!({"tracking": false, "reason": "no boxes are drawn yet"});
+                let what = arguments.get("what").and_then(Value::as_str).unwrap_or_default().trim();
+                // Of what is detected, the things named; all of it for "it" or "everything".
+                let named: Vec<LabelledBox> = {
+                    let drawn = boxes.borrow();
+                    match refers_to_all(what) {
+                        true => drawn.boxes.clone(),
+                        false => drawn
+                            .boxes
+                            .iter()
+                            .filter(|b| same_thing(&b.label, what))
+                            .cloned()
+                            .collect(),
+                    }
+                };
+                if named.is_empty() {
+                    if refers_to_all(what) {
+                        return json!({"tracking": "off", "reason": "nothing is detected yet; say what to track"});
+                    }
+                    // Not detected yet: detected now, as detect_objects would, and those
+                    // are what is followed.
+                    match find(what, model) {
+                        Ok(labels) if labels.is_empty() => {
+                            return json!({"tracking": "off", "reason": format!("{what} was not found in the photo")});
+                        }
+                        Ok(_) => {}
+                        Err(reason) => return json!({"tracking": "off", "reason": reason}),
+                    }
+                } else {
+                    boxes.borrow_mut().boxes = named;
                 }
+                let labels: Vec<String> = boxes.borrow().boxes.iter().map(|b| b.label.clone()).collect();
                 asked.set(true);
-                json!({"tracking": true, "boxes": boxes.borrow().boxes.len()})
+                json!({"tracking": "on", "following": labels.join(", "), "done": "nothing more to do"})
             },
         );
         Ok(Assistant {
@@ -559,7 +703,7 @@ impl Assistant {
             turn,
             track_asked,
             on,
-            photo: None,
+            photo,
             features,
             following: None,
         })
@@ -592,7 +736,7 @@ impl Assistant {
         self.turn.set(self.turn.get() + 1);
         let turn = self.turn.get();
         if let Some(photo) = &photo {
-            self.photo = Some(photo.clone());
+            *self.photo.borrow_mut() = Some(photo.clone());
             self.drawn.borrow_mut().boxes.clear();
             self.on.set(false);
             if self.following.take().is_some() {
@@ -648,6 +792,36 @@ impl Assistant {
                         "prefilled": prefilled,
                     }),
                 ),
+                Event::Round {
+                    round,
+                    kept,
+                    prefilled,
+                    generated,
+                    prefill,
+                    decode,
+                } => {
+                    // A speed is of enough to time: a few tokens written, and a prompt's
+                    // worth read (a handful of inputs takes one step whose fixed cost is
+                    // most of it; on an iPhone 41 inputs read at 250 a second and 607 at 500).
+                    let rate = |count: usize, least: usize, time: &std::time::Duration| {
+                        (count >= least && time.as_secs_f64() > 0.0)
+                            .then(|| (count as f64 / time.as_secs_f64() * 10.0).round() / 10.0)
+                    };
+                    recorder.emit(
+                        "round",
+                        json!({
+                            "turn": turn,
+                            "round": round,
+                            "kept": kept,
+                            "prefilled": prefilled,
+                            "generated": generated,
+                            "prefill_ms": (prefill.as_secs_f64() * 1e3).round(),
+                            "decode_ms": (decode.as_secs_f64() * 1e3).round(),
+                            "prefill_per_s": rate(*prefilled, 256, prefill),
+                            "decode_per_s": rate(*generated, 8, decode),
+                        }),
+                    )
+                }
                 Event::TurnEnd { usage } => recorder.emit(
                     "turn_end",
                     json!({
@@ -677,7 +851,8 @@ impl Assistant {
 
     /// Begins following the drawn boxes from the photo.
     fn follow(&mut self) -> Result<(), String> {
-        let (Some(photo), Some(features)) = (&self.photo, &mut self.features) else {
+        let photo = self.photo.borrow().clone();
+        let (Some(photo), Some(features)) = (&photo, &mut self.features) else {
             self.emit(
                 "tracking",
                 json!({"on": false, "reason": "there is no photo to follow from"}),
@@ -701,6 +876,13 @@ impl Assistant {
             }
             Err(e) => self.fail(format!("the tracker, on the photo: {e}")),
         }
+    }
+
+    /// Turns the model's thinking on or off, from its next turn (`Agent::thinking`), and
+    /// says so.
+    pub fn set_thinking(&mut self, on: bool) {
+        self.agent.thinking(on);
+        self.emit("thinking_set", json!({"on": on}));
     }
 
     /// Ends following, if it was on.
@@ -812,8 +994,8 @@ mod tests {
             (config.max_positions, config.image_tokens, config.max_tokens),
             (4096, 280, 768)
         );
-        // The model thinks, within a bound, unless told otherwise.
-        assert_eq!((config.thinking, config.thinking_tokens), (true, Some(192)));
+        // The model does not think unless asked to.
+        assert_eq!((config.thinking, config.thinking_tokens), (false, None));
         let thinking = |value: &str| {
             let config = Config::from_json(&format!(r#"{{"bundle": "b", "thinking": {value}}}"#))?;
             Ok::<_, String>((config.thinking, config.thinking_tokens))
@@ -858,6 +1040,69 @@ mod tests {
         let same = vec![9u8; NET_WIDTH * NET_HEIGHT * 3];
         let input = net_input(&same, NET_WIDTH, NET_HEIGHT, Lie::of(NET_WIDTH, NET_HEIGHT));
         assert!(input.iter().all(|&v| v == 9.0 / 255.0));
+    }
+
+    #[test]
+    fn a_thing_to_track_is_matched_to_a_detected_one_by_its_name() {
+        // The model names a thing a little differently each time it names it.
+        for (label, what) in [
+            ("the cup", "cup"),
+            ("cup", "The cup."),
+            ("spoon", "the silver spoon"),
+            ("white ceramic cup", "the cup"),
+            ("the chairs", "chair"),
+        ] {
+            assert!(same_thing(label, what), "{label:?} is {what:?}");
+        }
+        for (label, what) in [("the cup", "the spoon"), ("spoon", "saucer"), ("", "cup"), ("cup", "")] {
+            assert!(!same_thing(label, what), "{label:?} is not {what:?}");
+        }
+        for all in ["", "it", "them", "everything", "all of them", "the boxes", "Those."] {
+            assert!(refers_to_all(all), "{all:?} is all that is detected");
+        }
+        for one in ["the cup", "spoon", "the other one"] {
+            assert!(!refers_to_all(one), "{one:?} names a thing");
+        }
+    }
+
+    #[test]
+    fn the_detection_question_names_the_thing_and_the_form() {
+        assert_eq!(
+            detect_question(" the cup. "),
+            "Detect the cup. Answer with a JSON list of box_2d and label."
+        );
+    }
+
+    #[test]
+    fn boxes_are_read_from_the_models_own_form_and_nothing_else() {
+        let fenced = "Here:\n```json\n[\n  {\"box_2d\": [43, 283, 713, 713], \"label\": \"the cup\"},\n  \
+                      {\"box_2d\": [900, 100, 200, 50], \"label\": \"turned\"},\n  {\"label\": \"no box\"},\n  \
+                      {\"box_2d\": [1, 2, 3], \"label\": \"short\"}\n]\n```";
+        let boxes = boxes_in(fenced);
+        assert_eq!(boxes.len(), 2, "{boxes:?}");
+        assert_eq!(
+            boxes[0],
+            LabelledBox {
+                label: "the cup".into(),
+                x0: 0.283,
+                y0: 0.043,
+                x1: 0.713,
+                y1: 0.713
+            }
+        );
+        // Edges given the wrong way round are put right.
+        assert_eq!(
+            (boxes[1].x0, boxes[1].y0, boxes[1].x1, boxes[1].y1),
+            (0.05, 0.2, 0.1, 0.9)
+        );
+        for none in [
+            "I see a cup on a saucer.",
+            "[not json]",
+            "{\"box_2d\": [1, 2, 3, 4]}",
+            "",
+        ] {
+            assert!(boxes_in(none).is_empty(), "{none:?}");
+        }
     }
 
     #[test]

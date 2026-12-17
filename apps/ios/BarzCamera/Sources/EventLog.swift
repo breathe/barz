@@ -58,13 +58,24 @@ final class EventLog {
         case "text", "thinking":
             return event.string("delta") ?? ""
         case "tool_call":
+            // The arguments as the model gave them: a string in its quotes, a number bare.
             let arguments = (event.fields["arguments"] as? [String: Any]) ?? [:]
-            let said = arguments.keys.sorted().map { "\($0): \(arguments[$0]!)" }.joined(separator: ", ")
+            let said = arguments.keys.sorted().map { key -> String in
+                let value = arguments[key]!
+                return "\(key): " + ((value as? String).map { "\"\($0)\"" } ?? "\(value)")
+            }.joined(separator: ", ")
             return "\(event.string("name") ?? "?")(\(said))"
         case "tool_result":
             let result = (event.fields["result"] as? [String: Any]) ?? [:]
             let said = result.keys.sorted().map { "\($0): \(result[$0]!)" }.joined(separator: ", ")
             return "\(event.string("name") ?? "?") answered \(said)"
+        case "round":
+            let speed = { (value: Double?, unit: String) in value.map { String(format: "%.0f %@", $0, unit) } ?? "too short to time" }
+            return "round \(whole(event.number("round")) + 1): read \(whole(event.number("prefilled"))) inputs (\(speed(event.number("prefill_per_s"), "a second"))), wrote \(whole(event.number("generated"))) tokens (\(speed(event.number("decode_per_s"), "a second")))"
+        case "thinking_set":
+            return event.flag("on") == true ? "on" : "off"
+        case "detect":
+            return "asked the model “\(event.string("question") ?? "")”: \(whole(event.number("found"))) found in \(seconds(event.number("detect_ms")))"
         case "context_rebuilt":
             return "\(event.string("reason") ?? "?"): kept \(whole(event.number("kept"))), ran \(whole(event.number("prefilled")))"
         case "turn_end":

@@ -141,6 +141,21 @@ pub unsafe extern "C" fn barz_stop_tracking(barz: *mut Barz) {
     });
 }
 
+/// Turns the model's thinking on or off, from its next turn (a `thinking_set` event says
+/// so). Thinking is slower, and what lets the model take a request in steps.
+///
+/// # Safety
+/// `barz` is a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_set_thinking(barz: *mut Barz, on: bool) {
+    guarded(|| {
+        if let Some(barz) = unsafe { barz.as_mut() } {
+            barz.assistant.set_thinking(on);
+        }
+        true
+    });
+}
+
 /// Closes an assistant, freeing its models. The handle is not used again.
 ///
 /// # Safety

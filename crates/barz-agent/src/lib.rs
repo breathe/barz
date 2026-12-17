@@ -86,6 +86,19 @@ pub enum Event {
         kept: usize,
         prefilled: usize,
     },
+    /// A round is over: what it reused and ran of its prompt and how many tokens it wrote,
+    /// with the time each took, from which the model's two speeds follow (inputs run a
+    /// second reading the prompt, tokens a second writing).
+    Round {
+        round: usize,
+        kept: usize,
+        prefilled: usize,
+        generated: usize,
+        /// From the prompt handed to the model to its first token.
+        prefill: std::time::Duration,
+        /// From its first token to its last.
+        decode: std::time::Duration,
+    },
     /// The turn is over.
     TurnEnd { usage: Usage },
 }
@@ -159,8 +172,45 @@ impl From<causal_lm::Error> for Error {
     }
 }
 
-/// What runs a tool: its call's arguments to its result.
-type RunTool = Box<dyn FnMut(&Map<String, Value>) -> Value>;
+/// The model, for a tool to ask something of on the side: a question of its own, apart from
+/// the conversation, answered in full before the tool returns. It is how a tool uses what
+/// the model can do when asked in the model's own terms (Gemma 4 asked to "detect" a thing
+/// answers with its box, in a form it was trained on) without the conversation having to be
+/// in those terms.
+pub trait Ask {
+    /// The model's answer to `text` about `images`, as a conversation of that one message:
+    /// no system prompt, no tools, no thinking, at most `max_tokens`.
+    fn ask(&mut self, text: &str, images: &[Image], max_tokens: usize) -> Result<String, Error>;
+}
+
+/// An agent's model and format, lent to a tool while it runs.
+struct Aside<'a, M, F> {
+    session: &'a mut Session<M>,
+    format: &'a mut F,
+}
+
+impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
+    fn ask(&mut self, text: &str, images: &[Image], max_tokens: usize) -> Result<String, Error> {
+        let mut parts: Vec<Part> = images.iter().map(|_| Part::Image).collect();
+        parts.push(Part::Text(text.into()));
+        let mut message = Message::text(Role::User, text);
+        message.content = Content::Parts(parts);
+        let conversation = Conversation {
+            messages: vec![message],
+            ..Conversation::default()
+        };
+        let prompt = self.format.prompt(&conversation, images)?;
+        // Greedy, whatever the conversation samples with: a tool's question has one answer.
+        let mut sampler = SamplerState::new(Sampler::Greedy);
+        let (out, _) = self
+            .session
+            .generate(&prompt, max_tokens, self.format.stop(), &mut sampler, |_| true)?;
+        Ok(self.format.text(&out))
+    }
+}
+
+/// What runs a tool: its call's arguments to its result, with the model to ask on the side.
+type RunTool = Box<dyn FnMut(&Map<String, Value>, &mut dyn Ask) -> Value>;
 
 /// A registered tool, by name (its declaration is in the conversation's tools).
 struct RegisteredTool {
@@ -241,7 +291,18 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
 
     /// Registers a tool: its declaration (an OpenAI-style function, as the model sees it) and
     /// what runs it, given the call's arguments and returning its result.
-    pub fn tool(&mut self, declaration: Tool, run: impl FnMut(&Map<String, Value>) -> Value + 'static) {
+    pub fn tool(&mut self, declaration: Tool, mut run: impl FnMut(&Map<String, Value>) -> Value + 'static) {
+        self.tool_asking(declaration, move |arguments, _| run(arguments));
+    }
+
+    /// Registers a tool that may ask the model something on the side while it runs
+    /// ([`Ask`]). The question and its answer are no part of the conversation; the cache is
+    /// theirs while they last, and the conversation's is rebuilt after.
+    pub fn tool_asking(
+        &mut self,
+        declaration: Tool,
+        run: impl FnMut(&Map<String, Value>, &mut dyn Ask) -> Value + 'static,
+    ) {
         let function = declaration.get("function").unwrap_or(&declaration);
         let name = function["name"].as_str().unwrap_or_default().to_string();
         self.conversation.tools.push(declaration);
@@ -304,6 +365,8 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             let mut generated = Vec::new();
             let mut shown = String::new();
             let mut thought = String::new();
+            let begun = std::time::Instant::now();
+            let mut first = None;
             let (out, stop) = self.session.generate_with(
                 &prompt,
                 self.options.max_tokens,
@@ -312,6 +375,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 constraint,
                 |token| {
                     if generated.is_empty() {
+                        first = Some(std::time::Instant::now());
                         on_event(&Event::FirstToken { round });
                     }
                     generated.push(token);
@@ -342,6 +406,15 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                     prefilled: plan.prefill,
                 });
             }
+            let first = first.unwrap_or(begun);
+            on_event(&Event::Round {
+                round,
+                kept: plan.keep,
+                prefilled: plan.prefill,
+                generated: out.len(),
+                prefill: first - begun,
+                decode: first.elapsed(),
+            });
             usage.kept += plan.keep;
             usage.prefilled += plan.prefill;
             usage.generated += out.len();
@@ -379,7 +452,11 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                         .iter_mut()
                         .find(|t| t.name == call.name)
                         .ok_or_else(|| Error::UnknownTool(call.name.clone()))?;
-                    let result = (tool.run)(&arguments);
+                    let mut aside = Aside {
+                        session: &mut self.session,
+                        format: &mut self.format,
+                    };
+                    let result = (tool.run)(&arguments, &mut aside);
                     on_event(&Event::ToolResult {
                         name: call.name.clone(),
                         result: result.clone(),

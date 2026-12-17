@@ -88,6 +88,12 @@ final class AppModel {
     var photo: CGImage?
     /// A turn is running.
     var busy = false
+    /// Whether the model thinks before it answers, as barz last said.
+    var thinking = true
+    /// The model's speeds, from the last round long enough to time: inputs a second reading
+    /// the prompt, tokens a second writing.
+    var prefillPerSecond: Double?
+    var decodePerSecond: Double?
     /// Every event of this launch.
     let log = EventLog()
     /// The record of this launch, for whoever wants the evidence.
@@ -156,6 +162,13 @@ final class AppModel {
     func stopFollowing() {
         guard let assistant else { return }
         queue.async { assistant.stopTracking() }
+    }
+
+    /// Asks barz to turn the model's thinking on or off; `thinking` follows when barz says
+    /// it has.
+    func setThinking(_ on: Bool) {
+        guard let assistant else { return }
+        queue.async { assistant.setThinking(on) }
     }
 
     /// Sends the user's message, if barz can take it now: whether it did. When it cannot,
@@ -237,6 +250,16 @@ final class AppModel {
         case "tool_call":
             chat.append(ChatLine(who: .tool, text: said))
             activity = "Calling \(event.string("name") ?? "a tool")"
+        case "session":
+            thinking = event.flag("thinking") ?? thinking
+        case "thinking_set":
+            thinking = event.flag("on") ?? thinking
+            activity = thinking ? "Thinking is on: slower, and it takes a request in steps" : "Thinking is off: faster, one step at a time"
+        case "round":
+            if let speed = event.number("prefill_per_s") { prefillPerSecond = speed }
+            if let speed = event.number("decode_per_s") { decodePerSecond = speed }
+        case "detect":
+            activity = "Detected: \(said)"
         case "tool_result":
             activity = "The tool answered; back to the model"
         case "context_rebuilt":

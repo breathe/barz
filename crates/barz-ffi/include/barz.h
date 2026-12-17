@@ -36,6 +36,10 @@ bool barz_track_frame(Barz *barz, const uint8_t *rgb, size_t width, size_t heigh
 // Ends following, if it was on.
 void barz_stop_tracking(Barz *barz);
 
+// Turns the model's thinking on or off, from its next turn. Thinking is slower, and what
+// lets the model take a request in steps.
+void barz_set_thinking(Barz *barz, bool on);
+
 // Closes an assistant. The handle is not used again.
 void barz_close(Barz *barz);
 
