@@ -178,6 +178,22 @@ token wherever the CPU is at least 95% sure, mean KL 0.034 between them. At the 
 chat reply they part (the CPU 99% sure of `**`, the GPU `Blue`), and which is nearer the true
 model is the reference comparison's question.
 
+How far a model's outputs are from the model's own is measured against a reference (**built**,
+Gemma 4): transformers, on the original weights in float32 on the CPU, teacher-forced over a
+fixed set of texts (`crates/barz-gen/testdata/gemma4-reference-texts.json`: a chat exchange,
+English prose, Rust, French, Japanese, arithmetic, and a text of 982 tokens, past the sliding
+window of 512), writes per position the next token's log-probability, the top 64 and the
+logsumexp (`nix/testdata/gemma4-reference.nix`, 2 MB, half a minute). The test
+(`crates/barz-gen/tests/gemma4_reference.rs`) decodes every token through `Gemma4LiteRt`, and
+the long text once more prefilled but for its last 64, and measures top-1 agreement, KL(ref ||
+barz) over the reference's top 64 plus a bucket for the rest, and the perplexity ratio. On the
+M5, over all 3083 positions: 0.755 top-1, 0.595 nats mean KL, perplexity ratio 1.015 (per
+text, mean KL 0.22 for arithmetic to 0.80 for Japanese). That is the bundle's int4 weights:
+transformers with its linear layers rounded to int4 in blocks of 32 is as far from the
+reference. The bounds sit close to the measures over all positions, which a fault moves
+(positions off by one: 0.727 mean KL; zero per-layer embeddings: past 1.9 for every text), and
+looser per text.
+
 **Designed:** images as inputs (an `Input` of token ids or image embeddings, at positions
 like any token), prefix snapshots, and optional capabilities some models have: speculative
 decoding (Gemma 4 bundles carry a draft model's verify signature), and caches that cannot
@@ -233,6 +249,9 @@ for LiteRT, so a difference between the two can only come from the forward pass.
 | chat template | `apply_chat_template` | string exact |
 | image preprocessing | `AutoProcessor` | tensors close |
 | forward pass | the transformers backend, in lockstep | KL / top-k |
+
+Until that backend exists, the forward pass is compared with transformers' distributions
+stored ahead, over fixed texts (**built** for Gemma 4; see Backends).
 
 The transformers backend also brings up a new model family (Qwen) before any conversion
 exists: template, grammar and conversation work first, and conversion follows.

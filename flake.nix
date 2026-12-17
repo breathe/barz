@@ -86,6 +86,12 @@
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
+          # Gemma 4's next-token distributions over barz's reference texts, by transformers
+          # on the original weights in float32: what barz's runs of it are measured against.
+          BARZ_GEMMA4_REFERENCE_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-reference.nix {
+            inherit (converters pkgs) litert-torch;
+            gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+          };
         };
 
       # What the checks run with: the toolchain, and all the test data. provable is not in
