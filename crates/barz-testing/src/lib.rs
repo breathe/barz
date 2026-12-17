@@ -79,6 +79,11 @@ pub fn assert_hardware(log: &str) {
 /// Runs `f` with this process's standard error going to a pipe; returns what was written,
 /// having written it back to standard error.
 fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
+    // One capture at a time: standard error is the process's. Two at once (tests on threads
+    // of one process, as `cargo test` runs them) would each save the other's pipe as the
+    // standard error to restore, and the first one's drain would wait for ever.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // Safety: plain descriptor calls; each descriptor made is closed or owned before return.
     unsafe {
         let mut fds = [0; 2];

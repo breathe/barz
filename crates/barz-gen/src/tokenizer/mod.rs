@@ -60,6 +60,23 @@ impl Tokenizer {
         hf::HfBpe::from_json(bytes).map(|t| Tokenizer(Format::Hf(t)))
     }
 
+    /// The tokenizer a LiteRT-LM bundle carries: its Hugging Face `tokenizer.json` (barz's
+    /// conversions), else its SentencePiece model (Google's published bundles), reading control
+    /// pieces written in the text (`<bos>`) as those pieces, as the Hugging Face one does: the
+    /// two then encode a rendered chat alike.
+    #[cfg(feature = "litert")]
+    pub fn from_bundle(bundle: &barz_litertlm::Bundle) -> Result<Self, Error> {
+        let read = |e: barz_litertlm::Error| Error::Model(format!("reading the bundle's tokenizer: {e}"));
+        if let Some(json) = bundle.hf_tokenizer_json().map_err(read)? {
+            return Self::from_hf_json(&json);
+        }
+        let section = bundle
+            .section(barz_litertlm::SectionType::SentencePieceTokenizer, None)
+            .ok_or_else(|| Error::Model("the bundle carries no tokenizer".to_string()))?;
+        let model = sentencepiece::SentencePiece::from_bytes(&bundle.bytes(section).map_err(read)?)?;
+        Ok(Tokenizer(Format::SentencePiece(model.with_control_pieces_in_text())))
+    }
+
     /// The number of ids, so ids are `0..vocab_size()`.
     pub fn vocab_size(&self) -> usize {
         match &self.0 {

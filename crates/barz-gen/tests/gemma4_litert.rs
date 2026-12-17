@@ -35,7 +35,7 @@ const STOP: [u32; 3] = [1, 106, 50];
 fn load(device: Device) -> (Gemma4LiteRt, Tokenizer) {
     let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
-    let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
     let mut options = Options {
         max_positions: 1024,
         device,

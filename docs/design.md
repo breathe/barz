@@ -158,7 +158,7 @@ masked; near the cache's end, `decode` one position at a time) or `decode` (logi
 of cache buffers (`kv_cache_k_{L}`, `kv_cache_v_{L}`, 15 layers for E2B, zeroed so a masked
 slot holds no NaN) is every signature's input and output at once
 (`CompiledModel::run_aliased`, `unsafe`: no lock may be alive). The cache length is the
-exported placeholder 32771, replaced by the context length asked for through LiteRT's magic
+exported placeholder (32771 in barz's conversion, read from the decoder), replaced by the context length asked for through LiteRT's magic
 numbers (`EnvironmentOptions::magic_numbers`) and checked on the compiled mask. Its test
 (`crates/barz-gen/tests/gemma4_litert.rs`) renders a question with `gemma4::render`, tokenizes
 it with the bundle's tokenizer and generates greedily through `Session`: "Paris", then
@@ -587,6 +587,38 @@ Hugging Face path (`python -m litert_torch.generative.export_hf`, extensions `ge
 it (`BARZ_CONVERTED_TESTDATA`) on the CPU (within 1e-5 of torch) and the GPU (2e-3).
 `nix build --rebuild` reproduces its bytes, and the `.tflite` is the same on both systems
 (torch's reference outputs differ in the last bits between them).
+
+**Google's published bundle (measured, macOS).** `packages.gemma-4-e2b-it-litertlm-google`
+(`models/sources/gemma-4-e2b-it-litertlm-google.nix`) pins `gemma-4-E2B-it.litertlm` from
+`litert-community`, 2.48 GB: Google's quantization-aware training, a mix of 2-, 4- and 8-bit
+weights. barz runs it beside its own conversion, reading what differs from the bundle:
+- **The KV cache is int8**, a quarter of barz's f32 (about 9 KiB a position against 36), so
+  the decoder zeroes each cache buffer by its element type.
+- **The cache length's placeholder is 32003**, not 32771: it is read from the decoder's
+  decode mask before compiling (`exported_cache_length`).
+- **The tokenizer is a SentencePiece model**, not a Hugging Face `tokenizer.json`, with the
+  same vocabulary. `Tokenizer::from_bundle` takes either; for SentencePiece it reads control
+  pieces written in the text (`<bos>`, which Gemma's chat template writes) as those pieces,
+  as Hugging Face does. Then every reference text tokenizes as transformers does, and 86 of
+  the tokenizer's 88 test inputs (the other two write `<unk>` and `<unused0>` as text).
+- **The vision encoder's inputs and outputs come in another order**, so they are bound by
+  name.
+- It also carries an audio encoder, a speculative-decoding drafter (`tf_lite_mtp_drafter`,
+  with the decoder's `verify` signature and `activations` output), and an fp16 activation
+  hint; barz uses none of them yet.
+
+Against the transformers reference, over all 3,090 positions: top-1 0.755 on the CPU (0.748
+on the GPU), as barz's own conversion; mean KL 0.578 (0.596 for barz's); and a perplexity
+ratio of 0.43: it gives the texts more than twice the original's probability, so the
+training changed the model, not only its rounding. Its vision encoder's outputs are at a
+mean row cosine of about 0.85 from the original's, and its end-of-image embedding is another
+vector (cosine 0.07), so the vision tests' model bounds fail on it; image prompts still
+answer within the bounds (top-1 0.77, mean KL 0.27 on the GPU). On the GPU in fp32 it agrees
+with its CPU (mean KL 0.019), but its prefill and decode part by 0.13–0.18 of the largest
+logit (fp16 does not help); on the CPU they agree. Speed on the M5 (one CPU thread, 4,096
+positions), against barz's bundle: prefill 300 tok/s against 202 on the CPU, 11,265 against
+8,007 on the GPU; decode 20.6 tok/s against 24.9 on the CPU, 159 against 174 on the GPU; 0.8
+GB less on the GPU (2.25 GB after a long prompt).
 
 ## Local features and box tracking
 

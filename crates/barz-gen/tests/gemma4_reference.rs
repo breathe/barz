@@ -229,7 +229,7 @@ fn inputs() -> Option<(Vec<Text>, Bundle, Tokenizer)> {
     let texts = reference(&PathBuf::from(std::env::var("BARZ_GEMMA4_REFERENCE_TESTDATA").unwrap()));
     let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap());
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
-    let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
     Some((texts, bundle, tokenizer))
 }
 

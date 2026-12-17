@@ -19,9 +19,10 @@
 //!
 //! So one set of cache buffers serves every signature, passed as both input and output, and
 //! the cache is indexed by absolute position: truncating is moving the position back, since
-//! the mask hides every slot past it. C is a placeholder in the exported model (the prime
-//! [`EXPORTED_CACHE_LENGTH`]), replaced when the model compiles by the context length asked
-//! for (LiteRT's "magic numbers").
+//! the mask hides every slot past it. C is a placeholder in the exported model (a prime: 32771
+//! in barz's conversion, 32003 in Google's published bundle; [`exported_cache_length`]),
+//! replaced when the model compiles by the context length asked for (LiteRT's "magic
+//! numbers").
 //!
 //! On the GPU ([`Device::Gpu`]) the cache and `param_tensor` are the delegate's external
 //! tensors ([`Options::gpu`]): the cache's buffers are bound as outputs only, the inputs
@@ -33,8 +34,8 @@ pub mod vision;
 use crate::causal_lm::{CausalLm, Error, Input, Result};
 use crate::tokenizer::TokenId;
 use barz_litert::{
-    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, EnvironmentOptions, GpuOptions,
-    GpuPrecision, MagicNumber, Signature, TensorBuffer, XnnpackFlags,
+    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, ElementType, Environment, EnvironmentOptions,
+    GpuOptions, GpuPrecision, MagicNumber, Signature, TensorBuffer, XnnpackFlags,
 };
 use barz_litertlm::Bundle;
 use std::collections::HashMap;
@@ -43,9 +44,22 @@ const DECODER: &str = "tf_lite_prefill_decode";
 const EMBEDDER: &str = "tf_lite_embedder";
 const PER_LAYER_EMBEDDER: &str = "tf_lite_per_layer_embedder";
 
-/// The cache length the bundle's models were exported with, a placeholder replaced when they
-/// compile (LiteRT-LM's converter uses this prime so that no other size equals it).
-pub const EXPORTED_CACHE_LENGTH: i64 = 32771;
+/// The cache length the bundle's decoder was exported with, a placeholder replaced when it
+/// compiles: the length of its decode mask, read before compiling. LiteRT-LM's converter
+/// uses a prime so that no other size equals it, and not always the same one (32771 in
+/// barz's conversion, 32003 in Google's published bundle).
+pub fn exported_cache_length(bundle: &Bundle, environment: &EnvironmentOptions) -> Result<i64> {
+    let env = Environment::with_options(environment.clone()).map_err(runtime)?;
+    let model = bundle.model(&env, DECODER).map_err(runtime)?;
+    let signatures = model.signatures().map_err(runtime)?;
+    signatures
+        .iter()
+        .find(|s| s.key == "decode")
+        .and_then(|s| s.inputs.iter().find(|t| t.name == "mask"))
+        .and_then(|t| t.ty.dims.last().copied())
+        .map(i64::from)
+        .ok_or_else(|| invalid("the decoder has no decode signature with a mask"))
+}
 
 /// The threads Gemma 4 runs on the CPU with by default, the decoder and the vision encoder
 /// alike: one, the only count with which its outputs are exact everywhere. On more, XNNPACK's
@@ -394,7 +408,12 @@ impl Cache {
             decoder.input_buffer(index, position(&sig.inputs)?)
         }
         .map_err(runtime)?;
-        buffer.write::<f32>().map_err(runtime)?.fill(0.0);
+        // f32 in barz's conversion; int8 in Google's published bundle, which quantizes it.
+        match buffer.tensor_type().map_err(runtime)?.element {
+            ElementType::Float32 => buffer.write::<f32>().map_err(runtime)?.fill(0.0),
+            ElementType::Int8 => buffer.write::<i8>().map_err(runtime)?.fill(0),
+            other => return Err(invalid(format!("a {name:?} cache of {other:?}"))),
+        }
         self.buffers.push(buffer);
         self.names.insert(name.to_string(), self.buffers.len() - 1);
         Ok(self.buffers.len() - 1)
@@ -427,14 +446,15 @@ impl Gemma4LiteRt {
         } = options;
         let on_gpu = device == Device::Gpu;
         let max_prefill_rows = max_prefill_rows.or((!on_gpu).then_some(128));
-        if max_positions == 0 || max_positions as i64 >= EXPORTED_CACHE_LENGTH {
+        let exported = exported_cache_length(bundle, &environment)?;
+        if max_positions == 0 || max_positions as i64 >= exported {
             return Err(invalid(format!(
-                "a context of {max_positions} positions; Gemma 4 takes 1 to {}",
-                EXPORTED_CACHE_LENGTH - 1
+                "a context of {max_positions} positions; this bundle takes 1 to {}",
+                exported - 1
             )));
         }
         environment.magic_numbers.push(MagicNumber {
-            magic: EXPORTED_CACHE_LENGTH,
+            magic: exported,
             target: max_positions as i64,
             signature_prefix: None,
         });
@@ -483,7 +503,7 @@ impl Gemma4LiteRt {
         if mask_dims.last().map(|&d| d as usize) != Some(max_positions) {
             return Err(invalid(format!(
                 "the decode mask is {mask_dims:?} after compiling, not {max_positions} long: \
-                 the bundle was not exported with a cache of {EXPORTED_CACHE_LENGTH}"
+                 the magic number {exported} did not take"
             )));
         }
         let vocab_size = decode

@@ -546,8 +546,7 @@ fn image_prompts_match_the_processor() {
     let bundle =
         barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
             .unwrap();
-    let tokenizer =
-        barz_gen::tokenizer::Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let tokenizer = barz_gen::tokenizer::Tokenizer::from_bundle(&bundle).unwrap();
     for p in &data.processed {
         let case = format!("{} at {}", p.image, p.max_soft_tokens);
         let question = cases["questions"][&p.image].as_str().unwrap();
@@ -648,8 +647,7 @@ fn measure_image_prompts(device: barz_gen::models::gemma4::litert::Device) -> Me
     let bundle =
         barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
             .unwrap();
-    let tokenizer =
-        barz_gen::tokenizer::Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let tokenizer = barz_gen::tokenizer::Tokenizer::from_bundle(&bundle).unwrap();
     let accelerators = match device {
         Device::Cpu => barz_litert::Accelerators::CPU,
         Device::Gpu => barz_litert::Accelerators::GPU,
@@ -814,8 +812,7 @@ fn describes_an_image_through_a_session() {
     let bundle =
         barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
             .unwrap();
-    let tokenizer =
-        barz_gen::tokenizer::Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let tokenizer = barz_gen::tokenizer::Tokenizer::from_bundle(&bundle).unwrap();
     let coffee = data.images.iter().find(|i| i.name == "coffee").unwrap();
     let (width, height, rgb) = decode_rgb(&coffee.path);
     let patches = image::preprocess(

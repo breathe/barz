@@ -95,6 +95,11 @@ struct Budget {
     positions: TensorBuffer,
     features: TensorBuffer,
     mask: TensorBuffer,
+    /// Whether `images` comes before `positions_xy` among the signature's inputs, and
+    /// `features` before `mask` among its outputs: the run passes them in that order, which
+    /// bundles differ in (Google's published one has them the other way round).
+    images_first: bool,
+    features_first: bool,
     soft_tokens: TensorBuffer,
     embeddings: TensorBuffer,
 }
@@ -160,22 +165,14 @@ impl Gemma4Vision {
                 .iter()
                 .position(|s| s.key == format!("vision_adapter_{tokens}"))
                 .ok_or_else(|| invalid(format!("the vision adapter has no signature for {tokens} soft tokens")))?;
-            let input = |name: &str| {
-                let i = sig
-                    .inputs
+            let at = |tensors: &[barz_litert::TensorInfo], name: &str| {
+                tensors
                     .iter()
                     .position(|t| t.name == name)
-                    .ok_or_else(|| invalid(format!("{}: no input {name:?}", sig.key)))?;
-                encoder.input_buffer(e, i).map_err(runtime)
+                    .ok_or_else(|| invalid(format!("{}: no tensor {name:?}", sig.key)))
             };
-            let output = |name: &str| {
-                let i = sig
-                    .outputs
-                    .iter()
-                    .position(|t| t.name == name)
-                    .ok_or_else(|| invalid(format!("{}: no output {name:?}", sig.key)))?;
-                encoder.output_buffer(e, i).map_err(runtime)
-            };
+            let input = |name: &str| encoder.input_buffer(e, at(&sig.inputs, name)?).map_err(runtime);
+            let output = |name: &str| encoder.output_buffer(e, at(&sig.outputs, name)?).map_err(runtime);
             budgets.push(Budget {
                 tokens,
                 encoder: e,
@@ -184,6 +181,8 @@ impl Gemma4Vision {
                 positions: input("positions_xy")?,
                 features: output("features")?,
                 mask: output("mask")?,
+                images_first: at(&sig.inputs, "images")? < at(&sig.inputs, "positions_xy")?,
+                features_first: at(&sig.outputs, "features")? < at(&sig.outputs, "mask")?,
                 soft_tokens: adapter.input_buffer(a, 0).map_err(runtime)?,
                 embeddings: adapter.output_buffer(a, 0).map_err(runtime)?,
             });
@@ -230,13 +229,17 @@ impl Gemma4Vision {
         }
         b.images.write::<f32>().map_err(runtime)?.copy_from_slice(patches);
         b.positions.write::<i32>().map_err(runtime)?.copy_from_slice(positions);
-        self.encoder
-            .run(
-                b.encoder,
-                &[&b.images, &b.positions],
-                &mut [&mut b.features, &mut b.mask],
-            )
-            .map_err(runtime)?;
+        let inputs = if b.images_first {
+            [&b.images, &b.positions]
+        } else {
+            [&b.positions, &b.images]
+        };
+        let mut outputs = if b.features_first {
+            [&mut b.features, &mut b.mask]
+        } else {
+            [&mut b.mask, &mut b.features]
+        };
+        self.encoder.run(b.encoder, &inputs, &mut outputs).map_err(runtime)?;
         b.soft_tokens
             .write::<f32>()
             .map_err(runtime)?

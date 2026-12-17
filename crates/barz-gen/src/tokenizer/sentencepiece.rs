@@ -89,6 +89,17 @@ impl SentencePiece {
         })
     }
 
+    /// Control pieces written in the text (`<bos>`) become those pieces, matched whole like
+    /// user-defined symbols, as a Hugging Face tokenizer treats its special tokens. Plain
+    /// SentencePiece reads them as text; a chat template that writes them (Gemma's) expects
+    /// them recognised.
+    pub fn with_control_pieces_in_text(mut self) -> Self {
+        let control = self.pieces.iter().filter(|p| p.kind == PieceType::Control);
+        self.user_defined.extend(control.map(|p| p.piece.clone()));
+        self.user_defined.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self
+    }
+
     /// The number of pieces, so ids are `0..vocab_size()`.
     pub fn vocab_size(&self) -> usize {
         self.pieces.len()

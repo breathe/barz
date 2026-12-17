@@ -50,7 +50,7 @@ impl Agent {
     fn load(device: Device) -> Agent {
         let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap());
         let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
-        let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+        let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
         let environment = EnvironmentOptions {
             min_log_severity: Some(LogSeverity::Warning),
             ..EnvironmentOptions::default()

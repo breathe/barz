@@ -28,7 +28,7 @@ fn absent(var: &str) -> bool {
 fn agent(device: Device, max_positions: usize) -> Agent<Gemma4LiteRt, Gemma4> {
     let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
-    let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
     let environment = EnvironmentOptions {
         min_log_severity: Some(LogSeverity::Warning),
         ..EnvironmentOptions::default()

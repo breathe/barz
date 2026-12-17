@@ -81,7 +81,7 @@ fn main() {
     memory("start");
 
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
-    let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
     let environment = EnvironmentOptions {
         min_log_severity: Some(LogSeverity::Error),
         ..EnvironmentOptions::default()
@@ -93,6 +93,7 @@ fn main() {
         environment: environment.clone(),
         ..Options::default()
     };
+    let positions = options.max_positions;
     // XNNPACK's weight cache, a file it writes the packed weights to once and maps.
     options.cpu.xnnpack_weight_cache = std::env::var_os("BARZ_BENCH_WEIGHT_CACHE").map(PathBuf::from);
     // The CPU threads, if not the default.
@@ -121,9 +122,10 @@ fn main() {
     .unwrap();
     let vision_load = start.elapsed();
     println!(
-        "device {device:?}: text models loaded in {:.0} ms, vision in {:.0} ms (cache 4096 positions)",
+        "device {device:?}: text models loaded in {:.0} ms, vision in {:.0} ms (cache {} positions)",
         ms(text_load),
-        ms(vision_load)
+        ms(vision_load),
+        positions
     );
     memory("loading");
 
@@ -151,7 +153,7 @@ fn main() {
     let before = lm.timings();
     let (ttft, first) = first_token(&mut lm, &long);
     let after = lm.timings();
-    memory("long prompt (1024 rows)");
+    memory("long prompt");
     println!(
         "long prompt: {} tokens, first token in {:.0} ms ({:.0} tokens/s prefill); of it, inputs {:.0} ms, decoder {:.0} ms in {} runs",
         long.len(),

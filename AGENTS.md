@@ -9,6 +9,9 @@
   models such as the Gemma 4 bundle) is only in the checks' shell (`flake.nix`, `testEnv`).
   A plain `cargo test` skips the tests that read it, printing why; `provable check` runs them,
   and `provable run <check>` runs one by hand in the checks' shell.
+- Run tests by hand with `cargo nextest run` (or `provable run <check>`), not `cargo test`:
+  nextest gives each test its own process, as the checks do, so one test's memory, GPU state
+  or redirected standard error cannot reach another's.
 - `provable check` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
   `tests.*`) and reuses a pass until something they read changes. Records are in
   `.provable/`.
