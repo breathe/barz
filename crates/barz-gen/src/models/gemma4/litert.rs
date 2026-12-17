@@ -541,13 +541,16 @@ impl Gemma4LiteRt {
     /// cache's length, in the order of the other axes (K is `[.., C, width]`, V transposed).
     fn cache_slot(&self, tensor: &str, slot: usize) -> Result<Vec<f32>> {
         let buffer = &self.cache.buffers[self.cache.names[tensor]];
-        let dims: Vec<usize> = buffer
-            .tensor_type()
-            .map_err(runtime)?
-            .dims
-            .iter()
-            .map(|&d| d as usize)
-            .collect();
+        let ty = buffer.tensor_type().map_err(runtime)?;
+        if ty.element != ElementType::Float32 {
+            // Google's published bundle quantizes its cache to int8, with scales kept inside the
+            // model: its values cannot be read back as the model's.
+            return Err(invalid(format!(
+                "{tensor} holds {:?}, not f32: its values are not comparable",
+                ty.element
+            )));
+        }
+        let dims: Vec<usize> = ty.dims.iter().map(|&d| d as usize).collect();
         let mut axes = (0..dims.len()).filter(|&a| dims[a] == self.max_positions);
         let (Some(axis), None) = (axes.next(), axes.next()) else {
             return Err(invalid(format!(
