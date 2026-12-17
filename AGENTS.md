@@ -34,3 +34,5 @@
 - `x86_64-linux` is checked on `max-framework` (`ssh max-framework`; its login shell is
   fish, so run `bash -s`). Push with `git push max-framework main`: its checkout updates in
   place.
+- The repository lives at `github.com/breathe/barz` (private), the `origin` remote. Push a
+  commit there once it is gated.
