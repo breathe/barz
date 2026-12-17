@@ -4,7 +4,7 @@
 use crate::{Error, Format, Image, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
-use barz_gen::constraint::Constraint;
+use barz_gen::constraint::{Bounded, Constraint};
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
 use barz_gen::models::gemma4::{self, TokenTexts, ToolGrammar, image};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
@@ -32,6 +32,8 @@ pub struct Gemma4 {
     /// prompt after a tool's result opens the thought channel itself, and what the model
     /// writes then begins as thought with no opening of its own.
     open_thought: bool,
+    /// The most tokens the model may think before each answer or call, if it is bound.
+    thinking_tokens: Option<usize>,
 }
 
 /// How Gemma 4 opens its thinking.
@@ -60,7 +62,17 @@ impl Gemma4 {
             tool_call,
             texts: OnceLock::new(),
             open_thought: false,
+            thinking_tokens: None,
         }
+    }
+
+    /// Holds the model's thinking to `tokens` before each answer or tool call: past that its
+    /// thought is closed for it and it must go on. Gemma 4 has thinking on or off and no
+    /// degrees of it; this is the degree. It acts where tool calls are constrained (the
+    /// bound rides on the tool grammar).
+    pub fn thinking_tokens(mut self, tokens: Option<usize>) -> Self {
+        self.thinking_tokens = tokens;
+        self
     }
 
     /// What the model wrote in `tokens`, as its whole turn reads: with the opening of its
@@ -141,7 +153,16 @@ impl Format for Gemma4 {
             }
         };
         let grammar = ToolGrammar::with_texts(tools, texts).map_err(format)?;
-        Ok(Some(Box::new(grammar)))
+        let grammar: Box<dyn Constraint> = Box::new(grammar);
+        let channel = |piece: &str| self.tokenizer.piece_to_id(piece);
+        Ok(Some(
+            match (self.thinking_tokens, channel("<|channel>"), channel("<channel|>")) {
+                (Some(budget), Some(open), Some(close)) => {
+                    Box::new(Bounded::new(grammar, open, close, budget, self.open_thought))
+                }
+                _ => grammar,
+            },
+        ))
     }
 
     fn text(&self, tokens: &[TokenId]) -> String {

@@ -158,8 +158,22 @@ final class AppModel {
         queue.async { assistant.stopTracking() }
     }
 
-    func send(_ text: String) {
-        guard let assistant, !busy, phase == .photo || phase == .following else { return }
+    /// Sends the user's message, if barz can take it now: whether it did. When it cannot,
+    /// `activity` says why.
+    @discardableResult
+    func send(_ text: String) -> Bool {
+        guard let assistant else {
+            activity = "Still loading: wait for the models"
+            return false
+        }
+        guard !busy else {
+            activity = "Still answering the last message"
+            return false
+        }
+        guard phase == .photo || phase == .following else {
+            activity = "Take a photo first"
+            return false
+        }
         chat.append(ChatLine(who: .user, text: text))
         busy = true
         working = true
@@ -172,6 +186,7 @@ final class AppModel {
                 self.working = false
             }
         }
+        return true
     }
 
     /// On the assistant's queue: follows the boxes in the camera's newest frame, then asks

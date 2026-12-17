@@ -199,12 +199,7 @@ struct ContentView: View {
                     .submitLabel(.send)
                     .onSubmit(send)
                     .disabled(model.phase == .live || model.phase == .loading)
-
-                Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 32))
-                }
-                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty || model.busy || model.phase == .live)
-                .accessibilityLabel("Send")
+                // No button to send: the keyboard's own Send key does.
             }
             .padding(12)
         }
@@ -293,9 +288,11 @@ struct ContentView: View {
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespaces)
         guard !text.isEmpty else { return }
+        // What was typed is kept until it is taken: a message barz cannot take now stays in
+        // the field, and the line above says why.
+        guard model.send(text) else { return }
         draft = ""
         typing = false
-        model.send(text)
     }
 
     /// One line of the conversation: what the user said and what the model answered as

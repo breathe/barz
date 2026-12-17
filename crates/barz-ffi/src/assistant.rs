@@ -54,6 +54,20 @@ const SYSTEM: &str = "You look at one photo with the user. When asked to find, s
                       draw_box once for each thing found. Coordinates are integers from 0 to 1000, relative to the \
                       image: y from the top, x from the left. When asked to track or follow the boxes, call track.";
 
+/// The tokens the model may think before each answer or tool call, unless the configuration
+/// says otherwise. Measured on the M5's GPU over the test's four turns (tokens written a
+/// turn; whether asked to track a thing not yet found it found it first; how much of the
+/// cup its box covered):
+///
+///   no bound   187, 512, 155, 351   chained   0.72
+///   192        187, 302, 155, 344   chained   0.72
+///   96         120, 209, 110, 384   chained   0.39
+///   32          56, 115,  49,  83   stopped after one call   0.39
+///
+/// The model works out where a thing is while it thinks, so a thought cut short costs the
+/// box before it costs the plan. 192 is the least that cost nothing.
+const THINKING_TOKENS: usize = 192;
+
 /// How an assistant is opened.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -74,6 +88,9 @@ pub struct Config {
     /// Whether the model thinks before it answers or calls a tool (`Agent::thinking`): slower,
     /// and what lets it take a request in steps.
     pub thinking: bool,
+    /// The most tokens it may think before each answer or call (`Gemma4::thinking_tokens`),
+    /// or no bound.
+    pub thinking_tokens: Option<usize>,
     /// A file every event is appended to.
     pub events: Option<PathBuf>,
     /// A file for the CPU's packed weights (`CpuOptions::xnnpack_weight_cache`).
@@ -83,9 +100,10 @@ pub struct Config {
 impl Config {
     /// From JSON: `bundle` (required), `tracker`, `device`, `vision_device` and
     /// `tracker_device` (`"gpu"` or `"cpu"`; the last two default to `device`),
-    /// `max_positions` (4096), `image_tokens` (280), `max_tokens` (768), `thinking` (true),
-    /// `events`, `xnnpack_weight_cache`. A key it does not know is refused: a misspelt
-    /// setting is not left to act as its default.
+    /// `max_positions` (4096), `image_tokens` (280), `max_tokens` (768), `thinking` (false
+    /// for none, true for as much as the model likes, or the most tokens before each answer
+    /// or call; 192), `events`, `xnnpack_weight_cache`. A key it does not know is refused: a
+    /// misspelt setting is not left to act as its default.
     pub fn from_json(text: &str) -> Result<Config, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("the configuration: {e}"))?;
         let object = value.as_object().ok_or("the configuration is not a JSON object")?;
@@ -124,6 +142,14 @@ impl Config {
                 .ok_or(format!("{key} is a whole number, not {n}")),
         };
         let on_gpu = gpu("device", true)?;
+        let (thinking, thinking_tokens) = match object.get("thinking") {
+            None | Some(Value::Null) => (true, Some(THINKING_TOKENS)),
+            Some(Value::Bool(on)) => (*on, None),
+            Some(n) => match n.as_u64() {
+                Some(tokens) if tokens > 0 => (true, Some(tokens as usize)),
+                _ => return Err(format!("thinking is true, false or a number of tokens, not {n}")),
+            },
+        };
         Ok(Config {
             bundle: path("bundle")?.ok_or("the configuration names no bundle")?,
             tracker: path("tracker")?,
@@ -133,11 +159,8 @@ impl Config {
             max_positions: number("max_positions", 4096)?,
             image_tokens: number("image_tokens", 280)?,
             max_tokens: number("max_tokens", 768)?,
-            thinking: match object.get("thinking") {
-                None | Some(Value::Null) => true,
-                Some(Value::Bool(on)) => *on,
-                Some(other) => return Err(format!("thinking is true or false, not {other}")),
-            },
+            thinking,
+            thinking_tokens,
             events: path("events")?,
             xnnpack_weight_cache: path("xnnpack_weight_cache")?,
         })
@@ -382,6 +405,7 @@ impl Assistant {
                 "image_tokens": config.image_tokens,
                 "max_tokens": config.max_tokens,
                 "thinking": config.thinking,
+                "thinking_tokens": config.thinking_tokens,
             }),
         );
         // One step of loading, told before and after, with what it took.
@@ -446,7 +470,7 @@ impl Assistant {
 
         let mut agent = Agent::new(
             lm.expect("loaded"),
-            Gemma4::new(tokenizer, Some(vision), config.image_tokens),
+            Gemma4::new(tokenizer, Some(vision), config.image_tokens).thinking_tokens(config.thinking_tokens),
             AgentOptions {
                 max_tokens: config.max_tokens,
                 ..AgentOptions::default()
@@ -787,13 +811,16 @@ mod tests {
             (config.max_positions, config.image_tokens, config.max_tokens),
             (4096, 280, 768)
         );
-        assert!(config.thinking, "the model thinks unless told not to");
-        assert!(
-            !Config::from_json(r#"{"bundle": "b", "thinking": false}"#)
-                .unwrap()
-                .thinking
-        );
-        assert!(Config::from_json(r#"{"bundle": "b", "thinking": "yes"}"#).is_err());
+        // The model thinks, within a bound, unless told otherwise.
+        assert_eq!((config.thinking, config.thinking_tokens), (true, Some(192)));
+        let thinking = |value: &str| {
+            let config = Config::from_json(&format!(r#"{{"bundle": "b", "thinking": {value}}}"#))?;
+            Ok::<_, String>((config.thinking, config.thinking_tokens))
+        };
+        assert_eq!(thinking("false"), Ok((false, None)));
+        assert_eq!(thinking("true"), Ok((true, None)), "as much as it likes");
+        assert_eq!(thinking("40"), Ok((true, Some(40))));
+        assert!(thinking("0").is_err() && thinking(r#""yes""#).is_err());
         assert!(config.tracker.is_none() && config.events.is_none());
 
         for (bad, why) in [
