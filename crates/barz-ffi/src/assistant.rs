@@ -56,10 +56,12 @@ const NET_HEIGHT: usize = 480;
 const NET_WIDTH: usize = 640;
 const NET_CHANNELS: usize = 64;
 
+// It names one tool for each kind of request. When it said to detect a thing before
+// tracking it, the model, asked on a phone to track the tree, detected the tree as told and
+// stopped there.
 const SYSTEM: &str = "You look at one photo with the user. To find, show or point at things, call detect_objects \
-                      with what to look for. To track or follow things, they must be detected: call \
-                      detect_objects for them first if they are not, and then call track_objects. Act without \
-                      asking the user first.";
+                      with what to look for. To track or follow things, call track_objects with what to follow. \
+                      Act without asking the user first.";
 
 /// How an assistant is opened.
 #[derive(Debug, Clone, PartialEq)]

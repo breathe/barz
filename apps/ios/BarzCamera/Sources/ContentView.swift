@@ -168,7 +168,9 @@ struct ContentView: View {
             .padding(.vertical, 8)
             .background(Color.white.opacity(0.06))
 
-            if chatOpen {
+            if !hasPhoto {
+                // The camera alone: the conversation comes with the photo.
+            } else if chatOpen {
                 ScrollViewReader { scroll in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 8) {
@@ -179,7 +181,9 @@ struct ContentView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                     }
-                    .frame(height: 230)
+                    // Shorter while the keyboard is up, so the field being typed in and
+                    // some of the picture stay on the screen with it.
+                    .frame(height: typing ? 120 : 230)
                     // Dragging the conversation down takes the keyboard with it.
                     .scrollDismissesKeyboard(.interactively)
                     .onChange(of: model.chat.last?.text) {
@@ -213,14 +217,21 @@ struct ContentView: View {
                 .disabled(!canPhotograph)
                 .accessibilityLabel(model.phase == .photo ? "A new photo" : "Take the photo")
 
-                TextField(model.phase == .live ? "Take a photo first" : "Ask about the photo", text: $draft)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($typing)
-                    .submitLabel(.send)
-                    .onSubmit(send)
-                    .disabled(model.phase == .live || model.phase == .loading)
-                // No button to send: the keyboard's own Send key does.
+                // Nothing to ask about until there is a photo: then the field, and the
+                // conversation above it. No button to send: the keyboard's own Send key does.
+                if hasPhoto {
+                    TextField("Ask about the photo", text: $draft)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .foregroundStyle(.white)
+                        .tint(.white)
+                        .focused($typing)
+                        .submitLabel(.send)
+                        .onSubmit(send)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: hasPhoto ? .leading : .center)
             .padding(12)
         }
         .toolbar {
@@ -264,6 +275,9 @@ struct ContentView: View {
         // A camera's screen: dark, so the picture is the brightest thing on it.
         .preferredColorScheme(.dark)
     }
+
+    /// Whether there is a photo to talk about.
+    private var hasPhoto: Bool { model.phase == .photo || model.phase == .following }
 
     /// A photo can be taken or replaced whenever the models are loaded and no turn is running.
     private var canPhotograph: Bool {
