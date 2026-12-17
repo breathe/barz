@@ -25,6 +25,37 @@
 
 use crate::tokenizer::TokenId;
 use std::fmt;
+use std::sync::Arc;
+
+/// One position's input: a token, or an embedding of the model's width given directly (an
+/// image's soft token, say). Embeddings compare by value, so a session's cache planning sees
+/// the same image as the same rows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    Token(TokenId),
+    Embedding(Arc<[f32]>),
+}
+
+impl Input {
+    /// Each of `tokens` as an input.
+    pub fn tokens(tokens: &[TokenId]) -> Vec<Input> {
+        tokens.iter().map(|&t| Input::Token(t)).collect()
+    }
+
+    /// The token, if this is one.
+    pub fn token(&self) -> Option<TokenId> {
+        match self {
+            Input::Token(t) => Some(*t),
+            Input::Embedding(_) => None,
+        }
+    }
+}
+
+impl From<TokenId> for Input {
+    fn from(token: TokenId) -> Self {
+        Input::Token(token)
+    }
+}
 
 /// What went wrong running a causal LM.
 #[derive(Debug)]
@@ -73,4 +104,30 @@ pub trait CausalLm {
     /// Appends `token` and returns the logits for the token after it, valid until the next
     /// call on this causal LM.
     fn decode(&mut self, token: TokenId) -> Result<&[f32]>;
+
+    /// Appends `inputs` to the cache, as [`CausalLm::prefill`] does tokens. A model that takes
+    /// only tokens refuses embeddings (the default).
+    fn prefill_inputs(&mut self, inputs: &[Input]) -> Result<()> {
+        let tokens = only_tokens(inputs)?;
+        self.prefill(&tokens)
+    }
+
+    /// Appends `input` and returns the logits for the token after it, as
+    /// [`CausalLm::decode`] does a token. A model that takes only tokens refuses an embedding
+    /// (the default).
+    fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
+        let token = only_tokens(std::slice::from_ref(input))?[0];
+        self.decode(token)
+    }
+}
+
+/// `inputs` as tokens, or an error for a model that takes only tokens.
+fn only_tokens(inputs: &[Input]) -> Result<Vec<TokenId>> {
+    inputs
+        .iter()
+        .map(|i| {
+            i.token()
+                .ok_or_else(|| Error::Invalid("this model takes token ids only, not embeddings".into()))
+        })
+        .collect()
 }

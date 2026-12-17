@@ -524,3 +524,336 @@ fn preprocessing_matches_the_processor_exactly() {
         );
     }
 }
+
+/// barz's image prompts against transformers' processor: each image's question rendered with
+/// an image part by `gemma4::render`, string-exact with the chat template; tokenized by the
+/// bundle's tokenizer and expanded by `gemma4::expand_images` (stand-in embeddings, one per
+/// soft token), token-exact with the processor's ids.
+#[cfg(feature = "litert")]
+#[test]
+fn image_prompts_match_the_processor() {
+    use barz_gen::causal_lm::Input;
+    use barz_gen::chat::{Content, Conversation, Message, Part, Role};
+    use barz_gen::models::gemma4::{self, IMAGE};
+    use std::sync::Arc;
+    if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let cases: Value =
+        serde_json::from_slice(&std::fs::read(PathBuf::from(std::env::var(VAR).unwrap()).join("cases.json")).unwrap())
+            .unwrap();
+    let bundle =
+        barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
+            .unwrap();
+    let tokenizer =
+        barz_gen::tokenizer::Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    for p in &data.processed {
+        let case = format!("{} at {}", p.image, p.max_soft_tokens);
+        let question = cases["questions"][&p.image].as_str().unwrap();
+        let mut message = Message::text(Role::User, "");
+        message.content = Content::Parts(vec![Part::Image, Part::Text(question.into())]);
+        let text = gemma4::render(&Conversation {
+            messages: vec![message],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        })
+        .unwrap();
+        assert_eq!(text, p.text, "{case}: the rendered prompt");
+        let rows: Vec<Arc<[f32]>> = (0..p.num_soft_tokens)
+            .map(|_| Arc::from(vec![0.0f32; EMBEDDING_WIDTH]))
+            .collect();
+        let inputs = gemma4::expand_images(&tokenizer.encode(&text), &[rows]).unwrap();
+        let ids: Vec<u32> = inputs
+            .iter()
+            .map(|i| match i {
+                Input::Token(t) => *t,
+                Input::Embedding(_) => IMAGE,
+            })
+            .collect();
+        assert_eq!(ids, p.ids, "{case}: the expanded prompt's ids");
+        assert_eq!(ids.iter().filter(|&&t| t == BOI).count(), 1, "{case}");
+        assert_eq!(ids.iter().filter(|&&t| t == EOI).count(), 1, "{case}");
+    }
+    eprintln!("{} image prompts match the processor's", data.processed.len());
+}
+
+/// Teacher-forced measures over a run of positions, as the text reference's (gemma4_reference.rs):
+/// top-1 agreement, KL(reference || barz) over the reference's top tokens plus one bucket for
+/// the rest, and barz's mean NLL of the actual next tokens against the reference's.
+#[cfg(feature = "litert")]
+#[derive(Default)]
+struct Measures {
+    positions: usize,
+    top1: usize,
+    kl: f64,
+    nll_barz: f64,
+    nll_ref: f64,
+}
+
+#[cfg(feature = "litert")]
+impl Measures {
+    fn add(&mut self, r: &Reference, p: usize, logits: &[f32]) {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let lse = max + logits.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln();
+        let logprob = |id: u32| logits[id as usize] as f64 - lse;
+        let argmax = (0..logits.len())
+            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+            .unwrap();
+        let top = &r.top[p];
+        self.top1 += (argmax as u32 == top[0].0) as usize;
+        let (mut kl, mut p_in, mut q_in) = (0.0, 0.0, 0.0);
+        for &(id, ref_lp) in top {
+            let (lp, lq) = (ref_lp as f64, logprob(id));
+            kl += lp.exp() * (lp - lq);
+            p_in += lp.exp();
+            q_in += lq.exp();
+        }
+        let (p_rest, q_rest) = ((1.0 - p_in).max(0.0), (1.0 - q_in).max(f64::MIN_POSITIVE));
+        if p_rest > 0.0 {
+            kl += p_rest * (p_rest.ln() - q_rest.ln());
+        }
+        self.kl += kl;
+        self.nll_barz -= logprob(r.ids[p + 1]);
+        self.nll_ref -= r.target_logprob[p];
+        self.positions += 1;
+    }
+    fn top1(&self) -> f64 {
+        self.top1 as f64 / self.positions as f64
+    }
+    fn mean_kl(&self) -> f64 {
+        self.kl / self.positions as f64
+    }
+    fn ppl_ratio(&self) -> f64 {
+        ((self.nll_barz - self.nll_ref) / self.positions as f64).exp()
+    }
+}
+
+/// barz's whole image path against transformers: each reference image prompt from its PNG,
+/// preprocessed, encoded by the bundle's vision models, expanded and prefilled, then the
+/// reference's answer decoded token by token, measured at every answer position. Returns the
+/// measures over every answer position.
+#[cfg(feature = "litert")]
+fn measure_image_prompts(device: barz_gen::models::gemma4::litert::Device) -> Measures {
+    use barz_gen::causal_lm::{CausalLm, Input};
+    use barz_gen::chat::{Content, Conversation, Message, Part, Role};
+    use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
+    use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
+    use barz_gen::models::gemma4::{self, image};
+    use std::sync::Arc;
+    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let cases: Value =
+        serde_json::from_slice(&std::fs::read(PathBuf::from(std::env::var(VAR).unwrap()).join("cases.json")).unwrap())
+            .unwrap();
+    let bundle =
+        barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
+            .unwrap();
+    let tokenizer =
+        barz_gen::tokenizer::Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let accelerators = match device {
+        Device::Cpu => barz_litert::Accelerators::CPU,
+        Device::Gpu => barz_litert::Accelerators::GPU,
+    };
+    let vision_options = VisionOptions {
+        accelerators,
+        ..VisionOptions::default()
+    };
+    let lm_options = Options {
+        max_positions: 1024,
+        device,
+        ..Options::default()
+    };
+    let (mut vision, mut lm) = if device == Device::Cpu {
+        (
+            Gemma4Vision::load(&bundle, vision_options).unwrap(),
+            Gemma4LiteRt::load(&bundle, lm_options).unwrap(),
+        )
+    } else {
+        barz_testing::on_gpu_hardware(|| {
+            (
+                Gemma4Vision::load(&bundle, vision_options).unwrap(),
+                Gemma4LiteRt::load(&bundle, lm_options).unwrap(),
+            )
+        })
+    };
+    let mut all = Measures::default();
+    for r in &data.references {
+        let test_image = data.images.iter().find(|i| i.name == r.image).unwrap();
+        let (width, height, rgb) = decode_rgb(&test_image.path);
+        let patches = image::preprocess(
+            image::Rgb8 {
+                width,
+                height,
+                pixels: &rgb,
+            },
+            r.max_soft_tokens,
+        )
+        .unwrap();
+        let encoded = vision
+            .encode(r.max_soft_tokens, &patches.patches, &patches.positions)
+            .unwrap();
+        let rows: Vec<Arc<[f32]>> = encoded.valid_embeddings().map(Arc::from).collect();
+        let mut message = Message::text(Role::User, "");
+        let question = cases["questions"][&r.image].as_str().unwrap();
+        message.content = Content::Parts(vec![Part::Image, Part::Text(question.into())]);
+        let text = gemma4::render(&Conversation {
+            messages: vec![message],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        })
+        .unwrap();
+        let prompt = gemma4::expand_images(&tokenizer.encode(&text), &[rows]).unwrap();
+        assert_eq!(
+            prompt.len(),
+            r.prompt_len,
+            "{} at {}: the prompt",
+            r.image,
+            r.max_soft_tokens
+        );
+        let answer: Vec<Input> = Input::tokens(&r.ids[r.prompt_len..]);
+        // The prompt but its last input prefilled; from there, each input decoded, giving the
+        // logits for the answer's every token.
+        lm.truncate(0).unwrap();
+        lm.prefill_inputs(&prompt[..prompt.len() - 1]).unwrap();
+        let mut m = Measures::default();
+        let feed: Vec<&Input> = prompt[prompt.len() - 1..]
+            .iter()
+            .chain(&answer[..answer.len() - 1])
+            .collect();
+        for (k, input) in feed.into_iter().enumerate() {
+            let logits = lm.decode_input(input).unwrap();
+            m.add(r, r.prompt_len - 1 + k, logits);
+        }
+        eprintln!(
+            "{:>6} at {:>3}: {:>3} answer positions, top-1 {:.3}, mean KL {:.4}, ppl ratio {:.4}",
+            r.image,
+            r.max_soft_tokens,
+            m.positions,
+            m.top1(),
+            m.mean_kl(),
+            m.ppl_ratio()
+        );
+        assert!(
+            m.mean_kl() <= MAX_IMAGE_PROMPT_KL,
+            "{} at {}: mean KL {:.4}",
+            r.image,
+            r.max_soft_tokens,
+            m.mean_kl()
+        );
+        all.positions += m.positions;
+        all.top1 += m.top1;
+        all.kl += m.kl;
+        all.nll_barz += m.nll_barz;
+        all.nll_ref += m.nll_ref;
+    }
+    eprintln!(
+        "all answers: {} positions, top-1 {:.3}, mean KL {:.4}, ppl ratio {:.4}",
+        all.positions,
+        all.top1(),
+        all.mean_kl(),
+        all.ppl_ratio()
+    );
+    all
+}
+
+#[cfg(feature = "litert")]
+#[test]
+fn image_prompts_on_the_cpu_match_the_reference() {
+    if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    assert_image_measures(&measure_image_prompts(barz_gen::models::gemma4::litert::Device::Cpu));
+}
+
+#[cfg(feature = "litert")]
+#[test]
+fn image_prompts_on_the_gpu_match_the_reference() {
+    if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    assert_image_measures(&measure_image_prompts(barz_gen::models::gemma4::litert::Device::Gpu));
+}
+
+// Measured on the M5 over the reference's 206 answer positions (its own greedy answers, so
+// the perplexity ratio is inflated and not bounded): CPU top-1 0.825, mean KL 0.389; GPU
+// 0.816, 0.371; each prompt's mean KL at most 0.52. Under faults, on the CPU: image rows
+// zeroed, top-1 0.636 and mean KL 1.72; scaled by sqrt(1536) as text embeddings are, 0.612
+// and 1.63; no prompt's mean KL then below 0.92.
+/// The least top-1 agreement over every answer position.
+#[cfg(feature = "litert")]
+const MIN_IMAGE_TOP1: f64 = 0.75;
+/// The largest mean KL(reference || barz) over every answer position, in nats.
+#[cfg(feature = "litert")]
+const MAX_IMAGE_KL: f64 = 0.55;
+/// The largest mean KL of any one image prompt.
+#[cfg(feature = "litert")]
+const MAX_IMAGE_PROMPT_KL: f64 = 0.8;
+
+#[cfg(feature = "litert")]
+fn assert_image_measures(m: &Measures) {
+    assert!(m.top1() >= MIN_IMAGE_TOP1, "top-1 agreement {:.3}", m.top1());
+    assert!(m.mean_kl() <= MAX_IMAGE_KL, "mean KL {:.4}", m.mean_kl());
+}
+
+/// What a user sees: the coffee photo and "What is in this image?" through a `Session`,
+/// greedily, on the CPU. The answer names coffee or a cup.
+#[cfg(feature = "litert")]
+#[test]
+fn describes_an_image_through_a_session() {
+    use barz_gen::chat::{Content, Conversation, Message, Part, Role};
+    use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
+    use barz_gen::models::gemma4::litert::{Gemma4LiteRt, Options};
+    use barz_gen::models::gemma4::{self, image};
+    use barz_gen::sampler::{Sampler, SamplerState};
+    use barz_gen::session::Session;
+    use std::sync::Arc;
+    if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let bundle =
+        barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
+            .unwrap();
+    let tokenizer =
+        barz_gen::tokenizer::Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let coffee = data.images.iter().find(|i| i.name == "coffee").unwrap();
+    let (width, height, rgb) = decode_rgb(&coffee.path);
+    let patches = image::preprocess(
+        image::Rgb8 {
+            width,
+            height,
+            pixels: &rgb,
+        },
+        280,
+    )
+    .unwrap();
+    let mut vision = Gemma4Vision::load(&bundle, VisionOptions::default()).unwrap();
+    let encoded = vision.encode(280, &patches.patches, &patches.positions).unwrap();
+    let rows: Vec<Arc<[f32]>> = encoded.valid_embeddings().map(Arc::from).collect();
+    let mut message = Message::text(Role::User, "");
+    message.content = Content::Parts(vec![Part::Image, Part::Text("What is in this image?".into())]);
+    let text = gemma4::render(&Conversation {
+        messages: vec![message],
+        add_generation_prompt: true,
+        ..Conversation::default()
+    })
+    .unwrap();
+    let prompt = gemma4::expand_images(&tokenizer.encode(&text), &[rows]).unwrap();
+    let lm = Gemma4LiteRt::load(
+        &bundle,
+        Options {
+            max_positions: 1024,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let mut session = Session::new(lm).unwrap();
+    let mut sampler = SamplerState::new(Sampler::Greedy);
+    let (out, _) = session
+        .generate(&prompt, 24, &[1, 106], &mut sampler, |_| true)
+        .unwrap();
+    let answer = tokenizer.decode(&out).unwrap();
+    eprintln!("answer: {answer:?}");
+    let lower = answer.to_lowercase();
+    assert!(lower.contains("coffee") || lower.contains("cup"), "answered {answer:?}");
+}

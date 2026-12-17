@@ -30,7 +30,7 @@
 
 pub mod vision;
 
-use crate::causal_lm::{CausalLm, Error, Result};
+use crate::causal_lm::{CausalLm, Error, Input, Result};
 use crate::tokenizer::TokenId;
 use barz_litert::{
     Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, EnvironmentOptions, GpuOptions,
@@ -116,6 +116,8 @@ pub struct Gemma4LiteRt {
     /// The prefill signatures, shortest first.
     prefills: Vec<Step>,
     cache: Cache,
+    /// The per-layer embedding of `<pad>`, which embedding rows take.
+    pad_per_layer: Vec<f32>,
     max_positions: usize,
     position: usize,
     logits: Vec<f32>,
@@ -248,29 +250,38 @@ impl Step {
         })
     }
 
-    /// Writes this step's inputs for `tokens` at positions `position..`, the rows past them
-    /// padding (zero embeddings, fully masked).
+    /// Writes this step's inputs for `inputs` at positions `position..`, the rows past them
+    /// padding (zero embeddings, fully masked). A token's row is the embedders'; an
+    /// embedding's is itself, with `pad_per_layer`, the per-layer embedding of `<pad>`, as
+    /// transformers gives an image's soft tokens.
     fn fill(
         &mut self,
         embedder: &mut TokenModel,
         per_layer_embedder: &mut TokenModel,
-        tokens: &[TokenId],
+        pad_per_layer: &[f32],
+        inputs: &[Input],
         position: usize,
         cache_length: usize,
     ) -> Result<()> {
-        debug_assert!(tokens.len() <= self.rows && position + self.rows <= cache_length);
+        debug_assert!(inputs.len() <= self.rows && position + self.rows <= cache_length);
         {
             let mut rows = self.embeddings.write::<f32>().map_err(runtime)?;
             rows.fill(0.0);
-            for (row, &token) in rows.chunks_exact_mut(embedder.width).zip(tokens) {
-                embedder.run(token, row)?;
+            for (row, input) in rows.chunks_exact_mut(embedder.width).zip(inputs) {
+                match input {
+                    Input::Token(t) => embedder.run(*t, row)?,
+                    Input::Embedding(e) => row.copy_from_slice(e),
+                }
             }
         }
         {
             let mut rows = self.per_layer_embeddings.write::<f32>().map_err(runtime)?;
             rows.fill(0.0);
-            for (row, &token) in rows.chunks_exact_mut(per_layer_embedder.width).zip(tokens) {
-                per_layer_embedder.run(token, row)?;
+            for (row, input) in rows.chunks_exact_mut(per_layer_embedder.width).zip(inputs) {
+                match input {
+                    Input::Token(t) => per_layer_embedder.run(*t, row)?,
+                    Input::Embedding(_) => row.copy_from_slice(pad_per_layer),
+                }
             }
         }
         for (q, p) in self.positions.write::<i32>().map_err(runtime)?.iter_mut().enumerate() {
@@ -278,11 +289,11 @@ impl Step {
         }
         let mut mask = self.mask.write::<Bool>().map_err(runtime)?;
         for (q, row) in mask.chunks_exact_mut(cache_length).enumerate() {
-            let attends = if q < tokens.len() { position + q + 1 } else { 0 };
+            let attends = if q < inputs.len() { position + q + 1 } else { 0 };
             row[..attends].fill(Bool::TRUE);
             row[attends..].fill(Bool::FALSE);
         }
-        let end = (position + tokens.len()) as i32;
+        let end = (position + inputs.len()) as i32;
         self.params
             .write::<i32>()
             .map_err(runtime)?
@@ -393,7 +404,7 @@ impl Gemma4LiteRt {
         });
         let env = Environment::with_options(environment).map_err(runtime)?;
         let embedder = TokenModel::load(bundle, &env, EMBEDDER)?;
-        let per_layer_embedder = TokenModel::load(bundle, &env, PER_LAYER_EMBEDDER)?;
+        let mut per_layer_embedder = TokenModel::load(bundle, &env, PER_LAYER_EMBEDDER)?;
         let model = bundle.model(&env, DECODER).map_err(runtime)?;
         let signatures = model.signatures().map_err(runtime)?;
         let weights = bundle.external_weights(DECODER);
@@ -444,8 +455,13 @@ impl Gemma4LiteRt {
             .dims
             .iter()
             .product::<i32>() as usize;
+        // The per-layer embedding of `<pad>` (id 0), for rows given as embeddings.
+        let mut pad_per_layer = vec![0.0; per_layer_embedder.width];
+        per_layer_embedder.run(0, &mut pad_per_layer)?;
+
         Ok(Gemma4LiteRt {
             embedder,
+            pad_per_layer,
             per_layer_embedder,
             decoder,
             decode,
@@ -457,29 +473,42 @@ impl Gemma4LiteRt {
         })
     }
 
-    fn check(&self, tokens: &[TokenId]) -> Result<()> {
-        if self.position + tokens.len() > self.max_positions {
+    fn check(&self, inputs: &[Input]) -> Result<()> {
+        if self.position + inputs.len() > self.max_positions {
             return Err(Error::ContextFull {
-                needed: self.position + tokens.len(),
+                needed: self.position + inputs.len(),
                 max: self.max_positions,
             });
         }
-        if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.logits.len()) {
-            return Err(invalid(format!(
-                "token {t} is past the vocabulary of {}",
-                self.logits.len()
-            )));
+        for input in inputs {
+            match input {
+                Input::Token(t) if *t as usize >= self.logits.len() => {
+                    return Err(invalid(format!(
+                        "token {t} is past the vocabulary of {}",
+                        self.logits.len()
+                    )));
+                }
+                Input::Embedding(e) if e.len() != self.embedder.width => {
+                    return Err(invalid(format!(
+                        "an embedding of {} values; Gemma 4's are {}",
+                        e.len(),
+                        self.embedder.width
+                    )));
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
 
-    /// Runs `decode` on `token` at the current position, leaving its logits in its buffer.
-    fn decode_step(&mut self, token: TokenId) -> Result<()> {
+    /// Runs `decode` on `input` at the current position, leaving its logits in its buffer.
+    fn decode_step(&mut self, input: &Input) -> Result<()> {
         let (position, length) = (self.position, self.max_positions);
         self.decode.fill(
             &mut self.embedder,
             &mut self.per_layer_embedder,
-            &[token],
+            &self.pad_per_layer,
+            std::slice::from_ref(input),
             position,
             length,
         )?;
@@ -515,8 +544,16 @@ impl CausalLm for Gemma4LiteRt {
     }
 
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
-        self.check(tokens)?;
-        let mut rest = tokens;
+        self.prefill_inputs(&Input::tokens(tokens))
+    }
+
+    fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
+        self.decode_input(&Input::Token(token))
+    }
+
+    fn prefill_inputs(&mut self, inputs: &[Input]) -> Result<()> {
+        self.check(inputs)?;
+        let mut rest = inputs;
         while !rest.is_empty() {
             // The shortest prefill taking the rest at once, or else the longest; only those
             // whose padded rows stay inside the cache.
@@ -528,14 +565,21 @@ impl CausalLm for Gemma4LiteRt {
                 .or_else(|| self.prefills.iter().rposition(|s| fits(&s)));
             let Some(i) = pick else {
                 // Too near the cache's end for any prefill: one position at a time.
-                self.decode_step(rest[0])?;
+                self.decode_step(&rest[0])?;
                 rest = &rest[1..];
                 continue;
             };
             let (position, length) = (self.position, self.max_positions);
             let step = &mut self.prefills[i];
             let (now, later) = rest.split_at(rest.len().min(step.rows));
-            step.fill(&mut self.embedder, &mut self.per_layer_embedder, now, position, length)?;
+            step.fill(
+                &mut self.embedder,
+                &mut self.per_layer_embedder,
+                &self.pad_per_layer,
+                now,
+                position,
+                length,
+            )?;
             step.run(&self.decoder, &self.cache)?;
             self.position += now.len();
             rest = later;
@@ -543,9 +587,9 @@ impl CausalLm for Gemma4LiteRt {
         Ok(())
     }
 
-    fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
-        self.check(&[token])?;
-        self.decode_step(token)?;
+    fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
+        self.check(std::slice::from_ref(input))?;
+        self.decode_step(input)?;
         let logits = self.decode.logits.as_ref().expect("checked in load");
         self.logits.copy_from_slice(&logits.read::<f32>().map_err(runtime)?);
         Ok(&self.logits)

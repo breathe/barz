@@ -2,7 +2,7 @@
 //! whatever the session does to reach a sequence (append, rewind, switch), the logits must
 //! be those of a fresh cache fed that sequence, and only positions not already held are run.
 
-use barz_gen::causal_lm::{CausalLm, Error, Result};
+use barz_gen::causal_lm::{CausalLm, Error, Input, Result};
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::{Session, Stop};
 use barz_gen::tokenizer::TokenId;
@@ -100,9 +100,9 @@ fn every_edit_gives_the_logits_of_a_fresh_cache_and_runs_only_what_is_new() {
     ];
     for (wanted, cost) in steps {
         let before = s.lm().computed;
-        let logits = s.feed(wanted).unwrap().to_vec();
+        let logits = s.feed(&Input::tokens(wanted)).unwrap().to_vec();
         assert_eq!(logits, Toy::logits_for(wanted), "{wanted:?}");
-        assert_eq!(s.tokens(), wanted);
+        assert_eq!(s.inputs(), Input::tokens(wanted));
         assert_eq!(s.lm().computed - before, cost, "{wanted:?}");
     }
 }
@@ -112,9 +112,11 @@ fn generation_continues_the_cache_and_stops_where_asked() {
     let mut s = Session::new(Toy::new(64)).unwrap();
     let prompt = [1, 2, 3];
     let mut greedy = SamplerState::new(Sampler::Greedy);
-    let (out, stop) = s.generate(&prompt, 5, &[], &mut greedy, |_| true).unwrap();
+    let (out, stop) = s
+        .generate(&Input::tokens(&prompt), 5, &[], &mut greedy, |_| true)
+        .unwrap();
     assert_eq!((out.len(), stop), (5, Stop::Length));
-    assert_eq!(s.tokens(), [&prompt[..], &out].concat());
+    assert_eq!(s.inputs(), Input::tokens(&[&prompt[..], &out].concat()));
 
     // Greedy is the argmax of a fresh cache at every step.
     let mut seq = prompt.to_vec();
@@ -130,13 +132,17 @@ fn generation_continues_the_cache_and_stops_where_asked() {
     // Stop at the first stop token, inclusive.
     let mut s = Session::new(Toy::new(64)).unwrap();
     let stop_at = out[2];
-    let (out2, stop) = s.generate(&prompt, 5, &[stop_at], &mut greedy, |_| true).unwrap();
+    let (out2, stop) = s
+        .generate(&Input::tokens(&prompt), 5, &[stop_at], &mut greedy, |_| true)
+        .unwrap();
     let first = out.iter().position(|&t| t == stop_at).unwrap();
     assert_eq!((out2.as_slice(), stop), (&out[..=first], Stop::Token(stop_at)));
 
     // The callback stops it.
     let mut s = Session::new(Toy::new(64)).unwrap();
-    let (out3, stop) = s.generate(&prompt, 5, &[], &mut greedy, |_| false).unwrap();
+    let (out3, stop) = s
+        .generate(&Input::tokens(&prompt), 5, &[], &mut greedy, |_| false)
+        .unwrap();
     assert_eq!((out3.len(), stop), (1, Stop::Callback));
 }
 
@@ -144,11 +150,13 @@ fn generation_continues_the_cache_and_stops_where_asked() {
 fn refuses_more_than_the_context_holds() {
     let mut s = Session::new(Toy::new(4)).unwrap();
     assert!(matches!(
-        s.feed(&[1, 2, 3, 4, 5]),
+        s.feed(&Input::tokens(&[1, 2, 3, 4, 5])),
         Err(Error::ContextFull { needed: 5, max: 4 })
     ));
     let mut greedy = SamplerState::new(Sampler::Greedy);
-    let err = s.generate(&[1, 2, 3], 10, &[], &mut greedy, |_| true).unwrap_err();
+    let err = s
+        .generate(&Input::tokens(&[1, 2, 3]), 10, &[], &mut greedy, |_| true)
+        .unwrap_err();
     assert!(matches!(err, Error::ContextFull { .. }), "{err}");
     assert!(s.feed(&[]).is_err());
 }

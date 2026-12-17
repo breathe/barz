@@ -240,8 +240,44 @@ following, so a transformers that does otherwise fails the build:
   last image features, which leaves every earlier logit unchanged. `mm_token_type_ids`
   changes nothing. RoPE positions run on through the image, one per token.
 
-**Designed:** images as inputs (an `Input` of token ids or image embeddings, at positions
-like any token), prefix snapshots, and optional capabilities some models have: speculative
+**Gemma 4's image input in barz (built, checked against that reference).**
+
+- `models::gemma4::image` preprocesses in pure Rust: the size policy, the fixed-point resize,
+  patches and positions. It matches transformers byte for byte on all 18 cases (every resized
+  byte, patch value and position). The API takes decoded RGB8; decoding JPEG or PNG is the
+  caller's.
+- `litert::vision::Gemma4Vision` runs the bundle's vision models: the encoder at any
+  exported budget (`vision_70/140/280`, from the conversion's
+  `--gemma4_vision_token_budgets`, 7.5 MB more bundle), the adapter and the end-of-image
+  embedding. The encoder runs on the CPU or the GPU, the GPU in fp32 (LiteRT's fp16 default
+  gave output unlike the CPU's). Against transformers' vision embeddings, from its own pixels:
+  - the valid soft tokens and the end-of-image embedding match exactly;
+  - the GPU's rows have mean cosine at least 0.998;
+  - the CPU's have means of 0.991–0.997, with at most 2 outlier rows per image (worst 0.71),
+    which float activations do not remove.
+- `causal_lm::Input` is a token or an embedding row. `CausalLm::prefill_inputs` and
+  `decode_input` take them (a token-only model refuses embeddings by default), and `Session`
+  holds them, comparing embeddings by value for its cache planning.
+- `gemma4::expand_images` expands each `<|image|>` the renderer writes into `<|image>`, the
+  image's rows, `<image|>`; the prompts match the processor's ids exactly.
+- `Gemma4LiteRt` gives embedding rows `<pad>`'s per-layer embedding. The mask is causal as
+  for text.
+
+End to end, the reference's six image prompts run through this whole path and are measured
+at their 206 answer positions:
+
+| | top-1 | mean KL |
+|---|---|---|
+| CPU | 0.825 | 0.389 |
+| GPU | 0.816 | 0.371 |
+| image rows zeroed (fault) | 0.636 | 1.72 |
+| image rows scaled like text (fault) | 0.612 | 1.63 |
+
+So the CPU encoder's outlier rows cost little downstream. Asked what is in the coffee photo,
+barz says "a cup of **tea** … on a **saucer**", where transformers in fp32 says "a cup of
+**coffee** (or possibly tea)": the quantized model takes the other side of a near-tie.
+
+**Designed:** prefix snapshots, and optional capabilities some models have: speculative
 decoding (Gemma 4 bundles carry a draft model's verify signature), and caches that cannot
 truncate past a sliding window (the model reports how far back it can go; the session
 re-prefills from there).

@@ -26,9 +26,12 @@ pub mod image;
 #[cfg(feature = "litert")]
 pub mod litert;
 
+use crate::causal_lm::Input;
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool};
 use crate::models::py;
+use crate::tokenizer::TokenId;
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
 /// The string quote of Gemma 4's tool syntax.
 const QUOTE: &str = "<|\"|>";
@@ -45,6 +48,41 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// `<|image>`: where an image's soft tokens begin.
+pub const BEGIN_IMAGE: TokenId = 255_999;
+/// `<|image|>`: what [`render`] writes for an image part, and the token each soft token
+/// stands for.
+pub const IMAGE: TokenId = 258_880;
+/// `<image|>`: where an image's soft tokens end.
+pub const END_IMAGE: TokenId = 258_882;
+
+/// A rendered and tokenized prompt with each `<|image|>` (one per image part, as [`render`]
+/// writes them) expanded as transformers' `Gemma4Processor` does: `<|image>`, the image's soft
+/// tokens, `<image|>`, with nothing around them. `images` gives each image's soft-token
+/// embeddings, in order.
+pub fn expand_images(tokens: &[TokenId], images: &[Vec<Arc<[f32]>>]) -> Result<Vec<Input>, Error> {
+    let placeholders = tokens.iter().filter(|&&t| t == IMAGE).count();
+    if placeholders != images.len() {
+        return Err(Error(format!(
+            "{placeholders} image parts in the prompt, {} images given",
+            images.len()
+        )));
+    }
+    let mut images = images.iter();
+    let mut out = Vec::with_capacity(tokens.len() + images.len() * 2);
+    for &t in tokens {
+        if t != IMAGE {
+            out.push(Input::Token(t));
+            continue;
+        }
+        let image = images.next().expect("counted");
+        out.push(Input::Token(BEGIN_IMAGE));
+        out.extend(image.iter().map(|e| Input::Embedding(e.clone())));
+        out.push(Input::Token(END_IMAGE));
+    }
+    Ok(out)
+}
 
 /// Writes `conversation` in Gemma 4's chat format, `<bos>` first.
 pub fn render(conversation: &Conversation) -> Result<String, Error> {

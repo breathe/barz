@@ -6,7 +6,7 @@
 //! `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
-use barz_gen::causal_lm::CausalLm;
+use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::chat::{Conversation, Message, Role};
 use barz_gen::models::gemma4::{
     self,
@@ -68,7 +68,9 @@ fn answers_a_question() {
     let prompt = prompt(&tokenizer, "What is the capital of France? Answer in one word.");
     let mut session = Session::new(lm).unwrap();
     let mut sampler = SamplerState::new(Sampler::Greedy);
-    let (out, stop) = session.generate(&prompt, 32, &STOP, &mut sampler, |_| true).unwrap();
+    let (out, stop) = session
+        .generate(&Input::tokens(&prompt), 32, &STOP, &mut sampler, |_| true)
+        .unwrap();
     let text = tokenizer.decode(&out).unwrap();
     assert!(text.contains("Paris"), "answered {text:?} ({stop:?})");
     assert_eq!(stop, Stop::Token(106), "answered {text:?}");
@@ -133,7 +135,9 @@ fn answers_a_question_on_the_gpu() {
     let prompt = prompt(&tokenizer, "What is the capital of France? Answer in one word.");
     let mut session = Session::new(lm).unwrap();
     let mut sampler = SamplerState::new(Sampler::Greedy);
-    let (out, stop) = session.generate(&prompt, 32, &STOP, &mut sampler, |_| true).unwrap();
+    let (out, stop) = session
+        .generate(&Input::tokens(&prompt), 32, &STOP, &mut sampler, |_| true)
+        .unwrap();
     let text = tokenizer.decode(&out).unwrap();
     assert!(text.contains("Paris"), "answered {text:?} ({stop:?})");
 }

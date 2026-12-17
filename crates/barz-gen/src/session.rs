@@ -1,19 +1,19 @@
-//! A causal LM with the record of what its cache holds, kept in step: give it the whole token
-//! sequence you want the model to have seen, and it keeps what the cache already shares with
+//! A causal LM with the record of what its cache holds, kept in step: give it the whole
+//! sequence of inputs (tokens, and embeddings such as an image's) you want the model to have seen, and it keeps what the cache already shares with
 //! that sequence, rewinds the rest, and runs only what is new ([`crate::context::plan`]).
 //! Generation is then the same loop for every runtime and every model.
 
-use crate::causal_lm::{CausalLm, Error, Result};
+use crate::causal_lm::{CausalLm, Error, Input, Result};
 use crate::context::plan;
 use crate::sampler::SamplerState;
 use crate::tokenizer::TokenId;
 
-/// A causal LM and the tokens its cache holds, `tokens()[i]` at position `i`.
+/// A causal LM and the inputs its cache holds, `inputs()[i]` at position `i`.
 #[derive(Debug)]
 pub struct Session<M> {
     lm: M,
-    tokens: Vec<TokenId>,
-    /// The logits after `tokens`, when the last call produced them.
+    inputs: Vec<Input>,
+    /// The logits after `inputs`, when the last call produced them.
     logits: Option<Vec<f32>>,
 }
 
@@ -34,14 +34,14 @@ impl<M: CausalLm> Session<M> {
         lm.truncate(0)?;
         Ok(Session {
             lm,
-            tokens: Vec::new(),
+            inputs: Vec::new(),
             logits: None,
         })
     }
 
-    /// The tokens the cache holds.
-    pub fn tokens(&self) -> &[TokenId] {
-        &self.tokens
+    /// The inputs the cache holds.
+    pub fn inputs(&self) -> &[Input] {
+        &self.inputs
     }
 
     pub fn lm(&self) -> &M {
@@ -51,7 +51,7 @@ impl<M: CausalLm> Session<M> {
     /// Brings the cache to hold exactly `wanted`, running only what it does not already share
     /// with it, and returns the logits for the token after `wanted`. `wanted` must not be
     /// empty.
-    pub fn feed(&mut self, wanted: &[TokenId]) -> Result<&[f32]> {
+    pub fn feed(&mut self, wanted: &[Input]) -> Result<&[f32]> {
         if wanted.is_empty() {
             return Err(Error::Invalid("nothing to feed".into()));
         }
@@ -61,22 +61,22 @@ impl<M: CausalLm> Session<M> {
                 max: self.lm.max_positions(),
             });
         }
-        if self.logits.is_some() && self.tokens == wanted {
+        if self.logits.is_some() && self.inputs == wanted {
             return Ok(self.logits.as_deref().expect("checked"));
         }
-        let p = plan(&self.tokens, wanted);
+        let p = plan(&self.inputs, wanted);
         self.logits = None;
         self.lm.truncate(p.keep)?;
-        self.tokens.truncate(p.keep);
-        // Prefill all but the last new token; decode the last for its logits.
+        self.inputs.truncate(p.keep);
+        // Prefill all but the last new input; decode the last for its logits.
         let new = &wanted[p.keep..];
         let (body, last) = new.split_at(new.len() - 1);
         if !body.is_empty() {
-            self.lm.prefill(body)?;
-            self.tokens.extend_from_slice(body);
+            self.lm.prefill_inputs(body)?;
+            self.inputs.extend_from_slice(body);
         }
-        let logits = self.lm.decode(last[0])?.to_vec();
-        self.tokens.push(last[0]);
+        let logits = self.lm.decode_input(&last[0])?.to_vec();
+        self.inputs.push(last[0].clone());
         Ok(self.logits.insert(logits))
     }
 
@@ -85,7 +85,7 @@ impl<M: CausalLm> Session<M> {
     /// tokens and why it stopped; the cache then holds the prompt and all of them.
     pub fn generate(
         &mut self,
-        prompt: &[TokenId],
+        prompt: &[Input],
         max_tokens: usize,
         stop: &[TokenId],
         sampler: &mut SamplerState,
@@ -101,14 +101,14 @@ impl<M: CausalLm> Session<M> {
             out.push(token);
             let keep_going = on_token(token);
             // The cache holds every token generated, so a later turn continues from here.
-            if self.tokens.len() + 1 > self.lm.max_positions() {
+            if self.inputs.len() + 1 > self.lm.max_positions() {
                 return Err(Error::ContextFull {
-                    needed: self.tokens.len() + 1,
+                    needed: self.inputs.len() + 1,
                     max: self.lm.max_positions(),
                 });
             }
             logits = self.lm.decode(token)?.to_vec();
-            self.tokens.push(token);
+            self.inputs.push(Input::Token(token));
             self.logits = Some(logits.clone());
             if stop.contains(&token) {
                 return Ok((out, Stop::Token(token)));
