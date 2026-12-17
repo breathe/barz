@@ -386,9 +386,11 @@ Measured with barz's defaults, on the CPU with a warm XNNPACK weight cache:
 | image: encode, then first token | 1.5 s + 1.8 s | 138 ms + 103 ms |
 | memory: after loading, peak | 1.0 GB, 2.1 GB | 2.6 GB, 3.5 GB |
 
-On x86 (max-framework, before the defaults below):
-- Zen 5 CPU: 65 ms a token, 165 tok/s prefill.
-- Radeon 8060S over Vulkan: 12 ms a token, 4,270 tok/s prefill.
+On x86 (max-framework, same defaults):
+- Zen 5 CPU: 65 ms a token, 177 tok/s prefill. Memory 1.1 GB after loading, 3.1 GB at peak,
+  against 4.1 GB and 5.4 GB before the defaults below.
+- Radeon 8060S over Vulkan: 11.5 ms a token, 4,250 tok/s prefill, a 948-token prompt's
+  first token in 223 ms.
 
 The GPU is the edge path: seven times the CPU's decode rate on the M5, and a long prompt's
 first token in a tenth of a second instead of five.
