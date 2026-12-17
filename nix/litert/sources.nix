@@ -190,6 +190,20 @@ in
       sha256 = "ae0d4d300aacf702deb1fa0f9e02bf7afda42baeff51490e134bec9bf83f8fbc";
     };
   };
+  # The same for iOS, a device and the simulator (Apple silicon), for libLiteRt built for iOS
+  # (./build-ios.sh): Google's Metal accelerators of the same commit.
+  iosAccelerators = {
+    iphoneos = fetchurl {
+      name = "libLiteRtMetalAccelerator.dylib";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/ios_arm64/libLiteRtMetalAccelerator.dylib";
+      sha256 = "e3a1254d39c0a735939ee140e22342e4dfb5e69c95928db3aef576f7a0884b10";
+    };
+    iphonesimulator = fetchurl {
+      name = "libLiteRtMetalAccelerator.dylib";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/ios_sim_arm64/libLiteRtMetalAccelerator.dylib";
+      sha256 = "1897fb555a69cfde945edfb17667bf09e3f547221e3d676b5d7340b50f592f84";
+    };
+  };
   tensorflow_headers = runCommand "litert-dep-tensorflow-headers-${tensorflowRef}" { } (
     lib.concatMapStrings (
       f:

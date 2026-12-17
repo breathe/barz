@@ -42,7 +42,8 @@ fn render_nodes() -> usize {
 /// delegate logged meanwhile that it chose hardware: on Linux, Dawn's
 /// `Selected adapter: …, adapterType=…` names neither a CPU adapter nor a software renderer
 /// (llvmpipe, lavapipe, SwiftShader); on macOS, the Metal delegate created a Metal device,
-/// which is always hardware (Apple has no software Metal renderer).
+/// which is always hardware (Apple has no software Metal renderer; the iOS simulator's Metal
+/// is the Mac's GPU).
 ///
 /// The log is the process's standard error, read through a pipe while `compile` runs and
 /// written back after; nextest runs each test in a process of its own, so only this test's
@@ -55,7 +56,7 @@ pub fn on_gpu_hardware<T>(compile: impl FnOnce() -> T) -> T {
 
 /// The assertion of [`on_gpu_hardware`] on a log already captured.
 pub fn assert_hardware(log: &str) {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "ios")) {
         assert!(
             log.contains("Created a Metal device") || log.contains("Created Metal device"),
             "no Metal device was created while compiling for the GPU; the log:\n{log}"

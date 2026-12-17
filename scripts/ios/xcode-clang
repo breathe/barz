@@ -1,0 +1,10 @@
+#!/bin/sh
+# Xcode's clang, for linking barz for iOS. The development shell's SDK settings and xcrun shim
+# are the macOS SDK's from Nix, which an iOS link must not see; the iOS SDK is chosen from
+# the target rustc links for (a simulator's or a device's).
+unset SDKROOT DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET NIX_LDFLAGS NIX_CFLAGS_COMPILE
+case " $* " in
+*-simulator*) sdk=iphonesimulator ;;
+*) sdk=iphoneos ;;
+esac
+exec /usr/bin/xcrun --sdk "$sdk" clang -isysroot "$(/usr/bin/xcrun --sdk "$sdk" --show-sdk-path)" "$@"

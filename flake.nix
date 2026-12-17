@@ -6,6 +6,9 @@
     # The repository is private, so it is fetched over SSH with the key each machine has.
     provable.url = "git+ssh://git@github.com/breathe/provable";
     provable.inputs.nixpkgs.follows = "nixpkgs";
+    # nixpkgs' rustc ships std for the host only; fenix adds iOS's, for barz built for iOS.
+    fenix.url = "github:nix-community/fenix";
+    fenix.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
@@ -13,6 +16,7 @@
       self,
       nixpkgs,
       provable,
+      fenix,
     }:
     let
       systems = [
@@ -117,6 +121,9 @@
               pkgs.rustfmt
               pkgs.clippy
               pkgs.cargo-nextest
+              # For LiteRT built for iOS with Xcode's compiler (nix/litert/build-ios.sh).
+              pkgs.cmake
+              pkgs.ninja
             ];
           }
         );
@@ -137,6 +144,22 @@
         pkgs:
         {
           litert = litert pkgs;
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
+          # (scripts/ios). A stable toolchain from fenix, pinned by the lock.
+          rust-ios =
+            let
+              toolchain = fenix.packages.${system pkgs};
+            in
+            toolchain.combine [
+              toolchain.stable.cargo
+              toolchain.stable.rustc
+              toolchain.targets.aarch64-apple-ios.stable.rust-std
+              toolchain.targets.aarch64-apple-ios-sim.stable.rust-std
+            ];
+        }
+        // {
           # The flatc LiteRT is built with, which also generates barz's FlatBuffers readers.
           flatc = (litert pkgs).flatc;
           # Gemma 4 E2B as Google publishes it, every file pinned (models/sources/).

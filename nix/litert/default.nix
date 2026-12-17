@@ -87,6 +87,74 @@ let
       "-DLITERT_DISABLE_VULKAN_SUPPORT"
     ]
   );
+  # The example applications download models while configuring; the runtime needs none of
+  # them. barz's one C entry point (barz_external_weights.cc) is compiled into libLiteRt
+  # with the rest of the runtime, from this same source.
+  barzPatch = ''
+    rm -rf tensor/examples/segmentation tensor/examples/gemma3
+    # Outside litert/c, whose sources LiteRT checks against a manifest.
+    mkdir -p litert/barz
+    cp ${./barz_external_weights.cc} litert/barz/barz_external_weights.cc
+    cp ${./barz_external_weights.h} litert/barz/barz_external_weights.h
+    cat >> litert/c/CMakeLists.txt <<'EOF'
+
+    # barz: external weights by group, through a C entry point (nix/litert).
+    target_sources(litert_runtime_c_api_shared_lib PRIVATE
+        ''${CMAKE_CURRENT_SOURCE_DIR}/../barz/barz_external_weights.cc)
+    EOF
+  '';
+
+  commonCmakeFlags = [
+    "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+    "-DCMAKE_CXX_STANDARD=20"
+    "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+    "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
+    "-DTENSORFLOW_HEADERS_INCLUDE_DIR=${sources.tensorflow_headers}"
+    "-DLITERT_AUTO_BUILD_TFLITE=ON"
+    "-DLITERT_BUILD_TESTS=OFF"
+    "-DLITERT_ENABLE_GPU=ON"
+    "-DLITERT_ENABLE_NPU=OFF"
+    "-DTFLITE_ENABLE_GPU=OFF"
+    "-DTFLITE_ENABLE_METAL=OFF"
+    "-DFLATBUFFERS_BUILD_FLATC=OFF"
+    "-DTFLITE_HOST_TOOLS_DIR=${flatc}/bin"
+    "-DLITERT_FLATC_EXECUTABLE=${flatc}/bin/flatc"
+  ];
+
+  # The same source, patched the same way, with its pinned dependencies beside it and the
+  # CMake arguments that wire them, for a build with a compiler Nix does not have: Xcode's,
+  # for iOS (./build-ios.sh). `@ROOT@` in `cmake-args` stands for where this tree is copied
+  # to, writable, since some dependencies write generated files into their sources.
+  iosSource = runCommand "litert-ios-source-${sources.version}" { } ''
+    mkdir -p "$out/deps"
+    cp -R ${sources.litert} "$out/src"
+    chmod -R u+w "$out/src"
+    (cd "$out/src" && ${barzPatch}
+      # iOS has no OpenGL framework, which LiteRT's GPU build links on Apple platforms.
+      grep -rl --include=CMakeLists.txt --include='*.cmake' -e '-framework OpenGL' . \
+        | xargs -r sed -i 's/ "-framework OpenGL"//g; s/-framework OpenGL//g')
+    ${lib.concatMapStrings (name: ''
+      cp -R ${sources.${name}} "$out/deps/${name}"
+    '') allCopied}
+    for name in opengl_headers egl_headers; do
+      chmod u+w "$out/deps/$name"
+      cp ${sources.litert}/LICENSE "$out/deps/$name/''${name}_LICENSE.txt"
+    done
+    {
+      ${lib.concatMapStrings (f: ''
+        echo ${lib.escapeShellArg f}
+      '') commonCmakeFlags}
+      echo "-DCMAKE_CXX_FLAGS=${cxxFlags} -isystem @ROOT@/deps/fp16_headers/include"
+      ${lib.concatMapStrings (name: ''
+        echo "-DFETCHCONTENT_SOURCE_DIR_${lib.toUpper name}=@ROOT@/deps/${name}"
+      '') fetchContent}
+      ${lib.concatStrings (
+        lib.mapAttrsToList (var: name: ''
+          echo "-D${var}_SOURCE_DIR=@ROOT@/deps/${name}"
+        '') sourceDirs
+      )}
+    } > "$out/cmake-args"
+  '';
 in
 stdenv.mkDerivation (
   {
@@ -94,22 +162,7 @@ stdenv.mkDerivation (
     inherit (sources) version;
     src = sources.litert;
 
-    # The example applications download models while configuring; the runtime needs none of
-    # them. barz's one C entry point (barz_external_weights.cc) is compiled into libLiteRt
-    # with the rest of the runtime, from this same source.
-    postPatch = ''
-      rm -rf tensor/examples/segmentation tensor/examples/gemma3
-      # Outside litert/c, whose sources LiteRT checks against a manifest.
-      mkdir -p litert/barz
-      cp ${./barz_external_weights.cc} litert/barz/barz_external_weights.cc
-      cp ${./barz_external_weights.h} litert/barz/barz_external_weights.h
-      cat >> litert/c/CMakeLists.txt <<'EOF'
-
-      # barz: external weights by group, through a C entry point (nix/litert).
-      target_sources(litert_runtime_c_api_shared_lib PRIVATE
-          ''${CMAKE_CURRENT_SOURCE_DIR}/../barz/barz_external_weights.cc)
-      EOF
-    ''
+    postPatch = barzPatch
     + lib.optionalString webgpu ''
       # The WebGPU accelerator, a target of LiteRT's own CMake tree (./webgpu/CMakeLists.txt).
       cp -R ${./webgpu} barz_webgpu
@@ -165,22 +218,7 @@ stdenv.mkDerivation (
       )}
     '';
 
-    cmakeFlags = [
-      "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
-      "-DCMAKE_CXX_STANDARD=20"
-      "-DCMAKE_POSITION_INDEPENDENT_CODE=ON"
-      "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
-      "-DTENSORFLOW_HEADERS_INCLUDE_DIR=${sources.tensorflow_headers}"
-      "-DLITERT_AUTO_BUILD_TFLITE=ON"
-      "-DLITERT_BUILD_TESTS=OFF"
-      "-DLITERT_ENABLE_GPU=ON"
-      "-DLITERT_ENABLE_NPU=OFF"
-      "-DTFLITE_ENABLE_GPU=OFF"
-      "-DTFLITE_ENABLE_METAL=OFF"
-      "-DFLATBUFFERS_BUILD_FLATC=OFF"
-      "-DTFLITE_HOST_TOOLS_DIR=${flatc}/bin"
-      "-DLITERT_FLATC_EXECUTABLE=${flatc}/bin/flatc"
-    ]
+    cmakeFlags = commonCmakeFlags
     ++ lib.optionals webgpu [ "-DBARZ_DAWN_DIR=${dawn}" ];
 
     ninjaFlags = [
@@ -208,7 +246,7 @@ stdenv.mkDerivation (
     '';
 
     passthru = {
-      inherit sources flatc dawn;
+      inherit sources flatc dawn iosSource;
       # LiteRT's own small test models, for barz's tests: simple_model.tflite adds two
       # float[2] inputs (test vectors in litert/test/testdata/simple_model_test_vectors.h).
       testdata = runCommand "litert-testdata-${sources.version}" { } ''
