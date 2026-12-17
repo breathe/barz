@@ -400,9 +400,15 @@ in the log.
   whole stretches of a tool call). Measure, with the grammar's cost.
 - **iOS: a test host that is an app, XCFramework packaging, the iOS builds as provable host
   checks.** Keep: needed to ship, and to stop working around the launch watchdog.
-- **Google's bundle on the GPU: its prefill and decode part** by 0.13–0.18 of the largest
-  logit, at any precision, where its CPU and barz's bundle agree. Keep: understand before
-  an app uses it.
+- **Google's bundle on the GPU: its prefill and decode part** by 0.12–0.20 of the largest
+  logit, at any precision and either prefill signature, from a single prefilled token on;
+  its CPU and barz's bundle agree exactly. The cause is the GPU delegate's int8 cache: the
+  batched prefill kernel and the one-row decode kernel quantize the same keys and values
+  differently (over three prefilled tokens, 403 of the bytes differ by a sign wrap, 127
+  against -128, 6,402 by one, 3,447 by more), so one of them wraps where the other
+  saturates. barz's f32 cache has no such step. Keep: report it to LiteRT with the
+  reproduction, and until it is fixed run Google's bundle on the GPU only knowing a prefilled
+  cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
 - **Qwen.** Keep: the second family, brought up on the transformers backend before any
