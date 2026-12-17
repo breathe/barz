@@ -194,6 +194,52 @@ reference. The bounds sit close to the measures over all positions, which a faul
 (positions off by one: 0.727 mean KL; zero per-layer embeddings: past 1.9 for every text), and
 looser per text.
 
+**Gemma 4's image input, as transformers has it (reference built).**
+`nix/testdata/gemma4-vision-reference.nix` (43 MB, about a minute) runs transformers 5.22.1
+(torch 2.15.0, torchvision 0.29.2) over six test images (`gemma4-vision-images.nix`:
+scikit-image's CC0 and public-domain samples from nixpkgs' pinned source, crops of them, and
+two drawn ones) at 70, 140 and 280 soft tokens, and writes the resized pixels, the positions,
+the expanded prompt, the vision tower's and the projection's outputs, and teacher-forced
+distributions over six image prompts with the model's own greedy answers
+(`crates/barz-gen/testdata/gemma4-vision-cases.json`). The script asserts each of the
+following, so a transformers that does otherwise fails the build:
+
+- **Resize** (`image_processing_gemma4.py`, `get_aspect_ratio_preserving_size`): with
+  `max_patches = budget * 9` and `factor = sqrt(max_patches * 256 / (h * w))`, each side is
+  `floor(side * factor / 48) * 48`. If one side comes to 0 it becomes 48 and the other
+  `min(floor(long / short) * 48, budget * 48)`. Images are upscaled
+  as well as downscaled. The resampler (`Gemma4ImageProcessor.aspect_ratio_preserving_resize`)
+  is torchvision's `resize(…, BICUBIC, antialias=True)` on the uint8 image, which on the CPU
+  is torch's uint8 antialiased bicubic: PIL's algorithm (cubic with a = -0.5, support 2 x the
+  scale when shrinking, weights normalised per output pixel) in fixed point (weights rounded
+  half away from zero with the most fractional bits up to 22 that keep the largest in an
+  i16, accumulator starting at half), the width first, then the height, each pass rounding
+  to uint8 (`>>` and clamp). The script's Python copy of it matches torchvision bit for bit
+  on every case. transformers' PIL backend (used when torchvision is absent) differs by up to
+  2 levels in under 1% of bytes. RGB conversion first (grayscale replicated); no mean or std.
+- **Rescale after resize** (`TorchvisionBackend.rescale`): `f32(byte) * f32(1/255)`, which is
+  not `byte / 255` in the last bit for some bytes.
+- **Patches** (`convert_image_to_patches`): row-major over the image; each patch's 768 values
+  are its 16 x 16 pixels row-major with RGB interleaved. Padded with zero rows to
+  `budget * 9`. **Positions** (`image_position_ids`): `(x, y)` per patch (x the column), `(-1,
+  -1)` for padding. The vision tower maps pixels to `2 * (p - 0.5)` itself
+  (`Gemma4VisionPatchEmbedder`).
+- **Pooling** (`Gemma4VisionPooler._avg_pool_by_positions`): patch (x, y) goes to soft token
+  `x / 3 + (pw / 3) * (y / 3)`, the mean of 9 patches (padding zeroed), times `sqrt(768)`.
+  Valid soft tokens are `patches / 9`, always a prefix of the budget; padding ones are dropped
+  before the projection (`embed_vision`: RMS norm without scale, then a linear map to 1536).
+- **Prompt**: the template writes `<|image|>` with nothing around it
+  (`<|turn>user\n<|image|>What…`); the processor (`Gemma4Processor.replace_image_token`)
+  replaces it with `<|image>` + `<|image|>` x valid soft tokens + `<image|>`.
+- **Embeddings** (`Gemma4Model.forward`): `<|image|>` rows take the projected vision features
+  as they are, not scaled by `sqrt(1536)`; `<|image>` and `<image|>` are ordinary tokens,
+  their scaled token embeddings. **Per-layer embeddings** at image rows are those of `<pad>`
+  (id 0); the per-layer projection is of the actual input rows, as for text.
+- **Mask and positions**: E2B's `use_bidirectional_attention` is null, so the decoder is
+  causal over image tokens too (sliding window 512 as for text); verified by perturbing the
+  last image features, which leaves every earlier logit unchanged. `mm_token_type_ids`
+  changes nothing. RoPE positions run on through the image, one per token.
+
 **Designed:** images as inputs (an `Input` of token ids or image embeddings, at positions
 like any token), prefix snapshots, and optional capabilities some models have: speculative
 decoding (Gemma 4 bundles carry a draft model's verify signature), and caches that cannot

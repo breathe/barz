@@ -92,6 +92,14 @@
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
+          # Gemma 4's image input by transformers: test images, the processor's outputs and
+          # prompts, the vision tower's outputs, and distributions over image prompts.
+          BARZ_GEMMA4_VISION_REFERENCE_TESTDATA =
+            pkgs.callPackage ./nix/testdata/gemma4-vision-reference.nix
+              {
+                inherit (converters pkgs) litert-torch;
+                gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+              };
         };
 
       # What the checks run with: the toolchain, and all the test data. provable is not in
