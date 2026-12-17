@@ -348,3 +348,109 @@ fn reference_is_well_formed() {
         }
     }
 }
+
+/// How close barz's image embeddings came to transformers' over every case: per case the mean
+/// of its rows' cosine similarities, each row's, and how many rows are below 0.9.
+#[cfg(feature = "litert")]
+struct Closeness {
+    worst_mean: f64,
+    worst_row: f64,
+    most_rows_below_0_9: usize,
+}
+
+/// barz's vision models from the bundle (`Gemma4Vision`) on `accelerators`, against
+/// transformers' vision tower and projection: each image at each budget, from the processor's
+/// own pixels and positions, so only the models are compared. Asserts the valid soft tokens'
+/// count of each case and the end-of-image embedding (cosine ≥ 0.9999); prints each case.
+#[cfg(feature = "litert")]
+fn compare_vision_models(accelerators: barz_litert::Accelerators) -> Closeness {
+    use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
+    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let bundle =
+        barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
+            .unwrap();
+    let options = VisionOptions {
+        accelerators,
+        ..VisionOptions::default()
+    };
+    let mut vision = if accelerators == barz_litert::Accelerators::CPU {
+        Gemma4Vision::load(&bundle, options).unwrap()
+    } else {
+        barz_testing::on_gpu_hardware(|| Gemma4Vision::load(&bundle, options).unwrap())
+    };
+    let cosine = |a: &[f32], b: &[f32]| {
+        let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+        let norm = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (norm(a) * norm(b))
+    };
+    let mut closeness = Closeness {
+        worst_mean: 1.0,
+        worst_row: 1.0,
+        most_rows_below_0_9: 0,
+    };
+    for p in &data.processed {
+        if !vision.budgets().contains(&p.max_soft_tokens) {
+            continue;
+        }
+        let positions: Vec<i32> = p.positions.iter().flatten().copied().collect();
+        let image = vision.encode(p.max_soft_tokens, &p.pixel_values(), &positions).unwrap();
+        let valid = image.valid.iter().filter(|v| **v).count();
+        assert_eq!(
+            valid, p.num_soft_tokens,
+            "{} at {}: valid soft tokens",
+            p.image, p.max_soft_tokens
+        );
+        let rows: Vec<f64> = image
+            .valid_embeddings()
+            .zip(p.embeddings.as_chunks::<EMBEDDING_WIDTH>().0)
+            .map(|(a, b)| cosine(a, b))
+            .collect();
+        let mean = rows.iter().sum::<f64>() / rows.len() as f64;
+        let worst = rows.iter().copied().fold(1.0f64, f64::min);
+        let below = rows.iter().filter(|c| **c < 0.9).count();
+        eprintln!(
+            "{:>6} at {:>3}: {valid:>3} soft tokens, row cosine mean {mean:.4}, worst {worst:.4}, below 0.9 {below}",
+            p.image, p.max_soft_tokens
+        );
+        closeness.worst_mean = closeness.worst_mean.min(mean);
+        closeness.worst_row = closeness.worst_row.min(worst);
+        closeness.most_rows_below_0_9 = closeness.most_rows_below_0_9.max(below);
+    }
+    let eoi = cosine(vision.end_of_image(), &data.eoi_embedding);
+    eprintln!("end of image: cosine {eoi:.6}");
+    assert!(eoi >= 0.9999, "the end-of-image embedding: cosine {eoi}");
+    closeness
+}
+
+/// On the CPU: measured on the M5, every case's mean row cosine 0.991 to 0.997, but each image
+/// has a few outlier rows (worst 0.71; at most 2 rows of a case below 0.9). Float activations
+/// (`XnnpackFlags::DISABLE_DYNAMICALLY_QUANTIZED_OPS`) do not remove them (worst 0.67) and
+/// take 2.3 times as long. What they cost downstream is the image prompts' teacher-forced
+/// measure's to say.
+#[cfg(feature = "litert")]
+#[test]
+fn vision_models_match_the_reference() {
+    if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    let c = compare_vision_models(barz_litert::Accelerators::CPU);
+    assert!(c.worst_mean >= 0.985, "a case's mean row cosine {:.4}", c.worst_mean);
+    assert!(
+        c.most_rows_below_0_9 <= 3,
+        "{} of a case's rows below 0.9",
+        c.most_rows_below_0_9
+    );
+}
+
+/// On the GPU (fp32): measured on the M5, every case's mean row cosine at least 0.998, every
+/// row at least 0.966.
+#[cfg(feature = "litert")]
+#[test]
+fn vision_models_on_the_gpu_match_the_reference() {
+    if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    let c = compare_vision_models(barz_litert::Accelerators::GPU);
+    assert!(c.worst_mean >= 0.995, "a case's mean row cosine {:.4}", c.worst_mean);
+    assert!(c.worst_row >= 0.95, "a row's cosine {:.4}", c.worst_row);
+}

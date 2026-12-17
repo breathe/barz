@@ -22,6 +22,9 @@ impl XnnpackFlags {
     /// run, at some cost in speed. Without it XNNPACK may pick, say, one kernel for one row
     /// and another for many, so a model's prefill and its decode disagree.
     pub const SLOW_CONSISTENT_ARITHMETIC: Self = Self(0x200);
+    /// No dynamically quantized operators: activations stay float instead of being quantized
+    /// to int8 on the fly for operators with int8 weights. Slower, and more accurate.
+    pub const DISABLE_DYNAMICALLY_QUANTIZED_OPS: Self = Self(0x800);
     /// LiteRT's defaults as the flake builds it: TFLite's CMake defines
     /// `XNNPACK_DELEGATE_ENABLE_QS8` and `_QU8` (`tflite/CMakeLists.txt`), which
     /// `TfLiteXNNPackDelegateOptionsDefault` turns into these.

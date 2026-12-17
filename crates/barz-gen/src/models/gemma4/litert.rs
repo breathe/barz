@@ -28,6 +28,8 @@
 //! passing none, and the kernels write the slots `param_tensor` names. The embedders stay on
 //! the CPU.
 
+pub mod vision;
+
 use crate::causal_lm::{CausalLm, Error, Result};
 use crate::tokenizer::TokenId;
 use barz_litert::{
