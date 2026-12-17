@@ -627,6 +627,12 @@ Radeon 8060S through Vulkan) it is the same: within 1.1e-5 and 2.5e-5 on the CPU
 and 1.5e-5 on the GPU, and the same boxes. The converted model, the reference's matches and
 its boxes are byte for byte the same files on the two systems.
 
+More CPU threads change nothing here, unlike Gemma 4's decoder: at 1, 2, 4 and 8 threads on
+the M5, and those and 16 on Zen 5, both outputs for both photographs are bit for bit one
+thread's, on each of eight runs, and so are the boxes (`examples/liftfeat_threads.rs`). So
+for this network threads are speed alone: the network takes 42 ms on one thread and 20 on
+four on the M5, 97 ms and 14 on sixteen on Zen 5 (`examples/liftfeat_bench.rs`).
+
 **Not built:** Nothing is measured for speed through barz, or on a phone: matching is 1024 x 1024
 dot products of 64 values a frame, in plain Rust. A thing that itself moves is not
 followed, only a scene the camera moves through; and a box placed by the whole image's
