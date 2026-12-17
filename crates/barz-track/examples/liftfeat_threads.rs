@@ -34,6 +34,8 @@ fn far(a: &[f32], b: &[f32]) -> f32 {
 
 /// The heatmap and the descriptor grid for one image.
 type Outputs = (Vec<f32>, Vec<f32>);
+/// Each box followed: its corners, or None where it was not found.
+type Boxes = Vec<Option<[f64; 4]>>;
 
 fn main() {
     let dir = barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA");
@@ -93,7 +95,7 @@ fn main() {
             .collect()
     };
 
-    let mut one: Option<(Vec<Outputs>, Vec<Option<[f64; 4]>>)> = None;
+    let mut one: Option<(Vec<Outputs>, Boxes)> = None;
     for count in threads {
         let mut model: Box<dyn LoadedModel> = runtime
             .load_with(
