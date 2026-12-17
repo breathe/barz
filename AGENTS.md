@@ -26,6 +26,10 @@
   outputs of passes. Never `nix build` with an out-link or `--add-root`; an output nothing
   of provable's holds is collected (the Gemma 4 weights were, and took a 10 GB fetch to get
   back). `nix build --no-link` is fine for looking at something.
+- After a commit that changes `provable.builds` (or what they build from) passes its check,
+  run `provable build` (outside the sandbox, at the clean commit): its lock is the new root.
+  Nothing does it in the background while barz has no gate. Tell the user first: the cache's
+  credentials may ask for Touch ID.
 - Nix only sees files Git tracks: `git add` a new file before building.
 - `x86_64-linux` is checked on `max-framework` (`ssh max-framework`; its login shell is
   fish, so run `bash -s`). Push with `git push max-framework main`: its checkout updates in
