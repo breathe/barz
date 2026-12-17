@@ -2,8 +2,9 @@
 
 barz (ben agent runtime z) is a small Rust runtime for on-device generative models.
 
-This document has two parts. The **design** says what barz is, how its parts work and why.
-It describes the system as it stands, and changes when the system does. The **decision
+This document has three parts. The **design** says what barz is, how its parts work and
+why. It describes the system as it stands, and changes when the system does. The **TODO**
+lists what is designed or wanted but not built, with whether to build it. The **decision
 log** at the end records each decision once, dated, with its reason and the measurement
 behind it; entries are added, not rewritten. What is built, and when, is in the code and
 the Git history, not here.
@@ -36,7 +37,7 @@ barz-agent      transcript, history policy, tools, the agent loop
 barz-track      boxes followed between images by a local feature model's matches
 barz-cli        development harness
 barz-testing    test helpers (dev only): GPU proof, memory, test data paths
-bindings/       UniFFI for Swift and Kotlin, PyO3 for Python (designed)
+bindings/       UniFFI for Swift and Kotlin, PyO3 for Python (TODO)
 ```
 
 Each layer depends only on those above it. Models that are not language models use
@@ -148,9 +149,6 @@ same loop for every runtime and model.
 
 `causal_lm::Stages` is a `CausalLm` that shows named values it computed on the way to the
 logits, for the token last decoded, so two implementations can be compared stage by stage.
-
-Designed: prefix snapshots; speculative decoding (Google's bundles carry a drafter and a
-`verify` signature); caches that cannot be cut back past a sliding window.
 
 ### What differs between models, and where it lives
 
@@ -296,10 +294,6 @@ answers. A family's part is a `Format` (render, stop tokens, grammar, streamed t
 a turn back); `barz_agent::gemma4::Gemma4` encodes each image once. Tools are synchronous
 closures.
 
-Designed: replacing old images with placeholders and summarising dropped turns; ephemeral
-parts (retrieved context, rendered last so dropping it rebuilds only the tail); async tools;
-forced runs of tokens fed through prefill.
-
 ## Model conversion
 
 Converting a model is a pure function of the checkpoint, the converter and the recipe, so
@@ -376,22 +370,57 @@ build for iOS.
   entitlements (`scripts/ios/provision.sh` registers them), installs it, copies test data
   once, and launches it, with `--each-test` once per test.
 
-Designed: the iOS builds as provable host checks; a test host that is an app; packaging as
-XCFrameworks; Swift bindings.
-
 ## Build
 
 - **The flake**: the Rust toolchain for `aarch64-darwin`, `x86_64-linux` and
   `aarch64-linux`; provable's `fmt`, `clippy`, `compile`, `tests` and `tests-gpu` checks.
-  `main` is gated on `aarch64-darwin`'s passes; `x86_64-linux` is checked on max-framework
-  (designed: its passes shared with the gate through the binary cache).
+  `main` is gated on `aarch64-darwin`'s passes; `x86_64-linux` is checked on max-framework.
 - **`provable.builds`**: LiteRT, the model sources, the conversions and the iOS inputs, built
   once per change, pushed to the private binary cache (models uncompressed), and rooted by
   provable's lock.
 - **Test data** made with the converters lives only in the checks' shell (`testEnv`); the
   development shell stays light.
-- Designed: a channel offering LiteRT, barz and the converted models to other repositories;
-  Android through nixpkgs' `androidenv`.
+
+## TODO
+
+Designed or wanted, not built, each with what to do about it: **keep** (build it),
+**measure** (decide on a number), **reconsider** (may not be worth it), or **drop** (unless
+something changes). An item leaves this list when it is built or decided; the decision goes
+in the log.
+
+- **Swift and Kotlin bindings (UniFFI), PyO3 for Python.** Keep: the iOS app needs Swift.
+- **Retrieval (RAG), with ephemeral parts.** Keep: a goal from the start, not begun.
+  Retrieved context is a transcript part marked ephemeral and rendered last, next to the
+  message it serves, so dropping it next turn rebuilds only the tail of the cache.
+- **History: old images replaced by a placeholder, dropped turns summarised by the model.**
+  Keep: images cost the most context and memory on a device.
+- **Speculative decoding.** Measure: Google's bundles carry a drafter (`tf_lite_mtp_drafter`)
+  and a `verify` signature, and its README reports up to about twice the GPU decode rate.
+- **Forced runs of tokens fed through prefill**, not one decode each (the grammar forces
+  whole stretches of a tool call). Measure, with the grammar's cost.
+- **iOS: a test host that is an app, XCFramework packaging, the iOS builds as provable host
+  checks.** Keep: needed to ship, and to stop working around the launch watchdog.
+- **Google's bundle on the GPU: its prefill and decode part** by 0.13–0.18 of the largest
+  logit, at any precision, where its CPU and barz's bundle agree. Keep: understand before
+  an app uses it.
+- **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
+  checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
+- **Qwen.** Keep: the second family, brought up on the transformers backend before any
+  conversion. A tensor-ops trait, MLX and ONNX wait for a model that needs them.
+- **`barz diff`, and stages inside the decoder** (a conversion with intermediate outputs).
+  Reconsider: lockstep and the stages barz already sees cover most of it.
+- **LiftFeat matching on several threads or in f32.** Keep: it is now the larger part of a
+  GPU frame (16–17 ms of 43 on the iPhone).
+- **A channel** offering LiteRT, barz and the converted models to other repositories. Keep,
+  when one needs them.
+- **Prefix snapshots.** Reconsider: the prefix rule already reuses a cache; snapshots matter
+  only for switching among several conversations.
+- **Async tools.** Reconsider: synchronous closures may be enough on a device.
+- **Caches that cannot be cut back past a sliding window.** Drop until a backend has one;
+  LiteRT's and the transformers worker's can be cut back anywhere.
+- **The renderer reporting each message's token span.** Drop: planning by comparing inputs
+  works without it.
+- **Audio** (Google's bundle carries an encoder). Not a goal; decide if the app wants it.
 
 ## Decision log
 
