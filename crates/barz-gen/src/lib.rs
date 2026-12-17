@@ -5,6 +5,7 @@
 
 pub mod causal_lm;
 pub mod chat;
+pub mod constraint;
 pub mod context;
 pub mod models;
 pub mod sampler;

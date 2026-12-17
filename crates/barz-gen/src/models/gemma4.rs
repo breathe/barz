@@ -22,9 +22,12 @@
 //!   left without its result (which ends `<|tool_response>`, for the result to follow), and
 //!   tool results that end the conversation with no content after them.
 
+pub mod grammar;
 pub mod image;
 #[cfg(feature = "litert")]
 pub mod litert;
+
+pub use grammar::ToolGrammar;
 
 use crate::causal_lm::Input;
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};

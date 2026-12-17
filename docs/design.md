@@ -437,6 +437,33 @@ API with an entry point for each special case. barz keeps all of it once, in
    next turn rebuilds only the tail.
 6. **Tools.** Grammar-constrained decoding emits structured tool calls. The loop runs them
    through a registered async tool set, or hands them to the caller.
+
+   **Built:** the constraint and the Gemma 4 grammar; the tool-running loop is still to come.
+   - `barz_gen::constraint::Constraint` says which tokens are allowed next. Its
+     `Session::generate_with` masks the logits to them, and takes a lone allowed token
+     without sampling.
+   - `models::gemma4::ToolGrammar` is Gemma 4's call syntax for the offered tools. Built
+     after the old runtime's (`tinyllm_grammar.hpp`), it closes that one's gaps: typed values
+     beyond strings. It works in stages:
+     - the model writes freely until it emits `<|tool_call>`, so calling is its choice;
+     - then it can only name an offered tool (a trie over their `call:{name}{`);
+     - then each required argument, in the renderer's key order, typed by its schema: an
+       enum's values, a quoted string, numeric tokens, `true` or `false`;
+     - then the close and `<|tool_response>`.
+     
+     Optional parameters and object or array values are refused when the grammar is built,
+     not half-constrained.
+   - `gemma4::parse_response` reads a call back; it is checked as the renderer's inverse.
+
+   Observed on Gemma 4 E2B, on the CPU and the GPU (`tests/gemma4_agent.rs`):
+   - **A whole tool turn:** the model calls `get_weather{city: "Paris"}`, the result goes
+     back, and it answers "17 degrees Celsius with light rain".
+   - **The grammar holding a call to its schema:** asked for kelvin with
+     `unit: ["celsius", "fahrenheit"]`, the model alone writes `unit:"kelvin"`; under the
+     grammar it writes `unit:"celsius"`.
+   - **Typed values:** an integer and a boolean come out as `days:3, hourly:true`.
+
+   Not yet: forced runs of tokens fed through prefill rather than one decode each.
 7. **Events** stream out of every turn: `TextDelta`, `ToolCall`, `ToolResult`,
    `ContextRebuilt { reason, kept, prefilled }`, `TurnEnd { usage }`. Rebuilds are visible,
    with their cause.

@@ -14,6 +14,7 @@
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
 use barz_gen::chat::{Content, Conversation, Message, Part, Role, ToolCall};
+use barz_gen::constraint::{Constraint, Unconstrained};
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
 use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::models::gemma4::{self, Response, image};
@@ -96,6 +97,17 @@ impl Agent {
     /// session (which reuses what the cache already holds), generated, and parsed. Prints
     /// what the cache did and what the model wrote.
     fn turn(&mut self, conversation: &Conversation, images: &[&[u8]], sizes: &[(usize, usize)]) -> Response {
+        self.turn_with(conversation, images, sizes, &mut Unconstrained)
+    }
+
+    /// [`Agent::turn`], each token constrained by `constraint`.
+    fn turn_with(
+        &mut self,
+        conversation: &Conversation,
+        images: &[&[u8]],
+        sizes: &[(usize, usize)],
+        constraint: &mut dyn Constraint,
+    ) -> Response {
         let rows: Vec<Vec<Arc<[f32]>>> = images
             .iter()
             .zip(sizes)
@@ -114,7 +126,7 @@ impl Agent {
         let mut sampler = SamplerState::new(Sampler::Greedy);
         let (out, stop) = self
             .session
-            .generate(&prompt, 160, &STOP, &mut sampler, |_| true)
+            .generate_with(&prompt, 160, &STOP, &mut sampler, constraint, |_| true)
             .unwrap();
         let plan = self.session.last_plan().unwrap();
         let written = self.tokenizer.decode(&out).unwrap();
@@ -309,4 +321,103 @@ fn image_then_question_on_the_gpu() {
         return;
     }
     image_then_question(Device::Gpu);
+}
+
+/// A weather tool whose `unit` is an enum, and a question asking for a unit it does not
+/// offer. Unconstrained, the model writes what it was asked for; with Gemma 4's tool grammar
+/// the call can only name one of the enum's values.
+fn grammar_keeps_a_call_to_its_schema(device: Device) {
+    let mut agent = Agent::load(device);
+    let weather = json!({"type": "function", "function": {
+        "name": "get_weather",
+        "description": "Gets the current weather in a city.",
+        "parameters": {"type": "object", "properties": {
+            "city": {"type": "string", "description": "The city's name."},
+            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "description": "The temperature unit."}
+        }, "required": ["city", "unit"]}
+    }});
+    let conversation = Conversation {
+        messages: vec![user("What's the weather in Paris? Give me the temperature in kelvin.")],
+        tools: vec![weather.clone()],
+        ..Conversation::default()
+    };
+    let free = agent.turn(&conversation, &[], &[]);
+    eprintln!("[{device:?}] unconstrained: {:?}", free.tool_calls);
+    let free_unit = free.tool_calls[0].arguments.as_ref().unwrap()["unit"].clone();
+    assert_eq!(
+        free_unit,
+        json!("kelvin"),
+        "unconstrained, the model kept to the schema anyway"
+    );
+    let mut grammar = gemma4::ToolGrammar::new(&[weather], &agent.tokenizer).unwrap();
+    let held = agent.turn_with(&conversation, &[], &[], &mut grammar);
+    eprintln!("[{device:?}] constrained:   {:?}", held.tool_calls);
+    assert!(grammar.done(), "the grammar saw no complete call");
+    assert_eq!(held.tool_calls.len(), 1, "{held:?}");
+    let arguments = held.tool_calls[0].arguments.as_ref().unwrap();
+    let unit = arguments["unit"].as_str().unwrap();
+    assert!(["celsius", "fahrenheit"].contains(&unit), "unit {unit:?}");
+    assert!(arguments["city"].as_str().unwrap().contains("Paris"), "{arguments:?}");
+}
+
+#[test]
+fn grammar_keeps_a_call_to_its_schema_on_the_cpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    grammar_keeps_a_call_to_its_schema(Device::Cpu);
+}
+
+#[test]
+fn grammar_keeps_a_call_to_its_schema_on_the_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    grammar_keeps_a_call_to_its_schema(Device::Gpu);
+}
+
+/// A tool with an integer and a boolean: under the grammar the call's values are a number
+/// and a boolean, as the schema says, not strings.
+fn grammar_writes_numbers_and_booleans(device: Device) {
+    let mut agent = Agent::load(device);
+    let forecast = json!({"type": "function", "function": {
+        "name": "get_forecast",
+        "description": "Gets the weather forecast for a city.",
+        "parameters": {"type": "object", "properties": {
+            "city": {"type": "string", "description": "The city's name."},
+            "days": {"type": "integer", "description": "How many days ahead, 1 to 7."},
+            "hourly": {"type": "boolean", "description": "Whether to give hourly detail."}
+        }, "required": ["city", "days", "hourly"]}
+    }});
+    let conversation = Conversation {
+        messages: vec![user(
+            "What's the forecast for Rome for the next three days? Hour by hour, please.",
+        )],
+        tools: vec![forecast.clone()],
+        ..Conversation::default()
+    };
+    let mut grammar = gemma4::ToolGrammar::new(&[forecast], &agent.tokenizer).unwrap();
+    let held = agent.turn_with(&conversation, &[], &[], &mut grammar);
+    eprintln!("[{device:?}] constrained: {:?}", held.tool_calls);
+    assert!(grammar.done(), "the grammar saw no complete call");
+    let arguments = held.tool_calls[0].arguments.as_ref().unwrap();
+    assert_eq!(arguments["days"], json!(3), "{arguments:?}");
+    assert_eq!(arguments["hourly"], json!(true), "{arguments:?}");
+    assert!(arguments["city"].as_str().unwrap().contains("Rome"), "{arguments:?}");
+}
+
+#[test]
+fn grammar_writes_numbers_and_booleans_on_the_cpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    grammar_writes_numbers_and_booleans(Device::Cpu);
+}
+
+#[test]
+fn grammar_writes_numbers_and_booleans_on_the_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    grammar_writes_numbers_and_booleans(Device::Gpu);
 }

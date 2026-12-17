@@ -4,6 +4,7 @@
 //! Generation is then the same loop for every runtime and every model.
 
 use crate::causal_lm::{CausalLm, Error, Input, Result};
+use crate::constraint::{Allowed, Constraint, Unconstrained, mask};
 use crate::context::{Plan, plan};
 use crate::sampler::SamplerState;
 use crate::tokenizer::TokenId;
@@ -99,6 +100,20 @@ impl<M: CausalLm> Session<M> {
         max_tokens: usize,
         stop: &[TokenId],
         sampler: &mut SamplerState,
+        on_token: impl FnMut(TokenId) -> bool,
+    ) -> Result<(Vec<TokenId>, Stop)> {
+        self.generate_with(prompt, max_tokens, stop, sampler, &mut Unconstrained, on_token)
+    }
+
+    /// [`Session::generate`], each token sampled from among those `constraint` allows (a
+    /// lone allowed token taken as it is), and `constraint` told each token chosen.
+    pub fn generate_with(
+        &mut self,
+        prompt: &[Input],
+        max_tokens: usize,
+        stop: &[TokenId],
+        sampler: &mut SamplerState,
+        constraint: &mut dyn Constraint,
         mut on_token: impl FnMut(TokenId) -> bool,
     ) -> Result<(Vec<TokenId>, Stop)> {
         let mut logits = self.feed(prompt)?.to_vec();
@@ -107,7 +122,12 @@ impl<M: CausalLm> Session<M> {
             if out.len() == max_tokens {
                 return Ok((out, Stop::Length));
             }
-            let token = sampler.sample(&logits);
+            let token = match constraint.allowed() {
+                Allowed::Any => sampler.sample(&logits),
+                Allowed::Only([only]) => *only,
+                Allowed::Only(allowed) => sampler.sample(&mask(&logits, allowed)),
+            };
+            constraint.advance(token);
             out.push(token);
             let keep_going = on_token(token);
             // The cache holds every token generated, so a later turn continues from here.
