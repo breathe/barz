@@ -592,7 +592,7 @@ For keeping a box on a thing while the camera moves: the captured image is the r
 and each later frame is matched against it. Nothing of this is a language model; it is
 `barz-infer`'s first real one.
 
-**Built (macOS, CPU and GPU):** `packages.liftfeat-litert` (`models/converters/liftfeat/`)
+**Built (macOS and x86_64-linux, CPU and GPU):** `packages.liftfeat-litert` (`models/converters/liftfeat/`)
 converts LiftFeat (arXiv 2505.03422; `models/sources/liftfeat.nix`, the files barz reads at
 one commit, Apache-2.0 as its README states) to LiteRT at 480 x 640. The published network
 is dense: a 64-value descriptor for each 8 x 8 pixels, after its attention over all cells,
@@ -622,10 +622,12 @@ converted network is within 1.5e-4 (descriptors) and 3.6e-4 (heatmap) of PyTorch
 CPU, and 5.6e-6 and 2.0e-5 on the GPU in full precision, and the boxes are the same to a
 millionth of a pixel on both. The GPU must be asked for full precision
 (`LiteRt::load_with`): in LiteRT's default on Metal, half, the heatmap is 0.13 from
-PyTorch's at its worst and one box lands 7 pixels off.
+PyTorch's at its worst and one box lands 7 pixels off. On x86_64-linux (Zen 5, and a
+Radeon 8060S through Vulkan) it is the same: within 1.1e-5 and 2.5e-5 on the CPU, 2.5e-6
+and 1.5e-5 on the GPU, and the same boxes. The converted model, the reference's matches and
+its boxes are byte for byte the same files on the two systems.
 
-**Not built:** x86_64-linux is not yet run (the conversion and the tests are written for
-it). Nothing is measured for speed through barz, or on a phone: matching is 1024 x 1024
+**Not built:** Nothing is measured for speed through barz, or on a phone: matching is 1024 x 1024
 dot products of 64 values a frame, in plain Rust. A thing that itself moves is not
 followed, only a scene the camera moves through; and a box placed by the whole image's
 transform is right for a flat or distant scene and may be wrong for a near thing.
