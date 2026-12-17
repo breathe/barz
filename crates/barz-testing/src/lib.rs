@@ -122,7 +122,7 @@ fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
 /// This process's memory, in bytes: what it holds now and the most it has held.
 #[derive(Debug, Clone, Copy)]
 pub struct Memory {
-    /// macOS: the physical footprint, which counts GPU (Metal) buffers as well as the
+    /// macOS and iOS: the physical footprint, which counts GPU (Metal) buffers as well as the
     /// process's pages. Linux: the resident set (VmRSS), which counts mapped file pages
     /// touched but not a GPU driver's buffers.
     pub now: u64,
@@ -130,14 +130,20 @@ pub struct Memory {
     pub peak: u64,
 }
 
+// libproc's, which iOS has as macOS does; the libc crate declares it for macOS only.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+unsafe extern "C" {
+    fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::rusage_info_t) -> libc::c_int;
+}
+
 /// This process's memory now.
 pub fn memory() -> Memory {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         // Safety: a zeroed rusage_info_v4 is valid, and proc_pid_rusage writes one.
         unsafe {
             let mut info: libc::rusage_info_v4 = std::mem::zeroed();
-            let ok = libc::proc_pid_rusage(
+            let ok = proc_pid_rusage(
                 libc::getpid(),
                 libc::RUSAGE_INFO_V4,
                 (&mut info as *mut libc::rusage_info_v4).cast(),
@@ -149,7 +155,7 @@ pub fn memory() -> Memory {
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
         let kib = |key: &str| {

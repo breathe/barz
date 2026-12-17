@@ -1,12 +1,12 @@
 //! LiteRT-LM bundles (`.litertlm`): one file holding a model's TFLite graphs, their weights,
 //! its tokenizer and its metadata, as sections.
 //!
-//! A [`Bundle`] maps the file once and verifies its header (the layout LiteRT-LM's
+//! A [`Bundle`] reads and verifies the file's header (the layout LiteRT-LM's
 //! `schema/core/litertlm_header_schema.fbs` defines, read by code `flatc` generates from it).
 //! Nothing is copied: a TFLite graph is handed to LiteRT as a private, copy-on-write map of
 //! its section ([`Bundle::model`]), and its weights stay in their sections, which LiteRT maps itself
 //! ([`Bundle::external_weights`]). A weight several models share is stored, and mapped,
-//! once.
+//! once. The bundle maps nothing itself: the address space a process needs is only what runs.
 //!
 //! The file layout:
 //!
@@ -21,10 +21,11 @@ mod litertlm_header_schema_generated;
 
 use barz_litert::{Environment, ExternalWeights, Model, WeightGroup};
 use litertlm_header_schema_generated::litert::lm::schema as fb;
-use memmap2::{Mmap, MmapOptions};
+use memmap2::MmapOptions;
 use std::fmt;
 use std::fs::File;
 use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// The major version of the format this reader knows.
@@ -119,32 +120,37 @@ impl Section {
     }
 }
 
-/// A LiteRT-LM bundle, mapped.
+/// A LiteRT-LM bundle: its header, read, and its file, open. No part of the file stays mapped
+/// by the bundle: each model maps its own section, LiteRT maps the weights, and the small
+/// sections (the tokenizer, metadata) are read when asked for, which keeps the address space
+/// a process needs to what runs (on iOS, where it is capped).
 #[derive(Debug)]
 pub struct Bundle {
     path: PathBuf,
     file: File,
-    map: Mmap,
     pub version: (u32, u32, u32),
     pub metadata: Vec<(String, Value)>,
     pub sections: Vec<Section>,
 }
 
 impl Bundle {
-    /// Maps the bundle at `path` and reads its header.
+    /// Opens the bundle at `path` and reads its header.
     ///
-    /// The file must not change while the bundle, or any model compiled from it, lives: its
-    /// bytes are read in place (a Nix store path cannot change).
+    /// The file must not change while the bundle, or any model compiled from it, lives: models
+    /// and weights are mapped from it in place (a Nix store path cannot change).
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let file = File::open(&path).map_err(|e| Error::Io(path.clone(), e))?;
-        // Safety: the bundle is read in place, as documented: the file is not to change.
-        let map = unsafe { Mmap::map(&file) }.map_err(|e| Error::Io(path.clone(), e))?;
-        let (version, metadata, sections) = parse(&map)?;
+        let io = |e| Error::Io(path.clone(), e);
+        let file = File::open(&path).map_err(io)?;
+        let file_len = file.metadata().map_err(io)?.len();
+        let mut preamble = [0u8; 32];
+        file.read_exact_at(&mut preamble, 0).map_err(io)?;
+        let mut head = vec![0u8; header_end(&preamble, file_len)?];
+        file.read_exact_at(&mut head, 0).map_err(io)?;
+        let (version, metadata, sections) = parse(&head, file_len)?;
         Ok(Bundle {
             path,
             file,
-            map,
             version,
             metadata,
             sections,
@@ -155,9 +161,13 @@ impl Bundle {
         &self.path
     }
 
-    /// The bytes of `section`.
-    pub fn bytes(&self, section: &Section) -> &[u8] {
-        &self.map[section.range.clone()]
+    /// The bytes of `section`, read from the file.
+    pub fn bytes(&self, section: &Section) -> Result<Vec<u8>> {
+        let mut bytes = vec![0u8; section.range.len()];
+        self.file
+            .read_exact_at(&mut bytes, section.range.start as u64)
+            .map_err(|e| Error::Io(self.path.clone(), e))?;
+        Ok(bytes)
     }
 
     /// The first section of `kind` whose `model_type` is `model_type` (any, when `None`).
@@ -217,7 +227,7 @@ impl Bundle {
             return Ok(None);
         };
         // An 8-byte little-endian uncompressed size, then a zlib stream.
-        let bytes = self.bytes(section);
+        let bytes = self.bytes(section)?;
         let (size, stream) = bytes
             .split_first_chunk::<8>()
             .ok_or_else(|| format("an HF tokenizer section shorter than its size field"))?;
@@ -234,14 +244,25 @@ impl Bundle {
     }
 }
 
-/// Reads the preamble and the header FlatBuffer, verifying it, and checks every section lies
-/// within the file.
-#[allow(clippy::type_complexity)]
-fn parse(file: &[u8]) -> Result<((u32, u32, u32), Vec<(String, Value)>, Vec<Section>)> {
-    if file.len() < 32 || &file[..8] != b"LITERTLM" {
+/// Where the header ends, from the preamble (the file's first 32 bytes), checked against the
+/// file's length.
+fn header_end(preamble: &[u8], file_len: u64) -> Result<usize> {
+    if preamble.len() < 32 || &preamble[..8] != b"LITERTLM" {
         return Err(format("no LITERTLM magic"));
     }
-    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("4 bytes"));
+    let end = u64::from_le_bytes(preamble[24..32].try_into().expect("8 bytes"));
+    usize::try_from(end)
+        .ok()
+        .filter(|&e| e >= 32 && e as u64 <= file_len)
+        .ok_or_else(|| format(format!("a header ending at {end}, past the file")))
+}
+
+/// Reads the preamble and the header FlatBuffer (`head`, the file's bytes up to the header's
+/// end), verifying it, and checks every section lies within the file (`file_len` bytes).
+#[allow(clippy::type_complexity)]
+fn parse(head: &[u8], file_len: u64) -> Result<((u32, u32, u32), Vec<(String, Value)>, Vec<Section>)> {
+    let end = header_end(head, file_len)?;
+    let u32_at = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
     let version = (u32_at(8), u32_at(12), u32_at(16));
     if version.0 != MAJOR_VERSION {
         return Err(format(format!(
@@ -249,12 +270,7 @@ fn parse(file: &[u8]) -> Result<((u32, u32, u32), Vec<(String, Value)>, Vec<Sect
             version.0, version.1, version.2
         )));
     }
-    let header_end = u64::from_le_bytes(file[24..32].try_into().expect("8 bytes"));
-    let header = usize::try_from(header_end)
-        .ok()
-        .filter(|&end| end >= 32 && end <= file.len())
-        .map(|end| &file[32..end])
-        .ok_or_else(|| format(format!("a header ending at {header_end}, past the file")))?;
+    let header = &head[32..end];
     let root =
         fb::root_as_lite_rtlmmeta_data(header).map_err(|e| format(format!("the header does not verify: {e}")))?;
 
@@ -271,7 +287,7 @@ fn parse(file: &[u8]) -> Result<((u32, u32, u32), Vec<(String, Value)>, Vec<Sect
         let range = usize::try_from(o.begin_offset())
             .ok()
             .zip(usize::try_from(o.end_offset()).ok())
-            .filter(|&(begin, end)| begin <= end && end <= file.len())
+            .filter(|&(begin, end)| begin <= end && end as u64 <= file_len)
             .map(|(begin, end)| begin..end)
             .ok_or_else(|| {
                 format(format!(

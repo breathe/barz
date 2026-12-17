@@ -4,22 +4,24 @@
 # development team, installs it, copies test data into the app's own container, and launches
 # it with its output on the console.
 #
-#   run-on-device.sh DEVICE LITERT_LIB TEST_BINARY [--data SRC=DEST]... [--env K=V]... [-- ARGS]
+#   run-on-device.sh DEVICE LITERT_LIB TEST_BINARY [--data SRC=DEST]... [--env K=V]... [--each-test] [-- ARGS]
 #
 # DEVICE is a devicectl identifier. LITERT_LIB holds libLiteRt.dylib and
 # libLiteRtMetalAccelerator.dylib built for iphoneos. Each --data copies SRC (a file or a
 # directory) to DEST under the app's data container (its HOME), once: an existing DEST is
 # kept. --env sets the test's environment (a leading ~/ is the container: see
-# barz_testing::data_path). The team id is read from ~/.barz/team; the profile is the
-# team's wildcard development profile Xcode keeps.
+# barz_testing::data_path). --each-test launches the app once for each test the binary
+# lists (ARGS filtering them), not once for all: see below. The team id is read from
+# ~/.barz/team; the profile is the App ID's own (provision.sh), else the team's wildcard one.
 set -euo pipefail
 device=$1 lib=$2 binary=$3
 shift 3
-data=() env=() args=()
+data=() env=() args=() each=0
 while [ $# -gt 0 ]; do
   case "$1" in
   --data) data+=("$2"); shift 2 ;;
   --env) env+=("$2"); shift 2 ;;
+  --each-test) each=1; shift ;;
   --) shift; args=("$@"); break ;;
   *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
@@ -32,16 +34,26 @@ bundle_id=org.barz.tests
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# The team's wildcard development profile, and the certificate it names that this keychain
-# can sign with.
-profile=
-for p in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/*.mobileprovision; do
-  /usr/bin/security cms -D -i "$p" >"$work/profile.plist" 2>/dev/null || continue
-  [ "$(/usr/bin/plutil -extract Entitlements.application-identifier raw -o - "$work/profile.plist")" = "$team.*" ] || continue
-  profile=$p
-  break
+# The App ID's own development profile (scripts/ios/provision.sh), which carries the
+# kernel entitlements a model this size needs; else the team's wildcard one. Then the
+# certificate it names that this keychain can sign with.
+profile= kernel=
+for want in "$team.$bundle_id" "$team.*"; do
+  for p in "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"/*.mobileprovision; do
+    /usr/bin/security cms -D -i "$p" >"$work/profile.plist" 2>/dev/null || continue
+    [ "$(/usr/bin/plutil -extract Entitlements.application-identifier raw -o - "$work/profile.plist")" = "$want" ] || continue
+    profile=$p
+    break 2
+  done
 done
-[ -n "$profile" ] || { echo "no wildcard development profile for team $team" >&2; exit 1; }
+[ -n "$profile" ] || { echo "no development profile for $bundle_id in team $team" >&2; exit 1; }
+for key in com.apple.developer.kernel.extended-virtual-addressing com.apple.developer.kernel.increased-memory-limit; do
+  if [ "$(/usr/libexec/PlistBuddy -c "Print :Entitlements:$key" "$work/profile.plist" 2>/dev/null)" = true ]; then
+    kernel+="  <key>$key</key><true/>
+"
+  fi
+done
+echo "profile: $(/usr/bin/plutil -extract Name raw -o - "$work/profile.plist")"
 identity=
 for i in $(seq 0 9); do
   der=$(/usr/bin/plutil -extract "DeveloperCertificates.$i" raw -o - "$work/profile.plist" 2>/dev/null) || break
@@ -80,11 +92,11 @@ cat >"$work/entitlements.plist" <<EOF
   <key>application-identifier</key><string>$team.$bundle_id</string>
   <key>com.apple.developer.team-identifier</key><string>$team</string>
   <key>get-task-allow</key><true/>
-</dict></plist>
+$(printf "%b" "$kernel")</dict></plist>
 EOF
 for f in "$app/Frameworks/"*; do /usr/bin/codesign -f -s "$identity" "$f"; done
 /usr/bin/codesign -f -s "$identity" --entitlements "$work/entitlements.plist" "$app"
-echo "signed $app"
+echo "signed $app with: $(/usr/bin/codesign -d --entitlements - --xml "$app" 2>/dev/null | /usr/bin/plutil -convert json -o - - | tr -d "{}\"" )"
 
 x devicectl device install app --device "$device" "$app" >/dev/null
 echo "installed $bundle_id on $device"
@@ -102,5 +114,27 @@ done
 json="{"
 for kv in "${env[@]}"; do json+="\"${kv%%=*}\":\"${kv#*=}\","; done
 json="${json%,}}"
-x devicectl device process launch --device "$device" --console --terminate-existing \
-  --environment-variables "$json" "$bundle_id" "${args[@]}"
+launch() {
+  x devicectl device process launch --device "$device" --console --terminate-existing \
+    --environment-variables "$json" "$bundle_id" "$@"
+}
+if [ "$each" = 0 ]; then
+  launch "${args[@]}"
+  exit
+fi
+# One launch a test: iOS kills an app that has not finished launching 20 seconds after it
+# started (the launch watchdog, 0x8BADF00D), and a test binary never tells it it has. A
+# test that passes prints "test result: ok"; the run fails if any does not. (The console
+# ends its lines with CRLF.)
+tests=$(launch --list --format terse "${args[@]}" | tr -d "\r" | sed -n "s/: test\$//p")
+[ -n "$tests" ] || { echo "no tests listed" >&2; exit 1; }
+failed=()
+while IFS= read -r t <&3; do
+  echo "== $t"
+  out=$(launch --exact "$t" "${args[@]}" </dev/null 2>&1 | tr -d "\r") || true
+  printf "%s\n" "$out" | grep -vE "^(INFO|WARNING): "
+  printf "%s\n" "$out" | grep -q "^test result: ok\. 1 passed" || failed+=("$t")
+done 3<<<"$tests"
+echo "$(($(wc -l <<<"$tests") - ${#failed[@]})) of $(wc -l <<<"$tests") tests passed, each in its own launch"
+for t in "${failed[@]}"; do echo "FAILED: $t"; done
+[ ${#failed[@]} = 0 ]

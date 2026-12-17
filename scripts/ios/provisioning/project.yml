@@ -1,0 +1,20 @@
+# The development App ID barz's iOS test app runs under (org.barz.tests), with the
+# capabilities a model this size needs on a phone: Extended Virtual Addressing and
+# Increased Memory Limit. Xcode's automatic signing registers the App ID and makes its
+# profile when this project is built once (scripts/ios/provision.sh); the app it builds is
+# not used. scripts/ios/run-on-device.sh signs barz's test binaries with that profile.
+name: BarzProvisioning
+options:
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  BarzTests:
+    type: application
+    platform: iOS
+    sources: [BarzTests]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: org.barz.tests
+      CODE_SIGN_STYLE: Automatic
+      CODE_SIGN_ENTITLEMENTS: BarzTests/BarzTests.entitlements
+      GENERATE_INFOPLIST_FILE: YES
+      TARGETED_DEVICE_FAMILY: "1"

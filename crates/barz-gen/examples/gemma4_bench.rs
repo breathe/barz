@@ -11,7 +11,8 @@
 //! (`barz_testing::memory`: on macOS the physical footprint, GPU buffers included; on Linux
 //! the resident set, which does not count a GPU driver's buffers). With
 //! `BARZ_BENCH_WEIGHT_CACHE` set to a file, the decoder's CPU weights go through XNNPACK's
-//! weight cache there.
+//! weight cache there; `BARZ_BENCH_THREADS` sets the decoder's CPU threads (else
+//! `CPU_THREADS`).
 
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::chat::{Content, Conversation, Message, Part, Role};
@@ -94,6 +95,10 @@ fn main() {
     };
     // XNNPACK's weight cache, a file it writes the packed weights to once and maps.
     options.cpu.xnnpack_weight_cache = std::env::var_os("BARZ_BENCH_WEIGHT_CACHE").map(PathBuf::from);
+    // The CPU threads, if not the default.
+    if let Ok(t) = std::env::var("BARZ_BENCH_THREADS") {
+        options.cpu.num_threads = Some(t.parse().unwrap());
+    }
     options.max_prefill_rows = std::env::var("BARZ_BENCH_PREFILL_ROWS")
         .ok()
         .map(|r| r.parse().unwrap());

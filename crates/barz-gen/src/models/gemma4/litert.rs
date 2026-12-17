@@ -47,6 +47,15 @@ const PER_LAYER_EMBEDDER: &str = "tf_lite_per_layer_embedder";
 /// compile (LiteRT-LM's converter uses this prime so that no other size equals it).
 pub const EXPORTED_CACHE_LENGTH: i64 = 32771;
 
+/// The threads Gemma 4 runs on the CPU with by default, the decoder and the vision encoder
+/// alike: one, the only count with which its outputs are exact everywhere. On more, XNNPACK's
+/// outputs move: prefill and decoding each token part (by a KL of 0.03 at 4 threads), on the
+/// Mac from 3 threads and on the A18 Pro from 2, and on the Mac from 3 they change from run to
+/// run. Against the transformers reference 4 threads measure the same as 1. On the M5, 4
+/// threads (Google's benchmarks' count) run prefill 2.7 and decode 1.8 times as fast as 1;
+/// the GPU, the fast path, is faster still on every device measured.
+pub const CPU_THREADS: u32 = 1;
+
 /// How to load Gemma 4 from a bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -55,10 +64,10 @@ pub struct Options {
     pub max_positions: usize,
     /// The environment's options; the cache length is added to its magic numbers.
     pub environment: EnvironmentOptions,
-    /// How the decoder runs on the CPU. Setting `xnnpack_weight_cache` to a file the app owns is
-    /// worth it: XNNPACK then packs the weights once into that file and maps them (on the M5,
-    /// 1.0 GB after loading instead of 2.8 GB, and faster loads). The default asks XNNPACK for
-    /// consistent arithmetic:
+    /// How the decoder runs on the CPU: by default on [`CPU_THREADS`] threads. Setting
+    /// `xnnpack_weight_cache` to a file the app owns is worth it: XNNPACK then packs the
+    /// weights once into that file and maps them (on the M5, 1.0 GB after loading instead of
+    /// 2.8 GB, and faster loads). The default asks XNNPACK for consistent arithmetic:
     /// otherwise, on x86, it runs a prefill's rows with other kernels than a decode's single
     /// row, and a cache filled by prefill differs from one filled token by token (by a
     /// quarter of the largest logit, on Zen 5). A session's cache reuse rests on their
@@ -98,7 +107,7 @@ impl Default for Options {
             environment: EnvironmentOptions::default(),
             cpu: CpuOptions {
                 xnnpack_flags: Some(XnnpackFlags::DEFAULT | XnnpackFlags::SLOW_CONSISTENT_ARITHMETIC),
-                num_threads: None,
+                num_threads: Some(CPU_THREADS),
                 xnnpack_weight_cache: None,
             },
             device: Device::Cpu,

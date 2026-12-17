@@ -45,7 +45,11 @@ fn agent(device: Device, max_positions: usize) -> Agent<Gemma4LiteRt, Gemma4> {
         let vision = Gemma4Vision::load(
             &bundle,
             VisionOptions {
+                // The vision encoder on the decoder's device, unless BARZ_VISION_ON_CPU keeps it on
+                // the CPU: an iPhone 16 Pro's Metal delegate refuses one of its nodes
+                // (docs/design.md, "iOS (spike)").
                 accelerators: match device {
+                    _ if std::env::var_os("BARZ_VISION_ON_CPU").is_some() => Accelerators::CPU,
                     Device::Cpu => Accelerators::CPU,
                     Device::Gpu => Accelerators::GPU,
                 },

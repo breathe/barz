@@ -39,7 +39,8 @@ pub struct VisionOptions {
     /// executor's: fp32 (LiteRT's GPU default is fp16, too coarse for the encoder: its output
     /// differed from the CPU's almost entirely) and constants shared between signatures.
     pub gpu: GpuOptions,
-    /// How the encoder runs on the CPU, when it does.
+    /// How the encoder runs on the CPU, when it does: by default on [`super::CPU_THREADS`]
+    /// threads.
     pub cpu: CpuOptions,
 }
 
@@ -48,7 +49,10 @@ impl Default for VisionOptions {
         VisionOptions {
             environment: EnvironmentOptions::default(),
             accelerators: Accelerators::CPU,
-            cpu: CpuOptions::default(),
+            cpu: CpuOptions {
+                num_threads: Some(super::CPU_THREADS),
+                ..CpuOptions::default()
+            },
             gpu: GpuOptions {
                 precision: Some(GpuPrecision::Fp32),
                 constant_tensors_sharing: Some(true),

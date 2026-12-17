@@ -248,6 +248,14 @@
           inherit (self.packages.${system pkgs}) litert gemma-4-e2b-it-hf;
         }
         // converters pkgs
+        # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
+        # rooted here like the rest, so a collection does not take them between builds.
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          inherit (self.packages.${system pkgs}) rust-ios;
+          litert-ios-source = (litert pkgs).iosSource;
+          litert-ios-accelerator = (litert pkgs).sources.iosAccelerators.iphoneos;
+          litert-ios-simulator-accelerator = (litert pkgs).sources.iosAccelerators.iphonesimulator;
+        }
       );
 
       provable.targets.main.checks = nixpkgs.lib.genAttrs mainSystems (_: [

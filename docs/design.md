@@ -405,6 +405,17 @@ Two findings set the CPU's defaults:
 - **XNNPACK's weight cache** (`CpuOptions::xnnpack_weight_cache`, a file the app owns). The
   CPU repacks the weights into XNNPACK's layout. With the cache it writes them once, 1.3 GB,
   and maps them: 1.0 GB after loading instead of 2.8 GB, and loads of 0.5 s instead of 0.8 s.
+- **One thread** (`gemma4::litert::CPU_THREADS`, LiteRT's own default too, now set
+  explicitly; the vision encoder likewise). It is the only count with which the CPU's
+  outputs are exact everywhere. On more, XNNPACK's outputs move. Prefill and decoding each
+  token part, by a KL of 0.03 at 4 threads: on the M5 from 3 threads, on the A18 Pro from 2.
+  On the M5 from 3 threads they also change from run to run (at 8, by a KL of up to 0.2 from
+  1 thread's). It is not barz's in-place cache: decoding from a copy of it moves the same.
+  Against the transformers reference, 4 threads measure as 1 (0.754 top-1, mean KL 0.596).
+  On the M5, 4 threads (Google's benchmarks' count) run prefill 2.7 times (544 tok/s) and
+  decode 1.8 times (46 tok/s) as fast; 8 speed only prefill further. The GPU is faster still
+  on every device measured, so the CPU keeps exactness (`CpuOptions::num_threads` asks for
+  more).
 
 The embedders run once per token (a table lookup each), as LiteRT-LM runs them: 948 tokens'
 inputs take 5–13 ms of a 4.8 s prefill.
@@ -605,35 +616,46 @@ The pieces:
 - **On a device:** `scripts/ios/run-on-device.sh`:
   - it wraps a test binary as a minimal app, with libLiteRt and the accelerator in
     `Frameworks`;
-  - it signs it with the team in `~/.barz/team` and its wildcard development profile;
+  - it signs it with the team in `~/.barz/team` and the App ID `org.barz.tests`'s own
+    development profile, with the kernel entitlements that profile grants
+    (`increased-memory-limit`, `extended-virtual-addressing`). `scripts/ios/provision.sh`
+    registers the App ID with those capabilities and has Xcode make the profile, once per
+    team, through a throwaway XcodeGen project (`scripts/ios/provisioning`);
   - it installs it, copies the test data into the app's container once, and launches it with
-    its output on the console.
+    its output on the console; with `--each-test`, once per test. iOS kills an app that has
+    not finished launching 20 s after it started (the launch watchdog, `0x8BADF00D`), and a
+    test binary never says it has.
 
 ### Observed
 
 - **Simulator** (iPhone 17, iOS 27.2): every Gemma 4 test and every agent test passes on the
   CPU and on Metal, with the Mac's answers. The GPU matches the CPU with mean KL 0.0340, as
   on the Mac.
-- **iPhone 16 Pro:**
-  - "Paris" on the CPU and on the GPU, and prefill agreeing with decoding on both (GPU:
-    2.8×10⁻⁶).
-  - Three things fail, all to be solved before an app:
-    - **Memory.** An app's memory and address space are capped well below the phone's 8 GB.
-      Holding the CPU model and then the GPU model in one process, iOS killed the app
-      (signal 9). XNNPACK's weight cache could not map its 1.3 GB file beside the mapped
-      2.8 GB bundle (`Cannot allocate memory`), and fell back to packing in memory. Apple's
-      `increased-memory-limit` and `extended-virtual-addressing` entitlements need an
-      explicit App ID (the wildcard profile cannot carry them). A smaller bundle (the
-      published 2.48 GB mixed 2/4/8-bit one) and one device per process would also help.
-    - **The vision encoder on the A18 Pro's GPU.** The Metal delegate refuses one of its
-      `STABLEHLO_COMPOSITE` nodes, which it takes on the Mac and in the simulator. With no
-      CPU kernel for the composite, compiling fails, so the agent tests, which load vision on
-      their device, fail on the phone's GPU. The text decoder is unaffected. Next: vision on
-      the CPU beside a GPU decoder, or find what the A18's delegate rejects.
-    - **Packaging.** App Store packaging needs each dylib as a framework in an XCFramework,
-      as the old runtime did. Not done; a development install takes loose dylibs.
-- **Not yet:** the iOS builds as provable host checks (until then nothing roots their Nix
-  inputs, and a garbage collection took them once), and the bindings (UniFFI to Swift).
+- **iPhone 16 Pro**, each test in its own launch: every Gemma 4 test and every agent test
+  passes on the CPU and on the GPU, the vision encoder on the GPU included, with the
+  Mac's answers (GPU against CPU: mean KL 0.034; prefill against decode on the GPU:
+  2.8×10⁻⁶).
+  - **Memory.** An app's memory and address space are capped well below the phone's 8 GB:
+    without the entitlements, mapping the 2.8 GB bundle whole and then each model's sections
+    ran out of address space, XNNPACK could not create its runtime, and the vision encoder
+    failed to compile on the GPU (a `STABLEHLO_COMPOSITE` node, which was memory, not the
+    delegate). Two things fixed it: the entitlements (6.1 GB of headroom,
+    `os_proc_available_memory`), and the bundle no longer mapped whole
+    (`barz_litertlm::Bundle` reads its header and maps each model's sections alone).
+  - **Nothing is held after a model is dropped.** Measured by loading and dropping Gemma 4
+    in one process (`vmmap`, `lsof`, the footprint): the file handles close, LiteRT frees
+    what it allocated, and Metal frees the GPU's memory within a second of the drop. On the
+    phone the footprint falls to 25–50 MiB. On the Mac, malloc keeps about 0.4 GB of freed
+    large blocks after a CPU model is dropped, counted in the footprint; `MallocLargeCache=0`
+    in the environment at launch keeps none, and `malloc_zone_pressure_relief` gives none
+    back.
+  - **The kills that remained were the launch watchdog**, not memory: a whole test binary
+    in one launch outruns 20 s (hence `--each-test`). An app finishes launching and is not
+    subject to it.
+  - **Packaging.** App Store packaging needs each dylib as a framework in an XCFramework,
+    as the old runtime did. Not done; a development install takes loose dylibs.
+- **Not yet:** the iOS builds as provable host checks (their Nix inputs are rooted through
+  `provable.builds`), a test host that is an app, and the bindings (UniFFI to Swift).
 
 ## Build
 
