@@ -9,14 +9,14 @@
 //! is from the one before it to it, so the first, which pays for the prompt, is left out.
 //! Tokens inside a call (from `<|tool_call>` to its close) are counted apart from free text,
 //! since the grammar acts only inside a call. Of the grammar's own cost, a wrapper times its
-//! steps (`allowed`, `advance`) and records how many tokens each step allowed; masking the
-//! logits to those (`constraint::mask`, then the greedy choice) is timed apart, over the
+//! steps (`allowed`, `advance`) and records how many tokens each step allowed; choosing
+//! among those (`SamplerState::sample_among`, greedily) is timed apart, over the
 //! same sizes, since `Session` does it inside its loop.
 
 use barz_gen::chat::{Conversation, Message, Role, Tool};
-use barz_gen::constraint::{self, Allowed, Constraint, Unconstrained};
+use barz_gen::constraint::{Allowed, Constraint, Unconstrained};
 use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
-use barz_gen::models::gemma4::{self, ToolGrammar};
+use barz_gen::models::gemma4::{self, TokenTexts, ToolGrammar};
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::Session;
 use barz_gen::tokenizer::{TokenId, Tokenizer};
@@ -96,6 +96,13 @@ fn main() {
     )
     .unwrap();
     let mut session = Session::new(lm).unwrap();
+    // The tokenizer's index for the grammar, made once as the agent makes it.
+    let indexed = Instant::now();
+    let texts = std::sync::Arc::new(TokenTexts::new(&tokenizer).unwrap());
+    println!(
+        "indexing the tokenizer's texts for the grammar, once: {:.0} ms",
+        indexed.elapsed().as_secs_f64() * 1e3
+    );
     let id = |piece: &str| tokenizer.piece_to_id(piece).unwrap();
     let (call_open, call_close) = (id("<|tool_call>"), id("<tool_call|>"));
 
@@ -151,8 +158,11 @@ fn main() {
         let prompt = barz_gen::causal_lm::Input::tokens(&tokenizer.encode(&gemma4::render(&conversation).unwrap()));
         for grammar_on in [false, true] {
             let mut results: Vec<Run> = Vec::new();
+            let mut build: Vec<Duration> = Vec::new();
             for _ in 0..runs {
-                let mut grammar = ToolGrammar::new(tools, &tokenizer).unwrap();
+                let built = Instant::now();
+                let mut grammar = ToolGrammar::with_texts(tools, texts.clone()).unwrap();
+                build.push(built.elapsed());
                 let mut free = Unconstrained;
                 let mut timed = Timed {
                     inner: if grammar_on { &mut grammar } else { &mut free },
@@ -192,6 +202,10 @@ fn main() {
                 });
             }
             report(name, grammar_on, &results[1..]);
+            if grammar_on {
+                let ms: Vec<f64> = build[1..].iter().map(|d| d.as_secs_f64() * 1e3).collect();
+                println!("           building the grammar over the index: {} ms", spread(ms));
+            }
         }
     }
 }
@@ -229,8 +243,8 @@ fn report(name: &str, grammar_on: bool, runs: &[Run]) {
     let start = Instant::now();
     for &n in &run.choices {
         let allowed: Vec<TokenId> = (0..n as u32).map(|i| i * 7 % 262_144).collect();
-        let masked = constraint::mask(&logits, &allowed);
-        std::hint::black_box(SamplerState::new(Sampler::Greedy).sample(&masked));
+
+        std::hint::black_box(SamplerState::new(Sampler::Greedy).sample_among(&logits, &allowed));
     }
     let mask_per_choice = if run.choices.is_empty() {
         0.0

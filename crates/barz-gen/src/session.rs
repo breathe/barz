@@ -4,7 +4,7 @@
 //! Generation is then the same loop for every runtime and every model.
 
 use crate::causal_lm::{CausalLm, Error, Input, Result};
-use crate::constraint::{Allowed, Constraint, Unconstrained, mask};
+use crate::constraint::{Allowed, Constraint, Unconstrained};
 use crate::context::{Plan, plan};
 use crate::sampler::SamplerState;
 use crate::tokenizer::TokenId;
@@ -125,7 +125,7 @@ impl<M: CausalLm> Session<M> {
             let token = match constraint.allowed() {
                 Allowed::Any => sampler.sample(&logits),
                 Allowed::Only([only]) => *only,
-                Allowed::Only(allowed) => sampler.sample(&mask(&logits, allowed)),
+                Allowed::Only(allowed) => sampler.sample_among(&logits, allowed),
             };
             constraint.advance(token);
             out.push(token);

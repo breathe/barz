@@ -281,10 +281,17 @@ barz keeps it once, in `barz-agent`, with no strategies to choose.
    turn keeps everything; a tool result is an append.
 5. **Tools**: the model writes freely until it emits `<|tool_call>`, so calling is its
    choice; from there a grammar (`gemma4::ToolGrammar` over `constraint::Constraint`) allows
-   only an offered tool's name, then each required argument typed by its schema (an enum's
-   values, a quoted string, numeric tokens, `true` or `false`), then the close. Optional
-   parameters and object or array values are refused when the grammar is built, not
-   half-constrained. `gemma4::parse_response` reads a call back.
+   only an offered tool's name, then its arguments as the JSON Schema of its parameters
+   says: required keys present and optional ones at the model's choice, in the renderer's
+   order; enums, strings, numbers, booleans, nested objects, arrays (within `minItems` and
+   `maxItems`) and `null` where allowed; then the close. The schema becomes a graph walked
+   as a set of positions, and text is matched by character, so the model writes the call in
+   its own tokens (`}]` as one where it would). What it cannot constrain fully (`anyOf`,
+   several types, objects without `properties`, arrays without `items`) is refused when the
+   grammar is built, not half-constrained. The tokenizer's index the grammar matches against
+   (`TokenTexts`) is made once and shared; the sampler chooses among the allowed tokens
+   alone (`SamplerState::sample_among`), never masking the whole vocabulary.
+   `gemma4::parse_response` reads a call back.
 6. **Events** stream out of every turn: `TextDelta`, `ToolCall`, `ToolResult`,
    `ContextRebuilt { reason, kept, prefilled }`, `TurnEnd { usage }`.
 
@@ -526,3 +533,13 @@ Each entry: the decision, why, and what it rests on. Newest last.
   The grammar's own steps take under 2 µs a token. A call of about 20 tokens has 17–18
   forced (one token allowed, so nothing is sampled) and 1–3 real choices (2 to 76 tokens),
   each masked in 0.1–0.4 ms. In free text it allows anything and masks nothing.
+- **The tool grammar takes the JSON Schema that MCP, OpenAI and Gemma's own template use:
+  nested objects, arrays, optional and nullable parameters, matched by character.** An app's
+  tools want them (a list of boxes, each an object), and Gemma's template can express them.
+  Matching by token failed on them: forced to write `}` alone where it wanted `}]`, the
+  model wrote `y1:22000…` instead. By character, it writes the list of boxes in its own
+  tokens. Measured as before, writing speed is the same with the grammar on and off (M5 GPU
+  about 165–175 tok/s, CPU about 21–24): its steps take 12–16 µs a token, about 80 while a
+  number is written, and a choice under 1 µs, since the sampler chooses among the allowed
+  tokens only. Building a grammar over the tokenizer's shared index takes under 0.1 ms; the
+  index, once per tokenizer, 63–72 ms.

@@ -421,3 +421,61 @@ fn grammar_writes_numbers_and_booleans_on_the_gpu() {
     }
     grammar_writes_numbers_and_booleans(Device::Gpu);
 }
+
+/// A tool taking a list of boxes, each an object, with an optional colour: under the grammar
+/// the call is a list of well-formed boxes, one for each thing asked for.
+fn grammar_writes_a_list_of_objects(device: Device) {
+    let mut agent = Agent::load(device);
+    let draw = json!({"type": "function", "function": {
+        "name": "draw_boxes",
+        "description": "Draws labelled boxes on the photo, in pixels.",
+        "parameters": {"type": "object", "properties": {
+            "boxes": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "properties": {
+                "label": {"type": "string", "description": "What is in the box."},
+                "x0": {"type": "integer"}, "y0": {"type": "integer"},
+                "x1": {"type": "integer"}, "y1": {"type": "integer"}
+            }, "required": ["label", "x0", "y0", "x1", "y1"]}},
+            "color": {"type": "string", "enum": ["red", "green", "blue"], "description": "The boxes' colour."}
+        }, "required": ["boxes"]}
+    }});
+    let conversation = Conversation {
+        messages: vec![user(
+            "Draw a box around the chair, from (10, 20) to (110, 220), and one around the table, \
+             from (200, 50) to (400, 300).",
+        )],
+        tools: vec![draw.clone()],
+        ..Conversation::default()
+    };
+    let mut grammar = gemma4::ToolGrammar::new(&[draw], &agent.tokenizer).unwrap();
+    let held = agent.turn_with(&conversation, &[], &[], &mut grammar);
+    eprintln!("[{device:?}] constrained: {:?}", held.tool_calls);
+    assert!(grammar.done(), "the grammar saw no complete call");
+    let arguments = held.tool_calls[0].arguments.as_ref().unwrap();
+    let boxes = arguments["boxes"].as_array().unwrap();
+    assert_eq!(boxes.len(), 2, "{arguments:?}");
+    for b in boxes {
+        assert!(b["label"].is_string(), "{b:?}");
+        for corner in ["x0", "y0", "x1", "y1"] {
+            assert!(b[corner].is_i64(), "{corner} of {b:?}");
+        }
+    }
+    let labels: Vec<&str> = boxes.iter().map(|b| b["label"].as_str().unwrap()).collect();
+    assert!(labels.iter().any(|l| l.contains("chair")), "{labels:?}");
+    assert!(labels.iter().any(|l| l.contains("table")), "{labels:?}");
+}
+
+#[test]
+fn grammar_writes_a_list_of_objects_on_the_cpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    grammar_writes_a_list_of_objects(Device::Cpu);
+}
+
+#[test]
+fn grammar_writes_a_list_of_objects_on_the_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    grammar_writes_a_list_of_objects(Device::Gpu);
+}

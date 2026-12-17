@@ -27,7 +27,7 @@ pub mod image;
 #[cfg(feature = "litert")]
 pub mod litert;
 
-pub use grammar::ToolGrammar;
+pub use grammar::{TokenTexts, ToolGrammar};
 
 use crate::causal_lm::Input;
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};

@@ -37,6 +37,20 @@ impl SamplerState {
         }
     }
 
+    /// The next token among `allowed` (not empty): what [`SamplerState::sample`] chooses from
+    /// `logits` with every other token masked out, the same draw for the same state, without
+    /// masking the whole vocabulary (a grammar allows a few tokens of 262,144).
+    pub fn sample_among(&mut self, logits: &[f32], allowed: &[TokenId]) -> TokenId {
+        // In id order, so equals still resolve to the lowest id.
+        let mut allowed = allowed.to_vec();
+        allowed.sort_unstable();
+        let subset: Vec<f32> = allowed
+            .iter()
+            .map(|&t| logits.get(t as usize).copied().unwrap_or(f32::NEG_INFINITY))
+            .collect();
+        allowed[self.sample(&subset) as usize]
+    }
+
     /// The next token. `logits` must not be empty.
     pub fn sample(&mut self, logits: &[f32]) -> TokenId {
         match self.sampler {
@@ -118,6 +132,45 @@ impl SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sampling_among_allowed_tokens_is_sampling_the_masked_logits() {
+        let logits: Vec<f32> = (0..1000u32).map(|i| ((i * 7919) % 211) as f32 / 17.0).collect();
+        // Out of order, with ties among them.
+        let allowed: Vec<TokenId> = vec![900, 3, 211, 422, 17, 633, 5];
+        let samplers = [
+            Sampler::Greedy,
+            Sampler::Random {
+                temperature: 0.8,
+                top_k: 0,
+                top_p: 1.0,
+                seed: 1,
+            },
+            Sampler::Random {
+                temperature: 1.3,
+                top_k: 3,
+                top_p: 0.9,
+                seed: 2,
+            },
+            Sampler::Random {
+                temperature: 0.5,
+                top_k: 20,
+                top_p: 0.5,
+                seed: 3,
+            },
+        ];
+        for sampler in samplers {
+            let (mut whole, mut among) = (SamplerState::new(sampler.clone()), SamplerState::new(sampler.clone()));
+            for _ in 0..200 {
+                let masked = crate::constraint::mask(&logits, &allowed);
+                assert_eq!(
+                    whole.sample(&masked),
+                    among.sample_among(&logits, &allowed),
+                    "{sampler:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn greedy_takes_the_highest_and_the_lowest_id_among_equals() {

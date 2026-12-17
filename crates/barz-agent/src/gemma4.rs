@@ -6,10 +6,10 @@ use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::Constraint;
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
-use barz_gen::models::gemma4::{self, ToolGrammar, image};
+use barz_gen::models::gemma4::{self, TokenTexts, ToolGrammar, image};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Gemma 4's stop tokens: `<eos>`, `<turn|>`, and `<|tool_response>` (a call awaiting its
 /// result).
@@ -25,6 +25,9 @@ pub struct Gemma4 {
     /// long as its pixels are shared.
     encoded: HashMap<(usize, usize), Vec<Arc<[f32]>>>,
     tool_call: Option<TokenId>,
+    /// The tokenizer's texts for the tool grammar, made at the first turn that needs one
+    /// and kept: the grammar is built anew each round, its index is not.
+    texts: OnceLock<Arc<TokenTexts>>,
 }
 
 impl std::fmt::Debug for Gemma4 {
@@ -48,6 +51,7 @@ impl Gemma4 {
             budget,
             encoded: HashMap::new(),
             tool_call,
+            texts: OnceLock::new(),
         }
     }
 
@@ -94,7 +98,15 @@ impl Format for Gemma4 {
     }
 
     fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
-        let grammar = ToolGrammar::new(tools, &self.tokenizer).map_err(|e| Error::Format(e.to_string()))?;
+        let format = |e: gemma4::Error| Error::Format(e.to_string());
+        let texts = match self.texts.get() {
+            Some(texts) => texts.clone(),
+            None => {
+                let texts = Arc::new(TokenTexts::new(&self.tokenizer).map_err(format)?);
+                self.texts.get_or_init(|| texts).clone()
+            }
+        };
+        let grammar = ToolGrammar::with_texts(tools, texts).map_err(format)?;
         Ok(Some(Box::new(grammar)))
     }
 
