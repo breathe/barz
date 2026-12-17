@@ -31,7 +31,7 @@
 
 pub mod vision;
 
-use crate::causal_lm::{CausalLm, Error, Input, Result};
+use crate::causal_lm::{CausalLm, Error, Input, Result, Stages};
 use crate::tokenizer::TokenId;
 use barz_litert::{
     Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, ElementType, Environment, EnvironmentOptions,
@@ -158,6 +158,8 @@ pub struct Gemma4LiteRt {
     position: usize,
     logits: Vec<f32>,
     timings: Timings,
+    /// Whether the last input was given by a decode, whose buffers then hold its embeddings.
+    decoded: bool,
 }
 
 /// Where a [`Gemma4LiteRt`]'s time has gone since it loaded: writing each run's inputs (the
@@ -531,7 +533,37 @@ impl Gemma4LiteRt {
             position: 0,
             logits: vec![0.0; vocab_size],
             timings: Timings::default(),
+            decoded: false,
         })
+    }
+
+    /// One slot of a cache buffer: the values at index `slot` of the one axis that is the
+    /// cache's length, in the order of the other axes (K is `[.., C, width]`, V transposed).
+    fn cache_slot(&self, tensor: &str, slot: usize) -> Result<Vec<f32>> {
+        let buffer = &self.cache.buffers[self.cache.names[tensor]];
+        let dims: Vec<usize> = buffer
+            .tensor_type()
+            .map_err(runtime)?
+            .dims
+            .iter()
+            .map(|&d| d as usize)
+            .collect();
+        let mut axes = (0..dims.len()).filter(|&a| dims[a] == self.max_positions);
+        let (Some(axis), None) = (axes.next(), axes.next()) else {
+            return Err(invalid(format!(
+                "{tensor} is {dims:?}: which axis is the cache's {} positions cannot be told; \
+                 load with another context length",
+                self.max_positions
+            )));
+        };
+        let data = buffer.read::<f32>().map_err(runtime)?;
+        // Elements one apart along the axis are `stride` apart; those of one index along it
+        // come in runs of `stride`, `stride * dims[axis]` apart.
+        let stride: usize = dims[axis + 1..].iter().product();
+        Ok(data
+            .chunks_exact(stride * dims[axis])
+            .flat_map(|outer| outer[slot * stride..(slot + 1) * stride].iter().copied())
+            .collect())
     }
 
     /// Where this model's time has gone since it loaded.
@@ -586,7 +618,61 @@ impl Gemma4LiteRt {
         self.timings.positions += 1;
         self.timings.runs += 1;
         self.position += 1;
+        self.decoded = true;
         Ok(())
+    }
+}
+
+/// The stages the bundle's models leave in barz's own buffers: what the embedders gave the
+/// decoder for the token, and the keys and values each caching layer wrote for it. What the
+/// decoder computes between them stays inside the compiled model.
+impl Stages for Gemma4LiteRt {
+    fn stages(&self) -> Vec<String> {
+        let mut layers: Vec<usize> = self
+            .cache
+            .names
+            .keys()
+            .filter_map(|name| name.strip_prefix("kv_cache_k_")?.parse().ok())
+            .collect();
+        layers.sort_unstable();
+        ["embedding".to_string(), "per_layer_embedding".to_string()]
+            .into_iter()
+            .chain(
+                layers
+                    .into_iter()
+                    .flat_map(|l| [format!("key.{l}"), format!("value.{l}")]),
+            )
+            .collect()
+    }
+
+    fn stage(&mut self, stage: &str) -> Result<Vec<f32>> {
+        if !self.decoded {
+            return Err(invalid(
+                "stages are of the token last decoded, and the last input was not",
+            ));
+        }
+        let cached = |kind: &str, layer: &str| {
+            let tensor = format!("kv_cache_{kind}_{layer}");
+            self.cache.names.contains_key(&tensor).then_some(tensor)
+        };
+        let tensor = match stage.split_once('.') {
+            None if stage == "embedding" => {
+                return Ok(self.decode.embeddings.read::<f32>().map_err(runtime)?.to_vec());
+            }
+            None if stage == "per_layer_embedding" => {
+                return Ok(self
+                    .decode
+                    .per_layer_embeddings
+                    .read::<f32>()
+                    .map_err(runtime)?
+                    .to_vec());
+            }
+            Some(("key", layer)) => cached("k", layer),
+            Some(("value", layer)) => cached("v", layer),
+            _ => None,
+        };
+        let tensor = tensor.ok_or_else(|| invalid(format!("Gemma 4 on LiteRT shows no stage {stage:?}")))?;
+        self.cache_slot(&tensor, self.position - 1)
     }
 }
 
@@ -612,6 +698,7 @@ impl CausalLm for Gemma4LiteRt {
         }
         // The slots past it stay as they are, hidden by the mask until rewritten.
         self.position = position;
+        self.decoded = false;
         Ok(())
     }
 
@@ -660,6 +747,7 @@ impl CausalLm for Gemma4LiteRt {
             self.timings.positions += now.len();
             self.timings.runs += 1;
             self.position += now.len();
+            self.decoded = false;
             rest = later;
         }
         Ok(())

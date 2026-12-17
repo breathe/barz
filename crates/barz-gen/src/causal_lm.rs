@@ -121,6 +121,24 @@ pub trait CausalLm {
     }
 }
 
+/// A causal LM that shows what it computed on the way to the logits: named stages, each the
+/// values it holds for the token last decoded. Two implementations of one model name the
+/// stages they share alike, so where their logits differ the stages say from where
+/// ([`crate::lockstep::lockstep_stages`]).
+///
+/// The names a model family's implementations use, in the order the model computes them:
+/// `embedding` (the token's), `per_layer_embedding` (Gemma 4's per-layer inputs), then
+/// `key.L` and `value.L` for each layer `L` that keeps a cache, which are that layer's
+/// reading of everything computed below it.
+pub trait Stages: CausalLm {
+    /// The stages this can show, in the order the model computes them.
+    fn stages(&self) -> Vec<String>;
+
+    /// `stage`'s values for the token last decoded. Fails for a stage it does not name, or
+    /// when the last input was not given by [`CausalLm::decode`].
+    fn stage(&mut self, stage: &str) -> Result<Vec<f32>>;
+}
+
 /// `inputs` as tokens, or an error for a model that takes only tokens.
 fn only_tokens(inputs: &[Input]) -> Result<Vec<TokenId>> {
     inputs

@@ -12,7 +12,7 @@
 //! Generic over model families: what differs between them is the class transformers loads
 //! ([`Options::model_class`]).
 
-use crate::causal_lm::{CausalLm, Error, Result};
+use crate::causal_lm::{CausalLm, Error, Result, Stages};
 use crate::tokenizer::TokenId;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -22,7 +22,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 const WORKER: &str = include_str!("transformers/worker.py");
 
 /// The protocol this module speaks, which the worker names when it starts.
-const PROTOCOL: u64 = 1;
+const PROTOCOL: u64 = 2;
 
 /// How to start a model on transformers.
 #[derive(Debug, Clone)]
@@ -62,6 +62,8 @@ pub struct Transformers {
     requests: Option<ChildStdin>,
     answers: ChildStdout,
     info: Info,
+    /// The stages the worker shows, as it named them.
+    stages: Vec<String>,
     vocab_size: usize,
     max_positions: usize,
     position: usize,
@@ -105,6 +107,7 @@ impl Transformers {
                 dtype: String::new(),
                 threads: 0,
             },
+            stages: Vec::new(),
             vocab_size: 0,
             max_positions: options.max_positions,
             position: 0,
@@ -152,6 +155,10 @@ impl Transformers {
             dtype: text("dtype"),
             threads: number("threads") as usize,
         };
+        self.stages = hello["stages"]
+            .as_array()
+            .map(|names| names.iter().filter_map(|n| n.as_str()).map(String::from).collect())
+            .unwrap_or_default();
         self.bytes = vec![0; self.vocab_size * 4];
         self.logits = vec![0.0; self.vocab_size];
         Ok(())
@@ -272,6 +279,24 @@ impl CausalLm for Transformers {
         }
         self.position += 1;
         Ok(&self.logits)
+    }
+}
+
+/// transformers' own embeddings of the token, and what each layer of its cache holds for it.
+impl Stages for Transformers {
+    fn stages(&self) -> Vec<String> {
+        self.stages.clone()
+    }
+
+    fn stage(&mut self, stage: &str) -> Result<Vec<f32>> {
+        let mut request = vec![b'S'];
+        request.extend_from_slice(&(stage.len() as u32).to_le_bytes());
+        request.extend_from_slice(stage.as_bytes());
+        self.request(&request)?;
+        let mut bytes = vec![0; self.read_u32()? as usize * 4];
+        self.read(&mut bytes)?;
+        let (floats, _) = bytes.as_chunks::<4>();
+        Ok(floats.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
 }
 

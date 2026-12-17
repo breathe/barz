@@ -348,8 +348,26 @@ one; and in lockstep with the converted bundle on LiteRT's CPU over the chat tex
 agreement is 0.746, mean KL 0.573 over the whole vocabulary (0.567 by the stored
 reference's top-64 lower bound) and the perplexity ratio 1.054, the stored reference's own.
 
-**Designed:** embeddings as inputs (images); each layer's activations, for finding where a
-model goes wrong; `barz diff`.
+**Stages (built).** `barz_gen::causal_lm::Stages` is a `CausalLm` that shows what it computed
+on the way to the logits, as named values for the token last decoded, and
+`lockstep::lockstep_stages` measures each stage two of them both name, at every step, as the
+distance between the two over the reference's size. Gemma 4's two implementations share 32:
+`embedding`, `per_layer_embedding`, and `key.L` and `value.L` for each of the 15 layers that
+keep a cache. On LiteRT these are what the bundle leaves in barz's own buffers (the embedders'
+outputs and the cache's slot for the token; what the decoder computes between them stays
+inside the compiled model); on transformers, its embedding modules and its cache's layers. A
+layer's keys and values are its reading of everything below it, so they place a fault to
+within the caching layers, and the 20 layers after the last of them only through the logits.
+
+Measured in the same test, the bundle on LiteRT's CPU against transformers over the chat
+text, as mean relative distance: the embeddings 0.12 (the int4 tables themselves), the first
+layer's keys 0.08 and values 0.10, growing with depth to 0.28 and 0.34 at the last caching
+layer. Two unrelated vectors are 1.4 apart, so each stage is the same quantity on both, laid
+out alike. Under a fault, the bundle's positions off by one, the embeddings stayed where they
+were and the first layer's keys went to 0.74: the fault shows at the first stage it reaches.
+
+**Designed:** embeddings as inputs (images); stages inside the decoder, which need a bundle
+converted with them as outputs; `barz diff`.
 
 - **Lockstep comparison.** `barz diff` feeds the same token stream to two backends
   (teacher forcing) and compares the logits at every step: KL divergence and top-k

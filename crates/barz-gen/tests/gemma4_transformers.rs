@@ -17,7 +17,7 @@
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
 use barz_gen::causal_lm::{CausalLm, Input};
-use barz_gen::lockstep::lockstep;
+use barz_gen::lockstep::lockstep_stages;
 use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::session::Session;
 use barz_gen::tokenizer::Tokenizer;
@@ -61,6 +61,26 @@ const MAX_FROM_FRESH: f32 = 2e-4;
 /// agreement and the largest mean KL(transformers || barz), in nats.
 const MIN_TOP1: f64 = 0.70;
 const MAX_MEAN_KL: f64 = 0.75;
+
+// The same lockstep, stage by stage: how far each of the bundle's is from transformers', as
+// a share of transformers' size, on average over the chat text's 347 tokens (M5):
+//
+//   embedding 0.122, per_layer_embedding 0.117 (the int4 tables themselves)
+//   key.0 0.076, value.0 0.103; key.4 0.158, value.4 0.187; key.9 0.272, value.9 0.300;
+//   key.14 0.278, value.14 0.345: growing with depth, no stage past 0.35
+//
+// Two unrelated vectors are 1.4 apart, so every stage is the same quantity in both, laid out
+// the same. With the bundle's positions off by one (`input_pos` + 1) the embeddings stayed
+// where they were and every key and value moved: key.0 to 0.74, value.0 to 1.31, key.1 to
+// 0.59. So a fault shows at the first stage it reaches.
+/// The most a stage of the bundle may be from transformers', on average: the embeddings
+/// and the first layer's keys near what was measured, the rest under what a fault gives.
+fn max_stage(stage: &str) -> f64 {
+    match stage {
+        "embedding" | "per_layer_embedding" | "key.0" => 0.16,
+        _ => 0.45,
+    }
+}
 
 /// One text of the stored reference.
 struct Text {
@@ -200,7 +220,17 @@ fn the_live_model_is_the_reference_and_measures_the_bundle() {
     .unwrap();
     let (mut steps, mut agreed, mut kl_sum, mut first_parting) = (0usize, 0usize, 0f64, None);
     let (mut nll_live, mut nll_barz) = (0f64, 0f64);
-    lockstep(&mut live, &mut barz, &chat.ids, |step| {
+    // Per stage both show, in order: its name, the sum and the largest of its relative
+    // distances over the steps.
+    let mut stages: Vec<(String, f64, f64)> = Vec::new();
+    lockstep_stages(&mut live, &mut barz, &chat.ids, |step, diffs| {
+        if stages.is_empty() {
+            stages = diffs.iter().map(|d| (d.stage.clone(), 0.0, 0.0)).collect();
+        }
+        for (stage, diff) in stages.iter_mut().zip(diffs) {
+            stage.1 += diff.relative;
+            stage.2 = stage.2.max(diff.relative);
+        }
         steps += 1;
         agreed += step.agree() as usize;
         kl_sum += step.kl;
@@ -229,6 +259,19 @@ fn the_live_model_is_the_reference_and_measures_the_bundle() {
         piece(parting.top[1]),
         parting.kl
     );
+    eprintln!("{:<22} {:>10} {:>10}", "stage", "mean", "largest");
+    for (stage, sum, largest) in &stages {
+        eprintln!("{stage:<22} {:>10.4} {largest:>10.4}", sum / steps as f64);
+    }
+    // Both embeddings, and a key and a value for each of the 15 layers that keep a cache.
+    assert_eq!(stages.len(), 32, "the stages both show");
+    for (stage, sum, _) in &stages {
+        let (mean, max) = (sum / steps as f64, max_stage(stage));
+        assert!(
+            mean <= max,
+            "stage {stage}: {mean:.4} from transformers' on average, over {max}"
+        );
+    }
     assert_eq!(steps, chat.ids.len());
     assert!(top1 >= MIN_TOP1, "top-1 agreement {top1:.3} < {MIN_TOP1}");
     assert!(mean_kl <= MAX_MEAN_KL, "mean KL {mean_kl:.4} > {MAX_MEAN_KL}");
