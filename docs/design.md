@@ -409,8 +409,10 @@ Two findings set the CPU's defaults:
   and maps them: 1.0 GB after loading instead of 2.8 GB, and loads of 0.5 s instead of 0.8 s.
 - **One thread** (`gemma4::litert::CPU_THREADS`, LiteRT's own default too, now set
   explicitly; the vision encoder likewise). It is the only count with which the CPU's
-  outputs are exact everywhere. On more, XNNPACK's outputs move. Prefill and decoding each
-  token part, by a KL of 0.03 at 4 threads: on the M5 from 3 threads, on the A18 Pro from 2.
+  outputs are exact everywhere. On more, Gemma 4's outputs move: likely its int4 weights
+  and large quantized matmuls, since LiftFeat's float32 network (below) is bit for bit the
+  same at any count. Prefill and decoding each token part, by a KL of 0.03 at 4 threads:
+  on the M5 from 3 threads, on the A18 Pro from 2.
   On the M5 from 3 threads they also change from run to run (at 8, by a KL of up to 0.2 from
   1 thread's). It is not barz's in-place cache: decoding from a copy of it moves the same.
   Against the transformers reference, 4 threads measure as 1 (0.754 top-1, mean KL 0.596).
@@ -592,9 +594,10 @@ For keeping a box on a thing while the camera moves: the captured image is the r
 and each later frame is matched against it. Nothing of this is a language model; it is
 `barz-infer`'s first real one.
 
-**Built (macOS and x86_64-linux, CPU and GPU):** `packages.liftfeat-litert` (`models/converters/liftfeat/`)
-converts LiftFeat (arXiv 2505.03422; `models/sources/liftfeat.nix`, the files barz reads at
-one commit, Apache-2.0 as its README states) to LiteRT at 480 x 640. The published network
+**Built (macOS, x86_64-linux and iOS, CPU and GPU):** `packages.liftfeat-litert`
+(`models/converters/liftfeat/`) converts LiftFeat (arXiv 2505.03422;
+`models/sources/liftfeat.nix`, the files barz reads at one commit, Apache-2.0 as its README
+states) to LiteRT at 480 x 640. The published network
 is dense: a 64-value descriptor for each 8 x 8 pixels, after its attention over all cells,
 and a keypoint probability for each pixel. So the converted model is one fixed-shape
 function, `float32[1, 3, 480, 640]` in 0..1 to `descriptors[1, 64, 60, 80]` and
@@ -633,9 +636,15 @@ thread's, on each of eight runs, and so are the boxes (`examples/liftfeat_thread
 for this network threads are speed alone: the network takes 42 ms on one thread and 20 on
 four on the M5, 97 ms and 14 on sixteen on Zen 5 (`examples/liftfeat_bench.rs`).
 
-**Not built:** Nothing is measured for speed through barz, or on a phone: matching is 1024 x 1024
-dot products of 64 values a frame, in plain Rust. A thing that itself moves is not
-followed, only a scene the camera moves through; and a box placed by the whole image's
+On the iPhone 16 Pro (A18 Pro; `scripts/ios/run-on-device.sh --each-test`, the data copied
+into the app's container) every barz-track test passes, the network on the CPU and on the
+GPU in full precision with the reference's boxes. A frame there: the network 52 ms on one
+thread, 39 on four, 26 on the GPU in full precision and 14 in half; matching and three
+boxes 16–17 ms whatever the device, plain double-precision Rust on one thread, so on the GPU
+it is the larger part of a 43 ms frame (23 a second; 31 ms in half).
+
+**Not built:** matching on more than one thread or in single precision. A thing that itself
+moves is not followed, only a scene the camera moves through; and a box placed by the whole image's
 transform is right for a flat or distant scene and may be wrong for a near thing.
 
 ## iOS (spike)

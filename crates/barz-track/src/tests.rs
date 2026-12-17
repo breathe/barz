@@ -155,7 +155,8 @@ fn a_box_follows_what_most_of_its_matches_agree_on() {
 /// `provable check` always runs it.
 fn reference() -> Option<PathBuf> {
     match std::env::var_os("BARZ_LIFTFEAT_TESTDATA") {
-        Some(dir) => Some(PathBuf::from(dir)),
+        // A leading `~/` is the app's container on an iOS device.
+        Some(_) => Some(barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA")),
         None => {
             eprintln!(
                 "skipped: BARZ_LIFTFEAT_TESTDATA is set only in the checks' shell (`provable run <check>` runs this there)"
