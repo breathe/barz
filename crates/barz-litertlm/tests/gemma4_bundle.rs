@@ -122,7 +122,14 @@ fn embeds_with_weights_mapped_from_the_bundle() {
 /// accelerators (built in October, before the loader's methods stopped returning
 /// absl::Status) this crashed inside the accelerator; LiteRT is now pinned where its
 /// accelerators were rebuilt (nix/litert/sources.nix).
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+///
+/// macOS only, for now. On Linux, Google's prebuilt WebGPU accelerator (of the same commit)
+/// crashes compiling this: the runtime maps the weight and offers it to the delegate
+/// (`compiled_model.cc`: "1 weight tensors available for GPU delegates", external buffer id
+/// 2147483648, top bit set), the delegate creates its WebGPU environment on the device, and
+/// it then dereferences an invalid address before logging anything more. The accelerator is
+/// stripped; `examples/gpu_embed.rs` reproduces it with LiteRT's debug log.
+#[cfg(target_os = "macos")]
 #[test]
 fn embeds_on_the_gpu_as_on_the_cpu() {
     if absent("BARZ_GEMMA4_BUNDLE") {
