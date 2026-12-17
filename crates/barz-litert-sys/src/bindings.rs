@@ -110,6 +110,11 @@ pub struct LiteRtMagicNumberConfigs {
 pub struct LrtCpuOptions {
     _unused: [u8; 0],
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LrtGpuOptions {
+    _unused: [u8; 0],
+}
 pub const LITERT_BUILD_CONFIG_DISABLE_GPU: u32 = 0;
 pub const LITERT_BUILD_CONFIG_DISABLE_NPU: u32 = 1;
 pub const LITERT_HAS_SYNC_FENCE_SUPPORT: u32 = 0;
@@ -490,6 +495,13 @@ pub mod LiteRtHwAccelerators {
     pub const kLiteRtHwAcceleratorNpu: Type = 4;
     pub const _kLiteRtHwAcceleratorNegativeDummy: Type = -1;
 }
+pub mod LiteRtDelegatePrecision {
+    pub type Type = ::core::ffi::c_uint;
+    pub const kLiteRtDelegatePrecisionDefault: Type = 0;
+    pub const kLiteRtDelegatePrecisionFp16: Type = 1;
+    pub const kLiteRtDelegatePrecisionFp32: Type = 2;
+    pub const kLiteRtDelegatePrecisionFp16WithFp32Accum: Type = 3;
+}
 pub mod LiteRtTensorBufferLockMode {
     pub type Type = ::core::ffi::c_uint;
     pub const kLiteRtTensorBufferLockModeRead: Type = 0;
@@ -709,6 +721,49 @@ unsafe extern "C" {
         num_threads: ::core::ffi::c_int,
     ) -> LiteRtStatus::Type;
     pub fn LrtSetCpuOptionsXNNPackFlags(options: *mut LrtCpuOptions, flags: u32) -> LiteRtStatus::Type;
+    pub fn LrtCreateGpuOptions(options: *mut *mut LrtGpuOptions) -> LiteRtStatus::Type;
+    pub fn LrtDestroyGpuOptions(options: *mut LrtGpuOptions);
+    pub fn LrtGetOpaqueGpuOptionsData(
+        options: *const LrtGpuOptions,
+        identifier: *mut *const ::core::ffi::c_char,
+        payload: *mut *mut ::core::ffi::c_void,
+        payload_deleter: *mut ::core::option::Option<unsafe extern "C" fn(arg1: *mut ::core::ffi::c_void)>,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuOptionsConstantTensorsSharing(gpu_options: *mut LrtGpuOptions, enable: bool) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuOptionsInfiniteFloatCapping(gpu_options: *mut LrtGpuOptions, enable: bool) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuOptionsExternalTensorsMode(gpu_options: *mut LrtGpuOptions, enable: bool) -> LiteRtStatus::Type;
+    pub fn LrtAddGpuOptionsExternalTensorPattern(
+        gpu_options: *mut LrtGpuOptions,
+        pattern: *const ::core::ffi::c_char,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtAddGpuOptionsBufferStorageTensorPattern(
+        gpu_options: *mut LrtGpuOptions,
+        pattern: *const ::core::ffi::c_char,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuAcceleratorCompilationOptionsAllowSrcQuantizedFcConvOps(
+        gpu_options: *mut LrtGpuOptions,
+        enable: bool,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuAcceleratorCompilationOptionsPrecision(
+        gpu_options: *mut LrtGpuOptions,
+        precision: LiteRtDelegatePrecision::Type,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuAcceleratorCompilationOptionsPreferTextureWeights(
+        gpu_options: *mut LrtGpuOptions,
+        prefer_texture_weights: bool,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuOptionsUseMetalArgumentBuffers(
+        gpu_options: *mut LrtGpuOptions,
+        use_metal_argument_buffers: bool,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuAcceleratorRuntimeOptionsConvertWeightsOnGpu(
+        gpu_options: *mut LrtGpuOptions,
+        convert_weights_on_gpu: bool,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetGpuOptionsHintFullyDelegatedToSingleDelegate(
+        gpu_options: *mut LrtGpuOptions,
+        hint_fully_delegated_to_single_delegate: bool,
+    ) -> LiteRtStatus::Type;
     pub fn LiteRtCreateCompiledModel(
         environment: LiteRtEnvironment,
         model: LiteRtModel,

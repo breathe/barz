@@ -1,7 +1,7 @@
 use crate::buffer::TensorBuffer;
-use crate::cpu::CpuOptions;
 use crate::error::{Error, Result, call};
 use crate::model::Model;
+use crate::options::{CpuOptions, GpuOptions};
 use crate::weights::ExternalWeights;
 use barz_litert_sys as sys;
 use std::ops::BitOr;
@@ -25,21 +25,23 @@ impl BitOr for Accelerators {
 }
 
 /// How to compile a model.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CompileOptions<'a> {
     pub accelerators: Accelerators,
     /// Where the model's external weights are, if it has any.
     pub external_weights: Option<&'a ExternalWeights>,
     pub cpu: CpuOptions,
+    pub gpu: GpuOptions,
 }
 
 impl Default for CompileOptions<'_> {
-    /// The CPU, no external weights, LiteRT's CPU defaults.
+    /// The CPU, no external weights, LiteRT's defaults for each accelerator.
     fn default() -> Self {
         CompileOptions {
             accelerators: Accelerators::CPU,
             external_weights: None,
             cpu: CpuOptions::default(),
+            gpu: GpuOptions::default(),
         }
     }
 }
@@ -84,7 +86,9 @@ impl CompiledModel {
             accelerators,
             external_weights,
             cpu,
-        } = *options;
+            gpu,
+        } = options;
+        let (accelerators, external_weights) = (*accelerators, *external_weights);
         let mut options = ptr::null_mut();
         unsafe { call!(LiteRtCreateOptions(&mut options))? };
         // The options stay the caller's: destroyed whether or not compiling succeeds. A
@@ -97,6 +101,7 @@ impl CompiledModel {
                     weights.set_on(options)?;
                 }
                 cpu.add_to(options)?;
+                gpu.add_to(options)?;
                 call!(LiteRtCreateCompiledModel(model.env.raw(), model.raw, options, &mut raw))?;
             }
             Ok(raw)
@@ -161,7 +166,8 @@ impl CompiledModel {
 
     /// Runs `signature` like [`CompiledModel::run`], but a buffer may be both an input and an
     /// output (a KV cache that the model reads and updates in place), which `run`'s borrows
-    /// forbid.
+    /// forbid, and an input may be `None`: no buffer, for a tensor the accelerator keeps
+    /// itself (a GPU delegate's external tensors, bound through the outputs).
     ///
     /// # Safety
     ///
@@ -170,7 +176,7 @@ impl CompiledModel {
     pub unsafe fn run_aliased(
         &self,
         signature: usize,
-        inputs: &[&TensorBuffer],
+        inputs: &[Option<&TensorBuffer>],
         outputs: &[&TensorBuffer],
     ) -> Result<()> {
         let sig = self.model.signature(signature)?;
@@ -184,7 +190,7 @@ impl CompiledModel {
                 outputs.len()
             )));
         }
-        let mut ins: Vec<_> = inputs.iter().map(|b| b.raw).collect();
+        let mut ins: Vec<_> = inputs.iter().map(|b| b.map_or(ptr::null_mut(), |b| b.raw)).collect();
         let mut outs: Vec<_> = outputs.iter().map(|b| b.raw).collect();
         unsafe {
             call!(LiteRtRunCompiledModel(

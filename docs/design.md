@@ -164,9 +164,19 @@ it with the bundle's tokenizer and generates greedily through `Session`: "Paris"
 XNNPACK's consistent arithmetic (`barz_litert::XnnpackFlags::SLOW_CONSISTENT_ARITHMETIC`),
 without which x86 runs a prefill's rows with other kernels than a decode's single row and the
 two caches differ by a quarter of the largest logit (Zen 5; the M5 agreed either way). It
-costs nothing measurable on either. On the GPU, LiteRT-LM passes no
-cache inputs (its kernels keep the cache and `param_tensor` says where to write); that mode is
-next.
+costs nothing measurable on either.
+
+On the GPU (`Device::Gpu`, **built**, Metal) the decoder compiles with LiteRT-LM's GPU options
+for Gemma 4 (`barz_litert::GpuOptions`): the cache and `param_tensor` are external tensors,
+so every signature shares them through barz's buffers, bound as outputs only (the inputs pass
+none, `CompiledModel::run_aliased`) while the kernels write the slots `param_tensor` names.
+Precision is fp32, set explicitly: LiteRT's default on Metal is fp16 (its outputs come back
+2 bytes an element), and LiteRT-LM avoids fp16 for Gemma 4. Weights are converted on the GPU,
+the only way the delegate takes mapped weights. The embedders stay on the CPU. Its tests: the
+same answer; prefill and decode agree; and along a 50-position text the GPU picks the CPU's
+token wherever the CPU is at least 95% sure, mean KL 0.034 between them. At the start of a
+chat reply they part (the CPU 99% sure of `**`, the GPU `Blue`), and which is nearer the true
+model is the reference comparison's question.
 
 **Designed:** images as inputs (an `Input` of token ids or image embeddings, at positions
 like any token), prefix snapshots, and optional capabilities some models have: speculative

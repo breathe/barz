@@ -23,14 +23,16 @@
 //! [`EXPORTED_CACHE_LENGTH`]), replaced when the model compiles by the context length asked
 //! for (LiteRT's "magic numbers").
 //!
-//! Only the CPU, for now: on the GPU, LiteRT-LM passes no cache inputs (its kernels keep the
-//! cache themselves and `param_tensor` says where to write), which this does not do yet.
+//! On the GPU ([`Device::Gpu`]) the cache and `param_tensor` are the delegate's external
+//! tensors ([`Options::gpu`]): the cache's buffers are bound as outputs only, the inputs
+//! passing none, and the kernels write the slots `param_tensor` names. The embedders stay on
+//! the CPU.
 
 use crate::causal_lm::{CausalLm, Error, Result};
 use crate::tokenizer::TokenId;
 use barz_litert::{
-    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, EnvironmentOptions, MagicNumber,
-    Signature, TensorBuffer, XnnpackFlags,
+    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, EnvironmentOptions, GpuOptions,
+    GpuPrecision, MagicNumber, Signature, TensorBuffer, XnnpackFlags,
 };
 use barz_litertlm::Bundle;
 use std::collections::HashMap;
@@ -57,10 +59,27 @@ pub struct Options {
     /// quarter of the largest logit, on Zen 5). A session's cache reuse rests on their
     /// being the same.
     pub cpu: CpuOptions,
+    /// Where the decoder runs. The embedders run on the CPU either way: one token at a time,
+    /// a table lookup.
+    pub device: Device,
+    /// How the decoder runs on the GPU, when it does. The default is LiteRT-LM's for Gemma 4:
+    /// the cache and `param_tensor` external (shared by every signature through barz's
+    /// buffers), fp32 (LiteRT-LM's workaround for Gemma 4's precision in fp16), weights
+    /// converted on the GPU (the delegate takes mapped weights only so) and shared between
+    /// signatures.
+    pub gpu: GpuOptions,
+}
+
+/// Where Gemma 4's decoder runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    Cpu,
+    Gpu,
 }
 
 impl Default for Options {
     fn default() -> Self {
+        let state = || vec!["kv_cache_".to_string(), "param_tensor".to_string()];
         Options {
             max_positions: 4096,
             environment: EnvironmentOptions::default(),
@@ -68,11 +87,24 @@ impl Default for Options {
                 xnnpack_flags: Some(XnnpackFlags::DEFAULT | XnnpackFlags::SLOW_CONSISTENT_ARITHMETIC),
                 num_threads: None,
             },
+            device: Device::Cpu,
+            gpu: GpuOptions {
+                precision: Some(GpuPrecision::Fp32),
+                external_tensor_patterns: state(),
+                buffer_storage_tensor_patterns: state(),
+                constant_tensors_sharing: Some(true),
+                infinite_float_capping: Some(true),
+                convert_weights_on_gpu: Some(true),
+                allow_src_quantized_fc_conv_ops: Some(true),
+                hint_fully_delegated_to_single_delegate: Some(true),
+                use_metal_argument_buffers: cfg!(target_os = "macos").then_some(true),
+                prefer_texture_weights: cfg!(target_os = "macos").then_some(false),
+            },
         }
     }
 }
 
-/// Gemma 4's text models from a LiteRT-LM bundle, on LiteRT's CPU, with one sequence's cache.
+/// Gemma 4's text models from a LiteRT-LM bundle, on LiteRT, with one sequence's cache.
 #[derive(Debug)]
 pub struct Gemma4LiteRt {
     embedder: TokenModel,
@@ -81,8 +113,7 @@ pub struct Gemma4LiteRt {
     decode: Step,
     /// The prefill signatures, shortest first.
     prefills: Vec<Step>,
-    /// The cache: one buffer per `kv_cache_*` tensor, named in `Step::inputs`.
-    cache: Vec<TensorBuffer>,
+    cache: Cache,
     max_positions: usize,
     position: usize,
     logits: Vec<f32>,
@@ -160,13 +191,7 @@ struct Step {
 impl Step {
     /// Binds signature `index`'s tensors by name, making the cache's buffers when it is the
     /// first to name them.
-    fn new(
-        decoder: &CompiledModel,
-        index: usize,
-        sig: &Signature,
-        cache_names: &mut HashMap<String, usize>,
-        cache: &mut Vec<TensorBuffer>,
-    ) -> Result<Self> {
+    fn new(decoder: &CompiledModel, index: usize, sig: &Signature, cache: &mut Cache) -> Result<Self> {
         let mut own = HashMap::new();
         let mut inputs = Vec::new();
         for (i, t) in sig.inputs.iter().enumerate() {
@@ -176,17 +201,7 @@ impl Step {
                 "input_pos" => Slot::Positions,
                 "mask" => Slot::Mask,
                 "param_tensor" => Slot::Params,
-                name if name.starts_with("kv_cache_") => {
-                    let next = cache.len();
-                    let slot = *cache_names.entry(name.to_string()).or_insert(next);
-                    if slot == next {
-                        let mut buffer = decoder.input_buffer(index, i).map_err(runtime)?;
-                        // Zeroed: a masked slot weighs nothing only if it holds no NaN.
-                        buffer.write::<f32>().map_err(runtime)?.fill(0.0);
-                        cache.push(buffer);
-                    }
-                    Slot::Cache(slot)
-                }
+                name if name.starts_with("kv_cache_") => Slot::Cache(cache.slot(decoder, index, sig, name)?),
                 name => return Err(invalid(format!("decoder signature {:?}: an input {name:?}", sig.key))),
             };
             if !matches!(slot, Slot::Cache(_)) {
@@ -203,15 +218,7 @@ impl Step {
                     logits = Some(decoder.output_buffer(index, i).map_err(runtime)?);
                     Slot::Logits
                 }
-                name if name.starts_with("kv_cache_") => match cache_names.get(name) {
-                    Some(&slot) => Slot::Cache(slot),
-                    None => {
-                        return Err(invalid(format!(
-                            "decoder signature {:?}: the cache output {name:?} is no input",
-                            sig.key
-                        )));
-                    }
-                },
+                name if name.starts_with("kv_cache_") => Slot::Cache(cache.slot(decoder, index, sig, name)?),
                 _ => {
                     unread.push(decoder.output_buffer(index, i).map_err(runtime)?);
                     Slot::Unread(unread.len() - 1)
@@ -282,7 +289,7 @@ impl Step {
     }
 
     /// Runs this step, reading and updating `cache` in place.
-    fn run(&self, decoder: &CompiledModel, cache: &[TensorBuffer]) -> Result<()> {
+    fn run(&self, decoder: &CompiledModel, cache: &Cache) -> Result<()> {
         let own = |slot: Slot| -> &TensorBuffer {
             match slot {
                 Slot::Embeddings => &self.embeddings,
@@ -291,15 +298,59 @@ impl Step {
                 Slot::Mask => &self.mask,
                 Slot::Params => &self.params,
                 Slot::Logits => self.logits.as_ref().expect("bound in new"),
-                Slot::Cache(i) => &cache[i],
+                Slot::Cache(i) => &cache.buffers[i],
                 Slot::Unread(i) => &self.unread[i],
             }
         };
-        let inputs: Vec<_> = self.inputs.iter().map(|&s| own(s)).collect();
+        // A cache the device keeps is bound through the outputs alone.
+        let inputs: Vec<_> = self
+            .inputs
+            .iter()
+            .map(|&s| (!(cache.on_device && matches!(s, Slot::Cache(_)))).then(|| own(s)))
+            .collect();
         let outputs: Vec<_> = self.outputs.iter().map(|&s| own(s)).collect();
         // Safety: no lock on any buffer is alive: `fill` and `logits` release theirs before
         // they return, and `&self` keeps them from being called during the run.
         unsafe { decoder.run_aliased(self.signature, &inputs, &outputs) }.map_err(runtime)
+    }
+}
+
+/// The KV cache: one buffer per `kv_cache_*` tensor, shared by every signature.
+#[derive(Debug)]
+struct Cache {
+    names: HashMap<String, usize>,
+    buffers: Vec<TensorBuffer>,
+    /// Whether the device keeps the cache (the GPU's external tensors): its buffers are then
+    /// the outputs' and the inputs pass none. Otherwise (the CPU) they are the inputs', passed
+    /// as both input and output.
+    on_device: bool,
+}
+
+impl Cache {
+    /// The slot of the cache tensor `name`, making its buffer (zeroed: a masked slot weighs
+    /// nothing only if it holds no NaN) from signature `index` when it is the first to name it.
+    fn slot(&mut self, decoder: &CompiledModel, index: usize, sig: &Signature, name: &str) -> Result<usize> {
+        if let Some(&slot) = self.names.get(name) {
+            return Ok(slot);
+        }
+        let position = |tensors: &[barz_litert::TensorInfo]| {
+            tensors.iter().position(|t| t.name == name).ok_or_else(|| {
+                invalid(format!(
+                    "decoder signature {:?}: {name:?} is not both input and output",
+                    sig.key
+                ))
+            })
+        };
+        let mut buffer = if self.on_device {
+            decoder.output_buffer(index, position(&sig.outputs)?)
+        } else {
+            decoder.input_buffer(index, position(&sig.inputs)?)
+        }
+        .map_err(runtime)?;
+        buffer.write::<f32>().map_err(runtime)?.fill(0.0);
+        self.buffers.push(buffer);
+        self.names.insert(name.to_string(), self.buffers.len() - 1);
+        Ok(self.buffers.len() - 1)
     }
 }
 
@@ -323,7 +374,10 @@ impl Gemma4LiteRt {
             max_positions,
             mut environment,
             cpu,
+            device,
+            gpu,
         } = options;
+        let on_gpu = device == Device::Gpu;
         if max_positions == 0 || max_positions as i64 >= EXPORTED_CACHE_LENGTH {
             return Err(invalid(format!(
                 "a context of {max_positions} positions; Gemma 4 takes 1 to {}",
@@ -344,21 +398,26 @@ impl Gemma4LiteRt {
         let decoder = CompiledModel::with_options(
             model,
             &CompileOptions {
-                accelerators: Accelerators::CPU,
+                accelerators: if on_gpu { Accelerators::GPU } else { Accelerators::CPU },
                 external_weights: Some(&weights),
                 cpu,
+                gpu,
             },
         )
         .map_err(runtime)?;
 
-        let (mut cache_names, mut cache) = (HashMap::new(), Vec::new());
+        let mut cache = Cache {
+            names: HashMap::new(),
+            buffers: Vec::new(),
+            on_device: on_gpu,
+        };
         let mut decode = None;
         let mut prefills = Vec::new();
         for (index, sig) in signatures.iter().enumerate() {
             if sig.key == "decode" {
-                decode = Some(Step::new(&decoder, index, sig, &mut cache_names, &mut cache)?);
+                decode = Some(Step::new(&decoder, index, sig, &mut cache)?);
             } else if sig.key.starts_with("prefill_") {
-                prefills.push(Step::new(&decoder, index, sig, &mut cache_names, &mut cache)?);
+                prefills.push(Step::new(&decoder, index, sig, &mut cache)?);
             }
         }
         let decode = decode.ok_or_else(|| invalid("the decoder has no decode signature"))?;
