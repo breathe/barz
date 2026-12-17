@@ -92,9 +92,9 @@ pub struct Options {
     pub device: Device,
     /// How the decoder runs on the GPU, when it does. The default is LiteRT-LM's for Gemma 4:
     /// the cache and `param_tensor` external (shared by every signature through barz's
-    /// buffers), fp32 (LiteRT-LM's workaround for Gemma 4's precision in fp16), weights
-    /// converted on the GPU (the delegate takes mapped weights only so) and shared between
-    /// signatures.
+    /// buffers), fp32 (LiteRT-LM's GPU default for any model; LiteRT's own on Metal is
+    /// fp16), weights converted on the GPU (the delegate takes mapped weights only so) and
+    /// shared between signatures.
     pub gpu: GpuOptions,
     /// The most rows a prefill run may take: prefill signatures with more are not used. `None`
     /// is the device's default: 128 on the CPU, every signature on the GPU.
