@@ -536,7 +536,8 @@ impl Assistant {
         agent.tool(
             function(
                 "track",
-                "Switches the camera back to live video and keeps the drawn boxes on their things.",
+                "Switches the camera back to live video and keeps the drawn boxes on their things. A thing \
+                 must have a box before it can be tracked: call draw_box for it first.",
                 json!({}),
                 &[],
             ),
