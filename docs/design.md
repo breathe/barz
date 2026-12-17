@@ -512,3 +512,11 @@ Each entry: the decision, why, and what it rests on. Newest last.
   conversion: 0.12, its int4 tables) and its per-layer embeddings 0.95: those are stored
   unscaled, about 1/18 of barz's size, and at a cosine of 0.86–0.91 from barz's; its token
   embeddings are at 0.88–0.91. Its tables, not only its rounding, differ.
+- **The tool grammar stays on whenever tools are offered: it costs no writing speed.**
+  Measured (`examples/gemma4_grammar_bench.rs`, barz's bundle, greedy, 4,096 positions,
+  five runs after a warm-up, four prompts with the grammar off and on): on the M5's GPU
+  about 170–180 tok/s either way, on its CPU about 23–24, on the Radeon about 80–89, on Zen 5
+  15.4–15.5, inside calls and in free text alike, every difference within the runs' spread.
+  The grammar's own steps take under 2 µs a token. A call of about 20 tokens has 17–18
+  forced (one token allowed, so nothing is sampled) and 1–3 real choices (2 to 76 tokens),
+  each masked in 0.1–0.4 ms. In free text it allows anything and masks nothing.
