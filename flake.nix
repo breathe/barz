@@ -149,13 +149,20 @@
       });
 
       # `fmt`, `clippy`, `compile`, and `tests.<binary>` for each test binary.
+      # The GPU tests (every test named `*gpu*`) are a family of their own, `tests-gpu`, the
+      # only checks given the machine's GPU: on Linux a confined check's /dev otherwise holds
+      # no render device, and Vulkan finds only a software one, too small for Gemma 4.
       provable.checks = forSystems (
         pkgs:
-        provable.lib.cargo {
-          inherit pkgs;
-          src = cargoSrc;
-          shell = self.devShells.${system pkgs}.checks;
-        }
+        let
+          checks = provable.lib.cargo {
+            inherit pkgs;
+            src = cargoSrc;
+            shell = self.devShells.${system pkgs}.checks;
+            apart.gpu = "test(/gpu/)";
+          };
+        in
+        checks // { tests-gpu = checks.tests-gpu // { gpu = true; }; }
       );
 
       provable.homes = [ "CARGO_HOME" ];
@@ -199,6 +206,7 @@
         "clippy"
         "compile"
         "tests"
+        "tests-gpu"
       ]);
     };
 }
