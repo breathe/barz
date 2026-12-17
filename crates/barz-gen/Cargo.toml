@@ -17,6 +17,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]
 barz-testing.workspace = true
+png = "0.18"
 barz-litert.workspace = true
 barz-litertlm.workspace = true
 

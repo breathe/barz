@@ -454,3 +454,73 @@ fn vision_models_on_the_gpu_match_the_reference() {
     assert!(c.worst_mean >= 0.995, "a case's mean row cosine {:.4}", c.worst_mean);
     assert!(c.worst_row >= 0.95, "a row's cosine {:.4}", c.worst_row);
 }
+
+/// A test image, decoded to RGB: PNG's grayscale replicated to three channels, as PIL's
+/// `convert("RGB")` does.
+fn decode_rgb(path: &Path) -> (usize, usize, Vec<u8>) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let mut reader = png::Decoder::new(file).read_info().unwrap();
+    let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut buffer).unwrap();
+    assert_eq!(frame.bit_depth, png::BitDepth::Eight, "{}", path.display());
+    let bytes = &buffer[..frame.buffer_size()];
+    let rgb = match frame.color_type {
+        png::ColorType::Rgb => bytes.to_vec(),
+        png::ColorType::Grayscale => bytes.iter().flat_map(|&g| [g, g, g]).collect(),
+        other => panic!("{}: a {other:?} PNG", path.display()),
+    };
+    (frame.width as usize, frame.height as usize, rgb)
+}
+
+/// barz's preprocessing (`models::gemma4::image`) against transformers' processor: for every
+/// image and budget, the resized size, every resized byte, every patch value and position,
+/// and the soft tokens, exactly.
+#[test]
+fn preprocessing_matches_the_processor_exactly() {
+    use barz_gen::models::gemma4::image::{Rgb8, preprocess, resize, target_size};
+    if absent(VAR) {
+        return;
+    }
+    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    for p in &data.processed {
+        let image = data.images.iter().find(|i| i.name == p.image).unwrap();
+        let (width, height, rgb) = decode_rgb(&image.path);
+        assert_eq!((width, height), (image.width, image.height), "{}", image.name);
+        let rgb = Rgb8 {
+            width,
+            height,
+            pixels: &rgb,
+        };
+        let case = format!("{} at {}", p.image, p.max_soft_tokens);
+        assert_eq!(
+            target_size(height, width, p.max_soft_tokens).unwrap(),
+            (p.height, p.width),
+            "{case}: size"
+        );
+        let pixels = resize(rgb, p.height, p.width);
+        if pixels != p.pixels {
+            let differ = pixels.iter().zip(&p.pixels).filter(|(a, b)| a != b).count();
+            let worst = pixels.iter().zip(&p.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            panic!(
+                "{case}: {differ} of {} resized bytes differ, by up to {worst}",
+                pixels.len()
+            );
+        }
+        let ours = preprocess(rgb, p.max_soft_tokens).unwrap();
+        assert_eq!(ours.soft_tokens, p.num_soft_tokens, "{case}: soft tokens");
+        let theirs: Vec<i32> = p.positions.iter().flatten().copied().collect();
+        assert_eq!(ours.positions, theirs, "{case}: positions");
+        let values = p.pixel_values();
+        assert!(
+            ours.patches
+                .iter()
+                .zip(&values)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "{case}: patch values"
+        );
+        eprintln!(
+            "{case}: {}×{} → {}×{}, {} soft tokens, exact",
+            width, height, p.width, p.height, p.num_soft_tokens
+        );
+    }
+}
