@@ -2,7 +2,7 @@
 //! converted LiftFeat network run by barz-infer on the reference's two photographs, then
 //! barz-track's steps over its outputs.
 //!
-//!   cargo run --release -p barz-track --example liftfeat_bench -- cpu|gpu|gpu16
+//!   cargo run --release -p barz-track --example liftfeat_bench -- cpu|cpuN|gpu|gpu16
 //!
 //! `gpu` asks for full precision, as the tests do; `gpu16` is LiteRT's default on Metal,
 //! half. Needs BARZ_LIFTFEAT_TESTDATA (the checks' shell sets it). Each time is the median
@@ -10,7 +10,7 @@
 
 use barz_infer::litert::LiteRt;
 use barz_infer::{Device, LoadedModel, Runtime, Tensor};
-use barz_litert::{Accelerators, CompileOptions, GpuOptions, GpuPrecision};
+use barz_litert::{Accelerators, CompileOptions, CpuOptions, GpuOptions, GpuPrecision};
 use barz_track::{Features, Rect, Settings, Tracker};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -68,7 +68,20 @@ fn main() {
         "cpu" => runtime.load(&path, Device::Cpu).unwrap(),
         "gpu" => runtime.load_with(&path, &gpu(Some(GpuPrecision::Fp32))).unwrap(),
         "gpu16" => runtime.load_with(&path, &gpu(None)).unwrap(),
-        other => panic!("{other:?}: cpu, gpu or gpu16"),
+        // The CPU with a number of threads: `cpu4`, `cpu8`. Plain `cpu` is LiteRT's default.
+        threads if threads.starts_with("cpu") => runtime
+            .load_with(
+                &path,
+                &CompileOptions {
+                    cpu: CpuOptions {
+                        num_threads: Some(threads[3..].parse().expect("cpuN: a number of threads")),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        other => panic!("{other:?}: cpu, cpuN, gpu or gpu16"),
     };
     let loaded = began.elapsed().as_secs_f64() * 1000.0;
 
