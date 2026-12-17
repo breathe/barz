@@ -17,7 +17,6 @@ use barz_gen::session::{Session, Stop};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
-use std::path::PathBuf;
 
 /// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
@@ -34,10 +33,10 @@ fn absent(var: &str) -> bool {
 const STOP: [u32; 3] = [1, 106, 50];
 
 fn load(device: Device) -> (Gemma4LiteRt, Tokenizer) {
-    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").expect("the checks' shell sets BARZ_GEMMA4_BUNDLE"));
+    let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
-    let options = Options {
+    let mut options = Options {
         max_positions: 1024,
         device,
         environment: EnvironmentOptions {
@@ -46,6 +45,7 @@ fn load(device: Device) -> (Gemma4LiteRt, Tokenizer) {
         },
         ..Options::default()
     };
+    options.cpu.xnnpack_weight_cache = barz_testing::xnnpack_weight_cache();
     (Gemma4LiteRt::load(&bundle, options).unwrap(), tokenizer)
 }
 

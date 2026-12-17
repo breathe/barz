@@ -14,7 +14,7 @@ use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 fn absent(var: &str) -> bool {
@@ -26,7 +26,7 @@ fn absent(var: &str) -> bool {
 }
 
 fn agent(device: Device, max_positions: usize) -> Agent<Gemma4LiteRt, Gemma4> {
-    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap());
+    let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
     let environment = EnvironmentOptions {
@@ -34,16 +34,14 @@ fn agent(device: Device, max_positions: usize) -> Agent<Gemma4LiteRt, Gemma4> {
         ..EnvironmentOptions::default()
     };
     let load = || {
-        let lm = Gemma4LiteRt::load(
-            &bundle,
-            Options {
-                max_positions,
-                device,
-                environment: environment.clone(),
-                ..Options::default()
-            },
-        )
-        .unwrap();
+        let mut options = Options {
+            max_positions,
+            device,
+            environment: environment.clone(),
+            ..Options::default()
+        };
+        options.cpu.xnnpack_weight_cache = barz_testing::xnnpack_weight_cache();
+        let lm = Gemma4LiteRt::load(&bundle, options).unwrap();
         let vision = Gemma4Vision::load(
             &bundle,
             VisionOptions {
@@ -173,7 +171,7 @@ fn tool_agent(device: Device) {
 fn image_agent(device: Device) {
     let label = format!("{device:?}");
     let mut agent = agent(device, 2048);
-    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA").unwrap());
+    let dir = barz_testing::data_path("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA");
     let (width, height, rgb) = decode_rgb(&dir.join("images/coffee.png"));
     let coffee = Image {
         width,

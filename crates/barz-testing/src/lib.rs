@@ -95,13 +95,27 @@ fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
                 .expect("reading the captured standard error");
             bytes
         });
-        let out = f();
-        // Standard error again; the pipe's last writer closes, and the drain ends.
-        libc::dup2(saved, 2);
-        libc::close(saved);
+        // Standard error comes back however `f` ends, a panic included: the pipe's last writer
+        // closes, and the drain ends.
+        struct Restore(i32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // Safety: `self.0` is the saved standard error, open until here.
+                unsafe {
+                    libc::dup2(self.0, 2);
+                    libc::close(self.0);
+                }
+            }
+        }
+        let restore = Restore(saved);
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        drop(restore);
         let log = String::from_utf8_lossy(&drain.join().expect("the drain")).into_owned();
         eprint!("{log}");
-        (out, log)
+        match out {
+            Ok(out) => (out, log),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
     }
 }
 
@@ -152,4 +166,22 @@ pub fn memory() -> Memory {
             peak: kib("VmHWM:"),
         }
     }
+}
+
+/// The path test data variable `var` names, a leading `~/` meaning `$HOME`: on an iOS device
+/// the app's own data container, the one place the test data can be put, whose absolute path
+/// is known only once the app is installed.
+pub fn data_path(var: &str) -> std::path::PathBuf {
+    let value = std::env::var(var).unwrap_or_else(|_| panic!("{var} is not set"));
+    match value.strip_prefix("~/") {
+        Some(rest) => std::path::Path::new(&std::env::var("HOME").expect("HOME")).join(rest),
+        None => value.into(),
+    }
+}
+
+/// The XNNPACK weight cache file `BARZ_XNNPACK_WEIGHT_CACHE` names, if any (a leading `~/`
+/// is `$HOME`): on an iOS device, where an app's memory is capped, the CPU's packed weights
+/// then live in a mapped file instead of in the app's memory.
+pub fn xnnpack_weight_cache() -> Option<std::path::PathBuf> {
+    std::env::var_os("BARZ_XNNPACK_WEIGHT_CACHE").map(|_| data_path("BARZ_XNNPACK_WEIGHT_CACHE"))
 }

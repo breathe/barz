@@ -573,6 +573,68 @@ it (`BARZ_CONVERTED_TESTDATA`) on the CPU (within 1e-5 of torch) and the GPU (2e
 `nix build --rebuild` reproduces its bytes, and the `.tflite` is the same on both systems
 (torch's reference outputs differ in the last bits between them).
 
+## iOS (spike)
+
+barz builds and runs on iOS: in the simulator, and on an iPhone 16 Pro (A18 Pro, iOS 27).
+
+### How it is built
+
+The split is `nix-code`'s:
+- What Nix can pin, it pins.
+- Xcode's compiler and the iOS SDK, which only the machine has, build for iOS.
+
+The pieces:
+- **LiteRT:** `nix/litert/default.nix` prepares the same pinned source, barz's patches and
+  dependencies, and the CMake arguments that wire them (`litert.passthru.iosSource`; the
+  macOS and Linux derivations are unchanged). `nix/litert/build-ios.sh` builds libLiteRt from
+  that tree with Xcode's compiler for `iphoneos` or `iphonesimulator`, in about 40 s.
+  - One iOS-only patch: no `-framework OpenGL`.
+  - One CMake setting: no app bundles for LiteRT's tools.
+- **The Metal accelerators:** Google's iOS prebuilts of the same commit, pinned by their LFS
+  hashes (`sources.nix`, `iosAccelerators`).
+- **Rust:** fenix's stable toolchain with iOS's standard libraries (`packages.rust-ios`).
+  `scripts/ios/xcode-clang` links with Xcode's clang for the target's SDK.
+- **Finding the accelerators:** LiteRT now finds them beside the libLiteRt the process loaded
+  (`dladdr`), not where it was built, so an app's `Frameworks` works.
+- **Test data:** test-data variables accept `~/`, the app's container on a device
+  (`barz_testing::data_path`).
+
+### How it is run
+
+- **In the simulator:** `xcrun simctl spawn`. Test data is read from the host's store.
+- **On a device:** `scripts/ios/run-on-device.sh`:
+  - it wraps a test binary as a minimal app, with libLiteRt and the accelerator in
+    `Frameworks`;
+  - it signs it with the team in `~/.barz/team` and its wildcard development profile;
+  - it installs it, copies the test data into the app's container once, and launches it with
+    its output on the console.
+
+### Observed
+
+- **Simulator** (iPhone 17, iOS 27.2): every Gemma 4 test and every agent test passes on the
+  CPU and on Metal, with the Mac's answers. The GPU matches the CPU with mean KL 0.0340, as
+  on the Mac.
+- **iPhone 16 Pro:**
+  - "Paris" on the CPU and on the GPU, and prefill agreeing with decoding on both (GPU:
+    2.8×10⁻⁶).
+  - Three things fail, all to be solved before an app:
+    - **Memory.** An app's memory and address space are capped well below the phone's 8 GB.
+      Holding the CPU model and then the GPU model in one process, iOS killed the app
+      (signal 9). XNNPACK's weight cache could not map its 1.3 GB file beside the mapped
+      2.8 GB bundle (`Cannot allocate memory`), and fell back to packing in memory. Apple's
+      `increased-memory-limit` and `extended-virtual-addressing` entitlements need an
+      explicit App ID (the wildcard profile cannot carry them). A smaller bundle (the
+      published 2.48 GB mixed 2/4/8-bit one) and one device per process would also help.
+    - **The vision encoder on the A18 Pro's GPU.** The Metal delegate refuses one of its
+      `STABLEHLO_COMPOSITE` nodes, which it takes on the Mac and in the simulator. With no
+      CPU kernel for the composite, compiling fails, so the agent tests, which load vision on
+      their device, fail on the phone's GPU. The text decoder is unaffected. Next: vision on
+      the CPU beside a GPU decoder, or find what the A18's delegate rejects.
+    - **Packaging.** App Store packaging needs each dylib as a framework in an XCFramework,
+      as the old runtime did. Not done; a development install takes loose dylibs.
+- **Not yet:** the iOS builds as provable host checks (until then nothing roots their Nix
+  inputs, and a garbage collection took them once), and the bindings (UniFFI to Swift).
+
 ## Build
 
 - **The flake** (built): Rust toolchain for `aarch64-darwin`, `x86_64-linux` and

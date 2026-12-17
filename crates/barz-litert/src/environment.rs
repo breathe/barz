@@ -56,11 +56,12 @@ pub struct EnvironmentOptions {
 }
 
 impl Default for EnvironmentOptions {
-    /// The accelerators beside the libLiteRt barz was linked against, where the flake
-    /// installs them; LiteRT's log level as it is.
+    /// The accelerators beside the libLiteRt this process loaded, where the flake installs
+    /// them, and where an app bundles them (an iOS app's `Frameworks`); LiteRT's log level as
+    /// it is.
     fn default() -> Self {
         EnvironmentOptions {
-            runtime_library_dir: PathBuf::from(sys::LITERT_LIB_DIR),
+            runtime_library_dir: loaded_library_dir().unwrap_or_else(|| PathBuf::from(sys::LITERT_LIB_DIR)),
             min_log_severity: None,
             magic_numbers: Vec::new(),
         }
@@ -176,4 +177,21 @@ fn magic_number_configs(numbers: &[MagicNumber]) -> Result<(Vec<u64>, Vec<CStrin
         }
     }
     Ok((buffer, prefixes.into_iter().flatten().collect()))
+}
+
+/// The directory of the libLiteRt this process loaded, asked of the dynamic linker: the one
+/// barz was linked against when it runs where it was built, an app's own copy when it runs
+/// in one. `None` where the linker cannot say (libLiteRt linked statically).
+fn loaded_library_dir() -> Option<PathBuf> {
+    // Safety: dladdr only reads the linker's tables for an address in a loaded image, and the
+    // name it gives is a C string the linker owns for as long as the image is loaded.
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        let symbol = sys::LiteRtCreateEnvironment as *const libc::c_void;
+        if libc::dladdr(symbol, &mut info) == 0 || info.dli_fname.is_null() {
+            return None;
+        }
+        let path = std::ffi::CStr::from_ptr(info.dli_fname).to_str().ok()?;
+        Path::new(path).parent().map(Path::to_path_buf)
+    }
 }
