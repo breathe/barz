@@ -45,3 +45,10 @@ LiteRtRunCompiledModel
 LiteRtSetOptionsHardwareAccelerators
 LiteRtUnlockTensorBuffer
 LiteRtBarzSetOptionsExternalWeights
+# CPU options (litert/c/options/litert_cpu_options.h), added as opaque options.
+LrtCreateCpuOptions
+LrtDestroyCpuOptions
+LrtGetOpaqueCpuOptionsData
+LrtSetCpuOptionsNumThread
+LrtSetCpuOptionsXNNPackFlags
+LiteRtDestroyOpaqueOptions

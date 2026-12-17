@@ -43,6 +43,7 @@ fn load() -> (Gemma4LiteRt, Tokenizer) {
             min_log_severity: Some(LogSeverity::Warning),
             ..EnvironmentOptions::default()
         },
+        ..Options::default()
     };
     (Gemma4LiteRt::load(&bundle, options).unwrap(), tokenizer)
 }

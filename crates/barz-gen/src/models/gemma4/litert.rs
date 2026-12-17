@@ -29,7 +29,8 @@
 use crate::causal_lm::{CausalLm, Error, Result};
 use crate::tokenizer::TokenId;
 use barz_litert::{
-    Accelerators, Bool, CompiledModel, Environment, EnvironmentOptions, MagicNumber, Signature, TensorBuffer,
+    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, EnvironmentOptions, MagicNumber,
+    Signature, TensorBuffer, XnnpackFlags,
 };
 use barz_litertlm::Bundle;
 use std::collections::HashMap;
@@ -50,6 +51,12 @@ pub struct Options {
     pub max_positions: usize,
     /// The environment's options; the cache length is added to its magic numbers.
     pub environment: EnvironmentOptions,
+    /// How the decoder runs on the CPU. The default asks XNNPACK for consistent arithmetic:
+    /// otherwise, on x86, it runs a prefill's rows with other kernels than a decode's single
+    /// row, and a cache filled by prefill differs from one filled token by token (by a
+    /// quarter of the largest logit, on Zen 5). A session's cache reuse rests on their
+    /// being the same.
+    pub cpu: CpuOptions,
 }
 
 impl Default for Options {
@@ -57,6 +64,10 @@ impl Default for Options {
         Options {
             max_positions: 4096,
             environment: EnvironmentOptions::default(),
+            cpu: CpuOptions {
+                xnnpack_flags: Some(XnnpackFlags::DEFAULT | XnnpackFlags::SLOW_CONSISTENT_ARITHMETIC),
+                num_threads: None,
+            },
         }
     }
 }
@@ -311,6 +322,7 @@ impl Gemma4LiteRt {
         let Options {
             max_positions,
             mut environment,
+            cpu,
         } = options;
         if max_positions == 0 || max_positions as i64 >= EXPORTED_CACHE_LENGTH {
             return Err(invalid(format!(
@@ -328,8 +340,16 @@ impl Gemma4LiteRt {
         let per_layer_embedder = TokenModel::load(bundle, &env, PER_LAYER_EMBEDDER)?;
         let model = bundle.model(&env, DECODER).map_err(runtime)?;
         let signatures = model.signatures().map_err(runtime)?;
-        let decoder = CompiledModel::with_external_weights(model, Accelerators::CPU, &bundle.external_weights(DECODER))
-            .map_err(runtime)?;
+        let weights = bundle.external_weights(DECODER);
+        let decoder = CompiledModel::with_options(
+            model,
+            &CompileOptions {
+                accelerators: Accelerators::CPU,
+                external_weights: Some(&weights),
+                cpu,
+            },
+        )
+        .map_err(runtime)?;
 
         let (mut cache_names, mut cache) = (HashMap::new(), Vec::new());
         let mut decode = None;

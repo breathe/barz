@@ -1,4 +1,5 @@
 use crate::buffer::TensorBuffer;
+use crate::cpu::CpuOptions;
 use crate::error::{Error, Result, call};
 use crate::model::Model;
 use crate::weights::ExternalWeights;
@@ -23,6 +24,26 @@ impl BitOr for Accelerators {
     }
 }
 
+/// How to compile a model.
+#[derive(Debug, Clone, Copy)]
+pub struct CompileOptions<'a> {
+    pub accelerators: Accelerators,
+    /// Where the model's external weights are, if it has any.
+    pub external_weights: Option<&'a ExternalWeights>,
+    pub cpu: CpuOptions,
+}
+
+impl Default for CompileOptions<'_> {
+    /// The CPU, no external weights, LiteRT's CPU defaults.
+    fn default() -> Self {
+        CompileOptions {
+            accelerators: Accelerators::CPU,
+            external_weights: None,
+            cpu: CpuOptions::default(),
+        }
+    }
+}
+
 /// A model compiled for its accelerators, ready to run. It owns the model, which LiteRT
 /// reads from as long as the compiled model lives (fields drop in order: this one first).
 #[derive(Debug)]
@@ -34,17 +55,36 @@ pub struct CompiledModel {
 impl CompiledModel {
     /// Compiles `model` to run on `accelerators`.
     pub fn new(model: Model, accelerators: Accelerators) -> Result<Self> {
-        Self::compile(model, accelerators, None)
+        Self::with_options(
+            model,
+            &CompileOptions {
+                accelerators,
+                ..CompileOptions::default()
+            },
+        )
     }
 
     /// Compiles `model` to run on `accelerators`, reading its external weights (the groups
     /// its tensors name) from `weights`: LiteRT maps those sections of the file rather than
     /// copying them, and one section can serve several models.
     pub fn with_external_weights(model: Model, accelerators: Accelerators, weights: &ExternalWeights) -> Result<Self> {
-        Self::compile(model, accelerators, Some(weights))
+        Self::with_options(
+            model,
+            &CompileOptions {
+                accelerators,
+                external_weights: Some(weights),
+                ..CompileOptions::default()
+            },
+        )
     }
 
-    fn compile(model: Model, accelerators: Accelerators, weights: Option<&ExternalWeights>) -> Result<Self> {
+    /// Compiles `model` as `options` say.
+    pub fn with_options(model: Model, options: &CompileOptions) -> Result<Self> {
+        let CompileOptions {
+            accelerators,
+            external_weights,
+            cpu,
+        } = *options;
         let mut options = ptr::null_mut();
         unsafe { call!(LiteRtCreateOptions(&mut options))? };
         // The options stay the caller's: destroyed whether or not compiling succeeds. A
@@ -53,9 +93,10 @@ impl CompiledModel {
             let mut raw = ptr::null_mut();
             unsafe {
                 call!(LiteRtSetOptionsHardwareAccelerators(options, accelerators.0))?;
-                if let Some(weights) = weights {
+                if let Some(weights) = external_weights {
                     weights.set_on(options)?;
                 }
+                cpu.add_to(options)?;
                 call!(LiteRtCreateCompiledModel(model.env.raw(), model.raw, options, &mut raw))?;
             }
             Ok(raw)

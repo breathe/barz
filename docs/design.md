@@ -160,7 +160,11 @@ exported placeholder 32771, replaced by the context length asked for through Lit
 numbers (`EnvironmentOptions::magic_numbers`) and checked on the compiled mask. Its test
 (`crates/barz-gen/tests/gemma4_litert.rs`) renders a question with `gemma4::render`, tokenizes
 it with the bundle's tokenizer and generates greedily through `Session`: "Paris", then
-`<turn|>`. Chunked prefill agrees with decoding each token. On the GPU, LiteRT-LM passes no
+`<turn|>`. Chunked prefill agrees with decoding each token, exactly: the decoder compiles with
+XNNPACK's consistent arithmetic (`barz_litert::XnnpackFlags::SLOW_CONSISTENT_ARITHMETIC`),
+without which x86 runs a prefill's rows with other kernels than a decode's single row and the
+two caches differ by a quarter of the largest logit (Zen 5; the M5 agreed either way). It
+costs nothing measurable on either. On the GPU, LiteRT-LM passes no
 cache inputs (its kernels keep the cache and `param_tensor` says where to write); that mode is
 next.
 

@@ -8,6 +8,7 @@
 #include "litert/c/litert_model.h"
 #include "litert/c/litert_options.h"
 #include "litert/c/litert_opaque_options.h"
+#include "litert/c/options/litert_cpu_options.h"
 #include "litert/c/litert_compiled_model.h"
 #include "litert/c/litert_tensor_buffer.h"
 #include "litert/c/litert_tensor_buffer_types.h"

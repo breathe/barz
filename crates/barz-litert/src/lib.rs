@@ -31,6 +31,7 @@
 
 mod buffer;
 mod compiled;
+mod cpu;
 mod environment;
 mod error;
 mod model;
@@ -38,7 +39,8 @@ mod types;
 mod weights;
 
 pub use buffer::{ReadLock, TensorBuffer, WriteLock};
-pub use compiled::{Accelerators, CompiledModel};
+pub use compiled::{Accelerators, CompileOptions, CompiledModel};
+pub use cpu::{CpuOptions, XnnpackFlags};
 pub use environment::{Environment, EnvironmentOptions, LogSeverity, MagicNumber};
 pub use error::{Error, Result};
 pub use model::{Model, Signature, TensorInfo};

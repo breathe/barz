@@ -105,6 +105,11 @@ pub struct LiteRtMagicNumberConfigs {
     pub num_configs: i64,
     pub configs: __IncompleteArrayField<LiteRtMagicNumberConfig>,
 }
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct LrtCpuOptions {
+    _unused: [u8; 0],
+}
 pub const LITERT_BUILD_CONFIG_DISABLE_GPU: u32 = 0;
 pub const LITERT_BUILD_CONFIG_DISABLE_NPU: u32 = 1;
 pub const LITERT_HAS_SYNC_FENCE_SUPPORT: u32 = 0;
@@ -690,6 +695,20 @@ unsafe extern "C" {
         payload_destructor: ::core::option::Option<unsafe extern "C" fn(payload_data: *mut ::core::ffi::c_void)>,
         options: *mut LiteRtOpaqueOptions,
     ) -> LiteRtStatus::Type;
+    pub fn LiteRtDestroyOpaqueOptions(options: LiteRtOpaqueOptions);
+    pub fn LrtCreateCpuOptions(options: *mut *mut LrtCpuOptions) -> LiteRtStatus::Type;
+    pub fn LrtDestroyCpuOptions(options: *mut LrtCpuOptions);
+    pub fn LrtGetOpaqueCpuOptionsData(
+        options: *const LrtCpuOptions,
+        identifier: *mut *const ::core::ffi::c_char,
+        payload: *mut *mut ::core::ffi::c_void,
+        payload_deleter: *mut ::core::option::Option<unsafe extern "C" fn(arg1: *mut ::core::ffi::c_void)>,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetCpuOptionsNumThread(
+        options: *mut LrtCpuOptions,
+        num_threads: ::core::ffi::c_int,
+    ) -> LiteRtStatus::Type;
+    pub fn LrtSetCpuOptionsXNNPackFlags(options: *mut LrtCpuOptions, flags: u32) -> LiteRtStatus::Type;
     pub fn LiteRtCreateCompiledModel(
         environment: LiteRtEnvironment,
         model: LiteRtModel,
