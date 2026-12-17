@@ -9,6 +9,7 @@ members = [
   "crates/barz-agent",
   "crates/barz-cli",
   "crates/barz-testing",
+  "crates/barz-track",
 ]
 
 [workspace.package]

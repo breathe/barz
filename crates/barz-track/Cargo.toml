@@ -1,0 +1,11 @@
+[package]
+name = "barz-track"
+description = "Keypoints, descriptors and matches from a local feature model's outputs, and boxes followed from one image to another by them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
