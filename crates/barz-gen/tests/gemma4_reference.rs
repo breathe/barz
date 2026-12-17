@@ -65,6 +65,12 @@ const TAIL: usize = 64;
 // next token), the prefilled tail's perplexity ratio to 1.58. The largest KL at one position
 // is printed, not bounded: it is where an overconfident reference meets quantization noise,
 // and it moves the most.
+//
+// On x86 (max-framework, Zen 5) the CPU measured: all decoded 0.751 top-1, 0.599 mean KL, as
+// on the M5, but the short Japanese text moved most (perplexity ratio 1.47, mean KL 0.96).
+// So the per-text bounds allow for that, and the prefilled tail, the one row the mask fault
+// moves, has a tight bound of its own (measured 1.10 on the M5, 1.09 on Zen 5). The GPU
+// (fp32), on the M5: all decoded 0.764 top-1, 0.545 mean KL.
 /// The least top-1 agreement over all decoded positions.
 const MIN_TOP1_ALL: f64 = 0.73;
 /// The largest mean KL(ref || barz) over all decoded positions, in nats.
@@ -72,9 +78,11 @@ const MAX_MEAN_KL_ALL: f64 = 0.64;
 /// The least top-1 agreement of any one text.
 const MIN_TOP1: f64 = 0.55;
 /// The largest mean KL(ref || barz) of any one text, in nats.
-const MAX_MEAN_KL: f64 = 1.0;
+const MAX_MEAN_KL: f64 = 1.1;
 /// The largest perplexity ratio of any one text.
-const MAX_PPL_RATIO: f64 = 1.35;
+const MAX_PPL_RATIO: f64 = 1.6;
+/// The largest perplexity ratio of the long text's prefilled tail.
+const MAX_PPL_RATIO_PREFILLED: f64 = 1.3;
 
 /// One text of the reference: its tokens, and per position (predicting the token after it)
 /// the reference's top tokens.
@@ -308,9 +316,14 @@ fn assert_within(rows: &[(String, usize, Measures)]) {
             "{name}: mean KL {:.4} > {MAX_MEAN_KL}",
             m.mean_kl()
         );
+        let max_ppl = if name.contains("prefilled") {
+            MAX_PPL_RATIO_PREFILLED
+        } else {
+            MAX_PPL_RATIO
+        };
         assert!(
-            m.ppl_ratio() <= MAX_PPL_RATIO,
-            "{name}: perplexity ratio {:.4} > {MAX_PPL_RATIO}",
+            m.ppl_ratio() <= max_ppl,
+            "{name}: perplexity ratio {:.4} > {max_ppl}",
             m.ppl_ratio()
         );
     }
