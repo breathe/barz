@@ -168,7 +168,19 @@
             apart.gpu = "test(/gpu/)";
           };
         in
-        checks // { tests-gpu = checks.tests-gpu // { gpu = true; }; }
+        checks
+        // {
+          # Given the GPU, and saying so: with BARZ_GPU_REQUIRED a GPU test that finds no
+          # device, or whose delegate chose a software renderer, fails (barz-testing).
+          tests-gpu = checks.tests-gpu // {
+            gpu = true;
+            command = [
+              "env"
+              "BARZ_GPU_REQUIRED=1"
+            ]
+            ++ checks.tests-gpu.command;
+          };
+        }
       );
 
       provable.homes = [ "CARGO_HOME" ];

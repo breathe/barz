@@ -13,5 +13,8 @@ litert = ["dep:barz-litert"]
 [dependencies]
 barz-litert = { workspace = true, optional = true }
 
+[dev-dependencies]
+barz-testing.workspace = true
+
 [lints]
 workspace = true

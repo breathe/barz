@@ -80,7 +80,10 @@ fn matches_torch_on_the_gpu() {
     if absent("BARZ_CONVERTED_TESTDATA") {
         return;
     }
+    if !barz_testing::gpu_present() {
+        return;
+    }
     const GPU_TOLERANCE: f32 = 2e-3;
-    let err = max_abs_error(Device::Gpu);
+    let err = barz_testing::on_gpu_hardware(|| max_abs_error(Device::Gpu));
     assert!(err <= GPU_TOLERANCE, "max abs error {err:e} > {GPU_TOLERANCE:e}");
 }

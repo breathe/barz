@@ -137,17 +137,18 @@ fn embeds_on_the_gpu_as_on_the_cpu() {
     if absent("BARZ_GEMMA4_BUNDLE") {
         return;
     }
-    if cfg!(target_os = "linux") && !std::path::Path::new("/dev/dri").exists() {
-        eprintln!("skipped: no GPU device (/dev/dri), and llvmpipe cannot hold the embedding table");
+    if !barz_testing::gpu_present() {
         return;
     }
     let bundle = bundle();
     let env = Environment::new().unwrap();
     let cpu = embed(&compile_embedder(&bundle, &env, Accelerators::CPU), 2364);
-    let gpu = embed(
-        &compile_embedder(&bundle, &env, Accelerators::GPU | Accelerators::CPU),
-        2364,
-    );
+    let gpu = barz_testing::on_gpu_hardware(|| {
+        embed(
+            &compile_embedder(&bundle, &env, Accelerators::GPU | Accelerators::CPU),
+            2364,
+        )
+    });
     let worst = cpu.iter().zip(&gpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     let scale = cpu.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
     assert!(

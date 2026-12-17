@@ -107,16 +107,6 @@ fn prefill_agrees_with_decoding_each_token() {
     );
 }
 
-/// Whether this machine can run the GPU tests: Metal on macOS; on Linux a GPU device, since
-/// without one Vulkan offers only llvmpipe, which cannot hold Gemma 4's tensors.
-fn no_gpu() -> bool {
-    let absent = cfg!(target_os = "linux") && !std::path::Path::new("/dev/dri").exists();
-    if absent {
-        eprintln!("skipped: no GPU device (/dev/dri)");
-    }
-    absent
-}
-
 /// The logits after each of `tokens`, decoded one at a time from an empty cache.
 fn stepped_logits(lm: &mut Gemma4LiteRt, tokens: &[u32]) -> Vec<Vec<f32>> {
     lm.truncate(0).unwrap();
@@ -136,10 +126,10 @@ fn relative_difference(a: &[f32], b: &[f32]) -> f32 {
 
 #[test]
 fn answers_a_question_on_the_gpu() {
-    if absent("BARZ_GEMMA4_BUNDLE") || no_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
         return;
     }
-    let (lm, tokenizer) = load(Device::Gpu);
+    let (lm, tokenizer) = barz_testing::on_gpu_hardware(|| load(Device::Gpu));
     let prompt = prompt(&tokenizer, "What is the capital of France? Answer in one word.");
     let mut session = Session::new(lm).unwrap();
     let mut sampler = SamplerState::new(Sampler::Greedy);
@@ -158,7 +148,7 @@ fn answers_a_question_on_the_gpu() {
 /// is nearer the true model is the reference test's to measure, not this one's.
 #[test]
 fn the_gpu_agrees_with_the_cpu() {
-    if absent("BARZ_GEMMA4_BUNDLE") || no_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
         return;
     }
     let (mut cpu, tokenizer) = load(Device::Cpu);
@@ -169,7 +159,7 @@ fn the_gpu_agrees_with_the_cpu() {
     let tokens = tokenizer.encode(text);
     let on_cpu = stepped_logits(&mut cpu, &tokens);
     drop(cpu);
-    let (mut gpu, _) = load(Device::Gpu);
+    let (mut gpu, _) = barz_testing::on_gpu_hardware(|| load(Device::Gpu));
     let on_gpu = stepped_logits(&mut gpu, &tokens);
     let mut total = 0.0;
     for (p, (c, g)) in on_cpu.iter().zip(&on_gpu).enumerate() {
@@ -209,10 +199,10 @@ fn argmax_f64(l: &[f64]) -> usize {
 /// On the GPU too, a cache filled by prefill gives decode's logits.
 #[test]
 fn gpu_prefill_agrees_with_decoding_each_token() {
-    if absent("BARZ_GEMMA4_BUNDLE") || no_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
         return;
     }
-    let (mut lm, tokenizer) = load(Device::Gpu);
+    let (mut lm, tokenizer) = barz_testing::on_gpu_hardware(|| load(Device::Gpu));
     let prompt = prompt(&tokenizer, "Name three primary colors.");
     let (body, last) = prompt.split_at(prompt.len() - 1);
     lm.prefill(body).unwrap();

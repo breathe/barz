@@ -28,6 +28,7 @@ version = "0.0.1"
 dependencies = [
  "barz-litert",
  "barz-litertlm",
+ "barz-testing",
  "serde_json",
 ]
 
@@ -36,6 +37,7 @@ name = "barz-infer"
 version = "0.0.1"
 dependencies = [
  "barz-litert",
+ "barz-testing",
 ]
 
 [[package]]
@@ -43,20 +45,32 @@ name = "barz-litert"
 version = "0.0.1"
 dependencies = [
  "barz-litert-sys",
+ "barz-testing",
 ]
 
 [[package]]
 name = "barz-litert-sys"
 version = "0.0.1"
+dependencies = [
+ "barz-testing",
+]
 
 [[package]]
 name = "barz-litertlm"
 version = "0.0.1"
 dependencies = [
  "barz-litert",
+ "barz-testing",
  "flatbuffers",
  "memmap2",
  "miniz_oxide",
+]
+
+[[package]]
+name = "barz-testing"
+version = "0.0.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

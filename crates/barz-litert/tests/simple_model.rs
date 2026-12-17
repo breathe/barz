@@ -59,9 +59,13 @@ fn adds_from_a_model_in_memory() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn adds_on_the_gpu() {
+    if !barz_testing::gpu_present() {
+        return;
+    }
     let env = Environment::new().unwrap();
     let model = Model::from_file(&env, model_path()).unwrap();
-    assert_eq!(add(model, Accelerators::GPU), [11.0, 22.0]);
+    let sum = barz_testing::on_gpu_hardware(|| add(model, Accelerators::GPU));
+    assert_eq!(sum, [11.0, 22.0]);
 }
 
 #[test]

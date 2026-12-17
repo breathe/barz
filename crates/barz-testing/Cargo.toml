@@ -1,0 +1,13 @@
+[package]
+name = "barz-testing"
+description = "What barz's tests share: whether the GPU is there, and proof that a test ran on it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

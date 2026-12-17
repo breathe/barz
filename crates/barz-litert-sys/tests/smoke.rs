@@ -145,5 +145,9 @@ fn simple_model_adds_on_the_cpu() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn simple_model_adds_on_the_gpu() {
-    assert_eq!(add(LiteRtHwAccelerators::kLiteRtHwAcceleratorGpu), [11.0, 22.0]);
+    if !barz_testing::gpu_present() {
+        return;
+    }
+    let sum = barz_testing::on_gpu_hardware(|| add(LiteRtHwAccelerators::kLiteRtHwAcceleratorGpu));
+    assert_eq!(sum, [11.0, 22.0]);
 }

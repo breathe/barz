@@ -20,7 +20,7 @@
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
 use barz_gen::causal_lm::CausalLm;
-use barz_gen::models::gemma4::litert::{Gemma4LiteRt, Options};
+use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
@@ -213,28 +213,36 @@ fn logsumexp(logits: &[f32]) -> f64 {
     max + logits.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln()
 }
 
-#[test]
-fn next_token_distributions_match_the_reference() {
+/// The texts, the bundle and its tokenizer, or `None` (saying why) where the data is absent.
+fn inputs() -> Option<(Vec<Text>, Bundle, Tokenizer)> {
     if absent("BARZ_GEMMA4_BUNDLE") || absent("BARZ_GEMMA4_REFERENCE_TESTDATA") {
-        return;
+        return None;
     }
     let texts = reference(&PathBuf::from(std::env::var("BARZ_GEMMA4_REFERENCE_TESTDATA").unwrap()));
     let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap());
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
-    let options = Options {
+    Some((texts, bundle, tokenizer))
+}
+
+fn options(device: Device) -> Options {
+    Options {
         max_positions: 1024,
+        device,
         environment: EnvironmentOptions {
             min_log_severity: Some(LogSeverity::Warning),
             ..EnvironmentOptions::default()
         },
         ..Options::default()
-    };
-    let mut lm = Gemma4LiteRt::load(&bundle, options).unwrap();
+    }
+}
 
+/// Measures `lm` against the reference: a row per text, the long text's prefilled tail, and
+/// last the row of all decoded positions. Prints the table.
+fn measure(lm: &mut Gemma4LiteRt, texts: &[Text], tokenizer: &Tokenizer) -> Vec<(String, usize, Measures)> {
     let mut rows = Vec::new();
     let mut all = Measures::default();
-    for text in &texts {
+    for text in texts {
         let ids = tokenizer.encode(&text.text);
         assert!(
             ids == text.ids,
@@ -265,13 +273,13 @@ fn next_token_distributions_match_the_reference() {
     }
     rows.push((format!("{} (prefilled, last {TAIL})", long.name), long.ids.len(), m));
     let total = texts.iter().map(|t| t.ids.len()).sum();
-    let all_row = ("all decoded".to_string(), total, all);
+    rows.push(("all decoded".to_string(), total, all));
 
     eprintln!(
         "{:<28} {:>6} {:>6} {:>8} {:>8} {:>6} {:>9}",
         "text", "tokens", "top-1", "KL mean", "KL max", "at", "ppl ratio"
     );
-    for (name, tokens, m) in rows.iter().chain([&all_row]) {
+    for (name, tokens, m) in &rows {
         eprintln!(
             "{:<28} {:>6} {:>6.3} {:>8.4} {:>8.3} {:>6} {:>9.4}",
             name,
@@ -283,7 +291,13 @@ fn next_token_distributions_match_the_reference() {
             m.ppl_ratio()
         );
     }
-    for (name, _, m) in &rows {
+    rows
+}
+
+/// Asserts the bounds: each text's, then those of all decoded positions (the last row).
+fn assert_within(rows: &[(String, usize, Measures)]) {
+    let (all, texts) = rows.split_last().unwrap();
+    for (name, _, m) in texts {
         assert!(
             m.top1() >= MIN_TOP1,
             "{name}: top-1 agreement {:.3} < {MIN_TOP1}",
@@ -300,7 +314,7 @@ fn next_token_distributions_match_the_reference() {
             m.ppl_ratio()
         );
     }
-    let all = &all_row.2;
+    let all = &all.2;
     assert!(
         all.top1() >= MIN_TOP1_ALL,
         "all decoded: top-1 agreement {:.3} < {MIN_TOP1_ALL}",
@@ -311,4 +325,26 @@ fn next_token_distributions_match_the_reference() {
         "all decoded: mean KL {:.4} > {MAX_MEAN_KL_ALL}",
         all.mean_kl()
     );
+}
+
+#[test]
+fn next_token_distributions_match_the_reference() {
+    let Some((texts, bundle, tokenizer)) = inputs() else {
+        return;
+    };
+    let mut lm = Gemma4LiteRt::load(&bundle, options(Device::Cpu)).unwrap();
+    assert_within(&measure(&mut lm, &texts, &tokenizer));
+}
+
+/// The GPU (fp32), against the same reference and within the same bounds.
+#[test]
+fn next_token_distributions_on_the_gpu_match_the_reference() {
+    let Some((texts, bundle, tokenizer)) = inputs() else {
+        return;
+    };
+    if !barz_testing::gpu_present() {
+        return;
+    }
+    let mut lm = barz_testing::on_gpu_hardware(|| Gemma4LiteRt::load(&bundle, options(Device::Gpu)).unwrap());
+    assert_within(&measure(&mut lm, &texts, &tokenizer));
 }

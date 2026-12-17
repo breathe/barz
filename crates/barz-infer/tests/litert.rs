@@ -58,7 +58,10 @@ fn runs_by_name_in_any_order() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn runs_on_the_gpu() {
-    let mut model = load(Device::Gpu);
+    if !barz_testing::gpu_present() {
+        return;
+    }
+    let mut model = barz_testing::on_gpu_hardware(|| load(Device::Gpu));
     let out = model.run(0, &[f32s(&[1.0, 2.0]), f32s(&[10.0, 20.0])]).unwrap();
     assert_eq!(out, [f32s(&[11.0, 22.0])]);
 }
