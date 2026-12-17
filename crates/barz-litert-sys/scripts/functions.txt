@@ -51,6 +51,7 @@ LrtDestroyCpuOptions
 LrtGetOpaqueCpuOptionsData
 LrtSetCpuOptionsNumThread
 LrtSetCpuOptionsXNNPackFlags
+LrtSetCpuOptionsXnnPackWeightCachePath
 LiteRtDestroyOpaqueOptions
 # GPU options (litert/c/options/litert_gpu_options.h), added as opaque options.
 LrtCreateGpuOptions

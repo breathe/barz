@@ -103,3 +103,52 @@ fn capture_stderr<T>(f: impl FnOnce() -> T) -> (T, String) {
         (out, log)
     }
 }
+
+/// This process's memory, in bytes: what it holds now and the most it has held.
+#[derive(Debug, Clone, Copy)]
+pub struct Memory {
+    /// macOS: the physical footprint, which counts GPU (Metal) buffers as well as the
+    /// process's pages. Linux: the resident set (VmRSS), which counts mapped file pages
+    /// touched but not a GPU driver's buffers.
+    pub now: u64,
+    /// The largest `now` has been (macOS: lifetime max footprint; Linux: VmHWM).
+    pub peak: u64,
+}
+
+/// This process's memory now.
+pub fn memory() -> Memory {
+    #[cfg(target_os = "macos")]
+    {
+        // Safety: a zeroed rusage_info_v4 is valid, and proc_pid_rusage writes one.
+        unsafe {
+            let mut info: libc::rusage_info_v4 = std::mem::zeroed();
+            let ok = libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                (&mut info as *mut libc::rusage_info_v4).cast(),
+            );
+            assert_eq!(ok, 0, "proc_pid_rusage");
+            Memory {
+                now: info.ri_phys_footprint,
+                peak: info.ri_lifetime_max_phys_footprint,
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+        let kib = |key: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(key))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                * 1024
+        };
+        Memory {
+            now: kib("VmRSS:"),
+            peak: kib("VmHWM:"),
+        }
+    }
+}

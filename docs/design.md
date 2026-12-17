@@ -365,6 +365,48 @@ Both are transformers' reading of the model: if transformers is wrong for a mode
 yardstick. Top-64 KL ignores the tail, which is why the next token's NLL is measured too, and
 teacher forcing checks one step at a time; long generations need the lockstep comparison.
 
+## Speed and memory (measured)
+
+`crates/barz-gen/examples/gemma4_bench.rs` measures Gemma 4 E2B on one device, in one fresh
+process, with a 4096-position cache:
+- loading;
+- time to first token for a 21-token chat prompt and a 948-token prompt;
+- 128 decoded tokens;
+- an image (600×400 to 260 soft tokens): preprocessing, encoding, and its prompt's first token;
+- memory after each stage. On macOS this is the physical footprint, which counts Metal's
+  buffers; on Linux it is the resident set, which does not count a GPU driver's.
+
+Measured with barz's defaults, on the CPU with a warm XNNPACK weight cache:
+
+| | M5 CPU | M5 GPU (Metal) |
+|---|---|---|
+| first token, 21-token prompt | 611 ms | 27 ms |
+| first token, 948-token prompt | 4.8 s (198 tok/s) | 120 ms (7,900 tok/s) |
+| decode | 42 ms/token (24 tok/s) | 5.7 ms/token (174 tok/s) |
+| image: encode, then first token | 1.5 s + 1.8 s | 138 ms + 103 ms |
+| memory: after loading, peak | 1.0 GB, 2.1 GB | 2.6 GB, 3.5 GB |
+
+On x86 (max-framework, before the defaults below):
+- Zen 5 CPU: 65 ms a token, 165 tok/s prefill.
+- Radeon 8060S over Vulkan: 12 ms a token, 4,270 tok/s prefill.
+
+The GPU is the edge path: seven times the CPU's decode rate on the M5, and a long prompt's
+first token in a tenth of a second instead of five.
+
+Two findings set the CPU's defaults:
+- **The prefill's rows.** A prefill's working memory grows with its rows times the context
+  length. With 4096 positions, `prefill_1024` took the M5 CPU from 1.0 GB to 6.0 GB (peak
+  8.3 GB with the image), while `prefill_128` alone peaks at 2.1 GB, at the same rate. The
+  image prompt is even faster, padded to 128 rows rather than 1024. So on the CPU,
+  `Gemma4LiteRt` uses prefill signatures of at most 128 rows (`Options::max_prefill_rows`);
+  the GPU keeps `prefill_1024`, which is faster there for 0.3 GB more.
+- **XNNPACK's weight cache** (`CpuOptions::xnnpack_weight_cache`, a file the app owns). The
+  CPU repacks the weights into XNNPACK's layout. With the cache it writes them once, 1.3 GB,
+  and maps them: 1.0 GB after loading instead of 2.8 GB, and loads of 0.5 s instead of 0.8 s.
+
+The embedders run once per token (a table lookup each), as LiteRT-LM runs them: 948 tokens'
+inputs take 5–13 ms of a 4.8 s prefill.
+
 ## Conversation
 
 Upstream kept history in its Swift and Kotlin facades, once in each language, trimmed by

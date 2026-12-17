@@ -39,10 +39,15 @@ impl BitOr for XnnpackFlags {
 }
 
 /// How a model runs on the CPU. `None` leaves LiteRT's default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CpuOptions {
     pub xnnpack_flags: Option<XnnpackFlags>,
     pub num_threads: Option<u32>,
+    /// A file for XNNPACK's packed weights: XNNPACK repacks a model's weights into its own
+    /// layout, and with a cache file it does so once, writes them there and maps them, so
+    /// every signature of the model (and every later run) shares one copy. Without one, each
+    /// signature it runs holds its own.
+    pub xnnpack_weight_cache: Option<std::path::PathBuf>,
 }
 
 impl CpuOptions {
@@ -51,6 +56,12 @@ impl CpuOptions {
         if *self == CpuOptions::default() {
             return Ok(());
         }
+        let cache = self
+            .xnnpack_weight_cache
+            .as_ref()
+            .map(|p| CString::new(p.as_os_str().as_encoded_bytes()))
+            .transpose()
+            .map_err(|_| Error::Invalid("the XNNPACK weight cache path holds a NUL byte".into()))?;
         let mut cpu = ptr::null_mut();
         unsafe { call!(LrtCreateCpuOptions(&mut cpu))? };
         // Serialized into the opaque options' payload; the object is ours to destroy.
@@ -60,6 +71,9 @@ impl CpuOptions {
             }
             if let Some(n) = self.num_threads {
                 call!(LrtSetCpuOptionsNumThread(cpu, n as i32))?;
+            }
+            if let Some(path) = &cache {
+                call!(LrtSetCpuOptionsXnnPackWeightCachePath(cpu, path.as_ptr()))?;
             }
             let (mut identifier, mut payload, mut deleter) = (ptr::null(), ptr::null_mut(), None);
             call!(LrtGetOpaqueCpuOptionsData(

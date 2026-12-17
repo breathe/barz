@@ -55,7 +55,10 @@ pub struct Options {
     pub max_positions: usize,
     /// The environment's options; the cache length is added to its magic numbers.
     pub environment: EnvironmentOptions,
-    /// How the decoder runs on the CPU. The default asks XNNPACK for consistent arithmetic:
+    /// How the decoder runs on the CPU. Setting `xnnpack_weight_cache` to a file the app owns is
+    /// worth it: XNNPACK then packs the weights once into that file and maps them (on the M5,
+    /// 1.0 GB after loading instead of 2.8 GB, and faster loads). The default asks XNNPACK for
+    /// consistent arithmetic:
     /// otherwise, on x86, it runs a prefill's rows with other kernels than a decode's single
     /// row, and a cache filled by prefill differs from one filled token by token (by a
     /// quarter of the largest logit, on Zen 5). A session's cache reuse rests on their
@@ -70,6 +73,14 @@ pub struct Options {
     /// converted on the GPU (the delegate takes mapped weights only so) and shared between
     /// signatures.
     pub gpu: GpuOptions,
+    /// The most rows a prefill run may take: prefill signatures with more are not used. `None`
+    /// is the device's default: 128 on the CPU, every signature on the GPU.
+    ///
+    /// On the CPU a prefill's working memory grows with its rows times the context length:
+    /// with 4096 positions, running `prefill_1024` took the M5's footprint from 1.0 GB to
+    /// 6.0 GB, and `prefill_128` alone to 1.5 GB, at the same prefill rate (198 tokens/s). On
+    /// the GPU `prefill_1024` is faster (7,900 tokens/s against 5,100) for 0.3 GB more.
+    pub max_prefill_rows: Option<usize>,
 }
 
 /// Where Gemma 4's decoder runs.
@@ -88,8 +99,10 @@ impl Default for Options {
             cpu: CpuOptions {
                 xnnpack_flags: Some(XnnpackFlags::DEFAULT | XnnpackFlags::SLOW_CONSISTENT_ARITHMETIC),
                 num_threads: None,
+                xnnpack_weight_cache: None,
             },
             device: Device::Cpu,
+            max_prefill_rows: None,
             gpu: GpuOptions {
                 precision: Some(GpuPrecision::Fp32),
                 external_tensor_patterns: state(),
@@ -121,6 +134,18 @@ pub struct Gemma4LiteRt {
     max_positions: usize,
     position: usize,
     logits: Vec<f32>,
+    timings: Timings,
+}
+
+/// Where a [`Gemma4LiteRt`]'s time has gone since it loaded: writing each run's inputs (the
+/// embedders, once a token, and the mask and positions) and running the decoder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Timings {
+    pub inputs: std::time::Duration,
+    pub decoder: std::time::Duration,
+    /// Positions run, and decoder runs (a prefill of many positions is one).
+    pub positions: usize,
+    pub runs: usize,
 }
 
 /// A model that maps one token to one tensor: the embedder, the per-layer embedder.
@@ -389,8 +414,10 @@ impl Gemma4LiteRt {
             cpu,
             device,
             gpu,
+            max_prefill_rows,
         } = options;
         let on_gpu = device == Device::Gpu;
+        let max_prefill_rows = max_prefill_rows.or((!on_gpu).then_some(128));
         if max_positions == 0 || max_positions as i64 >= EXPORTED_CACHE_LENGTH {
             return Err(invalid(format!(
                 "a context of {max_positions} positions; Gemma 4 takes 1 to {}",
@@ -430,6 +457,10 @@ impl Gemma4LiteRt {
             if sig.key == "decode" {
                 decode = Some(Step::new(&decoder, index, sig, &mut cache)?);
             } else if sig.key.starts_with("prefill_") {
+                let rows = sig.key["prefill_".len()..].parse::<usize>().unwrap_or(usize::MAX);
+                if max_prefill_rows.is_some_and(|max| rows > max) {
+                    continue;
+                }
                 prefills.push(Step::new(&decoder, index, sig, &mut cache)?);
             }
         }
@@ -470,7 +501,13 @@ impl Gemma4LiteRt {
             max_positions,
             position: 0,
             logits: vec![0.0; vocab_size],
+            timings: Timings::default(),
         })
+    }
+
+    /// Where this model's time has gone since it loaded.
+    pub fn timings(&self) -> Timings {
+        self.timings
     }
 
     fn check(&self, inputs: &[Input]) -> Result<()> {
@@ -504,6 +541,7 @@ impl Gemma4LiteRt {
     /// Runs `decode` on `input` at the current position, leaving its logits in its buffer.
     fn decode_step(&mut self, input: &Input) -> Result<()> {
         let (position, length) = (self.position, self.max_positions);
+        let start = std::time::Instant::now();
         self.decode.fill(
             &mut self.embedder,
             &mut self.per_layer_embedder,
@@ -512,7 +550,12 @@ impl Gemma4LiteRt {
             position,
             length,
         )?;
+        let filled = std::time::Instant::now();
         self.decode.run(&self.decoder, &self.cache)?;
+        self.timings.inputs += filled - start;
+        self.timings.decoder += filled.elapsed();
+        self.timings.positions += 1;
+        self.timings.runs += 1;
         self.position += 1;
         Ok(())
     }
@@ -572,6 +615,7 @@ impl CausalLm for Gemma4LiteRt {
             let (position, length) = (self.position, self.max_positions);
             let step = &mut self.prefills[i];
             let (now, later) = rest.split_at(rest.len().min(step.rows));
+            let start = std::time::Instant::now();
             step.fill(
                 &mut self.embedder,
                 &mut self.per_layer_embedder,
@@ -580,7 +624,12 @@ impl CausalLm for Gemma4LiteRt {
                 position,
                 length,
             )?;
+            let filled = std::time::Instant::now();
             step.run(&self.decoder, &self.cache)?;
+            self.timings.inputs += filled - start;
+            self.timings.decoder += filled.elapsed();
+            self.timings.positions += now.len();
+            self.timings.runs += 1;
             self.position += now.len();
             rest = later;
         }

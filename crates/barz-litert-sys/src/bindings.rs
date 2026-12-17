@@ -721,6 +721,10 @@ unsafe extern "C" {
         num_threads: ::core::ffi::c_int,
     ) -> LiteRtStatus::Type;
     pub fn LrtSetCpuOptionsXNNPackFlags(options: *mut LrtCpuOptions, flags: u32) -> LiteRtStatus::Type;
+    pub fn LrtSetCpuOptionsXnnPackWeightCachePath(
+        options: *mut LrtCpuOptions,
+        path: *const ::core::ffi::c_char,
+    ) -> LiteRtStatus::Type;
     pub fn LrtCreateGpuOptions(options: *mut *mut LrtGpuOptions) -> LiteRtStatus::Type;
     pub fn LrtDestroyGpuOptions(options: *mut LrtGpuOptions);
     pub fn LrtGetOpaqueGpuOptionsData(
