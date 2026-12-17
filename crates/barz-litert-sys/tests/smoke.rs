@@ -1,7 +1,7 @@
 //! Runs LiteRT's own `simple_model.tflite` (out = in0 + in1, float[2]) through the raw C API,
 //! on the CPU and, where the flake installs an accelerator, on the GPU. This checks that the
-//! bindings match the library, and that a prebuilt accelerator is accepted by the runtime
-//! it sits beside.
+//! bindings match the library, and that the accelerator is accepted by the runtime it sits
+//! beside.
 
 use barz_litert_sys::*;
 use std::ffi::CString;
@@ -139,8 +139,8 @@ fn simple_model_adds_on_the_cpu() {
     assert_eq!(add(LiteRtHwAccelerators::kLiteRtHwAcceleratorCpu), [11.0, 22.0]);
 }
 
-/// The flake installs Google's prebuilt accelerator beside libLiteRt: Metal on macOS, WebGPU
-/// (over Vulkan, with the host's driver) on Linux. Where no GPU device is visible, as inside
+/// The flake installs an accelerator beside libLiteRt: Google's prebuilt Metal one on macOS,
+/// and on Linux LiteRT's WebGPU one (over Vulkan, with the host's driver), built from source. Where no GPU device is visible, as inside
 /// a provable check on Linux, Vulkan may offer Mesa's llvmpipe instead, a software device.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]

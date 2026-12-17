@@ -61,12 +61,16 @@ a graph in place when its environment replaces a magic number (the KV cache's le
 only the pages written are copied, and the file and other models loaded from it stay as they
 were. Its
 test compiles Gemma 4's embedder and decoder this way, the decoder reading the embedder's
-weights, and embeds tokens on the CPU and on the Metal GPU alike. The GPU accelerators are
-Google's prebuilt binaries, and they call into the runtime's weight loader as a C++ object,
-so they must come from the same source as the runtime: LiteRT is pinned at the main-branch
-commit where Google last rebuilt them (`nix/litert/sources.nix`), not at the v2.4.2 tag,
-whose October accelerators predate a change to the loader's methods and crashed calling
-them.
+weights, and embeds tokens on the CPU and on the GPU (Metal, and WebGPU on Linux) alike. The
+GPU accelerators call into the runtime's weight loader as a C++ object, so they must come
+from the same source as the runtime. On macOS the accelerator is Google's prebuilt Metal
+one, and LiteRT is pinned at the main-branch commit where Google last rebuilt them
+(`nix/litert/sources.nix`), not at the v2.4.2 tag, whose October accelerators predate a
+change to the loader's methods and crashed calling them. On Linux Google's prebuilt WebGPU
+accelerator of that commit still crashed reading mapped weights, so it is built from the
+runtime's own tree (`nix/litert/webgpu`, below); built so, it compiles and runs Gemma 4's
+embedder with its weights mapped. Its delegate takes mapped weights only when it converts
+weights on the GPU, which the build turns on whenever a weight loader is given.
 
 LiteRT loads its accelerators only from a directory it is given (else by bare file name,
 through the caller's library search path). `barz_litert::Environment::new()` gives it the
@@ -337,9 +341,14 @@ it (`BARZ_CONVERTED_TESTDATA`) on the CPU (within 1e-5 of torch) and the GPU (2e
   headers, each fetched by the sha256 LiteRT names. The library references nothing in the
   store and exports the C API barz calls. On macOS, Google's prebuilt Metal accelerator of
   the same release is installed beside it (pinned by its Git LFS sha256), and a GPU run
-  passes inside a provable check. On Linux it is the WebGPU accelerator (Dawn over Vulkan),
-  its RUNPATH set to glibc and nixpkgs' Vulkan loader, which reads the host's drivers from
-  /run/opengl-driver. On max-framework (Radeon 8060S, Mesa RADV) a GPU run outside
+  passes inside a provable check. On Linux it is LiteRT's WebGPU accelerator (Dawn over
+  Vulkan), built from source in LiteRT's own CMake tree (`nix/litert/webgpu`): LiteRT builds
+  accelerators only with Bazel, so `bazel_sources.py` reads the accelerator target's
+  transitive sources, defines and schemas from LiteRT's and ML Drift's BUILD files at
+  configure time, and the CMake file compiles them against the runtime's Abseil,
+  FlatBuffers and TFLite archive. Dawn is built from source too, as a shared library, at the
+  release LiteRT's Bazel build pins, with its dependencies at Dawn's DEPS revisions; it opens
+  nixpkgs' Vulkan loader, which reads the host's drivers from /run/opengl-driver. On max-framework (Radeon 8060S, Mesa RADV) a GPU run outside
   confinement selects the Radeon; inside a provable check `/dev/dri` is hidden, so Dawn
   falls back to Mesa's llvmpipe (software Vulkan), and the test passes there without the
   GPU. A `provable.builds`

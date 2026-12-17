@@ -123,16 +123,22 @@ fn embeds_with_weights_mapped_from_the_bundle() {
 /// absl::Status) this crashed inside the accelerator; LiteRT is now pinned where its
 /// accelerators were rebuilt (nix/litert/sources.nix).
 ///
-/// macOS only, for now. On Linux, Google's prebuilt WebGPU accelerator (of the same commit)
-/// crashes compiling this: the runtime maps the weight and offers it to the delegate
-/// (`compiled_model.cc`: "1 weight tensors available for GPU delegates", external buffer id
-/// 2147483648, top bit set), the delegate creates its WebGPU environment on the device, and
-/// it then dereferences an invalid address before logging anything more. The accelerator is
-/// stripped; `examples/gpu_embed.rs` reproduces it with LiteRT's debug log.
-#[cfg(target_os = "macos")]
+/// On Linux, Google's prebuilt WebGPU accelerator of the same commit crashed here too, so the
+/// flake builds that one from the runtime's source (nix/litert/webgpu), with weights
+/// converted on the GPU, without which its delegate refuses mapped weights.
+///
+/// Linux needs a GPU device (/dev/dri). Without one, as inside a provable check, Vulkan
+/// offers only Mesa's llvmpipe, whose largest storage buffer binding (128 MiB) is smaller
+/// than the embedding table (192 MiB), so the delegate cannot place it and the test skips.
+/// `examples/gpu_embed.rs` shows the device chosen, with LiteRT's debug log.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn embeds_on_the_gpu_as_on_the_cpu() {
     if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    if cfg!(target_os = "linux") && !std::path::Path::new("/dev/dri").exists() {
+        eprintln!("skipped: no GPU device (/dev/dri), and llvmpipe cannot hold the embedding table");
         return;
     }
     let bundle = bundle();
