@@ -149,14 +149,16 @@ fn a_box_follows_what_most_of_its_matches_agree_on() {
     assert_eq!(tracker.follow(&features(&scattered), &[rect]), [None]);
 }
 
-/// The folder the reference's outputs for two real images are in, when the checks' shell
-/// names one; a plain `cargo test` has none, and says so.
+/// The folder PyTorch's outputs and the reference's results for two real images are in
+/// (models/converters/liftfeat): the checks' shell names it (flake.nix, `testEnv`), the
+/// development shell does not, to stay light. A plain `cargo test` there skips, saying so;
+/// `provable check` always runs it.
 fn reference() -> Option<PathBuf> {
-    match std::env::var_os("BARZ_TRACK_TESTDATA") {
+    match std::env::var_os("BARZ_LIFTFEAT_TESTDATA") {
         Some(dir) => Some(PathBuf::from(dir)),
         None => {
             eprintln!(
-                "skipped: BARZ_TRACK_TESTDATA names no reference outputs (models/converters/liftfeat/track.py makes them)"
+                "skipped: BARZ_LIFTFEAT_TESTDATA is set only in the checks' shell (`provable run <check>` runs this there)"
             );
             None
         }
@@ -198,8 +200,8 @@ fn real_images_follow_as_the_reference_does() {
     let (height, width, channels) = (480, 640, 64);
     let settings = Settings::default();
     let features = |name: &str| {
-        let heat = floats(&dir.join(format!("{name}_heatmap.f32")));
-        let grid = floats(&dir.join(format!("{name}_descriptors.f32")));
+        let heat = floats(&dir.join(format!("{name}_torch_heatmap.f32")));
+        let grid = floats(&dir.join(format!("{name}_torch_descriptors.f32")));
         let found = Features::of(&heat, &grid, channels, height, width, &settings);
         let at: Vec<(usize, usize)> = found.points.iter().map(|p| (p.x as usize, p.y as usize)).collect();
         assert_eq!(

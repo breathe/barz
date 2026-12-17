@@ -29,6 +29,8 @@ barz-gen        tokenizer (pure Rust), chat templates, image preprocessing, samp
                 grammar-constrained decoding, one module per model family
 barz-agent      transcript, history policy, KV planning, tools, retrieval
 barz-cli        development harness: run a model, diff two backends
+barz-track      boxes followed between images by a local feature model's matches;
+                beside the others, with no runtime of its own (below, Local features)
 bindings/       (designed) UniFFI for Swift and Kotlin, PyO3 for Python
 ```
 
@@ -583,6 +585,50 @@ Hugging Face path (`python -m litert_torch.generative.export_hf`, extensions `ge
 it (`BARZ_CONVERTED_TESTDATA`) on the CPU (within 1e-5 of torch) and the GPU (2e-3).
 `nix build --rebuild` reproduces its bytes, and the `.tflite` is the same on both systems
 (torch's reference outputs differ in the last bits between them).
+
+## Local features and box tracking
+
+For keeping a box on a thing while the camera moves: the captured image is the reference,
+and each later frame is matched against it. Nothing of this is a language model; it is
+`barz-infer`'s first real one.
+
+**Built (macOS, CPU and GPU):** `packages.liftfeat-litert` (`models/converters/liftfeat/`)
+converts LiftFeat (arXiv 2505.03422; `models/sources/liftfeat.nix`, the files barz reads at
+one commit, Apache-2.0 as its README states) to LiteRT at 480 x 640. The published network
+is dense: a 64-value descriptor for each 8 x 8 pixels, after its attention over all cells,
+and a keypoint probability for each pixel. So the converted model is one fixed-shape
+function, `float32[1, 3, 480, 640]` in 0..1 to `descriptors[1, 64, 60, 80]` and
+`heatmap[1, 1, 480, 640]`, 4.5 MB; the one rewrite it needed (its window unfold, as a pixel
+unshuffle) is the published network exactly in PyTorch, which the conversion asserts.
+Another size is another conversion, any height and width divisible by 32. The build writes
+beside the model, for the source's two sample photographs (one building, two days, two
+places), the images as the network takes them, PyTorch's outputs, and what the reference
+post-processing (`track.py`) makes of those.
+
+`barz-track` is what comes after the network, with no dependencies: `keypoints` (the
+heatmap's local maxima over 5 x 5 above 0.1, the strongest 1024, ties in row order),
+`describe` (the grid read bilinearly at each keypoint, unit length), `matches` (mutual
+nearest neighbours above 0.8) and `Tracker::follow`, which places each box drawn on the
+reference in another image by the similarity (scale, turn, shift) most matches inside the
+box agree on: fitted to two matches at a time from a fixed generator, 200 times, then
+refitted to all within 6 pixels. A box with fewer than 6 agreeing is placed by the whole
+image's transform, and by nothing when that has too few. The arithmetic is double
+precision and every tie is fixed, so its results are the reference's, not close to them.
+
+Checked (`BARZ_LIFTFEAT_TESTDATA`): on PyTorch's outputs the Rust gives the reference's 1024
+keypoints an image, its 279 matches and its three boxes (two by their own matches, 26 and 35
+agreeing; one over a crowd by the whole image's, 67). Run by `barz-infer` on an M5, the
+converted network is within 1.5e-4 (descriptors) and 3.6e-4 (heatmap) of PyTorch on the
+CPU, and 5.6e-6 and 2.0e-5 on the GPU in full precision, and the boxes are the same to a
+millionth of a pixel on both. The GPU must be asked for full precision
+(`LiteRt::load_with`): in LiteRT's default on Metal, half, the heatmap is 0.13 from
+PyTorch's at its worst and one box lands 7 pixels off.
+
+**Not built:** x86_64-linux is not yet run (the conversion and the tests are written for
+it). Nothing is measured for speed through barz, or on a phone: matching is 1024 x 1024
+dot products of 64 values a frame, in plain Rust. A thing that itself moves is not
+followed, only a scene the camera moves through; and a box placed by the whole image's
+transform is right for a flat or distant scene and may be wrong for a near thing.
 
 ## iOS (spike)
 

@@ -7,5 +7,11 @@ license.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+# The integration test runs the converted model, then follows boxes through its outputs.
+barz-infer.workspace = true
+barz-litert.workspace = true
+barz-testing.workspace = true
+
 [lints]
 workspace = true

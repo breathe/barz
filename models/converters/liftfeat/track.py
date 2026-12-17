@@ -1,7 +1,11 @@
-"""Post-processing and box tracking over the converted LiftFeat model: the reference the
-Rust port is checked against.
+"""Post-processing and box tracking over LiftFeat's outputs: the reference barz-track is
+checked against.
 
-Usage: track.py MODEL.tflite REF.jpg LIVE.jpg OUT_DIR
+Usage: track.py DIR
+
+DIR is what convert.py wrote: the two images as the network takes them and PyTorch's
+outputs for each. This adds what each step makes of them (`<name>_keypoints.i32`,
+`matches.i32`, `boxes.txt`) and a picture of the boxes followed (`tracked.png`).
 
   heatmap -> keypoints            local maxima over 5 x 5, above a threshold, the strongest K
   descriptor grid -> descriptors  bilinear at each keypoint, unit length
@@ -150,38 +154,28 @@ def track_box(box, pa: np.ndarray, pb: np.ndarray, whole):
     return {"box": moved, "quad": corners.tolist(), "how": how, "agreed": agreed, "inside": int(inside.sum())}
 
 
-def run_model(model: Path, image: np.ndarray):
-    from ai_edge_litert.interpreter import Interpreter
-
-    interpreter = Interpreter(model_path=str(model), num_threads=4)
-    interpreter.allocate_tensors()
-    inp = interpreter.get_input_details()[0]
-    interpreter.set_tensor(inp["index"], image)
-    interpreter.invoke()
-    got = [interpreter.get_tensor(o["index"]).copy() for o in interpreter.get_output_details()]
-    return next(g for g in got if g.shape[1] == 64)[0], next(g for g in got if g.shape[1] == 1)[0, 0]
+# The boxes followed in the reference: two on the building's front, which their own matches
+# place, and one over the crowd, where too few match and the whole image's movement does.
+BOXES = [(100.0, 100.0, 300.0, 300.0), (350.0, 150.0, 560.0, 400.0), (0.0, 400.0, 60.0, 470.0)]
 
 
-def load(path: Path):
-    picture = Image.open(path).convert("RGB").resize((W, H), Image.BILINEAR)
-    return picture, (np.asarray(picture, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None]
-
-
-def main(model: Path, ref: Path, live: Path, out: Path, boxes) -> None:
-    out.mkdir(parents=True, exist_ok=True)
+def main(folder: Path) -> None:
     pictures, feats = {}, {}
-    for name, path in (("ref", ref), ("live", live)):
-        pictures[name], tensor = load(path)
-        grid, heat = run_model(model, tensor)
-        points, scores = keypoints(heat)
-        feats[name] = (points, describe(grid, points), grid, heat, scores)
+    for name in ("ref", "live"):
+        tensor = np.fromfile(folder / f"{name}_input.f32", dtype="<f4").reshape(3, H, W)
+        pictures[name] = Image.fromarray((tensor.transpose(1, 2, 0) * 255.0).round().astype(np.uint8))
+        grid = np.fromfile(folder / f"{name}_torch_descriptors.f32", dtype="<f4").reshape(64, H // 8, W // 8)
+        heat = np.fromfile(folder / f"{name}_torch_heatmap.f32", dtype="<f4").reshape(H, W)
+        points, _ = keypoints(heat)
+        feats[name] = (points, describe(grid, points))
     ia, ib = match(feats["ref"][1], feats["live"][1])
     pa, pb = feats["ref"][0][ia].astype(np.float64), feats["live"][0][ib].astype(np.float64)
     whole = ransac(pa, pb, rounds=500)
+    results = [track_box(box, pa, pb, whole) for box in BOXES]
     print(f"keypoints {len(feats['ref'][0])} and {len(feats['live'][0])}; matches {len(pa)}; whole image: {int(whole[1].sum())} agree")
-    results = [track_box(box, pa, pb, whole) for box in boxes]
-    for box, result in zip(boxes, results):
-        print(box, "->", None if result["box"] is None else [round(v) for v in result["box"]], f"({result['how']}, {result['agreed']} of {result['inside']} matches inside agree)")
+    for box, result in zip(BOXES, results):
+        found = None if result["box"] is None else [round(v) for v in result["box"]]
+        print(box, "->", found, f"({result['how']}, {result['agreed']} agree, {result['inside']} matches inside)")
 
     # A picture of both images side by side: the boxes as given, and as found.
     canvas = Image.new("RGB", (W * 2 + 16, H), "white")
@@ -189,41 +183,26 @@ def main(model: Path, ref: Path, live: Path, out: Path, boxes) -> None:
     canvas.paste(pictures["live"], (W + 16, 0))
     draw = ImageDraw.Draw(canvas)
     colours = ["#E0A526", "#2E86DE", "#E74C3C", "#27AE60"]
-    for k, (box, result) in enumerate(zip(boxes, results)):
+    for k, (box, result) in enumerate(zip(BOXES, results)):
         colour = colours[k % len(colours)]
         draw.rectangle(box, outline=colour, width=4)
         if result["box"] is not None:
             quad = [(x + W + 16, y) for x, y in result["quad"]]
             draw.line(quad + [quad[0]], fill=colour, width=4)
-    canvas.save(out / "tracked.png")
+    canvas.save(folder / "tracked.png")
 
-    # What the Rust port is checked against: the model's outputs and every step's result.
-    np.asarray(feats["ref"][3], dtype="<f4").tofile(out / "ref_heatmap.f32")
-    np.asarray(feats["ref"][2], dtype="<f4").tofile(out / "ref_descriptors.f32")
-    np.asarray(feats["live"][3], dtype="<f4").tofile(out / "live_heatmap.f32")
-    np.asarray(feats["live"][2], dtype="<f4").tofile(out / "live_descriptors.f32")
-    expected = {
-        "height": H,
-        "width": W,
-        "ref_keypoints": feats["ref"][0].astype(int).tolist(),
-        "live_keypoints": feats["live"][0].astype(int).tolist(),
-        "matches": [[int(i), int(j)] for i, j in zip(ia, ib)],
-        "whole": {"transform": whole[0], "agreed": int(whole[1].sum())},
-        "boxes": [{"box": list(map(float, box)), **result} for box, result in zip(boxes, results)],
-    }
-    (out / "expected.json").write_text(json.dumps(expected))
-    # The same, as flat files a test reads with no parser: little-endian int32 pairs, and
-    # one line a box of what was given, what was found and how.
-    np.asarray(expected["ref_keypoints"], dtype="<i4").tofile(out / "ref_keypoints.i32")
-    np.asarray(expected["live_keypoints"], dtype="<i4").tofile(out / "live_keypoints.i32")
-    np.asarray(expected["matches"], dtype="<i4").tofile(out / "matches.i32")
+    # What barz-track is checked against, as flat files a test reads with no parser:
+    # little-endian int32 pairs, and one line a box of what was given, what was found, how
+    # many matches agreed and by whose.
+    np.asarray(feats["ref"][0], dtype="<i4").tofile(folder / "ref_keypoints.i32")
+    np.asarray(feats["live"][0], dtype="<i4").tofile(folder / "live_keypoints.i32")
+    np.stack([ia, ib], axis=1).astype("<i4").tofile(folder / "matches.i32")
     lines = []
-    for box, result in zip(boxes, results):
+    for box, result in zip(BOXES, results):
         found = result["box"] or [0.0, 0.0, 0.0, 0.0]
         lines.append(" ".join(f"{v:.6f}" for v in [*box, *found]) + f" {result['agreed']} {result['how'].split()[0]}")
-    (out / "boxes.txt").write_text("\n".join(lines) + "\n")
+    (folder / "boxes.txt").write_text("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":
-    given = [tuple(map(float, arg.split(","))) for arg in sys.argv[5:]]
-    main(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), given)
+    main(Path(sys.argv[1]))

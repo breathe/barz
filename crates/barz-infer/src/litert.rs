@@ -26,14 +26,11 @@ impl LiteRt {
     pub fn with_environment(env: lrt::Environment) -> Self {
         LiteRt { env }
     }
-}
 
-impl Runtime for LiteRt {
-    fn name(&self) -> &'static str {
-        "litert"
-    }
-
-    fn load(&self, path: &Path, device: Device) -> Result<Box<dyn LoadedModel>> {
+    /// Loads the model at `path` compiled as `options` say: for what [`Runtime::load`]'s
+    /// device alone does not say, such as the GPU's precision. LiteRT's default on Metal is
+    /// half precision, which a model whose outputs are compared or thresholded may not bear.
+    pub fn load_with(&self, path: &Path, options: &lrt::CompileOptions) -> Result<Box<dyn LoadedModel>> {
         let model = lrt::Model::from_file(&self.env, path).map_err(runtime_error)?;
         let info = ModelInfo {
             signatures: model
@@ -43,16 +40,32 @@ impl Runtime for LiteRt {
                 .map(signature_info)
                 .collect(),
         };
-        let accelerators = match device {
-            Device::Cpu => lrt::Accelerators::CPU,
-            Device::Gpu => lrt::Accelerators::GPU | lrt::Accelerators::CPU,
-        };
-        let compiled = lrt::CompiledModel::new(model, accelerators).map_err(runtime_error)?;
+        let compiled = lrt::CompiledModel::with_options(model, options).map_err(runtime_error)?;
         Ok(Box::new(LiteRtModel {
             compiled,
             info,
             buffers: HashMap::new(),
         }))
+    }
+}
+
+impl Runtime for LiteRt {
+    fn name(&self) -> &'static str {
+        "litert"
+    }
+
+    fn load(&self, path: &Path, device: Device) -> Result<Box<dyn LoadedModel>> {
+        let accelerators = match device {
+            Device::Cpu => lrt::Accelerators::CPU,
+            Device::Gpu => lrt::Accelerators::GPU | lrt::Accelerators::CPU,
+        };
+        self.load_with(
+            path,
+            &lrt::CompileOptions {
+                accelerators,
+                ..Default::default()
+            },
+        )
     }
 }
 

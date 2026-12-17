@@ -83,6 +83,11 @@ dependencies = [
 [[package]]
 name = "barz-track"
 version = "0.0.1"
+dependencies = [
+ "barz-infer",
+ "barz-litert",
+ "barz-testing",
+]
 
 [[package]]
 name = "bitflags"

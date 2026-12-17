@@ -51,6 +51,12 @@
             inherit litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
+          # LiftFeat, a local feature network, as a LiteRT model, with PyTorch's outputs and
+          # the reference post-processing for two photographs (models/converters/liftfeat/).
+          liftfeat-litert = pkgs.callPackage ./models/converters/liftfeat {
+            inherit litert-torch;
+            liftfeat-source = pkgs.callPackage ./models/sources/liftfeat.nix { };
+          };
         };
       # What every shell carries: light, so the development shell, loaded before each command,
       # is quick to realise.
@@ -78,6 +84,9 @@
         pkgs.lib.optionalAttrs (converters pkgs ? litert-torch-tiny) {
           # A module litert-torch converted, with torch's outputs, read by barz-infer's tests.
           BARZ_CONVERTED_TESTDATA = (converters pkgs).litert-torch-tiny;
+          # LiftFeat converted, with PyTorch's outputs and the reference's keypoints, matches
+          # and followed boxes for two photographs, read by barz-track's tests.
+          BARZ_LIFTFEAT_TESTDATA = (converters pkgs).liftfeat-litert;
           # Gemma 4's tokenizer, and Hugging Face's encodings of the tokenizer's test inputs.
           BARZ_GEMMA4_TOKENIZER_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-tokenizer.nix {
             inherit (converters pkgs) litert-torch;
