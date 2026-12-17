@@ -1,2 +1,544 @@
-//! Conversation over a generator: the transcript, the history policy that picks the window
-//! to render, tool calls, and retrieval (docs/design.md, "Conversation").
+//! An agent: a conversation with a model that can call tools, kept on one session.
+//!
+//! [`Agent::send`] runs a user's turn to its end:
+//! - it renders the conversation and feeds the session, which runs only what its cache lacks;
+//! - it generates, tool calls constrained by the model family's grammar;
+//! - it runs the tools the model calls, appends their results, and continues;
+//! - it stops when the model answers.
+//!
+//! What happens streams out as [`Event`]s. What is model-specific (the chat format, images,
+//! the tool grammar, reading a turn back) is a [`Format`]: [`gemma4::Gemma4`] for Gemma 4.
+//!
+//! When the conversation no longer fits the context, the oldest turns go, never the system
+//! prompt or the tools, down to about 65% of the context, so the turns after are
+//! incremental again; the rebuild is an event (docs/design.md, "Conversation").
+
+#[cfg(feature = "litert")]
+pub mod gemma4;
+
+use barz_gen::causal_lm::{self, CausalLm, Input};
+use barz_gen::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
+use barz_gen::constraint::Constraint;
+use barz_gen::sampler::{Sampler, SamplerState};
+use barz_gen::session::{Session, Stop};
+use barz_gen::tokenizer::TokenId;
+use serde_json::{Map, Value};
+use std::fmt;
+use std::sync::Arc;
+
+/// An image in a message: `height` rows of `width` RGB pixels, a byte a channel. Cloning
+/// shares the pixels, and an image is the same image (encoded once) for as long as they are
+/// shared.
+#[derive(Debug, Clone)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Arc<[u8]>,
+}
+
+/// What the model wrote in one turn, read back by its format.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Response {
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// A model family's part of an agent.
+pub trait Format {
+    /// The prompt for the model's next turn in `conversation` (its turn opened): rendered,
+    /// tokenized, and each image (in the order of the conversation's image parts) in place.
+    fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error>;
+    /// The tokens a turn stops at.
+    fn stop(&self) -> &[TokenId];
+    /// A grammar keeping the model's tool calls to `tools`, if the family has one.
+    fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error>;
+    /// The text of `tokens` as a user sees it, for streaming: none of the turn's markup.
+    fn text(&self, tokens: &[TokenId]) -> String;
+    /// What the model wrote in a turn.
+    fn read(&self, tokens: &[TokenId]) -> Result<Response, Error>;
+}
+
+/// What happens in a turn, as it happens.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// More of the model's answer.
+    TextDelta(String),
+    /// The model called a tool.
+    ToolCall { name: String, arguments: Value },
+    /// The tool's result, as it goes back to the model.
+    ToolResult { name: String, result: Value },
+    /// The cache could not be kept as it was: it kept `kept` inputs and ran `prefilled`.
+    ContextRebuilt {
+        reason: Rebuild,
+        kept: usize,
+        prefilled: usize,
+    },
+    /// The turn is over.
+    TurnEnd { usage: Usage },
+}
+
+/// Why the cache was rebuilt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rebuild {
+    /// The oldest turns were dropped to fit the context.
+    Trimmed,
+    /// The rendered conversation differs from what the cache holds (an earlier part changed).
+    Changed,
+}
+
+/// What a turn cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Inputs the model saw again from its cache.
+    pub kept: usize,
+    /// Inputs it ran: the prompt's new part, over every round of the turn.
+    pub prefilled: usize,
+    /// Tokens it generated.
+    pub generated: usize,
+    /// Rounds: one, plus one for each time it called tools.
+    pub rounds: usize,
+}
+
+/// The model's answer to a turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    pub tool_calls: usize,
+    pub usage: Usage,
+}
+
+/// What can go wrong in a turn.
+#[derive(Debug)]
+pub enum Error {
+    Model(causal_lm::Error),
+    /// The format could not render the conversation or read the model's turn.
+    Format(String),
+    /// The model called a tool nobody registered.
+    UnknownTool(String),
+    /// The model kept calling tools for more rounds than allowed.
+    TooManyRounds(usize),
+    /// The conversation cannot fit the context even with every turn dropped.
+    DoesNotFit {
+        needed: usize,
+        max: usize,
+    },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Model(e) => write!(f, "{e}"),
+            Error::Format(what) => write!(f, "format: {what}"),
+            Error::UnknownTool(name) => write!(f, "the model called {name:?}, which no one registered"),
+            Error::TooManyRounds(n) => write!(f, "the model called tools in {n} rounds without answering"),
+            Error::DoesNotFit { needed, max } => {
+                write!(f, "the conversation needs {needed} positions; the context has {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<causal_lm::Error> for Error {
+    fn from(e: causal_lm::Error) -> Self {
+        Error::Model(e)
+    }
+}
+
+/// What runs a tool: its call's arguments to its result.
+type RunTool = Box<dyn FnMut(&Map<String, Value>) -> Value>;
+
+/// A registered tool, by name (its declaration is in the conversation's tools).
+struct RegisteredTool {
+    name: String,
+    run: RunTool,
+}
+
+/// How an agent generates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentOptions {
+    pub sampler: Sampler,
+    /// The most tokens a round may generate.
+    pub max_tokens: usize,
+    /// The most rounds a turn may take (the model answering after tool calls).
+    pub max_rounds: usize,
+    /// Whether tool calls are held to the tools' schemas by the family's grammar.
+    pub constrain_tools: bool,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        AgentOptions {
+            sampler: Sampler::Greedy,
+            max_tokens: 512,
+            max_rounds: 8,
+            constrain_tools: true,
+        }
+    }
+}
+
+/// A conversation with a model that can call tools.
+pub struct Agent<M, F> {
+    session: Session<M>,
+    format: F,
+    conversation: Conversation,
+    /// Each message's images, in the order of its image parts.
+    images: Vec<Vec<Image>>,
+    tools: Vec<RegisteredTool>,
+    options: AgentOptions,
+    sampler: SamplerState,
+}
+
+impl<M: fmt::Debug, F: fmt::Debug> fmt::Debug for Agent<M, F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Agent")
+            .field("session", &self.session)
+            .field("format", &self.format)
+            .field("messages", &self.conversation.messages.len())
+            .field("tools", &self.tools.iter().map(|t| &t.name).collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+impl<M: CausalLm, F: Format> Agent<M, F> {
+    pub fn new(lm: M, format: F, options: AgentOptions) -> Result<Self, Error> {
+        Ok(Agent {
+            session: Session::new(lm)?,
+            format,
+            conversation: Conversation::default(),
+            images: Vec::new(),
+            tools: Vec::new(),
+            sampler: SamplerState::new(options.sampler.clone()),
+            options,
+        })
+    }
+
+    /// Sets the system prompt, the conversation's first message.
+    pub fn system(&mut self, text: impl Into<String>) {
+        let message = Message::text(Role::System, text);
+        match self.conversation.messages.first() {
+            Some(m) if m.role == Role::System => self.conversation.messages[0] = message,
+            _ => {
+                self.conversation.messages.insert(0, message);
+                self.images.insert(0, Vec::new());
+            }
+        }
+    }
+
+    /// Registers a tool: its declaration (an OpenAI-style function, as the model sees it) and
+    /// what runs it, given the call's arguments and returning its result.
+    pub fn tool(&mut self, declaration: Tool, run: impl FnMut(&Map<String, Value>) -> Value + 'static) {
+        let function = declaration.get("function").unwrap_or(&declaration);
+        let name = function["name"].as_str().unwrap_or_default().to_string();
+        self.conversation.tools.push(declaration);
+        self.tools.push(RegisteredTool {
+            name,
+            run: Box::new(run),
+        });
+    }
+
+    pub fn conversation(&self) -> &Conversation {
+        &self.conversation
+    }
+
+    pub fn session(&self) -> &Session<M> {
+        &self.session
+    }
+
+    /// Runs the user's turn: `text` and `images` (placed before the text), to the model's
+    /// answer, calling tools on the way. `on_event` sees each [`Event`] as it happens.
+    pub fn send(&mut self, text: &str, images: &[Image], mut on_event: impl FnMut(&Event)) -> Result<Reply, Error> {
+        let mut message = Message::text(Role::User, text);
+        if !images.is_empty() {
+            let mut parts: Vec<Part> = images.iter().map(|_| Part::Image).collect();
+            parts.push(Part::Text(text.into()));
+            message.content = Content::Parts(parts);
+        }
+        self.conversation.messages.push(message);
+        self.images.push(images.to_vec());
+
+        let mut usage = Usage::default();
+        let mut calls = 0;
+        for round in 0..self.options.max_rounds {
+            let trimmed = self.fit()?;
+            let all_images: Vec<Image> = self.images.iter().flatten().cloned().collect();
+            let prompt = self.format.prompt(&self.conversation, &all_images)?;
+            let mut grammar = match self.options.constrain_tools && !self.tools.is_empty() {
+                true => self.format.grammar(&self.conversation.tools)?,
+                false => None,
+            };
+            let mut unconstrained = barz_gen::constraint::Unconstrained;
+            let constraint: &mut dyn Constraint = match grammar.as_deref_mut() {
+                Some(g) => g,
+                None => &mut unconstrained,
+            };
+
+            // Stream the answer's text as it grows, until a tool call starts.
+            let format = &self.format;
+            let mut generated = Vec::new();
+            let mut shown = String::new();
+            let (out, stop) = self.session.generate_with(
+                &prompt,
+                self.options.max_tokens,
+                format.stop(),
+                &mut self.sampler,
+                constraint,
+                |token| {
+                    generated.push(token);
+                    let text = format.text(&generated);
+                    if let Some(delta) = text.strip_prefix(shown.as_str())
+                        && !delta.is_empty()
+                        && !delta.ends_with('\u{fffd}')
+                    {
+                        on_event(&Event::TextDelta(delta.to_string()));
+                        shown = text;
+                    }
+                    true
+                },
+            )?;
+            let plan = *self.session.last_plan().expect("generate fed the session");
+            if plan.rewind > 0 || trimmed {
+                on_event(&Event::ContextRebuilt {
+                    reason: if trimmed { Rebuild::Trimmed } else { Rebuild::Changed },
+                    kept: plan.keep,
+                    prefilled: plan.prefill,
+                });
+            }
+            usage.kept += plan.keep;
+            usage.prefilled += plan.prefill;
+            usage.generated += out.len();
+            usage.rounds = round + 1;
+
+            let response = self.format.read(&out)?;
+            let mut reply = Message::text(Role::Assistant, response.content.clone());
+            reply.reasoning = response.reasoning.clone();
+            reply.tool_calls = response.tool_calls.clone();
+            if response.tool_calls.is_empty() || stop == Stop::Length {
+                self.push(reply);
+                on_event(&Event::TurnEnd { usage });
+                return Ok(Reply {
+                    text: response.content,
+                    tool_calls: calls,
+                    usage,
+                });
+            }
+
+            // Run each call; its result answers it by id.
+            for (i, call) in reply.tool_calls.iter_mut().enumerate() {
+                call.id = Some(format!("call-{}-{i}", self.conversation.messages.len()));
+            }
+            let results: Vec<(String, String, Value)> = reply
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    let arguments = call.arguments.clone().unwrap_or_default();
+                    on_event(&Event::ToolCall {
+                        name: call.name.clone(),
+                        arguments: Value::Object(arguments.clone()),
+                    });
+                    let tool = self
+                        .tools
+                        .iter_mut()
+                        .find(|t| t.name == call.name)
+                        .ok_or_else(|| Error::UnknownTool(call.name.clone()))?;
+                    let result = (tool.run)(&arguments);
+                    on_event(&Event::ToolResult {
+                        name: call.name.clone(),
+                        result: result.clone(),
+                    });
+                    Ok((call.id.clone().expect("set"), call.name.clone(), result))
+                })
+                .collect::<Result<_, Error>>()?;
+            calls += results.len();
+            self.push(reply);
+            for (id, name, result) in results {
+                let mut message = Message::text(Role::Tool, result.to_string());
+                message.tool_call_id = Some(id);
+                message.name = Some(name);
+                self.push(message);
+            }
+        }
+        Err(Error::TooManyRounds(self.options.max_rounds))
+    }
+
+    fn push(&mut self, message: Message) {
+        self.conversation.messages.push(message);
+        self.images.push(Vec::new());
+    }
+
+    /// Drops the oldest turns (never a system prompt, the tools, or the turn in progress)
+    /// while the next round cannot fit, down to about 65% of the context. Whether it dropped
+    /// any.
+    fn fit(&mut self) -> Result<bool, Error> {
+        let max = self.session.lm().max_positions();
+        let fits = |agent: &mut Self, budget: usize| -> Result<(bool, usize), Error> {
+            let images: Vec<Image> = agent.images.iter().flatten().cloned().collect();
+            let needed = agent.format.prompt(&agent.conversation, &images)?.len() + agent.options.max_tokens;
+            Ok((needed <= budget, needed))
+        };
+        if fits(self, max)?.0 {
+            return Ok(false);
+        }
+        let target = max * 65 / 100;
+        let first = usize::from(
+            self.conversation
+                .messages
+                .first()
+                .is_some_and(|m| m.role == Role::System),
+        );
+        loop {
+            // The oldest turn: a user message and everything up to the next one. The last
+            // user message is the turn in progress, kept.
+            let users: Vec<usize> = (first..self.conversation.messages.len())
+                .filter(|&i| self.conversation.messages[i].role == Role::User)
+                .collect();
+            if users.len() < 2 {
+                let (fit, needed) = fits(self, max)?;
+                return if fit {
+                    Ok(true)
+                } else {
+                    Err(Error::DoesNotFit { needed, max })
+                };
+            }
+            let (start, end) = (users[0], users[1]);
+            self.conversation.messages.drain(start..end);
+            self.images.drain(start..end);
+            if fits(self, target)?.0 {
+                return Ok(true);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barz_gen::causal_lm::Result as LmResult;
+
+    /// A toy model that always answers with the same tokens, to check the agent's loop.
+    #[derive(Debug)]
+    struct Echo {
+        cache: Vec<Input>,
+        max: usize,
+        script: Vec<TokenId>,
+        logits: Vec<f32>,
+    }
+
+    impl CausalLm for Echo {
+        fn max_positions(&self) -> usize {
+            self.max
+        }
+        fn vocab_size(&self) -> usize {
+            16
+        }
+        fn position(&self) -> usize {
+            self.cache.len()
+        }
+        fn truncate(&mut self, position: usize) -> LmResult<()> {
+            self.cache.truncate(position);
+            Ok(())
+        }
+        fn prefill(&mut self, tokens: &[TokenId]) -> LmResult<()> {
+            self.cache.extend(Input::tokens(tokens));
+            Ok(())
+        }
+        fn decode(&mut self, token: TokenId) -> LmResult<&[f32]> {
+            self.cache.push(Input::Token(token));
+            // The next scripted token: the count of tokens past the last 1 (a turn's start).
+            let since = self.cache.iter().rev().take_while(|i| i.token() != Some(1)).count();
+            let next = self.script.get(since).copied().unwrap_or(15);
+            self.logits = (0..16).map(|t| if t == next { 1.0 } else { 0.0 }).collect();
+            Ok(&self.logits)
+        }
+    }
+
+    /// A toy format: each message is `1` then its text's bytes mod 8, plus 8; the model's
+    /// turn opens with `1`; 15 stops.
+    #[derive(Debug)]
+    struct Bytes;
+
+    impl Format for Bytes {
+        fn prompt(&mut self, conversation: &Conversation, _: &[Image]) -> Result<Vec<Input>, Error> {
+            let mut out = Vec::new();
+            for m in &conversation.messages {
+                out.push(Input::Token(1));
+                if let Content::Text(t) = &m.content {
+                    out.extend(t.bytes().map(|b| Input::Token(8 + (b % 7) as u32)));
+                }
+            }
+            out.push(Input::Token(1));
+            Ok(out)
+        }
+        fn stop(&self) -> &[TokenId] {
+            &[15]
+        }
+        fn grammar(&self, _: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+            Ok(None)
+        }
+        fn text(&self, tokens: &[TokenId]) -> String {
+            tokens
+                .iter()
+                .filter(|&&t| t != 15)
+                .map(|t| char::from(b'a' + *t as u8))
+                .collect()
+        }
+        fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+            Ok(Response {
+                content: self.text(tokens),
+                ..Response::default()
+            })
+        }
+    }
+
+    #[test]
+    fn streams_answers_and_trims_the_oldest_turns_to_fit() {
+        let lm = Echo {
+            cache: Vec::new(),
+            max: 40,
+            script: vec![2, 3, 4],
+            logits: Vec::new(),
+        };
+        let options = AgentOptions {
+            max_tokens: 8,
+            ..AgentOptions::default()
+        };
+        let mut agent = Agent::new(lm, Bytes, options).unwrap();
+        agent.system("sys");
+        let mut events = Vec::new();
+        let reply = agent.send("hello", &[], |e| events.push(e.clone())).unwrap();
+        assert_eq!(reply.text, "cde");
+        let streamed: String = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TextDelta(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed, "cde");
+        assert!(matches!(events.last(), Some(Event::TurnEnd { .. })));
+
+        // Turns until the context is full: then the oldest go, and the rebuild shows.
+        let mut rebuilt = false;
+        for _ in 0..6 {
+            agent
+                .send("a longer question", &[], |e| {
+                    rebuilt |= matches!(
+                        e,
+                        Event::ContextRebuilt {
+                            reason: Rebuild::Trimmed,
+                            ..
+                        }
+                    )
+                })
+                .unwrap();
+        }
+        assert!(rebuilt, "the context never filled");
+        assert_eq!(
+            agent.conversation().messages[0].role,
+            Role::System,
+            "the system prompt stays"
+        );
+    }
+}

@@ -468,6 +468,38 @@ API with an entry point for each special case. barz keeps all of it once, in
    `ContextRebuilt { reason, kept, prefilled }`, `TurnEnd { usage }`. Rebuilds are visible,
    with their cause.
 
+**Built: `barz_agent::Agent`.** It owns a `Session`, the transcript (a `chat::Conversation`
+and each message's images) and the registered tools.
+
+- **`send(text, images, on_event)`** runs a user's turn to its end:
+  - it renders, prefilling only what the cache lacks;
+  - it generates under the family's tool grammar, streaming `TextDelta`s (never the call
+    syntax);
+  - it runs each call (`ToolCall`, then `ToolResult`), appends the result answering the
+    call's id, and goes again, until the model answers (`TurnEnd` with the turn's usage:
+    inputs kept, prefilled, tokens generated, rounds).
+- **The history policy, for now:** when the next round cannot fit, the oldest turns go (never
+  the system prompt, the tools or the turn in progress) down to about 65% of the context,
+  and the rebuild is reported (`ContextRebuilt { Trimmed, .. }`).
+- **A model family's part is a `Format`:** render to inputs, stop tokens, grammar, streamed
+  text, reading a turn back. `barz_agent::gemma4::Gemma4` encodes each image once, keyed by
+  its shared pixels, so a turn that refers back to an image does not run the vision encoder
+  again.
+- **Tools are synchronous closures** for now.
+
+Observed on Gemma 4 E2B, the CPU and the GPU alike (`crates/barz-agent/tests/gemma4_agent.rs`):
+- **Two turns of a weather agent:** asked for kelvin, the grammar held the call to
+  `unit: "celsius"`; the answers were "17 degrees Celsius with light rain", then "12 degrees
+  Celsius with fog". The second turn kept 434 inputs and ran 47.
+- **An image, then "What is the cup sitting on?":** "Saucer", the second turn keeping 304
+  inputs.
+- **Eight questions in a 192-position context:** trimmed twice, each time keeping the system
+  prompt (15 inputs), then incremental again, and still answering ("The capital of Italy is
+  Rome.").
+
+Still designed: replacing old images with placeholders and summarising dropped turns;
+ephemeral parts; async tools; per-message token spans from the renderer.
+
 ## Model conversion
 
 Converting a model is a pure function of the checkpoint, the converter and the recipe, so

@@ -5,8 +5,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["litert"]
+# Gemma 4 on LiteRT as an agent's format (barz_agent::gemma4).
+litert = ["barz-gen/litert"]
+
 [dependencies]
 barz-gen.workspace = true
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+barz-testing.workspace = true
+barz-litert.workspace = true
+barz-litertlm.workspace = true
+png = "0.18"
 
 [lints]
 workspace = true

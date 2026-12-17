@@ -1,0 +1,290 @@
+//! barz-agent's `Agent` on Gemma 4 E2B from the bundle barz converts, on the CPU and the GPU:
+//! a tool agent over two turns, an image and a follow-up, and a conversation too long for its
+//! context. Each prints its events (`--nocapture`).
+//!
+//! The bundle and the test images are test data of the checks' shell only (flake.nix,
+//! `testEnv`); a plain `cargo test` skips these. Not on aarch64-linux, which has no converter.
+#![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
+
+use barz_agent::gemma4::Gemma4;
+use barz_agent::{Agent, AgentOptions, Event, Image, Rebuild, Reply};
+use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
+use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
+use barz_gen::tokenizer::Tokenizer;
+use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
+use barz_litertlm::Bundle;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn absent(var: &str) -> bool {
+    let absent = std::env::var_os(var).is_none();
+    if absent {
+        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
+    }
+    absent
+}
+
+fn agent(device: Device, max_positions: usize) -> Agent<Gemma4LiteRt, Gemma4> {
+    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap());
+    let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
+    let tokenizer = Tokenizer::from_hf_json(&bundle.hf_tokenizer_json().unwrap().unwrap()).unwrap();
+    let environment = EnvironmentOptions {
+        min_log_severity: Some(LogSeverity::Warning),
+        ..EnvironmentOptions::default()
+    };
+    let load = || {
+        let lm = Gemma4LiteRt::load(
+            &bundle,
+            Options {
+                max_positions,
+                device,
+                environment: environment.clone(),
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let vision = Gemma4Vision::load(
+            &bundle,
+            VisionOptions {
+                accelerators: match device {
+                    Device::Cpu => Accelerators::CPU,
+                    Device::Gpu => Accelerators::GPU,
+                },
+                environment: environment.clone(),
+                ..VisionOptions::default()
+            },
+        )
+        .unwrap();
+        (lm, vision)
+    };
+    let (lm, vision) = match device {
+        Device::Cpu => load(),
+        Device::Gpu => barz_testing::on_gpu_hardware(load),
+    };
+    let options = AgentOptions {
+        max_tokens: 96,
+        ..AgentOptions::default()
+    };
+    Agent::new(lm, Gemma4::new(tokenizer, Some(vision), 280), options).unwrap()
+}
+
+/// Sends `text` (and `images`), printing every event, and checks that the streamed text is
+/// the reply's.
+fn send(agent: &mut Agent<Gemma4LiteRt, Gemma4>, label: &str, text: &str, images: &[Image]) -> (Reply, Vec<Event>) {
+    eprintln!(
+        "[{label}] user: {text:?}{}",
+        if images.is_empty() { "" } else { " + image" }
+    );
+    let mut events = Vec::new();
+    let reply = agent
+        .send(text, images, |e| {
+            match e {
+                Event::TextDelta(_) => {}
+                other => eprintln!("[{label}] {other:?}"),
+            }
+            events.push(e.clone());
+        })
+        .unwrap();
+    let streamed: String = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::TextDelta(d) => Some(d.as_str()),
+            _ => None,
+        })
+        .collect();
+    eprintln!("[{label}] model: {:?}", reply.text);
+    assert_eq!(streamed.trim(), reply.text, "the streamed text is the reply");
+    (reply, events)
+}
+
+fn weather_tool() -> Value {
+    json!({"type": "function", "function": {
+        "name": "get_weather",
+        "description": "Gets the current weather in a city.",
+        "parameters": {"type": "object", "properties": {
+            "city": {"type": "string", "description": "The city's name."},
+            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "description": "The temperature unit."}
+        }, "required": ["city", "unit"]}
+    }})
+}
+
+/// A tool agent: the model calls the weather tool (its unit held to the schema though the
+/// user asks for kelvin), answers from the result, and in a second turn calls it again for
+/// another city, the first turn kept in the cache.
+fn tool_agent(device: Device) {
+    let label = format!("{device:?}");
+    let mut agent = agent(device, 2048);
+    agent.system("You are a concise assistant. Use tools when they help.");
+    agent.tool(weather_tool(), |arguments| {
+        let city = arguments["city"].as_str().unwrap_or("?");
+        let (celsius, conditions) = if city.contains("Paris") {
+            (17, "light rain")
+        } else {
+            (12, "fog")
+        };
+        let temperature = match arguments["unit"].as_str() {
+            Some("fahrenheit") => celsius * 9 / 5 + 32,
+            _ => celsius,
+        };
+        json!({"city": city, "temperature": temperature, "unit": arguments["unit"], "conditions": conditions})
+    });
+    let (first, events) = send(
+        &mut agent,
+        &label,
+        "What's the weather in Paris? In kelvin, please.",
+        &[],
+    );
+    let call = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ToolCall { arguments, .. } => Some(arguments.clone()),
+            _ => None,
+        })
+        .expect("a tool call");
+    assert!(
+        ["celsius", "fahrenheit"].contains(&call["unit"].as_str().unwrap()),
+        "{call}"
+    );
+    assert_eq!(first.tool_calls, 1);
+    assert!(
+        first.text.contains("17") || first.text.contains("62"),
+        "{:?}",
+        first.text
+    );
+
+    let (second, _) = send(&mut agent, &label, "And in London, in celsius?", &[]);
+    assert_eq!(second.tool_calls, 1);
+    assert!(
+        second.text.contains("12") || second.text.contains("53"),
+        "{:?}",
+        second.text
+    );
+    eprintln!("[{label}] second turn: {:?}", second.usage);
+    assert!(
+        second.usage.kept > second.usage.prefilled,
+        "the second turn reran most of the conversation: {:?}",
+        second.usage
+    );
+}
+
+/// An image, then a question about it: the second turn keeps the first (image rows included)
+/// in the cache, and the image is not encoded again.
+fn image_agent(device: Device) {
+    let label = format!("{device:?}");
+    let mut agent = agent(device, 2048);
+    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA").unwrap());
+    let (width, height, rgb) = decode_rgb(&dir.join("images/coffee.png"));
+    let coffee = Image {
+        width,
+        height,
+        pixels: Arc::from(rgb),
+    };
+    let (first, _) = send(&mut agent, &label, "What is in this image? One sentence.", &[coffee]);
+    let lower = first.text.to_lowercase();
+    assert!(lower.contains("cup") || lower.contains("coffee"), "{:?}", first.text);
+    let (second, _) = send(&mut agent, &label, "What is the cup sitting on? One word.", &[]);
+    assert!(second.text.to_lowercase().contains("saucer"), "{:?}", second.text);
+    eprintln!("[{label}] second turn: {:?}", second.usage);
+    assert!(second.usage.kept > 250, "{:?}", second.usage);
+}
+
+/// A conversation longer than its context (192 positions): the oldest turns go, the rebuild
+/// is reported, and the model still answers the latest question.
+fn long_conversation(device: Device) {
+    let label = format!("{device:?}");
+    let mut agent = agent(device, 192);
+    agent.system("Answer in one short sentence.");
+    let questions = [
+        "What is the capital of France?",
+        "What is the capital of Japan?",
+        "What is the largest planet in the solar system?",
+        "Who wrote Hamlet?",
+        "What is the chemical symbol for gold?",
+        "What is the capital of Spain?",
+        "How many legs does a spider have?",
+        "What is the capital of Italy?",
+    ];
+    let mut trimmed = 0;
+    let mut last = None;
+    for q in questions {
+        let (reply, events) = send(&mut agent, &label, q, &[]);
+        trimmed += events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    Event::ContextRebuilt {
+                        reason: Rebuild::Trimmed,
+                        ..
+                    }
+                )
+            })
+            .count();
+        last = Some(reply);
+    }
+    eprintln!(
+        "[{label}] trimmed {trimmed} times; {} messages kept",
+        agent.conversation().messages.len()
+    );
+    assert!(trimmed > 0, "the context never filled");
+    assert!(last.unwrap().text.contains("Rome"));
+}
+
+fn decode_rgb(path: &Path) -> (usize, usize, Vec<u8>) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let mut reader = png::Decoder::new(file).read_info().unwrap();
+    let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut buffer).unwrap();
+    assert_eq!(frame.color_type, png::ColorType::Rgb);
+    let bytes = buffer[..frame.buffer_size()].to_vec();
+    (frame.width as usize, frame.height as usize, bytes)
+}
+
+#[test]
+fn tool_agent_on_the_cpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    tool_agent(Device::Cpu);
+}
+
+#[test]
+fn tool_agent_on_the_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    tool_agent(Device::Gpu);
+}
+
+#[test]
+fn image_agent_on_the_cpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
+        return;
+    }
+    image_agent(Device::Cpu);
+}
+
+#[test]
+fn image_agent_on_the_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") || !barz_testing::gpu_present() {
+        return;
+    }
+    image_agent(Device::Gpu);
+}
+
+#[test]
+fn long_conversation_on_the_cpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    long_conversation(Device::Cpu);
+}
+
+#[test]
+fn long_conversation_on_the_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    long_conversation(Device::Gpu);
+}

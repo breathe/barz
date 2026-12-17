@@ -13,6 +13,11 @@ name = "barz-agent"
 version = "0.0.1"
 dependencies = [
  "barz-gen",
+ "barz-litert",
+ "barz-litertlm",
+ "barz-testing",
+ "png",
+ "serde_json",
 ]
 
 [[package]]

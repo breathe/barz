@@ -1,0 +1,122 @@
+//! Gemma 4 as an agent's [`Format`]: its chat format, its images (preprocessed and encoded
+//! by the bundle's vision models, once per image), its tool grammar, and reading its turns.
+
+use crate::{Error, Format, Image, Response};
+use barz_gen::causal_lm::Input;
+use barz_gen::chat::{Conversation, Tool};
+use barz_gen::constraint::Constraint;
+use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
+use barz_gen::models::gemma4::{self, ToolGrammar, image};
+use barz_gen::tokenizer::{TokenId, Tokenizer};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Gemma 4's stop tokens: `<eos>`, `<turn|>`, and `<|tool_response>` (a call awaiting its
+/// result).
+const STOP: [TokenId; 3] = [1, 106, 50];
+
+/// Gemma 4's part of an agent.
+pub struct Gemma4 {
+    tokenizer: Tokenizer,
+    vision: Option<Gemma4Vision>,
+    /// The soft-token budget images are encoded at.
+    budget: usize,
+    /// Images encoded, by their pixels' address and size: an image is encoded once for as
+    /// long as its pixels are shared.
+    encoded: HashMap<(usize, usize), Vec<Arc<[f32]>>>,
+    tool_call: Option<TokenId>,
+}
+
+impl std::fmt::Debug for Gemma4 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Gemma4")
+            .field("vision", &self.vision.is_some())
+            .field("budget", &self.budget)
+            .field("images_encoded", &self.encoded.len())
+            .finish()
+    }
+}
+
+impl Gemma4 {
+    /// Gemma 4 with `tokenizer` (the bundle's), and `vision` to take images (at `budget` soft
+    /// tokens each, one the bundle exports) or none to refuse them.
+    pub fn new(tokenizer: Tokenizer, vision: Option<Gemma4Vision>, budget: usize) -> Self {
+        let tool_call = tokenizer.piece_to_id("<|tool_call>");
+        Gemma4 {
+            tokenizer,
+            vision,
+            budget,
+            encoded: HashMap::new(),
+            tool_call,
+        }
+    }
+
+    fn encode(&mut self, image: &Image) -> Result<Vec<Arc<[f32]>>, Error> {
+        let key = (image.pixels.as_ptr() as usize, image.pixels.len());
+        if let Some(rows) = self.encoded.get(&key) {
+            return Ok(rows.clone());
+        }
+        let vision = self
+            .vision
+            .as_mut()
+            .ok_or_else(|| Error::Format("an image, but no vision models were given".into()))?;
+        let patches = image::preprocess(
+            image::Rgb8 {
+                width: image.width,
+                height: image.height,
+                pixels: &image.pixels,
+            },
+            self.budget,
+        )
+        .map_err(|e| Error::Format(e.to_string()))?;
+        let encoded = vision
+            .encode(self.budget, &patches.patches, &patches.positions)
+            .map_err(|e| Error::Format(e.to_string()))?;
+        let rows: Vec<Arc<[f32]>> = encoded.valid_embeddings().map(Arc::from).collect();
+        self.encoded.insert(key, rows.clone());
+        Ok(rows)
+    }
+}
+
+impl Format for Gemma4 {
+    fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error> {
+        let text = gemma4::render(&Conversation {
+            add_generation_prompt: true,
+            ..conversation.clone()
+        })
+        .map_err(|e| Error::Format(e.to_string()))?;
+        let rows = images.iter().map(|i| self.encode(i)).collect::<Result<Vec<_>, _>>()?;
+        gemma4::expand_images(&self.tokenizer.encode(&text), &rows).map_err(|e| Error::Format(e.to_string()))
+    }
+
+    fn stop(&self) -> &[TokenId] {
+        &STOP
+    }
+
+    fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+        let grammar = ToolGrammar::new(tools, &self.tokenizer).map_err(|e| Error::Format(e.to_string()))?;
+        Ok(Some(Box::new(grammar)))
+    }
+
+    fn text(&self, tokens: &[TokenId]) -> String {
+        // The answer up to a tool call, without the stop tokens.
+        let end = tokens
+            .iter()
+            .position(|t| Some(*t) == self.tool_call || STOP.contains(t))
+            .unwrap_or(tokens.len());
+        self.tokenizer.decode(&tokens[..end]).unwrap_or_default()
+    }
+
+    fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+        let written = self
+            .tokenizer
+            .decode(tokens)
+            .map_err(|e| Error::Format(e.to_string()))?;
+        let r = gemma4::parse_response(&written).map_err(|e| Error::Format(e.to_string()))?;
+        Ok(Response {
+            content: r.content,
+            reasoning: r.reasoning,
+            tool_calls: r.tool_calls,
+        })
+    }
+}
