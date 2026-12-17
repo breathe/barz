@@ -36,6 +36,7 @@ runCommand "gemma-4-e2b-it-litertlm"
       --output_dir="$TMPDIR/export" \
       --task=image_text_to_text \
       --target=cpu_gpu \
+      --gemma4_vision_token_budgets=70,140,280 \
       --litert_lm_llm_metadata_override=${metadata} \
       2>&1 | grep -v '^W[0-9]* '
     mkdir -p "$out"
