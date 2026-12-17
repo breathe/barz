@@ -180,23 +180,14 @@ in
       "sha256-CLZ9OoaK5+tcKAahWl/uBd4x/YWZmH9Ejlo1kRks0Q4=";
   # Google's prebuilt GPU accelerators, from the release's Git LFS objects. The runtime loads
   # one from the directory holding libLiteRt, and accepts only one built for its own ABI, so
-  # they move with the release. Each sha256 is the LFS pointer's oid at the tag.
+  # they move with the release. Each sha256 is the LFS pointer's oid at the tag. Only macOS's
+  # Metal one is still used: on Linux the WebGPU accelerator is built from this source
+  # (./webgpu), as Google's crashed reading weights the runtime mapped.
   accelerators = {
     aarch64-darwin = fetchurl {
       name = "libLiteRtMetalAccelerator.dylib";
       url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/macos_arm64/libLiteRtMetalAccelerator.dylib";
       sha256 = "ae0d4d300aacf702deb1fa0f9e02bf7afda42baeff51490e134bec9bf83f8fbc";
-    };
-    x86_64-linux = fetchurl {
-      name = "libLiteRtWebGpuAccelerator.so";
-      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/linux_x86_64/libLiteRtWebGpuAccelerator.so";
-      sha256 = "c4343e7fa26a382432a48add27339f7a4b5d30502b3cca65a474bf6bcfc22d1e";
-    };
-    # Not yet run: no aarch64-linux machine checks barz.
-    aarch64-linux = fetchurl {
-      name = "libLiteRtWebGpuAccelerator.so";
-      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/linux_arm64/libLiteRtWebGpuAccelerator.so";
-      sha256 = "43e1837068ac28a4b786c21f2b70c6e6676e8a044e24f195162c22317eb4d39a";
     };
   };
   tensorflow_headers = runCommand "litert-dep-tensorflow-headers-${tensorflowRef}" { } (
