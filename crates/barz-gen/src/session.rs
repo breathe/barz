@@ -4,7 +4,7 @@
 //! Generation is then the same loop for every runtime and every model.
 
 use crate::causal_lm::{CausalLm, Error, Input, Result};
-use crate::context::plan;
+use crate::context::{Plan, plan};
 use crate::sampler::SamplerState;
 use crate::tokenizer::TokenId;
 
@@ -15,6 +15,8 @@ pub struct Session<M> {
     inputs: Vec<Input>,
     /// The logits after `inputs`, when the last call produced them.
     logits: Option<Vec<f32>>,
+    /// What the last feed did: the inputs it kept, rewound and ran.
+    last_plan: Option<Plan>,
 }
 
 /// Why generation stopped.
@@ -36,6 +38,7 @@ impl<M: CausalLm> Session<M> {
             lm,
             inputs: Vec::new(),
             logits: None,
+            last_plan: None,
         })
     }
 
@@ -46,6 +49,12 @@ impl<M: CausalLm> Session<M> {
 
     pub fn lm(&self) -> &M {
         &self.lm
+    }
+
+    /// What the last [`Session::feed`] (or the feed of [`Session::generate`]) did with the
+    /// cache: how many inputs it kept, rewound and ran.
+    pub fn last_plan(&self) -> Option<&Plan> {
+        self.last_plan.as_ref()
     }
 
     /// Brings the cache to hold exactly `wanted`, running only what it does not already share
@@ -65,6 +74,7 @@ impl<M: CausalLm> Session<M> {
             return Ok(self.logits.as_deref().expect("checked"));
         }
         let p = plan(&self.inputs, wanted);
+        self.last_plan = Some(p);
         self.logits = None;
         self.lm.truncate(p.keep)?;
         self.inputs.truncate(p.keep);

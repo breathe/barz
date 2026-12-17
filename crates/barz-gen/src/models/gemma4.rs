@@ -27,7 +27,7 @@ pub mod image;
 pub mod litert;
 
 use crate::causal_lm::Input;
-use crate::chat::{Content, Conversation, Message, Part, Role, Tool};
+use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
 use crate::models::py;
 use crate::tokenizer::TokenId;
 use serde_json::{Map, Value};
@@ -542,4 +542,227 @@ fn parameters(properties: &Map<String, Value>, filter_keys: bool) -> Result<Stri
         out.push_str(&format!("type:{QUOTE}{ty}{QUOTE}}}"));
     }
     Ok(out)
+}
+
+/// What the model wrote in one turn: its text, its thinking, and the tools it called.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Response {
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Reads what the model generated in a turn, the inverse of how [`render`] writes an
+/// assistant message: thinking in `<|channel>thought\n…\n<channel|>`, each call as
+/// `<|tool_call>call:{name}{key:value,…}<tool_call|>` (strings in `<|"|>` quotes, numbers,
+/// `true`, `false`, `null`, `{…}`, `[…]`), the rest the content, trimmed. A trailing
+/// `<turn|>` or `<|tool_response>` (where the model stopped) is dropped.
+pub fn parse_response(text: &str) -> Result<Response, Error> {
+    let mut rest = text.trim_end();
+    for end in ["<turn|>", "<|tool_response>"] {
+        rest = rest.strip_suffix(end).unwrap_or(rest);
+    }
+    let mut content = String::new();
+    let mut reasoning = None;
+    let mut tool_calls = Vec::new();
+    while !rest.is_empty() {
+        let thought = rest.find("<|channel>thought\n");
+        let call = rest.find("<|tool_call>call:");
+        match (thought, call) {
+            (Some(t), c) if c.is_none_or(|c| t < c) => {
+                content.push_str(&rest[..t]);
+                let body = &rest[t + "<|channel>thought\n".len()..];
+                let end = body
+                    .find("<channel|>")
+                    .ok_or_else(|| Error("thinking without its <channel|>".into()))?;
+                reasoning = Some(body[..end].trim_end_matches('\n').to_string());
+                rest = &body[end + "<channel|>".len()..];
+            }
+            (_, Some(c)) => {
+                content.push_str(&rest[..c]);
+                let body = &rest[c + "<|tool_call>call:".len()..];
+                let open = body
+                    .find('{')
+                    .ok_or_else(|| Error(format!("a tool call without arguments: {body:?}")))?;
+                let name = body[..open].to_string();
+                let mut parser = Arguments { text: &body[open..] };
+                let arguments = parser.object(false)?;
+                let after = parser
+                    .text
+                    .strip_prefix("<tool_call|>")
+                    .ok_or_else(|| Error(format!("a tool call to {name} without its <tool_call|>")))?;
+                tool_calls.push(ToolCall {
+                    id: None,
+                    name,
+                    arguments: Some(arguments),
+                });
+                rest = after;
+            }
+            _ => {
+                content.push_str(rest);
+                rest = "";
+            }
+        }
+    }
+    Ok(Response {
+        content: content.trim().to_string(),
+        reasoning,
+        tool_calls,
+    })
+}
+
+/// A cursor over Gemma 4's tool-argument syntax.
+struct Arguments<'a> {
+    text: &'a str,
+}
+
+impl Arguments<'_> {
+    fn eat(&mut self, s: &str) -> bool {
+        match self.text.strip_prefix(s) {
+            Some(rest) => {
+                self.text = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn expect(&mut self, s: &str) -> Result<(), Error> {
+        if self.eat(s) {
+            Ok(())
+        } else {
+            Err(Error(format!("expected {s:?} in tool arguments at {:?}", self.text)))
+        }
+    }
+
+    /// A `<|"|>`-quoted string.
+    fn string(&mut self) -> Result<String, Error> {
+        self.expect(QUOTE)?;
+        let end = self
+            .text
+            .find(QUOTE)
+            .ok_or_else(|| Error("an unterminated string in tool arguments".into()))?;
+        let s = self.text[..end].to_string();
+        self.text = &self.text[end + QUOTE.len()..];
+        Ok(s)
+    }
+
+    /// `{key:value,…}`, keys bare (the top level, and nested objects of calls) or quoted.
+    fn object(&mut self, quoted_keys: bool) -> Result<Map<String, Value>, Error> {
+        self.expect("{")?;
+        let mut map = Map::new();
+        if self.eat("}") {
+            return Ok(map);
+        }
+        loop {
+            let key = if self.text.starts_with(QUOTE) || quoted_keys {
+                self.string()?
+            } else {
+                let end = self
+                    .text
+                    .find(':')
+                    .ok_or_else(|| Error(format!("a key without its value at {:?}", self.text)))?;
+                let key = self.text[..end].to_string();
+                self.text = &self.text[end..];
+                key
+            };
+            self.expect(":")?;
+            let value = self.value()?;
+            map.insert(key, value);
+            if self.eat("}") {
+                return Ok(map);
+            }
+            self.expect(",")?;
+        }
+    }
+
+    fn value(&mut self) -> Result<Value, Error> {
+        if self.text.starts_with(QUOTE) {
+            return Ok(Value::String(self.string()?));
+        }
+        if self.text.starts_with('{') {
+            return Ok(Value::Object(self.object(false)?));
+        }
+        if self.eat("[") {
+            let mut items = Vec::new();
+            if self.eat("]") {
+                return Ok(Value::Array(items));
+            }
+            loop {
+                items.push(self.value()?);
+                if self.eat("]") {
+                    return Ok(Value::Array(items));
+                }
+                self.expect(",")?;
+            }
+        }
+        // A bare word: true, false, null or a number, up to the next delimiter.
+        let end = self
+            .text
+            .find([',', '}', ']'])
+            .ok_or_else(|| Error(format!("an unterminated value at {:?}", self.text)))?;
+        let word = &self.text[..end];
+        self.text = &self.text[end..];
+        match word {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            "null" => Ok(Value::Null),
+            _ => serde_json::from_str::<serde_json::Number>(word)
+                .map(Value::Number)
+                .map_err(|_| Error(format!("a value {word:?} in tool arguments"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{Message, Role};
+    use serde_json::json;
+
+    /// A call the renderer writes parses back to itself: every JSON type, nested objects and
+    /// arrays, strings with commas, colons and braces.
+    #[test]
+    fn parses_what_render_writes() {
+        let arguments = json!({
+            "city": "Paris, France: {centre}",
+            "days": 3,
+            "celsius": true,
+            "ratio": -0.5,
+            "nothing": null,
+            "tags": ["a", 1, false, {"deep": [2, "x"]}],
+            "where": {"lat": 48.85, "names": ["Lutèce"]}
+        });
+        let mut message = Message::text(Role::Assistant, "Let me check.");
+        message.reasoning = Some("The user wants weather.".into());
+        message.tool_calls = vec![ToolCall {
+            id: None,
+            name: "get_weather".into(),
+            arguments: Some(arguments.as_object().unwrap().clone()),
+        }];
+        let conversation = Conversation {
+            messages: vec![Message::text(Role::User, "Weather?"), message],
+            ..Conversation::default()
+        };
+        let text = render(&conversation).unwrap();
+        let turn = text.rsplit("<|turn>model\n").next().unwrap();
+        let response = parse_response(turn).unwrap();
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].name, "get_weather");
+        assert_eq!(
+            Value::Object(response.tool_calls[0].arguments.clone().unwrap()),
+            arguments
+        );
+        assert_eq!(response.content, "Let me check.");
+    }
+
+    #[test]
+    fn reads_text_thinking_and_where_the_model_stopped() {
+        let r = parse_response("<|channel>thought\nHmm.\n<channel|>Paris.<turn|>").unwrap();
+        assert_eq!(r.content, "Paris.");
+        assert_eq!(r.reasoning.as_deref(), Some("Hmm."));
+        let r = parse_response("<|tool_call>call:f{x:1}<tool_call|><|tool_response>").unwrap();
+        assert_eq!(r.tool_calls[0].arguments.as_ref().unwrap()["x"], json!(1));
+        assert!(parse_response("<|tool_call>call:f{x:1}").is_err());
+    }
 }
