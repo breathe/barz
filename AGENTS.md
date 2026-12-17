@@ -17,6 +17,10 @@
   file left unstaged after checking is a commit the passes do not cover.
 - On macOS, Claude Code's sandbox blocks Metal: the GPU tests (`*gpu*`) crash inside it
   with SIGSEGV. Run `provable check` outside the sandbox when those must run.
+- ML models are never compressed in the binary cache: weights (safetensors, `.litertlm`
+  bundles, `.tflite` with weights) barely compress, and xz, Nix's default, spends tens of
+  minutes on each push and again on each fetch. Every model `provable.builds` pushes is
+  marked to go uncompressed.
 - Garbage-collection roots come only from provable: the lock `provable build` writes for
   `provable.builds` (pushed to the private binary cache first), the shells it loads, and the
   outputs of passes. Never `nix build` with an out-link or `--add-root`; an output nothing

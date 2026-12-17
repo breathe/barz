@@ -172,6 +172,13 @@
         readAuthority = "nix-cache-read";
         writeAuthority = "nix-cache-write";
         signAuthority = "nix-cache-sign";
+        # ML models are pushed as they are, never compressed (AGENTS.md): weights barely
+        # compress, and xz spent most of an hour on Gemma 4's before uploading a byte. Each
+        # one's closure is model files only.
+        uncompressed = [
+          "gemma-4-e2b-it-hf"
+          "gemma-4-e2b-it-litertlm"
+        ];
       };
 
       # Built once per change, pushed to the binary cache and read back; at a clean commit
