@@ -17,8 +17,8 @@ extern "C" {
 
 typedef struct Barz Barz;
 
-// Told each event: `json` is `len` bytes of UTF-8 (not NUL-terminated), one JSON object,
-// valid only for the call.
+// Told each event (or null, to drop them): `json` is `len` bytes of UTF-8 (not
+// NUL-terminated), one JSON object, valid only for the call.
 typedef void (*BarzEventFn)(void *context, const char *json, size_t len);
 
 // Opens an assistant as `config` (a JSON object) says, loading its models. Null if it

@@ -17,9 +17,9 @@ use std::ffi::{CStr, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Told each event: `json` is `len` bytes of UTF-8, one JSON object, valid for the call.
-pub type BarzEventFn = extern "C" fn(context: *mut c_void, json: *const c_char, len: usize);
+pub type BarzEventFn = Option<extern "C" fn(context: *mut c_void, json: *const c_char, len: usize)>;
 
-/// An assistant and what to say if it panics.
+/// An open assistant: what a handle points to.
 #[derive(Debug)]
 pub struct Barz {
     assistant: Assistant,
@@ -29,6 +29,15 @@ pub struct Barz {
 /// event where it can be, and the call fails.
 fn guarded(work: impl FnOnce() -> bool) -> bool {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or(false)
+}
+
+/// `rgb` as `height` rows of `width` RGB pixels, or None for none or a size that overflows.
+///
+/// # Safety
+/// `rgb` is null or `width * height * 3` readable bytes.
+unsafe fn pixels<'a>(rgb: *const u8, width: usize, height: usize) -> Option<&'a [u8]> {
+    let len = width.checked_mul(height)?.checked_mul(3)?;
+    (!rgb.is_null()).then(|| unsafe { std::slice::from_raw_parts(rgb, len) })
 }
 
 /// # Safety
@@ -51,7 +60,12 @@ unsafe fn text<'a>(text: *const c_char) -> Option<&'a str> {
 pub unsafe extern "C" fn barz_open(config: *const c_char, on_event: BarzEventFn, context: *mut c_void) -> *mut Barz {
     // The context is the caller's to keep valid; an address crosses into the closure.
     let context = context as usize;
-    let tell = move |line: &str| on_event(context as *mut c_void, line.as_ptr().cast(), line.len());
+    // A null callback drops the events.
+    let tell = move |line: &str| {
+        if let Some(on_event) = on_event {
+            on_event(context as *mut c_void, line.as_ptr().cast(), line.len());
+        }
+    };
     let mut opened = std::ptr::null_mut();
     guarded(|| {
         let config = unsafe { text(config) }
@@ -94,13 +108,9 @@ pub unsafe extern "C" fn barz_send(
         };
         let photo = match rgb.is_null() {
             true => None,
-            false => match assistant::photo(
-                unsafe { std::slice::from_raw_parts(rgb, width * height * 3) },
-                width,
-                height,
-            ) {
-                Ok(photo) => Some(photo),
-                Err(_) => return false,
+            false => match unsafe { pixels(rgb, width, height) }.map(|rgb| assistant::photo(rgb, width, height)) {
+                Some(Ok(photo)) => Some(photo),
+                _ => return false,
             },
         };
         barz.assistant.send(text, photo).is_ok()
@@ -119,10 +129,9 @@ pub unsafe extern "C" fn barz_track_frame(barz: *mut Barz, rgb: *const u8, width
         let Some(barz) = (unsafe { barz.as_mut() }) else {
             return false;
         };
-        if rgb.is_null() {
+        let Some(rgb) = (unsafe { pixels(rgb, width, height) }) else {
             return false;
-        }
-        let rgb = unsafe { std::slice::from_raw_parts(rgb, width * height * 3) };
+        };
         barz.assistant.track_frame(rgb, width, height).is_ok()
     })
 }

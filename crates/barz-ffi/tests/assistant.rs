@@ -79,7 +79,7 @@ fn session(device: &str) {
     .unwrap();
     let mut told = Told::default();
     let context = (&raw mut told).cast::<c_void>();
-    let barz = unsafe { barz_open(config.as_ptr(), on_event, context) };
+    let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
     assert!(!barz.is_null(), "{:?}", told.lines);
     assert_eq!(told.events()[0]["event"], "session");
     assert_eq!(told.events()[0]["schema"], 1);
@@ -318,7 +318,7 @@ fn a_bad_configuration_opens_nothing_and_says_why() {
     ] {
         told.lines.clear();
         let config = CString::new(config).unwrap();
-        let barz = unsafe { barz_open(config.as_ptr(), on_event, context) };
+        let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
         assert!(barz.is_null());
         let last = told.events().pop().unwrap();
         assert_eq!(last["event"], "error");

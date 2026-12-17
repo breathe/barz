@@ -377,6 +377,62 @@ build for iOS.
   entitlements (`scripts/ios/provision.sh` registers them), installs it, copies test data
   once, and launches it, with `--each-test` once per test.
 
+## The camera app
+
+Take a photo, ask Gemma 4 about it, have it box what it finds, and have it follow the
+boxes in live video: barz's first application, on an iPhone.
+
+**The assistant** (`barz-ffi`, `assistant::Assistant`) holds the application's logic in
+Rust, so a binding holds none. It is a `barz_agent::Agent` on Gemma 4 with two tools:
+- `detect_objects(what)` asks the model on the side, in the form it was trained to answer
+  (below), draws the boxes it gives, and tells the model what it found;
+- `track_objects(what)` follows the named things with LiftFeat (`barz-track`) into later
+  frames, first detecting, by the same question into the same state, any it names that are
+  not yet detected, so a request to track is one call whether or not the thing was found.
+
+The system prompt names one tool for each kind of request. Thinking is off unless asked for
+(`barz_set_thinking`). Positions leave it as fractions of the image. A tall frame is turned
+over its diagonal into LiftFeat's wide one, so an upright phone frame fills it.
+
+**Side questions** (`barz_agent::Ask`, `Agent::tool_asking`): a tool may ask the model
+something apart from the conversation, a conversation of that one message (no system prompt,
+tools or thinking, greedy), answered before the tool returns. `detect_objects` asks "Detect
+{what}." and reads Gemma 4's trained answer, a JSON list of `{"box_2d": [top, left, bottom,
+right], "label"}` in thousandths. The question takes the session's cache while it lasts, and
+the conversation is prefilled again after.
+
+**Events are the interface** (`record`): every thing the assistant does is one JSON object a
+line, with its order (`seq`) and time (`ms`): the session, each model's loading, each
+round's prompt, first token and `round` (what it reused, read and wrote, and the time
+reading and writing, from which its two speeds follow), the thinking and the answer a piece
+at a time, tool calls and results, context rebuilds, the turn's end, boxes, tracking, and
+each followed frame. The same lines go to the caller, which draws from them, and to a file
+when one is named: the session's record, holding exactly what the caller was told. The agent
+emits `Event::{Prompt, FirstToken, Thinking, Round}` for them.
+
+**The C interface** (`crates/barz-ffi/include/barz.h`, a static library): `barz_open` (a
+JSON configuration, a callback and its context), `barz_send` (text, with or without a new
+photo as RGB bytes), `barz_track_frame`, `barz_stop_tracking`, `barz_set_thinking`,
+`barz_close`. One thread at a time; each call returns when its work is done, having told its
+events from the calling thread; no panic crosses it; pixel sizes are checked, and a null
+callback drops the events.
+
+**The app** (`apps/ios/BarzCamera`, SwiftUI made into an Xcode project by XcodeGen, built,
+installed and run by `scripts/ios/app.sh`): `Assistant.swift` wraps the calls, `Model.swift`
+turns events into what the screen shows, `Camera.swift` gives upright 480 by 640 frames, and
+the photo is one of them, so what is followed is what was photographed. Its App ID is its
+own, `org.barz.camera`, with the two kernel capabilities; the models are copied once into
+its Documents folder, where each session's record is kept too. `app.sh selftest` runs a
+session on an image file through the same Swift class, without camera or screen, and prints
+every event: how the app is checked from a terminal.
+
+**Gemma 4's thinking** is supported, and bounded if asked: the agent turns it on
+(`Agent::thinking`); the prompt after a tool's result opens the thought channel itself when
+thinking is on, and the format reads what follows as thought; thinking streams apart from
+the answer; `constraint::Bounded` (`Gemma4::thinking_tokens`) closes a thought after a budget
+of tokens, riding on the tool grammar. `parse_response` drops a trailing `<eos>` and reads a
+thought the model did not close as thought to its end.
+
 ## Build
 
 - **The flake**: the Rust toolchain for `aarch64-darwin`, `x86_64-linux` and
@@ -395,7 +451,19 @@ Designed or wanted, not built, each with what to do about it: **keep** (build it
 something changes). An item leaves this list when it is built or decided; the decision goes
 in the log.
 
-- **Swift and Kotlin bindings (UniFFI), PyO3 for Python.** Keep: the iOS app needs Swift.
+- **Kotlin over the C interface, and Python.** Keep: Swift wraps `barz.h` already; Android
+  and scripts need the same.
+- **Tools an application declares** (the camera app's two are compiled into `barz-ffi`).
+  Keep: an app should not need Rust to add a tool.
+- **A side question without losing the conversation's cache.** Measure: `Ask` takes the
+  session's cache, and the conversation is prefilled again after (about a second on the
+  iPhone's GPU, more on a CPU). A second cache for side questions costs its memory.
+- **The thinking bound's closed thought running on as the answer.** Keep, before the bound
+  is anyone's default: when `Bounded` closes a thought, the model may write what it was
+  thinking as its answer.
+- **The camera app: the camera and the screen checked** (only the self-test runs without a
+  person), a photo sharper than the video frame, memory measured in the app, following a
+  thing that itself moves. Keep.
 - **Retrieval (RAG), with ephemeral parts.** Keep: a goal from the start, not begun.
   Retrieved context is a transcript part marked ephemeral and rendered last, next to the
   message it serves, so dropping it next turn rebuilds only the tail of the cache.
@@ -543,3 +611,32 @@ Each entry: the decision, why, and what it rests on. Newest last.
   number is written, and a choice under 1 µs, since the sampler chooses among the allowed
   tokens only. Building a grammar over the tokenizer's shared index takes under 0.1 ms; the
   index, once per tokenizer, 63–72 ms.
+- **barz's first application is a camera app on the iPhone, its logic in Rust behind a C
+  interface, its events the interface.** Five calls and one callback need no generator (not
+  UniFFI, as first designed), and a binding that only reads events holds no state of
+  barz's: the screen shows what barz said happened, and the record file holds the same.
+- **Boxes are asked for in the model's own form, on the side.** Asked "Detect the cup.",
+  Gemma 4 answers with its trained `box_2d` list: the cup's box overlaps the cup 0.90 (the
+  same from barz's bundle on the M5's GPU and CPU and on the iPhone; 0.277–0.687 by
+  0.042–0.732 from the original model in float32). Writing a box as a tool's four arguments
+  it managed 0.72 at best, and 0.39 after a tool's description changed.
+- **Thinking is off by default, and tracking detects what it lacks.** Without thinking the
+  model usually ends its turn after one tool's result; the original model in float32 does
+  the same, so it is the model, not the runtime. With thinking it chains calls, at 350 to
+  500 tokens a turn, and on the phone not surely (in one session, asked to track the tree,
+  it called the tracker twice in 40 s and then asked the user). Making `track_objects` detect
+  what it is asked to follow, by the same routine into the same state, makes a request one
+  call: 14 of 14 requests about the cup photo did what was asked without thinking on the M5's
+  GPU, 0.2–1.5 s and 16–37 tokens each (`crates/barz-ffi/examples/requests.rs`); thinking, 14
+  of 14 in 1.4–3.5 s and 54–369 tokens.
+- **A bound on thinking is available, not a default.** Gemma 4 thinks or does not; a budget
+  after which only the close is allowed is the degree. With `draw_box`, 192 tokens cost
+  nothing on the M5's GPU (four turns: 187, 302, 155, 344 tokens against 187, 512, 155, 351)
+  and took finding the cup on the iPhone from 26 s to 10 s; at 96 the box got worse (0.72 to
+  0.39), at 32 the plan broke. With `detect_objects` the model no longer works out boxes
+  while it thinks, and the bound has not been measured again.
+- **On the iPhone 16 Pro** (barz's bundle, all on the GPU, the self-test): the decoder loads
+  in 5.4 s, the vision models in 4.0, the tracker in 1.3; the first answer starts 2.7 s after
+  a 600 by 400 photo, reading prompts at about 500 inputs a second and writing at 27–32
+  tokens a second; the cup's box is the Mac GPU's exactly; a followed frame takes 25 ms in the
+  network and 18 matching, 22 frames a second.
