@@ -31,7 +31,8 @@ fn absent() -> bool {
 }
 
 fn testdata() -> PathBuf {
-    PathBuf::from(std::env::var("BARZ_LIFTFEAT_TESTDATA").expect("checked by absent()"))
+    // A leading `~/` is the app's own container on an iOS device.
+    barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA")
 }
 
 fn read_f32s(name: &str) -> Vec<f32> {
@@ -174,7 +175,7 @@ fn liftfeat_follows_boxes_as_pytorch_does_on_the_cpu() {
 
 /// On the GPU in full precision it is the same: PyTorch's to within rounding, and every box
 /// where the reference put it.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 #[test]
 fn liftfeat_follows_boxes_as_pytorch_does_on_the_gpu() {
     if absent() {

@@ -50,9 +50,8 @@ fn timed<T>(mut step: impl FnMut() -> T) -> (f64, T) {
 
 fn main() {
     let which = std::env::args().nth(1).unwrap_or_else(|| "cpu".into());
-    let dir = PathBuf::from(
-        std::env::var("BARZ_LIFTFEAT_TESTDATA").expect("BARZ_LIFTFEAT_TESTDATA: the checks' shell sets it"),
-    );
+    // The checks' shell sets it; a leading `~/` is the app's own container on an iOS device.
+    let dir: PathBuf = barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA");
     let path = dir.join("liftfeat_480x640.tflite");
     let runtime = LiteRt::new().unwrap();
     let gpu = |precision| CompileOptions {
