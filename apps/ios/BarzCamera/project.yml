@@ -1,0 +1,57 @@
+# barz's camera app for iOS: take a photo, ask Gemma 4 about it, have it draw boxes on what
+# it finds and follow them in live video. XcodeGen makes the Xcode project from this file
+# (scripts/ios/app.sh); nothing generated is committed.
+#
+# Vendor/ is filled by scripts/ios/app.sh before the project is generated: barz's static
+# library and header (crates/barz-ffi), and LiteRT with its Metal accelerator built for
+# iphoneos. The app embeds the two dylibs loose in Frameworks, which a development install
+# takes; App Store packaging would need them as frameworks.
+name: BarzCamera
+options:
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  BarzCamera:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: barz
+        NSCameraUsageDescription: barz looks at what the camera sees, on this phone only.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    entitlements:
+      path: Generated/BarzCamera.entitlements
+      properties:
+        # A model this size needs both on a phone (docs/design.md, iOS).
+        com.apple.developer.kernel.extended-virtual-addressing: true
+        com.apple.developer.kernel.increased-memory-limit: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.barz.camera
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+        # Optimized even for a development build: frames are converted in Swift.
+        SWIFT_OPTIMIZATION_LEVEL: "-O"
+        SWIFT_OBJC_BRIDGING_HEADER: Vendor/barz.h
+        LIBRARY_SEARCH_PATHS: ["$(SRCROOT)/Vendor"]
+        OTHER_LDFLAGS: ["-lbarz_ffi", "-lLiteRt", "-liconv"]
+        LD_RUNPATH_SEARCH_PATHS: ["@executable_path/Frameworks"]
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
+    postBuildScripts:
+      - name: Embed LiteRT
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          frameworks="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
+          mkdir -p "$frameworks"
+          for lib in libLiteRt.dylib libLiteRtMetalAccelerator.dylib; do
+            cp -f "$SRCROOT/Vendor/$lib" "$frameworks/$lib"
+            chmod u+w "$frameworks/$lib"
+            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$frameworks/$lib"
+          done

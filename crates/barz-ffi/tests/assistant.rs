@@ -72,7 +72,6 @@ fn session(device: &str) {
             "bundle": bundle,
             "tracker": tracker,
             "device": device,
-            "max_positions": 2048,
             "events": record,
         })
         .to_string(),
@@ -124,6 +123,31 @@ fn session(device: &str) {
         .collect();
     assert!(told.named("text", from).len() > 3, "streamed in pieces: {answer:?}");
     assert!(answer.to_lowercase().contains("cup"), "{answer:?}");
+    // The turn's steps, in order: the prompt made (the photo in it, 280 inputs and more),
+    // the first token, then the model's thinking if it thinks, then its answer.
+    let order: Vec<String> = told
+        .events()
+        .iter()
+        .skip(from)
+        .map(|e| e["event"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(order[..3], ["turn_start", "prompt", "first_token"], "{order:?}");
+    assert!(order[3] == "thinking" || order[3] == "text", "{order:?}");
+    let (thought, said) = (
+        order.iter().rposition(|e| e == "thinking"),
+        order.iter().position(|e| e == "text"),
+    );
+    assert!(
+        thought.is_none_or(|t| Some(t) < said),
+        "thinking comes before the answer: {order:?}"
+    );
+    let prompt = &told.named("prompt", from)[0];
+    assert!(
+        prompt["inputs"].as_u64().unwrap() > 280 && prompt["round"] == 0,
+        "{prompt}"
+    );
+    let first = &told.named("first_token", from)[0];
+    assert!(first["since_turn_ms"].as_f64().unwrap() >= prompt["since_turn_ms"].as_f64().unwrap());
     let end = &told.named("turn_end", from)[0];
     assert!(end["generated"].as_u64().unwrap() > 3 && end["turn_ms"].as_f64().unwrap() > 0.0);
     assert!(told.named("boxes", from).is_empty(), "nothing was drawn");
@@ -142,13 +166,17 @@ fn session(device: &str) {
     assert_eq!(drawn.len(), calls.len());
     let edge = |b: &Value, key: &str| b[key].as_f64().unwrap();
     let cup = &drawn[0];
+    // The cup itself spans about x 0.28 to 0.68 and y 0.05 to 0.72. How well the model's
+    // box covers it moves with the wording of the prompt and the tools (an overlap of 0.65
+    // of their union at best, 0.39 after one tool's description changed), so what is asked
+    // is that the box is on the cup, not that it is tight.
+    let (x0, y0, x1, y1) = (edge(cup, "x0"), edge(cup, "y0"), edge(cup, "x1"), edge(cup, "y1"));
+    let shared = (x1.min(0.68) - x0.max(0.28)).max(0.0) * (y1.min(0.72) - y0.max(0.05)).max(0.0);
+    let overlap = shared / ((x1 - x0) * (y1 - y0) + 0.40 * 0.67 - shared);
+    eprintln!("the cup's box overlaps the cup by {overlap:.2} of their union");
     assert!(
-        edge(cup, "x0") < 0.5 && edge(cup, "x1") > 0.5 && edge(cup, "y0") < 0.4 && edge(cup, "y1") > 0.4,
-        "the box holds the cup's middle: {cup}"
-    );
-    assert!(
-        edge(cup, "x1") - edge(cup, "x0") > 0.15 && edge(cup, "y1") - edge(cup, "y0") > 0.15,
-        "{cup}"
+        overlap > 0.3,
+        "the box is on the cup: {cup}, an overlap of {overlap:.2}"
     );
     // The second turn reused the photo from the cache.
     let end = &told.named("turn_end", from)[0];
@@ -163,6 +191,9 @@ fn session(device: &str) {
     assert_eq!(tracking.len(), 1);
     assert_eq!(tracking[0]["on"], true);
     assert!(tracking[0]["keypoints"].as_u64().unwrap() > 100, "{}", tracking[0]);
+    // The box followed is the newest drawn: the cup's, unless this turn drew it again.
+    let again = told.named("boxes", from);
+    let cup = again.last().map_or(cup, |event| &event["boxes"][0]);
 
     // The photo itself as a later frame: the box is where it was drawn.
     let from = told.lines.len();
@@ -218,6 +249,35 @@ fn session(device: &str) {
     unsafe { barz_stop_tracking(barz) };
     assert_eq!(told.named("tracking", from).last().unwrap()["on"], false);
     assert!(!unsafe { barz_track_frame(barz, coffee.2.as_ptr(), coffee.0, coffee.1) });
+
+    // A new photo, and asked at once to track a thing nobody has found yet: the model
+    // takes the steps itself, a box drawn on the spoon and then the tracker, thinking
+    // between them. Nothing in barz reads the user's words or does a step for it. (Without
+    // thinking it stops after its first call, as the original model in float32 does.) The
+    // spoon's bowl is the photo's lower right of centre.
+    let from = told.lines.len();
+    send("Track the spoon.", Some(&coffee));
+    let calls = told.named("tool_call", from);
+    let names: Vec<&str> = calls.iter().map(|c| c["name"].as_str().unwrap()).collect();
+    let drew = names.iter().position(|n| *n == "draw_box");
+    let tracked = names.iter().rposition(|n| *n == "track");
+    assert!(drew.is_some() && drew < tracked, "draw_box, then track: {names:?}");
+    assert!(!told.named("thinking", from).is_empty(), "it thought on the way");
+    let call = &calls[drew.unwrap()];
+    let centre = |low: &str, high: &str| {
+        (call["arguments"][low].as_f64().unwrap() + call["arguments"][high].as_f64().unwrap()) / 2000.0
+    };
+    let (x, y) = (centre("x_min", "x_max"), centre("y_min", "y_max"));
+    // Placed loosely: the box's middle is in the photo's right half, about the spoon's
+    // height (on the M5's GPU it sat to the spoon's right, its middle at 0.75, 0.58).
+    assert!(
+        (0.45..0.9).contains(&x) && (0.3..0.85).contains(&y),
+        "the spoon at ({x:.2}, {y:.2})"
+    );
+    let tracking = told.named("tracking", from);
+    assert_eq!(tracking.last().unwrap()["on"], true, "{tracking:?}");
+    assert_eq!(told.named("boxes", from)[0]["boxes"].as_array().unwrap().len(), 1);
+    unsafe { barz_stop_tracking(barz) };
 
     unsafe { barz_close(barz) };
 

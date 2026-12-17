@@ -559,11 +559,13 @@ pub struct Response {
 /// assistant message: thinking in `<|channel>thought\n…\n<channel|>`, each call as
 /// `<|tool_call>call:{name}{key:value,…}<tool_call|>` (strings in `<|"|>` quotes, numbers,
 /// `true`, `false`, `null`, `{…}`, `[…]`), the rest the content, trimmed. A trailing
-/// `<turn|>` or `<|tool_response>` (where the model stopped) is dropped.
+/// `<turn|>`, `<|tool_response>` or `<eos>` (where the model stopped) is dropped: left in,
+/// a turn that is only `<eos>` would be kept as the model's words and shown to it again.
+/// Thinking the model did not close (it ran out of tokens) is thinking to its end.
 pub fn parse_response(text: &str) -> Result<Response, Error> {
     let mut rest = text.trim_end();
-    for end in ["<turn|>", "<|tool_response>"] {
-        rest = rest.strip_suffix(end).unwrap_or(rest);
+    for end in ["<eos>", "<turn|>", "<|tool_response>"] {
+        rest = rest.strip_suffix(end).unwrap_or(rest).trim_end();
     }
     let mut content = String::new();
     let mut reasoning = None;
@@ -575,11 +577,12 @@ pub fn parse_response(text: &str) -> Result<Response, Error> {
             (Some(t), c) if c.is_none_or(|c| t < c) => {
                 content.push_str(&rest[..t]);
                 let body = &rest[t + "<|channel>thought\n".len()..];
-                let end = body
-                    .find("<channel|>")
-                    .ok_or_else(|| Error("thinking without its <channel|>".into()))?;
-                reasoning = Some(body[..end].trim_end_matches('\n').to_string());
-                rest = &body[end + "<channel|>".len()..];
+                let (thinking, after) = match body.find("<channel|>") {
+                    Some(end) => (&body[..end], &body[end + "<channel|>".len()..]),
+                    None => (body, ""),
+                };
+                reasoning = Some(thinking.trim_end_matches('\n').to_string());
+                rest = after;
             }
             (_, Some(c)) => {
                 content.push_str(&rest[..c]);

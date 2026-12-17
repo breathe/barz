@@ -28,7 +28,14 @@ pub struct Gemma4 {
     /// The tokenizer's texts for the tool grammar, made at the first turn that needs one
     /// and kept: the grammar is built anew each round, its index is not.
     texts: OnceLock<Arc<TokenTexts>>,
+    /// Whether the last prompt ended inside the model's thinking: with thinking on, the
+    /// prompt after a tool's result opens the thought channel itself, and what the model
+    /// writes then begins as thought with no opening of its own.
+    open_thought: bool,
 }
+
+/// How Gemma 4 opens its thinking.
+const THOUGHT: &str = "<|channel>thought\n";
 
 impl std::fmt::Debug for Gemma4 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -52,6 +59,32 @@ impl Gemma4 {
             encoded: HashMap::new(),
             tool_call,
             texts: OnceLock::new(),
+            open_thought: false,
+        }
+    }
+
+    /// What the model wrote in `tokens`, as its whole turn reads: with the opening of its
+    /// thinking, when the prompt had opened it.
+    fn written(&self, tokens: &[TokenId]) -> String {
+        let text = self.tokenizer.decode(tokens).unwrap_or_default();
+        if self.open_thought {
+            format!("{THOUGHT}{text}")
+        } else {
+            text
+        }
+    }
+
+    /// `written` text as (its thinking, what follows it): the thinking without its markers,
+    /// to its end if it is not yet closed.
+    fn split(written: &str) -> (&str, &str) {
+        match written.strip_prefix(THOUGHT) {
+            // The opening itself, as far as it has come, is neither thinking nor answer.
+            None if THOUGHT.starts_with(written) => ("", ""),
+            None => ("", written),
+            Some(body) => match body.split_once("<channel|>") {
+                Some((thinking, after)) => (thinking, after),
+                None => (body, ""),
+            },
         }
     }
 
@@ -89,6 +122,7 @@ impl Format for Gemma4 {
             ..conversation.clone()
         })
         .map_err(|e| Error::Format(e.to_string()))?;
+        self.open_thought = text.ends_with(THOUGHT);
         let rows = images.iter().map(|i| self.encode(i)).collect::<Result<Vec<_>, _>>()?;
         gemma4::expand_images(&self.tokenizer.encode(&text), &rows).map_err(|e| Error::Format(e.to_string()))
     }
@@ -111,19 +145,29 @@ impl Format for Gemma4 {
     }
 
     fn text(&self, tokens: &[TokenId]) -> String {
-        // The answer up to a tool call, without the stop tokens.
+        // The answer up to a tool call, without the stop tokens or the thinking before it.
         let end = tokens
             .iter()
             .position(|t| Some(*t) == self.tool_call || STOP.contains(t))
             .unwrap_or(tokens.len());
-        self.tokenizer.decode(&tokens[..end]).unwrap_or_default()
+        let written = self.written(&tokens[..end]);
+        Self::split(&written).1.to_string()
+    }
+
+    fn thinking(&self, tokens: &[TokenId]) -> String {
+        let end = tokens
+            .iter()
+            .position(|t| Some(*t) == self.tool_call || STOP.contains(t))
+            .unwrap_or(tokens.len());
+        let written = self.written(&tokens[..end]);
+        Self::split(&written).0.to_string()
     }
 
     fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
-        let written = self
-            .tokenizer
+        self.tokenizer
             .decode(tokens)
             .map_err(|e| Error::Format(e.to_string()))?;
+        let written = self.written(tokens);
         let r = gemma4::parse_response(&written).map_err(|e| Error::Format(e.to_string()))?;
         Ok(Response {
             content: r.content,

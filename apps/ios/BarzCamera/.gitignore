@@ -1,0 +1,5 @@
+# Made by scripts/ios/app.sh.
+Vendor/
+Generated/
+build/
+*.xcodeproj/

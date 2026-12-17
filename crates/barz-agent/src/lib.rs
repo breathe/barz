@@ -55,6 +55,11 @@ pub trait Format {
     fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error>;
     /// The text of `tokens` as a user sees it, for streaming: none of the turn's markup.
     fn text(&self, tokens: &[TokenId]) -> String;
+    /// The thinking in `tokens`, for streaming, without its markers. A family that does not
+    /// think has none (the default).
+    fn thinking(&self, _tokens: &[TokenId]) -> String {
+        String::new()
+    }
     /// What the model wrote in a turn.
     fn read(&self, tokens: &[TokenId]) -> Result<Response, Error>;
 }
@@ -62,6 +67,13 @@ pub trait Format {
 /// What happens in a turn, as it happens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// A round's prompt is made, of `inputs` positions: the conversation rendered and
+    /// tokenized, any new image encoded. The model runs what of it the cache lacks next.
+    Prompt { round: usize, inputs: usize },
+    /// The model has read the round's prompt and written its first token.
+    FirstToken { round: usize },
+    /// More of the model's thinking, before its answer or its tool calls.
+    Thinking(String),
     /// More of the model's answer.
     TextDelta(String),
     /// The model called a tool.
@@ -243,6 +255,14 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
         &self.conversation
     }
 
+    /// Whether the model is asked to think before it answers or calls a tool, where its
+    /// family can. With it a model plans across tool calls: Gemma 4 E2B asked to track a
+    /// thing not yet found calls the tracker, reads that nothing is boxed, and stops;
+    /// thinking, it reasons that it must find the thing first, and does.
+    pub fn thinking(&mut self, on: bool) {
+        self.conversation.enable_thinking = on;
+    }
+
     pub fn session(&self) -> &Session<M> {
         &self.session
     }
@@ -265,6 +285,10 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             let trimmed = self.fit()?;
             let all_images: Vec<Image> = self.images.iter().flatten().cloned().collect();
             let prompt = self.format.prompt(&self.conversation, &all_images)?;
+            on_event(&Event::Prompt {
+                round,
+                inputs: prompt.len(),
+            });
             let mut grammar = match self.options.constrain_tools && !self.tools.is_empty() {
                 true => self.format.grammar(&self.conversation.tools)?,
                 false => None,
@@ -279,6 +303,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             let format = &self.format;
             let mut generated = Vec::new();
             let mut shown = String::new();
+            let mut thought = String::new();
             let (out, stop) = self.session.generate_with(
                 &prompt,
                 self.options.max_tokens,
@@ -286,7 +311,18 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 &mut self.sampler,
                 constraint,
                 |token| {
+                    if generated.is_empty() {
+                        on_event(&Event::FirstToken { round });
+                    }
                     generated.push(token);
+                    let thinking = format.thinking(&generated);
+                    if let Some(delta) = thinking.strip_prefix(thought.as_str())
+                        && !delta.is_empty()
+                        && !delta.ends_with('\u{fffd}')
+                    {
+                        on_event(&Event::Thinking(delta.to_string()));
+                        thought = thinking;
+                    }
                     let text = format.text(&generated);
                     if let Some(delta) = text.strip_prefix(shown.as_str())
                         && !delta.is_empty()

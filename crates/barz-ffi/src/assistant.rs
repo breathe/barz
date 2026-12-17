@@ -12,6 +12,10 @@
 //! - `loading`, `loaded`: each model (`decoder`, `vision`, `tracker`), its device and the
 //!   milliseconds it took;
 //! - `turn_start`: the user's text and whether a new photo came with it;
+//! - `prompt`: a round's prompt is made (a new photo encoded by then), of how many inputs,
+//!   and `first_token`: the model has read it and begun to write; each with the
+//!   milliseconds since the turn started. A turn has a round more for each time it calls
+//!   tools;
 //! - `text`: more of the answer (`delta`);
 //! - `tool_call`, `tool_result`: a tool the model called, its arguments, what it returned;
 //! - `context_rebuilt`: the cache could not be kept as it was;
@@ -67,6 +71,9 @@ pub struct Config {
     pub image_tokens: usize,
     /// The most tokens one round of an answer may take.
     pub max_tokens: usize,
+    /// Whether the model thinks before it answers or calls a tool (`Agent::thinking`): slower,
+    /// and what lets it take a request in steps.
+    pub thinking: bool,
     /// A file every event is appended to.
     pub events: Option<PathBuf>,
     /// A file for the CPU's packed weights (`CpuOptions::xnnpack_weight_cache`).
@@ -76,13 +83,14 @@ pub struct Config {
 impl Config {
     /// From JSON: `bundle` (required), `tracker`, `device`, `vision_device` and
     /// `tracker_device` (`"gpu"` or `"cpu"`; the last two default to `device`),
-    /// `max_positions` (2048), `image_tokens` (280), `max_tokens` (256), `events`,
-    /// `xnnpack_weight_cache`. A key it does not know is refused: a misspelt setting is not
-    /// left to act as its default.
+    /// `max_positions` (4096), `image_tokens` (280), `max_tokens` (768), `thinking` (true),
+    /// `events`, `xnnpack_weight_cache`. A key it does not know is refused: a misspelt
+    /// setting is not left to act as its default.
     pub fn from_json(text: &str) -> Result<Config, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("the configuration: {e}"))?;
         let object = value.as_object().ok_or("the configuration is not a JSON object")?;
-        const KEYS: [&str; 10] = [
+        const KEYS: [&str; 11] = [
+            "thinking",
             "bundle",
             "tracker",
             "device",
@@ -122,9 +130,14 @@ impl Config {
             device: if on_gpu { Device::Gpu } else { Device::Cpu },
             vision_on_gpu: gpu("vision_device", on_gpu)?,
             tracker_on_gpu: gpu("tracker_device", on_gpu)?,
-            max_positions: number("max_positions", 2048)?,
+            max_positions: number("max_positions", 4096)?,
             image_tokens: number("image_tokens", 280)?,
-            max_tokens: number("max_tokens", 256)?,
+            max_tokens: number("max_tokens", 768)?,
+            thinking: match object.get("thinking") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(on)) => *on,
+                Some(other) => return Err(format!("thinking is true or false, not {other}")),
+            },
             events: path("events")?,
             xnnpack_weight_cache: path("xnnpack_weight_cache")?,
         })
@@ -302,6 +315,8 @@ pub struct Assistant {
     drawn: Rc<RefCell<Drawn>>,
     turn: Rc<Cell<u64>>,
     track_asked: Rc<Cell<bool>>,
+    /// Whether boxes are being followed, where the tools can read it.
+    on: Rc<Cell<bool>>,
     /// The photo the conversation is about.
     photo: Option<Image>,
     features: Option<FeatureModel>,
@@ -366,6 +381,7 @@ impl Assistant {
                 "max_positions": config.max_positions,
                 "image_tokens": config.image_tokens,
                 "max_tokens": config.max_tokens,
+                "thinking": config.thinking,
             }),
         );
         // One step of loading, told before and after, with what it took.
@@ -438,12 +454,20 @@ impl Assistant {
         )
         .map_err(|e| e.to_string())?;
         agent.system(SYSTEM);
+        agent.thinking(config.thinking);
 
         let drawn = Rc::new(RefCell::new(Drawn::default()));
         let turn = Rc::new(Cell::new(0));
         let track_asked = Rc::new(Cell::new(false));
+        let on = Rc::new(Cell::new(false));
         let edge = |what: &str| json!({"type": "integer", "description": what});
-        let (boxes, now) = (drawn.clone(), turn.clone());
+        // Two tools, each doing one thing and saying what it needs: `draw_box` puts a box on
+        // the photo, `track` follows the boxes there are. Asked to track a thing not yet
+        // found, the model has to take two steps, and it is its thinking that gets it there
+        // (`Config::thinking`): `track` answers that nothing is boxed, the model reasons that
+        // it must draw the box first, and does, then tracks. Nothing here reads the user's
+        // words or does a step for the model.
+        let (boxes, now, followed, asked) = (drawn.clone(), turn.clone(), on.clone(), track_asked.clone());
         agent.tool(
             function(
                 "draw_box",
@@ -477,7 +501,11 @@ impl Assistant {
                     x1: xa.max(xb),
                     y1: ya.max(yb),
                 });
-                json!({"drawn": true, "boxes_on_photo": drawn.boxes.len()})
+                json!({
+                    "drawn": true,
+                    "boxes_on_photo": drawn.boxes.len(),
+                    "tracking": followed.get() || asked.get(),
+                })
             },
         );
         let (asked, boxes, can_track) = (track_asked.clone(), drawn.clone(), features.is_some());
@@ -505,6 +533,7 @@ impl Assistant {
             drawn,
             turn,
             track_asked,
+            on,
             photo: None,
             features,
             following: None,
@@ -540,6 +569,7 @@ impl Assistant {
         if let Some(photo) = &photo {
             self.photo = Some(photo.clone());
             self.drawn.borrow_mut().boxes.clear();
+            self.on.set(false);
             if self.following.take().is_some() {
                 self.emit("tracking", json!({"on": false, "reason": "a new photo"}));
             }
@@ -559,7 +589,17 @@ impl Assistant {
         let images: Vec<Image> = photo.into_iter().collect();
         let reply = self.agent.send(text, &images, |event| {
             let mut recorder = recorder.borrow_mut();
+            let since = || (start.elapsed().as_secs_f64() * 1e3).round();
             match event {
+                Event::Prompt { round, inputs } => recorder.emit(
+                    "prompt",
+                    json!({"turn": turn, "round": round, "inputs": inputs, "since_turn_ms": since()}),
+                ),
+                Event::FirstToken { round } => recorder.emit(
+                    "first_token",
+                    json!({"turn": turn, "round": round, "since_turn_ms": since()}),
+                ),
+                Event::Thinking(delta) => recorder.emit("thinking", json!({"turn": turn, "delta": delta})),
                 Event::TextDelta(delta) => recorder.emit("text", json!({"turn": turn, "delta": delta})),
                 Event::ToolCall { name, arguments } => {
                     recorder.emit("tool_call", json!({"turn": turn, "name": name, "arguments": arguments}))
@@ -623,6 +663,7 @@ impl Assistant {
         match features.features(&photo.pixels, photo.width, photo.height, lie) {
             Ok((reference, ms)) => {
                 let keypoints = reference.points.len();
+                self.on.set(true);
                 self.following = Some(Following {
                     tracker: Tracker::new(reference, Settings::default()),
                     lie,
@@ -639,6 +680,7 @@ impl Assistant {
 
     /// Ends following, if it was on.
     pub fn stop_following(&mut self) {
+        self.on.set(false);
         if self.following.take().is_some() {
             self.emit("tracking", json!({"on": false, "reason": "stopped"}));
         }
@@ -743,8 +785,15 @@ mod tests {
         assert!(config.tracker_on_gpu);
         assert_eq!(
             (config.max_positions, config.image_tokens, config.max_tokens),
-            (2048, 280, 256)
+            (4096, 280, 768)
         );
+        assert!(config.thinking, "the model thinks unless told not to");
+        assert!(
+            !Config::from_json(r#"{"bundle": "b", "thinking": false}"#)
+                .unwrap()
+                .thinking
+        );
+        assert!(Config::from_json(r#"{"bundle": "b", "thinking": "yes"}"#).is_err());
         assert!(config.tracker.is_none() && config.events.is_none());
 
         for (bad, why) in [
