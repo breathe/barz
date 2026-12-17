@@ -28,6 +28,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "barz-ffi"
+version = "0.0.1"
+dependencies = [
+ "barz-agent",
+ "barz-gen",
+ "barz-infer",
+ "barz-litert",
+ "barz-litertlm",
+ "barz-testing",
+ "barz-track",
+ "png",
+ "serde_json",
+]
+
+[[package]]
 name = "barz-gen"
 version = "0.0.1"
 dependencies = [

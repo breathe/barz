@@ -10,6 +10,7 @@ members = [
   "crates/barz-cli",
   "crates/barz-testing",
   "crates/barz-track",
+  "crates/barz-ffi",
 ]
 
 [workspace.package]
@@ -25,6 +26,7 @@ barz-infer = { path = "crates/barz-infer" }
 barz-gen = { path = "crates/barz-gen" }
 barz-agent = { path = "crates/barz-agent" }
 barz-testing = { path = "crates/barz-testing" }
+barz-track = { path = "crates/barz-track" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
