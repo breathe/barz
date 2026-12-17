@@ -239,10 +239,11 @@
         signAuthority = "nix-cache-sign";
         # ML models are pushed as they are, never compressed (AGENTS.md): weights barely
         # compress, and xz spent most of an hour on Gemma 4's before uploading a byte. Each
-        # one's closure is model files only.
+        # one's closure is model files only (LiftFeat's, the model and its test tensors).
         uncompressed = [
           "gemma-4-e2b-it-hf"
           "gemma-4-e2b-it-litertlm"
+          "liftfeat-litert"
         ];
       };
 
