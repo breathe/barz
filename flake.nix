@@ -113,6 +113,10 @@
                 inherit (converters pkgs) litert-torch;
                 gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
               };
+          # transformers as a live runtime (barz_gen::transformers): a Python that has torch
+          # and transformers, the converter's, and Gemma 4's original weights for it to load.
+          BARZ_TRANSFORMERS_PYTHON = "${(converters pkgs).litert-torch}/bin/python3";
+          BARZ_GEMMA4_HF = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
         };
 
       # What the checks run with: the toolchain, and all the test data. provable is not in

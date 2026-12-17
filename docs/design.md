@@ -314,9 +314,42 @@ conversation layer's KV planning.
 
 ## The reference backend and the oracle
 
-HF transformers is a barz backend: embedded through PyO3, behind a cargo feature, in
-checks and development only. Everything above the trait is the same barz code for it and
-for LiteRT, so a difference between the two can only come from the forward pass.
+HF transformers is a barz backend, in checks and development only. Everything above the
+trait is the same barz code for it and for LiteRT, so a difference between the two can only
+come from the forward pass.
+
+**Built (text):** `barz_gen::transformers::Transformers`, a `CausalLm` that is a model
+loaded by transformers on its original weights, in float32 on the CPU with eager attention,
+as the stored reference is computed. transformers runs in a worker process
+(`crates/barz-gen/src/transformers/worker.py`, embedded in the crate and passed to
+`python3 -I -c`), driven over a pipe: truncate, prefill (the model without its output
+projection, so no logits are computed), and decode (the next token's logits, 1 MB a step
+for Gemma 4). A process and a pipe, not PyO3 as first designed: barz links no Python, the
+weights in float32 (20 GB for Gemma 4 E2B) stay out of barz's memory, and nothing is needed
+to compile it; what it needs is given at run time, a Python that has torch and transformers
+and the model's directory (`BARZ_TRANSFORMERS_PYTHON` and `BARZ_GEMMA4_HF` in the checks'
+shell, the converter's Python and the pinned weights). It compiles everywhere but iOS and
+Android. The worker's cache is a `DynamicCache` made without the model's config, which keeps
+every position in every layer, so it can be cut back to any position (`crop` by a negative
+count; transformers 5.22 refuses a positive one, and a cache made with the config drops what
+is past a layer's sliding window and then cannot be cut back at all). The model's masks
+apply the window.
+
+`barz_gen::lockstep` (**built**) feeds two `CausalLm`s the same tokens and gives each step:
+both top tokens, KL(a ‖ b) over the whole vocabulary, and each one's NLL of the text's next
+token.
+
+Its test (`crates/barz-gen/tests/gemma4_transformers.rs`, one worker), on the M5: decoding
+the chat text token by token (61 ms a token) gives the stored reference's log-sum-exp and
+next-token log-probability within 1.6e-4 at every position, and the long text, 917 tokens
+prefilled at once past the 512 window and 64 decoded, within 5.2e-4; a cache cut back from
+200 positions to 150 and continued, through `Session`, is within 1.7e-5 a logit of a fresh
+one; and in lockstep with the converted bundle on LiteRT's CPU over the chat text, top-1
+agreement is 0.746, mean KL 0.573 over the whole vocabulary (0.567 by the stored
+reference's top-64 lower bound) and the perplexity ratio 1.054, the stored reference's own.
+
+**Designed:** embeddings as inputs (images); each layer's activations, for finding where a
+model goes wrong; `barz diff`.
 
 - **Lockstep comparison.** `barz diff` feeds the same token stream to two backends
   (teacher forcing) and compares the logits at every step: KL divergence and top-k
@@ -334,8 +367,8 @@ for LiteRT, so a difference between the two can only come from the forward pass.
 | image preprocessing | `AutoProcessor` | tensors close |
 | forward pass | the transformers backend, in lockstep | KL / top-k |
 
-Until that backend exists, the forward pass is compared with transformers' distributions
-stored ahead, over fixed texts (**built** for Gemma 4; see Backends).
+The forward pass is also compared with transformers' distributions stored ahead, over fixed
+texts (**built** for Gemma 4; see Backends).
 
 The transformers backend also brings up a new model family (Qwen) before any conversion
 exists: template, grammar and conversation work first, and conversion follows.
@@ -352,16 +385,15 @@ exists: template, grammar and conversation work first, and conversion follows.
   `provable check` can afford it: it is the regression check. The same test runs each device
   (CPU with int8 activations, CPU in fp32, GPU) against one reference, and so decides
   questions such as where the CPU and the GPU part at the start of a chat reply.
-- **The live backend (above, still planned).** It does what a stored reference cannot:
-  - any prompt, conversation or image on demand;
-  - lockstep generation through `Session`, stopping at the first diverging step;
+- **The live backend (above; built for text).** It does what a stored reference cannot:
+  - any prompt or conversation on demand (built), and any image (designed);
+  - lockstep through `Session`, naming the first diverging step (built);
   - comparing activations layer by layer, to find where a model goes wrong and not only
-    that it does;
-  - running a new family before its conversion exists.
+    that it does (designed);
+  - running a new family before its conversion exists (the worker is generic; no second
+    family is tried yet).
 
-  It runs only in development and checks, never on devices. It is built at the first need
-  the stored reference cannot meet: most likely Gemma 4's vision input (preprocessing must
-  match the reference's exactly) or bringing up Qwen.
+  It runs only in development and checks, never on devices.
 
 Both are transformers' reading of the model: if transformers is wrong for a model, so is the
 yardstick. Top-64 KL ignores the tail, which is why the next token's NLL is measured too, and

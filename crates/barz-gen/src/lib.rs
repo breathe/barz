@@ -7,7 +7,11 @@ pub mod causal_lm;
 pub mod chat;
 pub mod constraint;
 pub mod context;
+pub mod lockstep;
 pub mod models;
 pub mod sampler;
 pub mod session;
 pub mod tokenizer;
+// PyTorch, in a process of its own: where development happens, not on a phone.
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub mod transformers;
