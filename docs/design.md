@@ -237,6 +237,33 @@ for LiteRT, so a difference between the two can only come from the forward pass.
 The transformers backend also brings up a new model family (Qwen) before any conversion
 exists: template, grammar and conversation work first, and conversion follows.
 
+**Two forms, for two jobs.** The forward pass is checked against transformers in two ways.
+
+- **A stored reference (being built first).** A Nix derivation
+  (`nix/testdata/gemma4-reference.nix`) runs transformers once on the original weights, in
+  fp32, over fixed texts (chat, prose, code, another language, arithmetic, one long text),
+  teacher-forced. At every position it keeps the next token's log-probability, the top 64
+  tokens with theirs, and the log-sum-exp. A barz test feeds each backend the same tokens and
+  measures top-1 agreement, KL(reference ‖ barz) over the top 64, and the perplexity ratio,
+  with thresholds set from the first measurement. It is computed once and cached, so every
+  `provable check` can afford it: it is the regression check. The same test runs each device
+  (CPU with int8 activations, CPU in fp32, GPU) against one reference, and so decides
+  questions such as where the CPU and the GPU part at the start of a chat reply.
+- **The live backend (above, still planned).** It does what a stored reference cannot:
+  - any prompt, conversation or image on demand;
+  - lockstep generation through `Session`, stopping at the first diverging step;
+  - comparing activations layer by layer, to find where a model goes wrong and not only
+    that it does;
+  - running a new family before its conversion exists.
+
+  It runs only in development and checks, never on devices. It is built at the first need
+  the stored reference cannot meet: most likely Gemma 4's vision input (preprocessing must
+  match the reference's exactly) or bringing up Qwen.
+
+Both are transformers' reading of the model: if transformers is wrong for a model, so is the
+yardstick. Top-64 KL ignores the tail, which is why the next token's NLL is measured too, and
+teacher forcing checks one step at a time; long generations need the lockstep comparison.
+
 ## Conversation
 
 Upstream kept history in its Swift and Kotlin facades, once in each language, trimmed by
