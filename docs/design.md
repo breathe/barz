@@ -619,7 +619,9 @@ Each entry: the decision, why, and what it rests on. Newest last.
   Gemma 4 answers with its trained `box_2d` list: the cup's box overlaps the cup 0.90 (the
   same from barz's bundle on the M5's GPU and CPU and on the iPhone; 0.277–0.687 by
   0.042–0.732 from the original model in float32). Writing a box as a tool's four arguments
-  it managed 0.72 at best, and 0.39 after a tool's description changed.
+  it managed 0.72 at best, and 0.39 after a tool's description changed. The question as
+  the assistant asks it now also names the form of the answer, and the cup's box measures
+  0.81–0.85 on the M5 and the iPhone: 0.90 is the plain "Detect the cup.".
 - **Thinking is off by default, and tracking detects what it lacks.** Without thinking the
   model usually ends its turn after one tool's result; the original model in float32 does
   the same, so it is the model, not the runtime. With thinking it chains calls, at 350 to
