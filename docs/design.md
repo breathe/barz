@@ -749,3 +749,15 @@ Each entry: the decision, why, and what it rests on. Newest last.
 - **barz ships to an app as XCFrameworks with module maps**, not loose libraries and a
   bridging header: one folder per library holds both a device's and the simulator's, Xcode
   embeds and signs the dynamic ones, and Swift imports the C interface by name.
+- **The second family is Qwen4-35B-A3B, from its published LiteRT-LM bundle, on a laptop.**
+  It is the only open Qwen4, LiteRT-LM runs it, and barz then converts nothing; it is too
+  large for a phone, so Gemma 4 stays the phone's model. No float reference: the original
+  weights are some 120 GB, more than the checking machines hold beside a run, so its runs are
+  measured against LiteRT-LM's own. What its bundle holds (`inspect`): the same parts as
+  Gemma 4's (an embedder, a per-layer embedder, `prefill` and `decode` with a mask, vision
+  models, a Hugging Face tokenizer), but a cache of another kind: of 40 layers, 30 keep a
+  state of fixed size (`kv_cache_c`, `kv_cache_r`) and 10 keep int8 keys and values over
+  1,048,588 positions with two indexes of them (`idx_ring`, `idx_block`). A state of fixed
+  size cannot be cut back to an earlier position, which `CausalLm::truncate` assumes every
+  cache can. The pinned LiteRT compiles its decoder on the CPU; on Metal it refuses
+  (blockwise int4 `FULLY_CONNECTED`), so the GPU waits on a newer LiteRT.

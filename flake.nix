@@ -216,6 +216,8 @@
           # Gemma 4 E2B as Google publishes it for LiteRT-LM, quantization-aware trained, to
           # measure beside barz's own conversion.
           gemma-4-e2b-it-litertlm-google = pkgs.callPackage ./models/sources/gemma-4-e2b-it-litertlm-google.nix { };
+          # Qwen4-35B-A3B as published for LiteRT-LM: the second family, on a laptop.
+          qwen4-35b-a3b-litertlm-google = pkgs.callPackage ./models/sources/qwen4-35b-a3b-litertlm-google.nix { };
         }
         // converters pkgs
       );
@@ -336,6 +338,7 @@
           "gemma-4-e2b-it-hf"
           "gemma-4-e2b-it-litertlm"
           "gemma-4-e2b-it-litertlm-google"
+          "qwen4-35b-a3b-litertlm-google"
           "liftfeat-litert"
         ];
       };
@@ -348,7 +351,12 @@
       provable.builds = forSystems (
         pkgs:
         {
-          inherit (self.packages.${system pkgs}) litert gemma-4-e2b-it-hf gemma-4-e2b-it-litertlm-google;
+          inherit (self.packages.${system pkgs})
+            litert
+            gemma-4-e2b-it-hf
+            gemma-4-e2b-it-litertlm-google
+            qwen4-35b-a3b-litertlm-google
+            ;
         }
         // converters pkgs
         # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
