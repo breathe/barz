@@ -3,6 +3,8 @@
 //! templates, image preprocessing, grammar-constrained decoding and the model families come
 //! next (docs/design.md, "Generation").
 
+#[cfg(feature = "litert")]
+pub mod bundle;
 pub mod causal_lm;
 pub mod chat;
 pub mod constraint;

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 /// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable check` always runs it.
+/// so; `provable prove` always runs it.
 fn absent(var: &str) -> bool {
     let absent = std::env::var_os(var).is_none();
     if absent {
@@ -630,11 +630,11 @@ impl Measures {
 /// reference's answer decoded token by token, measured at every answer position. Returns the
 /// measures over every answer position.
 #[cfg(feature = "litert")]
-fn measure_image_prompts(device: barz_gen::models::gemma4::litert::Device) -> Measures {
+fn measure_image_prompts(device: barz_gen::bundle::Device) -> Measures {
+    use barz_gen::bundle::{BundleLm, Device, Options};
     use barz_gen::causal_lm::{CausalLm, Input};
     use barz_gen::chat::{Content, Conversation, Message, Part, Role};
     use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
-    use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
     use barz_gen::models::gemma4::{self, image};
     use std::sync::Arc;
     let data = load(&barz_testing::data_path(VAR));
@@ -659,13 +659,13 @@ fn measure_image_prompts(device: barz_gen::models::gemma4::litert::Device) -> Me
     let (mut vision, mut lm) = if device == Device::Cpu {
         (
             Gemma4Vision::load(&bundle, vision_options).unwrap(),
-            Gemma4LiteRt::load(&bundle, lm_options).unwrap(),
+            BundleLm::load(&bundle, lm_options).unwrap(),
         )
     } else {
         barz_testing::on_gpu_hardware(|| {
             (
                 Gemma4Vision::load(&bundle, vision_options).unwrap(),
-                Gemma4LiteRt::load(&bundle, lm_options).unwrap(),
+                BundleLm::load(&bundle, lm_options).unwrap(),
             )
         })
     };
@@ -755,7 +755,7 @@ fn image_prompts_on_the_cpu_match_the_reference() {
     if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") {
         return;
     }
-    assert_image_measures(&measure_image_prompts(barz_gen::models::gemma4::litert::Device::Cpu));
+    assert_image_measures(&measure_image_prompts(barz_gen::bundle::Device::Cpu));
 }
 
 #[cfg(feature = "litert")]
@@ -764,7 +764,7 @@ fn image_prompts_on_the_gpu_match_the_reference() {
     if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
         return;
     }
-    assert_image_measures(&measure_image_prompts(barz_gen::models::gemma4::litert::Device::Gpu));
+    assert_image_measures(&measure_image_prompts(barz_gen::bundle::Device::Gpu));
 }
 
 // Measured on the M5 over the reference's 206 answer positions (its own greedy answers, so
@@ -793,9 +793,9 @@ fn assert_image_measures(m: &Measures) {
 #[cfg(feature = "litert")]
 #[test]
 fn describes_an_image_through_a_session() {
+    use barz_gen::bundle::{BundleLm, Options};
     use barz_gen::chat::{Content, Conversation, Message, Part, Role};
     use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
-    use barz_gen::models::gemma4::litert::{Gemma4LiteRt, Options};
     use barz_gen::models::gemma4::{self, image};
     use barz_gen::sampler::{Sampler, SamplerState};
     use barz_gen::session::Session;
@@ -830,7 +830,7 @@ fn describes_an_image_through_a_session() {
     })
     .unwrap();
     let prompt = gemma4::expand_images(&tokenizer.encode(&text), &[rows]).unwrap();
-    let lm = Gemma4LiteRt::load(
+    let lm = BundleLm::load(
         &bundle,
         Options {
             max_positions: 1024,

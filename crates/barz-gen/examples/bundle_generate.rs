@@ -1,0 +1,68 @@
+//! Generates from a text as it is, with any LiteRT-LM bundle barz can drive: for bringing a
+//! model up before its chat format is written.
+//!
+//! ```sh
+//! cargo run --release -p barz-gen --features litert --example bundle_generate -- \
+//!     BUNDLE TEXT [MAX_TOKENS] [STOP_PIECE] [CONTEXT] [THREADS]
+//! ```
+//!
+//! TEXT is tokenized with the bundle's tokenizer, special tokens read as themselves (a
+//! backslash-n in it is a line break), and the model writes on from it, greedily, on the
+//! CPU, until STOP_PIECE (`<|im_end|>` by default) or MAX_TOKENS (64). It prints what it
+//! wrote, each token's id, and the two speeds.
+use barz_gen::bundle::{BundleLm, Options};
+use barz_gen::causal_lm::Input;
+use barz_gen::sampler::{Sampler, SamplerState};
+use barz_gen::session::Session;
+use barz_gen::tokenizer::Tokenizer;
+use barz_litert::{EnvironmentOptions, LogSeverity};
+use barz_litertlm::Bundle;
+use std::time::Instant;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let usage = "usage: bundle_generate BUNDLE TEXT [MAX_TOKENS] [STOP_PIECE] [CONTEXT] [THREADS]";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (path, text) = (
+        args.first().ok_or(usage)?,
+        args.get(1).ok_or(usage)?.replace("\\n", "\n"),
+    );
+    let max_tokens: usize = args.get(2).map_or(Ok(64), |n| n.parse())?;
+    let stop_piece = args.get(3).map_or("<|im_end|>", String::as_str);
+    let bundle = Bundle::open(path)?;
+    let tokenizer = Tokenizer::from_bundle(&bundle)?;
+    let mut options = Options {
+        max_positions: args.get(4).map_or(Ok(4096), |n| n.parse())?,
+        environment: EnvironmentOptions {
+            min_log_severity: Some(LogSeverity::Error),
+            ..EnvironmentOptions::default()
+        },
+        ..Options::default()
+    };
+    if let Some(threads) = args.get(5) {
+        options.cpu.num_threads = Some(threads.parse()?);
+    }
+    let loading = Instant::now();
+    let lm = BundleLm::load(&bundle, options)?;
+    eprintln!("loaded in {:.1} s", loading.elapsed().as_secs_f64());
+    let mut session = Session::new(lm)?;
+    let prompt = Input::tokens(&tokenizer.encode(&text));
+    let stop: Vec<u32> = tokenizer.piece_to_id(stop_piece).into_iter().collect();
+    eprintln!("{} prompt tokens; stopping at {stop_piece:?} ({stop:?})", prompt.len());
+    let mut sampler = SamplerState::new(Sampler::Greedy);
+    let (start, mut first) = (Instant::now(), None);
+    let (out, stopped) = session.generate(&prompt, max_tokens, &stop, &mut sampler, |_| {
+        first.get_or_insert_with(Instant::now);
+        true
+    })?;
+    let first = first.unwrap_or(start);
+    println!("{}", tokenizer.decode(&out)?);
+    eprintln!("tokens {out:?}, stopped by {stopped:?}");
+    eprintln!(
+        "read {} inputs at {:.1} a second, wrote {} tokens at {:.1} a second",
+        prompt.len(),
+        prompt.len() as f64 / (first - start).as_secs_f64(),
+        out.len(),
+        out.len().saturating_sub(1) as f64 / first.elapsed().as_secs_f64()
+    );
+    Ok(())
+}

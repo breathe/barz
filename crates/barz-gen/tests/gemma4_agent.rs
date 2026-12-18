@@ -13,10 +13,10 @@
 //! `testEnv`); a plain `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::chat::{Content, Conversation, Message, Part, Role, ToolCall};
 use barz_gen::constraint::{Constraint, Unconstrained};
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
-use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::models::gemma4::{self, Response, image};
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::Session;
@@ -40,7 +40,7 @@ const STOP: [u32; 3] = [1, 106, 50];
 
 /// Gemma 4 on `device`, with its tokenizer, and a vision encoder on the same device.
 struct Agent {
-    session: Session<Gemma4LiteRt>,
+    session: Session<BundleLm>,
     vision: Gemma4Vision,
     tokenizer: Tokenizer,
     device: Device,
@@ -56,7 +56,7 @@ impl Agent {
             ..EnvironmentOptions::default()
         };
         let load = || {
-            let lm = Gemma4LiteRt::load(
+            let lm = BundleLm::load(
                 &bundle,
                 Options {
                     max_positions: 2048,

@@ -8,8 +8,8 @@
 
 use barz_agent::gemma4::Gemma4;
 use barz_agent::{Agent, AgentOptions, Event, Image, Rebuild, Reply};
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
-use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
@@ -25,7 +25,7 @@ fn absent(var: &str) -> bool {
     absent
 }
 
-fn agent(device: Device, max_positions: usize) -> Agent<Gemma4LiteRt, Gemma4> {
+fn agent(device: Device, max_positions: usize) -> Agent<BundleLm, Gemma4> {
     let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
@@ -41,7 +41,7 @@ fn agent(device: Device, max_positions: usize) -> Agent<Gemma4LiteRt, Gemma4> {
             ..Options::default()
         };
         options.cpu.xnnpack_weight_cache = barz_testing::xnnpack_weight_cache();
-        let lm = Gemma4LiteRt::load(&bundle, options).unwrap();
+        let lm = BundleLm::load(&bundle, options).unwrap();
         let vision = Gemma4Vision::load(
             &bundle,
             VisionOptions {
@@ -73,7 +73,7 @@ fn agent(device: Device, max_positions: usize) -> Agent<Gemma4LiteRt, Gemma4> {
 
 /// Sends `text` (and `images`), printing every event, and checks that the streamed text is
 /// the reply's.
-fn send(agent: &mut Agent<Gemma4LiteRt, Gemma4>, label: &str, text: &str, images: &[Image]) -> (Reply, Vec<Event>) {
+fn send(agent: &mut Agent<BundleLm, Gemma4>, label: &str, text: &str, images: &[Image]) -> (Reply, Vec<Event>) {
     eprintln!(
         "[{label}] user: {text:?}{}",
         if images.is_empty() { "" } else { " + image" }

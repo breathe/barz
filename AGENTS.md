@@ -7,34 +7,34 @@
   the rest directly. Elsewhere: `provable shell -- <command>`.
 - The development shell stays light: test data made with the model converters (and converted
   models such as the Gemma 4 bundle) is only in the checks' shell (`flake.nix`, `testEnv`).
-  A plain `cargo test` skips the tests that read it, printing why; `provable check` runs them,
+  A plain `cargo test` skips the tests that read it, printing why; `provable prove` runs them,
   and `provable run <check>` runs one by hand in the checks' shell.
 - Run tests by hand with `cargo nextest run` (or `provable run <check>`), not `cargo test`:
   nextest gives each test its own process, as the checks do, so one test's memory, GPU state
   or redirected standard error cannot reach another's.
-- `provable check` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
+- `provable prove` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
   `tests.*`) and reuses a pass until something they read changes. Records are in
   `.provable/`.
-- Before a commit lands: `cargo fmt`, `git add`, `provable check`, commit, then
-  `provable gate main`, which judges the commit from the passes alone and runs nothing. A
+- Before a commit lands: `cargo fmt`, `git add`, `provable prove`, commit, then
+  `provable job gate main`, which judges the commit from the passes alone and runs nothing. A
   file left unstaged after checking is a commit the passes do not cover.
 - On macOS, Claude Code's sandbox blocks Metal: the GPU tests (`*gpu*`) crash inside it
-  with SIGSEGV. Run `provable check` outside the sandbox when those must run.
+  with SIGSEGV. Run `provable prove` outside the sandbox when those must run.
 - ML models are never compressed in the binary cache: weights (safetensors, `.litertlm`
   bundles, `.tflite` with weights) barely compress, and xz, Nix's default, spends tens of
   minutes on each push and again on each fetch. Every model `provable.builds` pushes is
   marked to go uncompressed.
-- Garbage-collection roots come only from provable: the lock `provable build` writes for
+- Garbage-collection roots come only from provable: the lock `provable job build` writes for
   `provable.builds` (pushed to the private binary cache first), the shells it loads, and the
   outputs of passes. Never `nix build` with an out-link or `--add-root`; an output nothing
   of provable's holds is collected (the Gemma 4 weights were, and took a 10 GB fetch to get
   back). `nix build --no-link` is fine for looking at something.
 - After a commit that changes `provable.builds` (or what they build from) passes its check,
-  run `provable build` (outside the sandbox, at the clean commit): its lock is the new root.
+  run `provable job build` (outside the sandbox, at the clean commit): its lock is the new root.
   Nothing does it in the background while barz has no gate. Tell the user first: the cache's
   credentials may ask for Touch ID.
 - iOS: `scripts/ios/build.sh check` is what the `ios-build` check runs (the XCFrameworks,
-  the camera app unsigned, every test binary for a device); `provable check ios-tests` runs
+  the camera app unsigned, every test binary for a device); `provable prove ios-tests` runs
   the tests on the iPhone named in `~/.barz/device`, and says "not now" without one. Both
   are host checks: they use the machine's Xcode, outside the sandbox.
 - Nix only sees files Git tracks: `git add` a new file before building.

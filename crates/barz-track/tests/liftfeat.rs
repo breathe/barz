@@ -19,7 +19,7 @@ const CHANNELS: usize = 64;
 
 /// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable check` always runs it.
+/// so; `provable prove` always runs it.
 fn absent() -> bool {
     let absent = std::env::var_os("BARZ_LIFTFEAT_TESTDATA").is_none();
     if absent {

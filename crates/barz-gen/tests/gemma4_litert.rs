@@ -6,12 +6,10 @@
 //! `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::chat::{Conversation, Message, Role};
-use barz_gen::models::gemma4::{
-    self,
-    litert::{Device, Gemma4LiteRt, Options},
-};
+use barz_gen::models::gemma4;
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::{Session, Stop};
 use barz_gen::tokenizer::Tokenizer;
@@ -20,7 +18,7 @@ use barz_litertlm::Bundle;
 
 /// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable check` always runs it.
+/// so; `provable prove` always runs it.
 fn absent(var: &str) -> bool {
     let absent = std::env::var_os(var).is_none();
     if absent {
@@ -32,7 +30,7 @@ fn absent(var: &str) -> bool {
 /// Gemma 4's stop tokens: `<eos>`, `<turn|>`, and `<|tool_response>` (a call awaiting its result).
 const STOP: [u32; 3] = [1, 106, 50];
 
-fn load(device: Device) -> (Gemma4LiteRt, Tokenizer) {
+fn load(device: Device) -> (BundleLm, Tokenizer) {
     let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
@@ -46,7 +44,7 @@ fn load(device: Device) -> (Gemma4LiteRt, Tokenizer) {
         ..Options::default()
     };
     options.cpu.xnnpack_weight_cache = barz_testing::xnnpack_weight_cache();
-    (Gemma4LiteRt::load(&bundle, options).unwrap(), tokenizer)
+    (BundleLm::load(&bundle, options).unwrap(), tokenizer)
 }
 
 fn prompt(tokenizer: &Tokenizer, question: &str) -> Vec<u32> {
@@ -110,7 +108,7 @@ fn prefill_agrees_with_decoding_each_token() {
 }
 
 /// The logits after each of `tokens`, decoded one at a time from an empty cache.
-fn stepped_logits(lm: &mut Gemma4LiteRt, tokens: &[u32]) -> Vec<Vec<f32>> {
+fn stepped_logits(lm: &mut BundleLm, tokens: &[u32]) -> Vec<Vec<f32>> {
     lm.truncate(0).unwrap();
     tokens.iter().map(|&t| lm.decode(t).unwrap().to_vec()).collect()
 }

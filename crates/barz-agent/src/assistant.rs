@@ -9,8 +9,8 @@
 use crate::gemma4::Gemma4;
 use crate::record::{Events, Recorder, SCHEMA};
 use crate::{Agent, AgentOptions, Image};
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
-use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
@@ -129,7 +129,7 @@ pub fn on_gpu(object: &Map<String, Value>, key: &str, default: bool) -> Result<b
 #[derive(Debug)]
 pub struct Assistant {
     events: Events,
-    agent: Agent<Gemma4LiteRt, Gemma4>,
+    agent: Agent<BundleLm, Gemma4>,
 }
 
 impl Assistant {
@@ -143,7 +143,7 @@ impl Assistant {
         }
     }
 
-    fn load(config: &Config, events: &Events) -> Result<Agent<Gemma4LiteRt, Gemma4>, String> {
+    fn load(config: &Config, events: &Events) -> Result<Agent<BundleLm, Gemma4>, String> {
         let name = |gpu: bool| if gpu { "gpu" } else { "cpu" };
         events.emit(
             "session",
@@ -175,7 +175,7 @@ impl Assistant {
                 ..Options::default()
             };
             options.cpu.xnnpack_weight_cache = config.xnnpack_weight_cache.clone();
-            Gemma4LiteRt::load(&bundle, options).map_err(|e| e.to_string())
+            BundleLm::load(&bundle, options).map_err(|e| e.to_string())
         })?;
         let vision = events.loading("vision", name(config.vision_on_gpu), || {
             let options = VisionOptions {
@@ -210,7 +210,7 @@ impl Assistant {
     }
 
     /// The agent, to set its system prompt and register tools on.
-    pub fn agent(&mut self) -> &mut Agent<Gemma4LiteRt, Gemma4> {
+    pub fn agent(&mut self) -> &mut Agent<BundleLm, Gemma4> {
         &mut self.agent
     }
 

@@ -152,7 +152,7 @@ fn a_box_follows_what_most_of_its_matches_agree_on() {
 /// The folder PyTorch's outputs and the reference's results for two real images are in
 /// (models/converters/liftfeat): the checks' shell names it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips, saying so;
-/// `provable check` always runs it.
+/// `provable prove` always runs it.
 fn reference() -> Option<PathBuf> {
     match std::env::var_os("BARZ_LIFTFEAT_TESTDATA") {
         // A leading `~/` is the app's container on an iOS device.

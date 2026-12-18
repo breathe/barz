@@ -19,8 +19,8 @@
 //! this. Not on aarch64-linux, which has no converter. `--nocapture` prints the table.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::CausalLm;
-use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
@@ -28,7 +28,7 @@ use std::path::Path;
 
 /// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable check` always runs it.
+/// so; `provable prove` always runs it.
 fn absent(var: &str) -> bool {
     let absent = std::env::var_os(var).is_none();
     if absent {
@@ -247,7 +247,7 @@ fn options(device: Device) -> Options {
 
 /// Measures `lm` against the reference: a row per text, the long text's prefilled tail, and
 /// last the row of all decoded positions. Prints the table.
-fn measure(lm: &mut Gemma4LiteRt, texts: &[Text], tokenizer: &Tokenizer) -> Vec<(String, usize, Measures)> {
+fn measure(lm: &mut BundleLm, texts: &[Text], tokenizer: &Tokenizer) -> Vec<(String, usize, Measures)> {
     let mut rows = Vec::new();
     let mut all = Measures::default();
     for text in texts {
@@ -345,7 +345,7 @@ fn next_token_distributions_match_the_reference() {
     let Some((texts, bundle, tokenizer)) = inputs() else {
         return;
     };
-    let mut lm = Gemma4LiteRt::load(&bundle, options(Device::Cpu)).unwrap();
+    let mut lm = BundleLm::load(&bundle, options(Device::Cpu)).unwrap();
     assert_within(&measure(&mut lm, &texts, &tokenizer));
 }
 
@@ -358,6 +358,6 @@ fn next_token_distributions_on_the_gpu_match_the_reference() {
     if !barz_testing::gpu_present() {
         return;
     }
-    let mut lm = barz_testing::on_gpu_hardware(|| Gemma4LiteRt::load(&bundle, options(Device::Gpu)).unwrap());
+    let mut lm = barz_testing::on_gpu_hardware(|| BundleLm::load(&bundle, options(Device::Gpu)).unwrap());
     assert_within(&measure(&mut lm, &texts, &tokenizer));
 }

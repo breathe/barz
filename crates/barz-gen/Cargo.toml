@@ -7,12 +7,13 @@ license.workspace = true
 
 [features]
 default = ["litert"]
-# The model families on LiteRT, from LiteRT-LM bundles (barz_gen::models::gemma4::litert).
+# The model families on LiteRT, from LiteRT-LM bundles (barz_gen::bundle).
 litert = ["dep:barz-litert", "dep:barz-litertlm"]
 
 [dependencies]
 barz-litert = { workspace = true, optional = true }
 barz-litertlm = { workspace = true, optional = true }
+fancy-regex = "0.21.0"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

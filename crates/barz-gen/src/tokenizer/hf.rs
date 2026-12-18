@@ -8,6 +8,12 @@
 //!    the rank of the pair in the merge list (lowest first, the leftmost among equals);
 //! 5. decoding replaces strings back, joins byte tokens into UTF-8, and concatenates.
 //!
+//! Or, for a byte-level model (GPT-2's kind, which Qwen's is): the pre-tokenizer is a `Split`
+//! on a regular expression, every match and every stretch between matches a piece of its
+//! own, then `ByteLevel`, which writes each byte of a piece as one character of a fixed
+//! alphabet of 256; a piece that is a token whole is that token (`ignore_merges`), and the
+//! rest are merged as above; decoding turns the characters back into bytes.
+//!
 //! Each stage accepts only the forms it implements and refuses the rest at load.
 
 use super::{Error, TokenId};
@@ -32,6 +38,27 @@ pub(crate) struct HfBpe {
     split: Option<String>,
     /// The decoder's `Replace`: (pattern, content).
     decode_replace: Option<(String, String)>,
+    /// A byte-level model's `Split`: the expression whose matches, and the stretches between
+    /// them, are the pieces.
+    byte_level: Option<Box<fancy_regex::Regex>>,
+    /// Whether a piece that is a token whole is taken as that token, unmerged.
+    ignore_merges: bool,
+}
+
+/// The character `ByteLevel` writes a byte as: itself where it prints (as Latin-1), and the
+/// rest, in order, from U+0100 on. GPT-2's alphabet.
+fn byte_char(byte: u8) -> char {
+    let prints = |b: u8| matches!(b, 0x21..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF);
+    if prints(byte) {
+        return char::from(byte);
+    }
+    let before = (0..byte).filter(|&b| !prints(b)).count() as u32;
+    char::from_u32(0x100 + before).expect("below U+0200")
+}
+
+/// The byte a `ByteLevel` character stands for, if it is one of the alphabet.
+fn char_byte(c: char) -> Option<u8> {
+    (0..=255u8).find(|&b| byte_char(b) == c)
 }
 
 fn bad(what: impl Into<String>) -> Error {
@@ -69,7 +96,6 @@ impl HfBpe {
             ("dropout", Value::from(0.0)),
             ("continuing_subword_prefix", Value::from("")),
             ("end_of_word_suffix", Value::from("")),
-            ("ignore_merges", Value::from(false)),
         ] {
             let v = field(model, key);
             if !v.is_null() && *v != neutral {
@@ -168,17 +194,47 @@ impl HfBpe {
         };
 
         let pre = field(&json, "pre_tokenizer");
+        // `ByteLevel` as barz implements it: no space put before the text, and no splitting
+        // of its own (the `Split` before it has done that).
+        let plain_byte_level = |v: &Value| {
+            field(v, "type") == "ByteLevel" && field(v, "add_prefix_space") == false && field(v, "use_regex") == false
+        };
+        let mut byte_level = None;
         let split = match field(pre, "type").as_str() {
             None if pre.is_null() => None,
             Some("Split") if field(pre, "behavior") == "MergedWithPrevious" && field(pre, "invert") == false => {
                 Some(string_pattern(field(pre, "pattern"), "pre_tokenizer Split")?)
             }
+            Some("Sequence") => {
+                let steps: Vec<&Value> = field(pre, "pretokenizers").as_array().into_iter().flatten().collect();
+                let [split, bytes] = steps.as_slice() else {
+                    return Err(refuse("pre_tokenizer", pre));
+                };
+                let pattern = field(field(split, "pattern"), "Regex").as_str();
+                let isolated = field(split, "type") == "Split"
+                    && field(split, "behavior") == "Isolated"
+                    && field(split, "invert") == false;
+                let (Some(pattern), true, true) = (pattern, isolated, plain_byte_level(bytes)) else {
+                    return Err(refuse("pre_tokenizer", pre));
+                };
+                byte_level = Some(Box::new(
+                    fancy_regex::Regex::new(pattern)
+                        .map_err(|e| bad(format!("pre_tokenizer Split on {pattern:?}: {e}")))?,
+                ));
+                None
+            }
             _ => return Err(refuse("pre_tokenizer", pre)),
         };
+        let ignore_merges = field(model, "ignore_merges") == true;
+        if ignore_merges && byte_level.is_none() {
+            return Err(refuse("BPE ignore_merges", field(model, "ignore_merges")));
+        }
 
-        // A post-processor that adds nothing: the single template is the sequence alone.
+        // A post-processor that adds nothing: the single template is the sequence alone, and
+        // `ByteLevel`'s only trims offsets, which barz does not keep.
         let post = field(&json, "post_processor");
         let adds_nothing = post.is_null()
+            || field(post, "type") == "ByteLevel"
             || (field(post, "type") == "TemplateProcessing"
                 && field(post, "single")
                     .as_array()
@@ -206,11 +262,16 @@ impl HfBpe {
                     ));
                     order.push("Replace");
                 }
-                Some(t @ ("ByteFallback" | "Fuse")) if !order.contains(&t) => order.push(t),
+                Some(t @ ("ByteFallback" | "Fuse" | "ByteLevel")) if !order.contains(&t) => order.push(t),
                 _ => return Err(refuse("decoder", decoder)),
             }
         }
-        if order != ["Replace", "ByteFallback", "Fuse"] {
+        // A byte-level model decodes by `ByteLevel` alone, and no other model by it.
+        let decodes = match byte_level {
+            Some(_) => order == ["ByteLevel"],
+            None => order == ["Replace", "ByteFallback", "Fuse"],
+        };
+        if !decodes {
             return Err(refuse("decoder", decoder));
         }
 
@@ -229,6 +290,8 @@ impl HfBpe {
             replace,
             split,
             decode_replace,
+            byte_level,
+            ignore_merges,
         })
     }
 
@@ -272,6 +335,18 @@ impl HfBpe {
         if text.is_empty() {
             return;
         }
+        if let Some(split) = &self.byte_level {
+            // Every match a piece, and every stretch between two matches another.
+            let mut start = 0;
+            let matches = split.find_iter(text).map_while(|found| found.ok());
+            for found in matches {
+                self.byte_piece(&text[start..found.start()], ids);
+                self.byte_piece(found.as_str(), ids);
+                start = found.end();
+            }
+            self.byte_piece(&text[start..], ids);
+            return;
+        }
         let normalized = match &self.replace {
             Some((pattern, content)) => text.replace(pattern.as_str(), content),
             None => text.to_owned(),
@@ -286,6 +361,19 @@ impl HfBpe {
                 self.bpe(&normalized[start..], ids);
             }
             _ => self.bpe(&normalized, ids),
+        }
+    }
+
+    /// One piece of a byte-level model: its bytes as the alphabet's characters, taken whole
+    /// if that is a token and merges are to be ignored for it, and merged otherwise.
+    fn byte_piece(&self, piece: &str, ids: &mut Vec<TokenId>) {
+        if piece.is_empty() {
+            return;
+        }
+        let written: String = piece.bytes().map(byte_char).collect();
+        match self.vocab.get(&written) {
+            Some(&id) if self.ignore_merges => ids.push(id),
+            _ => self.bpe(&written, ids),
         }
     }
 
@@ -387,6 +475,19 @@ impl HfBpe {
     }
 
     pub(crate) fn decode(&self, ids: &[TokenId]) -> Result<String, Error> {
+        if self.byte_level.is_some() {
+            // Each character back to its byte; one outside the alphabet stands for itself.
+            let mut bytes = Vec::new();
+            for &id in ids {
+                for c in self.id_to_piece(id)?.chars() {
+                    match char_byte(c) {
+                        Some(byte) => bytes.push(byte),
+                        None => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+                    }
+                }
+            }
+            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        }
         let mut text = String::new();
         let mut pending = Vec::new();
         let flush = |text: &mut String, pending: &mut Vec<u8>| {

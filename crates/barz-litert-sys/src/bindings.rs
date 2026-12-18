@@ -873,4 +873,5 @@ unsafe extern "C" {
         offsets: *const u64,
         lengths: *const u64,
     ) -> LiteRtStatus::Type;
+    pub fn LiteRtBarzAddGatedDeltaNetOps(options: LiteRtOptions) -> LiteRtStatus::Type;
 }

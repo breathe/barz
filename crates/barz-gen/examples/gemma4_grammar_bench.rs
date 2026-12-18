@@ -13,9 +13,9 @@
 //! among those (`SamplerState::sample_among`, greedily) is timed apart, over the
 //! same sizes, since `Session` does it inside its loop.
 
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::chat::{Conversation, Message, Role, Tool};
 use barz_gen::constraint::{Allowed, Constraint, Unconstrained};
-use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::models::gemma4::{self, TokenTexts, ToolGrammar};
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::Session;
@@ -82,7 +82,7 @@ fn main() {
     let runs: usize = args.get(2).map_or(5, |r| r.parse().unwrap());
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
-    let lm = Gemma4LiteRt::load(
+    let lm = BundleLm::load(
         &bundle,
         Options {
             max_positions: 4096,

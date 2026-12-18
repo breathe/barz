@@ -9,7 +9,7 @@ Early: see [docs/design.md](docs/design.md) for what is built and what is design
 
 ```bash
 nix develop
-provable check
+provable prove
 ```
 
 ## License

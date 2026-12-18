@@ -134,6 +134,7 @@ pub trait CausalLm {
     fn vocab_size(&self) -> usize;
     fn position(&self) -> usize;                       // positions the cache holds
     fn truncate(&mut self, position: usize) -> Result<()>;
+    fn rewindable(&self) -> bool;                      // whether it can be cut back at all
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()>; // appends; no logits
     fn decode(&mut self, token: TokenId) -> Result<&[f32]>;  // appends; next token's logits
 }
@@ -169,9 +170,12 @@ own template (`nix/testdata/gemma4-chat.nix`). What it reproduces of Python it d
 deliberately (`models::py`: `str.strip`'s whitespace, `dictsort`'s order, `str()` of
 floats).
 
-## Gemma 4 on LiteRT
+## Bundles on LiteRT
 
-`models::gemma4::litert::Gemma4LiteRt` is Gemma 4 from a bundle as a `CausalLm`. It runs
+`barz_gen::bundle::BundleLm` is the text models of a LiteRT-LM bundle as a `CausalLm`:
+one driver for every family, since LiteRT-LM lays every bundle out alike (it has one
+executor for all). What follows is told of Gemma 4, the first; Qwen4's differences are
+after it. It runs
 the embedder and the per-layer embedder for each input (a table lookup each, on the CPU),
 then the decoder's `prefill_N` (the shortest that takes the rest, padded rows fully masked)
 or `decode` (which returns logits).
@@ -223,6 +227,31 @@ bundle's encoder at any exported budget (70, 140, 280 soft tokens), on the CPU o
 fp32, then the adapter and the end-of-image embedding. `gemma4::expand_images` writes the
 image's rows into the prompt.
 
+### Qwen4
+
+Qwen4-35B-A3B runs from the bundle published for LiteRT-LM, on a laptop's CPU. The same
+driver takes it, by what its bundle shows:
+
+- **States.** Of its 40 layers, 30 keep no keys and values but a state of fixed size, which
+  each run writes whole; the 10 that attend keep int8 keys and values, and two indexes of
+  them that are states too. A state has two buffers, exchanged after each run. Such a cache
+  cannot be cut back: `CausalLm::rewindable` says so, and `Session` empties it and runs the
+  sequence again where it would have cut. A batched prefill takes only whole runs of rows
+  (a state takes every row a run has, padding too), and the rest go one at a time.
+- **The layers' operations** (`gated_delta_update`, `gdn_tril_inv`) are custom ones LiteRT
+  keeps out of its library: barz's LiteRT builds them in and registers them through a second
+  C entry point (`nix/litert/barz_custom_ops.cc`).
+- **A window of tokens.** Its per-layer embedder reads a token with the two before it.
+- **The context length** hangs on the length of an index of the cache by blocks, a prime
+  the cache is four times: the context asked for is a multiple of 4.
+- **The tokenizer** is a byte-level BPE, GPT-2's kind: a `Split` on a regular expression
+  (`fancy-regex`, for its look-ahead), `ByteLevel`, and whole pieces taken unmerged
+  (`ignore_merges`). It matches Hugging Face's tokenizers on every test input
+  (`nix/testdata/qwen4-tokenizer.nix`).
+
+There is no float reference for it (TODO). On the M5's CPU with 8 threads it reads 35
+inputs a second and writes 9.6 tokens a second, from a bundle of 29 GB loaded in 4 s.
+
 ## Correctness: the reference and the oracle
 
 A converted model's outputs are measured against the model's own, as transformers computes
@@ -236,7 +265,7 @@ position the next token's log-probability, the top 64 and the log-sum-exp. The t
 every token through barz and measures top-1 agreement, KL(reference ‖ barz) over the top 64
 plus a bucket for the rest, and the perplexity ratio, against bounds set from measurement
 and shown by planted faults to catch real breakage. Computed once and cached, so every
-`provable check` affords it. The image reference (`nix/testdata/gemma4-vision-reference.nix`)
+`provable prove` affords it. The image reference (`nix/testdata/gemma4-vision-reference.nix`)
 does the same for preprocessing (byte-exact), the vision models (cosine) and image prompts
 (top-1, KL), and asserts each rule in the list above, so a transformers that does otherwise
 fails the build.
@@ -397,7 +426,7 @@ build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a c
 - `ios-build`, which the gate requires: the XCFrameworks, the camera app built from them
   with `xcodebuild` (unsigned, so it needs no team), and every test binary built for a
   device. A commit that no longer builds for iOS, in Rust or in Swift, does not land.
-- `ios-tests`, run when named (`provable check ios-tests`): the tests on the phone. It
+- `ios-tests`, run when named (`provable prove ios-tests`): the tests on the phone. It
   holds the machine's `iphone` lock, and without a phone attached and unlocked it says
   "not now" and fails nothing. The gate does not require it: a commit would otherwise wait
   for a phone.
@@ -557,8 +586,18 @@ in the log.
   cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
-- **Qwen.** Keep: the second family, brought up on the transformers backend before any
-  conversion. A tensor-ops trait, MLX and ONNX wait for a model that needs them.
+- **Qwen4: its chat format, tool calls and grammar** (ChatML turns, `<think>` with a
+  reasoning effort, calls as `<function=…><parameter=…>` tags), its images, and the GPU.
+  Keep: it runs text on the CPU from prompts written by hand. The GPU needs states kept on
+  the device and a LiteRT whose Metal delegate takes its blockwise int4 layers.
+- **Qwen4 measured against LiteRT-LM's own outputs.** Keep: there is no float reference,
+  and its batched prefill and single positions part by 3 to 5 of a largest logit of 26
+  (deterministically; the likeliest token is the same). Whether LiteRT-LM's part as far,
+  or barz drives something otherwise, is what running LiteRT-LM beside it would say.
+- **A state saved and put back** (what LiteRT-LM calls a context): for a model whose cache
+  cannot be cut back, a side question (`Ask`) or a changed turn now costs the whole
+  conversation again. Keep, with Qwen4's agent.
+- **A tensor-ops trait, MLX and ONNX.** Wait for a model that needs them.
 - **`barz diff`, and stages inside the decoder** (a conversion with intermediate outputs).
   Reconsider: lockstep and the stages barz already sees cover most of it.
 - **LiftFeat matching on several threads or in f32.** Keep: it is now the larger part of a
@@ -566,10 +605,9 @@ in the log.
 - **A channel** offering LiteRT, barz and the converted models to other repositories. Keep,
   when one needs them.
 - **Prefix snapshots.** Reconsider: the prefix rule already reuses a cache; snapshots matter
-  only for switching among several conversations.
+  for switching among several conversations, and for a cache that cannot be cut back (the
+  item above).
 - **Async tools.** Reconsider: synchronous closures may be enough on a device.
-- **Caches that cannot be cut back past a sliding window.** Drop until a backend has one;
-  LiteRT's and the transformers worker's can be cut back anywhere.
 - **The renderer reporting each message's token span.** Drop: planning by comparing inputs
   works without it.
 - **Audio** (Google's bundle carries an encoder). Not a goal; decide if the app wants it.
@@ -761,3 +799,23 @@ Each entry: the decision, why, and what it rests on. Newest last.
   size cannot be cut back to an earlier position, which `CausalLm::truncate` assumes every
   cache can. The pinned LiteRT compiles its decoder on the CPU; on Metal it refuses
   (blockwise int4 `FULLY_CONNECTED`), so the GPU waits on a newer LiteRT.
+- **One driver for every LiteRT-LM bundle, not one a family.** Qwen4's bundle has Gemma 4's
+  parts and LiteRT-LM runs both with one executor, so `Gemma4LiteRt` became
+  `bundle::BundleLm`, which reads what a bundle has (states, a window of tokens, the
+  placeholder its context hangs on) from its signatures. A family's own module keeps what
+  the model means: its format, its images.
+- **A cache says whether it can be cut back, and the session obeys.** `CausalLm` assumed any
+  cache could be cut to any position, which a state of fixed size cannot. Rather than save
+  every state at every position, the driver refuses and the session runs the sequence
+  again from its start; a conversation whose rendering only grows never asks. LiteRT-LM
+  does the same and offers saved contexts for the rest (TODO).
+- **Correction: the pinned LiteRT did not run Qwen4's decoder on the CPU as it stood.**
+  Compiling it succeeded; the first run failed on `gated_delta_update`, an operation whose
+  source the pinned LiteRT has and whose kernels its library leaves out. Building them in
+  needed no newer LiteRT.
+- **Byte-level BPE through `fancy-regex`.** Qwen's split is a regular expression with a
+  look-ahead, which the `regex` crate does not take; Hugging Face's tokenizers runs the
+  same expression through this crate or Oniguruma. A hand-written splitter would need
+  Unicode's category tables anyway.
+- **provable's commands as it now names them**: `provable prove`, `provable job gate`,
+  `provable job build`.

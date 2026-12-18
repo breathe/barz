@@ -1,0 +1,78 @@
+//! Whether a bundle's ways of running the same text agree: one position at a time, twice,
+//! and through its batched prefills. For telling a model's own arithmetic (threads, a
+//! prefill's other kernels, a quantized cache) from a fault in how barz drives it.
+//!
+//! ```sh
+//! cargo run --release -p barz-gen --features litert --example bundle_agree -- BUNDLE TEXT [THREADS] [CONTEXT]
+//! ```
+//!
+//! Prints, for each pair of ways, how far the logits for the token after TEXT part (the
+//! largest difference, beside the largest logit) and whether the likeliest token is the same.
+use barz_gen::bundle::{BundleLm, Options};
+use barz_gen::causal_lm::{CausalLm, Input};
+use barz_gen::tokenizer::Tokenizer;
+use barz_litert::{EnvironmentOptions, LogSeverity};
+use barz_litertlm::Bundle;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let usage = "usage: bundle_agree BUNDLE TEXT [THREADS] [CONTEXT]";
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let (path, text) = (
+        args.first().ok_or(usage)?,
+        args.get(1).ok_or(usage)?.replace("\\n", "\n"),
+    );
+    let bundle = Bundle::open(path)?;
+    let tokenizer = Tokenizer::from_bundle(&bundle)?;
+    let mut options = Options {
+        max_positions: args.get(3).map_or(Ok(1024), |n| n.parse())?,
+        environment: EnvironmentOptions {
+            min_log_severity: Some(LogSeverity::Error),
+            ..EnvironmentOptions::default()
+        },
+        ..Options::default()
+    };
+    if let Some(threads) = args.get(2) {
+        options.cpu.num_threads = Some(threads.parse()?);
+    }
+    let mut lm = BundleLm::load(&bundle, options)?;
+    let inputs = Input::tokens(&tokenizer.encode(&text));
+    let (body, last) = inputs.split_at(inputs.len() - 1);
+    eprintln!("{} inputs", inputs.len());
+
+    let single = |lm: &mut BundleLm| -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        lm.truncate(0)?;
+        let mut logits = Vec::new();
+        for input in &inputs {
+            logits = lm.decode_input(input)?.to_vec();
+        }
+        Ok(logits)
+    };
+    let (first, second) = (single(&mut lm)?, single(&mut lm)?);
+    let batched = |lm: &mut BundleLm| -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+        lm.truncate(0)?;
+        lm.prefill_inputs(body)?;
+        Ok(lm.decode_input(&last[0])?.to_vec())
+    };
+    let (third, fourth) = (batched(&mut lm)?, batched(&mut lm)?);
+
+    let greatest = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap();
+    let report = |what: &str, a: &[f32], b: &[f32]| {
+        let apart = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        let scale = a.iter().fold(0f32, |m, l| m.max(l.abs()));
+        println!(
+            "{what}: apart by {apart:.4} of {scale:.2}; likeliest {} and {}",
+            tokenizer
+                .decode(&[greatest(a) as u32])
+                .unwrap_or_default()
+                .escape_debug(),
+            tokenizer
+                .decode(&[greatest(b) as u32])
+                .unwrap_or_default()
+                .escape_debug()
+        );
+    };
+    report("one at a time, twice", &first, &second);
+    report("batched, twice", &third, &fourth);
+    report("one at a time and batched", &first, &third);
+    Ok(())
+}

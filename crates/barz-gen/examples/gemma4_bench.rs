@@ -14,10 +14,10 @@
 //! weight cache there; `BARZ_BENCH_THREADS` sets the decoder's CPU threads (else
 //! `CPU_THREADS`).
 
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::chat::{Content, Conversation, Message, Part, Role};
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
-use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::models::gemma4::{self, image};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
@@ -50,7 +50,7 @@ fn argmax(logits: &[f32]) -> u32 {
 }
 
 /// The prompt's time to first token: all but its last input prefilled, the last decoded.
-fn first_token(lm: &mut Gemma4LiteRt, prompt: &[Input]) -> (Duration, u32) {
+fn first_token(lm: &mut BundleLm, prompt: &[Input]) -> (Duration, u32) {
     lm.truncate(0).unwrap();
     let start = Instant::now();
     lm.prefill_inputs(&prompt[..prompt.len() - 1]).unwrap();
@@ -105,7 +105,7 @@ fn main() {
         .map(|r| r.parse().unwrap());
     println!("prefill rows at most: {:?}", options.max_prefill_rows);
     println!("XNNPACK weight cache: {:?}", options.cpu.xnnpack_weight_cache);
-    let mut lm = Gemma4LiteRt::load(&bundle, options).unwrap();
+    let mut lm = BundleLm::load(&bundle, options).unwrap();
     let text_load = start.elapsed();
     let start = Instant::now();
     let mut vision = Gemma4Vision::load(

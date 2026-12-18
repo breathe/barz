@@ -52,6 +52,11 @@ impl<M: CausalLm> Session<M> {
         &self.lm
     }
 
+    /// The causal LM back, its cache as the session left it.
+    pub fn into_lm(self) -> M {
+        self.lm
+    }
+
     /// What the last [`Session::feed`] (or the feed of [`Session::generate`]) did with the
     /// cache: how many inputs it kept, rewound and ran.
     pub fn last_plan(&self) -> Option<&Plan> {
@@ -74,7 +79,12 @@ impl<M: CausalLm> Session<M> {
         if self.logits.is_some() && self.inputs == wanted {
             return Ok(self.logits.as_deref().expect("checked"));
         }
-        let p = plan(&self.inputs, wanted);
+        let mut p = plan(&self.inputs, wanted);
+        // A cache that cannot be cut back is emptied instead, and everything run again.
+        if p.rewind > 0 && !self.lm.rewindable() {
+            p = plan(&[], wanted);
+            p.rewind = self.inputs.len();
+        }
         self.last_plan = Some(p);
         self.logits = None;
         self.lm.truncate(p.keep)?;

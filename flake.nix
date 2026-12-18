@@ -115,6 +115,14 @@
               };
           # transformers as a live runtime (barz_gen::transformers): a Python that has torch
           # and transformers, the converter's, and Gemma 4's original weights for it to load.
+          # Qwen4-35B-A3B's published LiteRT-LM bundle (model.litertlm, 29 GB), read by the
+          # tests, and Hugging Face's encodings of the tokenizer's test inputs under its
+          # vocabulary.
+          BARZ_QWEN4_BUNDLE = pkgs.callPackage ./models/sources/qwen4-35b-a3b-litertlm-google.nix { };
+          BARZ_QWEN4_TOKENIZER_TESTDATA = pkgs.callPackage ./nix/testdata/qwen4-tokenizer.nix {
+            inherit (converters pkgs) litert-torch;
+            qwen4-35b-a3b-hf = pkgs.callPackage ./models/sources/qwen4-35b-a3b.nix { };
+          };
           BARZ_TRANSFORMERS_PYTHON = "${(converters pkgs).litert-torch}/bin/python3";
           BARZ_GEMMA4_HF = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
         };
@@ -178,7 +186,8 @@
           accelerator-iphonesimulator = (litert pkgs).sources.iosAccelerators.iphonesimulator;
           inherit (pkgs) xcodegen cmake ninja;
         };
-      # The test data a phone can use: all of it but transformers and the original weights.
+      # The test data a phone can use: all of it but transformers, the original weights and
+      # the model too large for one.
       iosTestData =
         pkgs:
         builtins.removeAttrs (shellEnv pkgs // testEnv pkgs) [
@@ -186,6 +195,8 @@
           "RUSTFLAGS"
           "BARZ_TRANSFORMERS_PYTHON"
           "BARZ_GEMMA4_HF"
+          # 29 GB, and a model no phone runs.
+          "BARZ_QWEN4_BUNDLE"
         ];
     in
     {
@@ -216,6 +227,8 @@
           # Gemma 4 E2B as Google publishes it for LiteRT-LM, quantization-aware trained, to
           # measure beside barz's own conversion.
           gemma-4-e2b-it-litertlm-google = pkgs.callPackage ./models/sources/gemma-4-e2b-it-litertlm-google.nix { };
+          # Of Qwen4-35B-A3B as Alibaba publishes it, the files barz reads (not the weights).
+          qwen4-35b-a3b-hf = pkgs.callPackage ./models/sources/qwen4-35b-a3b.nix { };
           # Qwen4-35B-A3B as published for LiteRT-LM: the second family, on a laptop.
           qwen4-35b-a3b-litertlm-google = pkgs.callPackage ./models/sources/qwen4-35b-a3b-litertlm-google.nix { };
         }
@@ -286,7 +299,7 @@
             timeout = 3600;
           };
           # The tests themselves, on the attached iPhone (~/.barz/device): run when named
-          # (`provable check ios-tests`), since it needs the phone attached and unlocked,
+          # (`provable prove ios-tests`), since it needs the phone attached and unlocked,
           # and "not now" without it. One at a time on a machine: there is one phone.
           ios-tests = provable.lib.check {
             host = true;

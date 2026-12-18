@@ -30,6 +30,10 @@ pub struct CompileOptions<'a> {
     pub accelerators: Accelerators,
     /// Where the model's external weights are, if it has any.
     pub external_weights: Option<&'a ExternalWeights>,
+    /// Whether the model may name the Gated Delta Net operations (`gated_delta_update`,
+    /// `gdn_tril_inv`), custom ones LiteRT keeps out of its library: with it they are
+    /// registered, on the CPU (`nix/litert/barz_custom_ops.cc`).
+    pub gated_delta_net: bool,
     pub cpu: CpuOptions,
     pub gpu: GpuOptions,
 }
@@ -40,6 +44,7 @@ impl Default for CompileOptions<'_> {
         CompileOptions {
             accelerators: Accelerators::CPU,
             external_weights: None,
+            gated_delta_net: false,
             cpu: CpuOptions::default(),
             gpu: GpuOptions::default(),
         }
@@ -75,6 +80,7 @@ impl CompiledModel {
             &CompileOptions {
                 accelerators,
                 external_weights: Some(weights),
+                gated_delta_net: false,
                 ..CompileOptions::default()
             },
         )
@@ -85,6 +91,7 @@ impl CompiledModel {
         let CompileOptions {
             accelerators,
             external_weights,
+            gated_delta_net,
             cpu,
             gpu,
         } = options;
@@ -99,6 +106,9 @@ impl CompiledModel {
                 call!(LiteRtSetOptionsHardwareAccelerators(options, accelerators.0))?;
                 if let Some(weights) = external_weights {
                     weights.set_on(options)?;
+                }
+                if *gated_delta_net {
+                    call!(LiteRtBarzAddGatedDeltaNetOps(options))?;
                 }
                 cpu.add_to(options)?;
                 gpu.add_to(options)?;

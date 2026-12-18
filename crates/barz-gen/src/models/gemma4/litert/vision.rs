@@ -11,7 +11,7 @@
 //! What patches and positions an image becomes, and where its embeddings go in a prompt, is
 //! the model family's (`models::gemma4`); this runs the models.
 
-use super::{invalid, runtime};
+use crate::bundle::{CPU_THREADS, invalid, runtime};
 use crate::causal_lm::Result;
 use barz_litert::{
     Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, EnvironmentOptions, GpuOptions,
@@ -39,7 +39,7 @@ pub struct VisionOptions {
     /// executor's: fp32 (LiteRT's GPU default is fp16, too coarse for the encoder: its output
     /// differed from the CPU's almost entirely) and constants shared between signatures.
     pub gpu: GpuOptions,
-    /// How the encoder runs on the CPU, when it does: by default on [`super::CPU_THREADS`]
+    /// How the encoder runs on the CPU, when it does: by default on [`CPU_THREADS`]
     /// threads.
     pub cpu: CpuOptions,
 }
@@ -50,7 +50,7 @@ impl Default for VisionOptions {
             environment: EnvironmentOptions::default(),
             accelerators: Accelerators::CPU,
             cpu: CpuOptions {
-                num_threads: Some(super::CPU_THREADS),
+                num_threads: Some(CPU_THREADS),
                 ..CpuOptions::default()
             },
             gpu: GpuOptions {
@@ -128,6 +128,7 @@ impl Gemma4Vision {
                 &CompileOptions {
                     accelerators,
                     external_weights: Some(&weights),
+                    gated_delta_net: false,
                     cpu,
                     gpu: gpu.clone(),
                 },

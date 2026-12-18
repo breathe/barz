@@ -16,6 +16,8 @@ struct Toy {
     /// Positions computed, by prefill or decode.
     computed: usize,
     logits: Vec<f32>,
+    /// Whether its cache can only be emptied, not cut back to a position.
+    fixed: bool,
 }
 
 impl Toy {
@@ -67,8 +69,14 @@ impl CausalLm for Toy {
                 self.cache.len()
             )));
         }
+        if self.fixed && position != 0 && position != self.cache.len() {
+            return Err(Error::Invalid(format!("truncate to {position}: only emptied")));
+        }
         self.cache.truncate(position);
         Ok(())
+    }
+    fn rewindable(&self) -> bool {
+        !self.fixed
     }
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
         tokens.iter().try_for_each(|&t| self.append(t))
@@ -105,6 +113,36 @@ fn every_edit_gives_the_logits_of_a_fresh_cache_and_runs_only_what_is_new() {
         assert_eq!(s.inputs(), Input::tokens(wanted));
         assert_eq!(s.lm().computed - before, cost, "{wanted:?}");
     }
+}
+
+#[test]
+fn a_cache_that_cannot_be_cut_back_is_emptied_and_run_again() {
+    let mut s = Session::new(Toy {
+        fixed: true,
+        ..Toy::new(64)
+    })
+    .unwrap();
+    let system = [1, 2, 3, 4];
+    let turn1 = [&system[..], &[5, 6, 7]].concat();
+    let turn2 = [&turn1[..], &[8, 9]].concat();
+    let trimmed = [&system[..], &[8, 9, 10]].concat();
+    // (sequence, positions it should cost given what came before)
+    let steps: [(&[TokenId], usize); 5] = [
+        (&turn1, 7),   // empty cache: everything
+        (&turn2, 2),   // an appended turn: only it, as for any cache
+        (&turn2, 0),   // the same again: nothing
+        (&trimmed, 7), // parting from the cache: all of it again, not from the cut
+        (&system, 4),  // a prefix of the cache: all of it again, not its last token
+    ];
+    for (wanted, cost) in steps {
+        let before = s.lm().computed;
+        let logits = s.feed(&Input::tokens(wanted)).unwrap().to_vec();
+        assert_eq!(logits, Toy::logits_for(wanted), "{wanted:?}");
+        assert_eq!(s.inputs(), Input::tokens(wanted));
+        assert_eq!(s.lm().computed - before, cost, "{wanted:?}");
+    }
+    let plan = s.last_plan().unwrap();
+    assert_eq!((plan.keep, plan.rewind, plan.prefill), (0, 7, 4));
 }
 
 #[test]

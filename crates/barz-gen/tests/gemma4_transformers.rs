@@ -20,9 +20,9 @@
     not(any(target_os = "ios", target_os = "android"))
 ))]
 
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::lockstep::lockstep_stages;
-use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::session::Session;
 use barz_gen::tokenizer::Tokenizer;
 use barz_gen::transformers::{self, Transformers};
@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 
 /// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable check` always runs it.
+/// so; `provable prove` always runs it.
 fn absent(var: &str) -> bool {
     let absent = std::env::var_os(var).is_none();
     if absent {
@@ -209,7 +209,7 @@ fn the_live_model_is_the_reference_and_measures_the_bundle() {
     // 3. In lockstep with the bundle on LiteRT's CPU.
     let bundle = Bundle::open(path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
-    let mut barz = Gemma4LiteRt::load(
+    let mut barz = BundleLm::load(
         &bundle,
         Options {
             max_positions: 1024,

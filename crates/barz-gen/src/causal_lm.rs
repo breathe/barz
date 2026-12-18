@@ -98,6 +98,14 @@ pub trait CausalLm {
     /// Forgets every position from `position` on. Fails past [`CausalLm::position`].
     fn truncate(&mut self, position: usize) -> Result<()>;
 
+    /// Whether the cache can be cut back to any earlier position. One that cannot (a model
+    /// with a state of fixed size, which each position overwrites) can only be emptied,
+    /// `truncate(0)`, or left as it is: a sequence that parts from what it holds is then run
+    /// again from its start.
+    fn rewindable(&self) -> bool {
+        true
+    }
+
     /// Appends `tokens` to the cache. No logits.
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()>;
 
