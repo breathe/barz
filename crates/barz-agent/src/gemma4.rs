@@ -5,8 +5,9 @@ use crate::{Error, Format, Image, LabelledBox, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::{Bounded, Constraint};
+use barz_gen::grammar::TokenTexts;
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
-use barz_gen::models::gemma4::{self, TokenTexts, ToolGrammar, detection, image};
+use barz_gen::models::gemma4::{self, ToolGrammar, detection, image};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -148,7 +149,7 @@ impl Format for Gemma4 {
         let texts = match self.texts.get() {
             Some(texts) => texts.clone(),
             None => {
-                let texts = Arc::new(TokenTexts::new(&self.tokenizer).map_err(format)?);
+                let texts = Arc::new(gemma4::grammar::token_texts(&self.tokenizer).map_err(format)?);
                 self.texts.get_or_init(|| texts).clone()
             }
         };

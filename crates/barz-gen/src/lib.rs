@@ -9,6 +9,7 @@ pub mod causal_lm;
 pub mod chat;
 pub mod constraint;
 pub mod context;
+pub mod grammar;
 pub mod lockstep;
 pub mod models;
 pub mod sampler;

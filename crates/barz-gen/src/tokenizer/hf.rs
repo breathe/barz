@@ -56,9 +56,18 @@ fn byte_char(byte: u8) -> char {
     char::from_u32(0x100 + before).expect("below U+0200")
 }
 
-/// The byte a `ByteLevel` character stands for, if it is one of the alphabet.
+/// The byte a `ByteLevel` character stands for, if it is one of the alphabet (all of which
+/// lies below U+0200).
 fn char_byte(c: char) -> Option<u8> {
-    (0..=255u8).find(|&b| byte_char(b) == c)
+    static BYTES: std::sync::OnceLock<[Option<u8>; 0x200]> = std::sync::OnceLock::new();
+    let bytes = BYTES.get_or_init(|| {
+        let mut bytes = [None; 0x200];
+        for byte in 0..=255u8 {
+            bytes[byte_char(byte) as usize] = Some(byte);
+        }
+        bytes
+    });
+    bytes.get(c as usize).copied().flatten()
 }
 
 fn bad(what: impl Into<String>) -> Error {

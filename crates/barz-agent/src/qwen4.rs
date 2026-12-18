@@ -1,13 +1,14 @@
-//! Qwen4 as an agent's [`Format`]: its chat format and reading its turns. Text only: its
-//! images are not built, and its tool calls are not yet held to their schemas by a grammar
-//! (docs/design.md, TODO), so a call the model writes wrongly is an error of the turn.
+//! Qwen4 as an agent's [`Format`]: its chat format, its tool grammar, and reading its turns.
+//! Text only: its images are not built (docs/design.md, TODO).
 
 use crate::{Error, Format, Image, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::Constraint;
-use barz_gen::models::qwen4;
+use barz_gen::grammar::TokenTexts;
+use barz_gen::models::qwen4::{self, ToolGrammar};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
+use std::sync::{Arc, OnceLock};
 
 /// Qwen4's part of an agent.
 #[derive(Debug)]
@@ -18,6 +19,9 @@ pub struct Qwen4 {
     /// offered, by whose declarations a call's parameters are read.
     thinking: bool,
     tools: Vec<Tool>,
+    /// The tokenizer's texts for the tool grammar, made at the first turn that needs one
+    /// and kept: the grammar is built anew each round, its index is not.
+    texts: OnceLock<Arc<TokenTexts>>,
 }
 
 impl Qwen4 {
@@ -36,6 +40,7 @@ impl Qwen4 {
             stop,
             thinking: false,
             tools: Vec::new(),
+            texts: OnceLock::new(),
         })
     }
 
@@ -81,8 +86,16 @@ impl Format for Qwen4 {
         &self.stop
     }
 
-    fn grammar(&self, _tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
-        Ok(None)
+    fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+        let format = |e: qwen4::Error| Error::Format(e.to_string());
+        let texts = match self.texts.get() {
+            Some(texts) => texts.clone(),
+            None => {
+                let texts = Arc::new(qwen4::grammar::token_texts(&self.tokenizer).map_err(format)?);
+                self.texts.get_or_init(|| texts).clone()
+            }
+        };
+        Ok(Some(Box::new(ToolGrammar::with_texts(tools, texts).map_err(format)?)))
     }
 
     fn text(&self, tokens: &[TokenId]) -> String {

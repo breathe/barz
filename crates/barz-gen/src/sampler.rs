@@ -51,6 +51,21 @@ impl SamplerState {
         allowed[self.sample(&subset) as usize]
     }
 
+    /// The next token not among `banned`: what [`SamplerState::sample`] chooses from
+    /// `logits` with those masked out.
+    pub fn sample_without(&mut self, logits: &[f32], banned: &[TokenId]) -> TokenId {
+        if banned.is_empty() {
+            return self.sample(logits);
+        }
+        let mut masked = logits.to_vec();
+        for &token in banned {
+            if let Some(logit) = masked.get_mut(token as usize) {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+        self.sample(&masked)
+    }
+
     /// The next token. `logits` must not be empty.
     pub fn sample(&mut self, logits: &[f32]) -> TokenId {
         match self.sampler {

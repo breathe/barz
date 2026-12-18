@@ -16,7 +16,7 @@
 use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::chat::{Conversation, Message, Role, Tool};
 use barz_gen::constraint::{Allowed, Constraint, Unconstrained};
-use barz_gen::models::gemma4::{self, TokenTexts, ToolGrammar};
+use barz_gen::models::gemma4::{self, ToolGrammar};
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::Session;
 use barz_gen::tokenizer::{TokenId, Tokenizer};
@@ -48,7 +48,7 @@ impl Constraint for Timed<'_> {
         match allowed {
             Allowed::Only([_]) => self.forced.set(self.forced.get() + 1),
             Allowed::Only(only) => self.choices.borrow_mut().push(only.len()),
-            Allowed::Any => {}
+            Allowed::Any | Allowed::AllBut(_) => {}
         }
         allowed
     }
@@ -98,7 +98,7 @@ fn main() {
     let mut session = Session::new(lm).unwrap();
     // The tokenizer's index for the grammar, made once as the agent makes it.
     let indexed = Instant::now();
-    let texts = std::sync::Arc::new(TokenTexts::new(&tokenizer).unwrap());
+    let texts = std::sync::Arc::new(gemma4::grammar::token_texts(&tokenizer).unwrap());
     println!(
         "indexing the tokenizer's texts for the grammar, once: {:.0} ms",
         indexed.elapsed().as_secs_f64() * 1e3

@@ -24,13 +24,13 @@
   bundles, `.tflite` with weights) barely compress, and xz, Nix's default, spends tens of
   minutes on each push and again on each fetch. Every model `provable.builds` pushes is
   marked to go uncompressed.
-- Garbage-collection roots come only from provable: the lock `provable job build` writes for
+- Garbage-collection roots come only from provable: the lock `provable prove --builds` writes for
   `provable.builds` (pushed to the private binary cache first), the shells it loads, and the
   outputs of passes. Never `nix build` with an out-link or `--add-root`; an output nothing
   of provable's holds is collected (the Gemma 4 weights were, and took a 10 GB fetch to get
   back). `nix build --no-link` is fine for looking at something.
 - After a commit that changes `provable.builds` (or what they build from) passes its check,
-  run `provable job build` (outside the sandbox, at the clean commit): its lock is the new root.
+  run `provable prove --builds` (outside the sandbox, at the clean commit): its lock is the new root.
   Nothing does it in the background while barz has no gate. Tell the user first: the cache's
   credentials may ask for Touch ID.
 - iOS: `scripts/ios/build.sh check` is what the `ios-build` check runs (the XCFrameworks,

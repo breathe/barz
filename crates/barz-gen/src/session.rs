@@ -136,6 +136,7 @@ impl<M: CausalLm> Session<M> {
                 Allowed::Any => sampler.sample(&logits),
                 Allowed::Only([only]) => *only,
                 Allowed::Only(allowed) => sampler.sample_among(&logits, allowed),
+                Allowed::AllBut(banned) => sampler.sample_without(&logits, banned),
             };
             constraint.advance(token);
             out.push(token);

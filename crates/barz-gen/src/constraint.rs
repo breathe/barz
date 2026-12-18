@@ -1,7 +1,8 @@
 //! Constrained decoding: before each token is sampled, a [`Constraint`] says which tokens are
 //! allowed, and the rest are masked out (`Session::generate_with`). A grammar is a constraint
 //! that follows the tokens chosen, as a model family's tool-call syntax does
-//! (`models::gemma4::ToolGrammar`).
+//! (`grammar::CallGrammar`, which `models::gemma4::ToolGrammar` and
+//! `models::qwen4::ToolGrammar` are built on).
 
 use crate::tokenizer::TokenId;
 
@@ -12,6 +13,9 @@ pub enum Allowed<'a> {
     Any,
     /// Only these. One alone is taken without sampling.
     Only(&'a [TokenId]),
+    /// Any but these: what a grammar says inside free text, where nearly every token goes
+    /// on and a few would close it wrongly.
+    AllBut(&'a [TokenId]),
 }
 
 /// What tokens may come next, following those chosen.

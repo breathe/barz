@@ -260,6 +260,10 @@ driver takes it, by what its bundle shows:
   changes the first line, and that turn runs the whole conversation again.) `render` is
   checked string-exact against the template run by Jinja, and against what LiteRT-LM itself
   rendered for four conversations (`nix/testdata/qwen4-chat.nix`).
+- **Its tool grammar** (`models::qwen4::ToolGrammar`): a parameter's value is text between
+  its tags, so a string is anything up to its closing tag and anything else is JSON, as
+  Python writes it; parameters come in the order the tool declares them; no mark of the
+  model's own (its turn's end, its thinking's) is allowed inside a call.
 - **As an agent** (`barz_agent::qwen4::Qwen4`): it calls a tool with arguments of the
   declared types and answers from the result, thinking on or off.
 
@@ -326,19 +330,26 @@ barz keeps it once, in `barz-agent`, with no strategies to choose.
 4. **The KV rule**: the cache holds exactly the inputs it was given. Each turn renders and
    plans: keep the longest common prefix, rewind the rest, prefill what follows. An ordinary
    turn keeps everything; a tool result is an append.
-5. **Tools**: the model writes freely until it emits `<|tool_call>`, so calling is its
-   choice; from there a grammar (`gemma4::ToolGrammar` over `constraint::Constraint`) allows
-   only an offered tool's name, then its arguments as the JSON Schema of its parameters
-   says: required keys present and optional ones at the model's choice, in the renderer's
-   order; enums, strings, numbers, booleans, nested objects, arrays (within `minItems` and
-   `maxItems`) and `null` where allowed; then the close. The schema becomes a graph walked
-   as a set of positions, and text is matched by character, so the model writes the call in
-   its own tokens (`}]` as one where it would). What it cannot constrain fully (`anyOf`,
-   several types, objects without `properties`, arrays without `items`) is refused when the
-   grammar is built, not half-constrained. The tokenizer's index the grammar matches against
-   (`TokenTexts`) is made once and shared; the sampler chooses among the allowed tokens
-   alone (`SamplerState::sample_among`), never masking the whole vocabulary.
-   `gemma4::parse_response` reads a call back.
+5. **Tools**: the model writes freely until it emits the token that opens a call
+   (`<|tool_call>` for Gemma 4), so calling is its choice; from there a grammar (a family's
+   `ToolGrammar`, a `constraint::Constraint`) allows only an offered tool's name, then its
+   arguments as the JSON Schema of its parameters says: required keys present and optional
+   ones at the model's choice, in the renderer's order; enums, strings, numbers, booleans,
+   nested objects, arrays (within `minItems` and `maxItems`) and `null` where allowed; then
+   the close. What it cannot constrain fully (`anyOf`, several types, objects without
+   `properties`, arrays without `items`) is refused when the grammar is built, not
+   half-constrained. A family's `parse_response` reads a call back.
+
+   A family writes its syntax as a graph, and one engine walks it (`grammar::CallGrammar`):
+   as a set of positions, text matched by character, so the model writes the call in its
+   own tokens (`}]` as one where it would). The graph's steps are literal text, special
+   tokens, text up to a token (Gemma 4's strings, between its quote tokens), text up to a
+   closing text (Qwen4's, which run to `</parameter>`), a JSON string, and a number. The
+   tokenizer's index the grammar matches against (`grammar::TokenTexts`) is made once and
+   shared. What is allowed next is a few tokens, which the sampler chooses among alone
+   (`SamplerState::sample_among`), never masking the whole vocabulary; or, inside free
+   text, every token but the few that would close it wrongly (`Allowed::AllBut`). After a
+   call Gemma 4 waits for its result; Qwen4 may write another, held to the syntax too.
 6. **Events** stream out of every turn: `TextDelta`, `ToolCall`, `ToolResult`,
    `ContextRebuilt { reason, kept, prefilled }`, `TurnEnd { usage }`.
 
@@ -600,11 +611,10 @@ in the log.
   cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
-- **Qwen4: a grammar for its tool calls, its images, the GPU, and the assistant.** Keep.
-  Its calls are read and not constrained, so one the model writes wrongly fails the turn.
-  The GPU needs states kept on the device and a LiteRT whose Metal delegate takes its
-  blockwise int4 layers. `assistant::Assistant` (and so the C interface) opens Gemma 4
-  only: it should open whichever family its bundle is.
+- **Qwen4: its images, the GPU, and the assistant.** Keep. The GPU needs states kept on the
+  device and a LiteRT whose Metal delegate takes its blockwise int4 layers.
+  `assistant::Assistant` (and so the C interface) opens Gemma 4 only: it should open
+  whichever family its bundle is.
 - **Qwen4's reasoning effort in degrees** (`xhigh`, `low`): the conversation has thinking
   on or off, which its renderer writes as `high` and `off`.
 - **Qwen4's short remainders through a padded prefill, as LiteRT-LM runs them.** Measure:
@@ -835,7 +845,8 @@ Each entry: the decision, why, and what it rests on. Newest last.
   same expression through this crate or Oniguruma. A hand-written splitter would need
   Unicode's category tables anyway.
 - **provable's commands as it now names them**: `provable prove`, `provable admit
-  --only-judge` (at first `provable job gate`, the same day), `provable job build`.
+  --only-judge` (at first `provable job gate`, the same day), `provable prove --builds` (at
+  first `provable job build`).
 - **Qwen4's outputs move with the CPU's arithmetic more than with how it is driven; barz's
   are LiteRT-LM's to within that.** Its batched prefill and single positions give the same
   likeliest token and part by 3 to 5 of a largest logit of 26, each the same bits every
@@ -859,3 +870,13 @@ Each entry: the decision, why, and what it rests on. Newest last.
 - **A Qwen4 call's values are typed by the tool's declaration.** In its format a value is
   text between tags, `3` and `"3"` alike, so the reader takes a parameter declared a string
   as its text and any other as JSON.
+- **One grammar engine, a family's syntax on it.** Gemma 4's grammar was a graph and its
+  walker in one; Qwen4's syntax needed what that walker lacked: text ended by a closing
+  text and not a token, JSON strings, and a second call after the first. The walker is now
+  `grammar::CallGrammar` and each family builds its graph. Inside free text nearly every
+  token goes on, so the grammar says which do not (`Allowed::AllBut`): only tokens holding
+  the closing text's last character can close it, and those alone are tried.
+- **Qwen4's parameters in declared order, its JSON as Python writes it.** Its format fixes
+  neither; the grammar must fix something, and these are what the model is shown of its own
+  past calls. On the M5's CPU the grammar changes no speed (39 tokens of a call in 3.9 s
+  with it and without).

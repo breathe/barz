@@ -130,7 +130,7 @@ fn write_under(grammar: &mut barz_gen::models::gemma4::ToolGrammar, target: &str
             return Err(format!("wrote all of {target:?} and the grammar is not done"));
         }
         let candidates: Vec<u32> = match grammar.allowed() {
-            Allowed::Any => t.encode(rest).into_iter().take(1).collect(),
+            Allowed::Any | Allowed::AllBut(_) => t.encode(rest).into_iter().take(1).collect(),
             Allowed::Only(only) => only.to_vec(),
         };
         let best = candidates

@@ -1,6 +1,6 @@
 //! barz-agent's `Agent` on Qwen4-35B-A3B from its published bundle, on the CPU: a tool agent
-//! over two turns, with thinking off and on. Its calls are read, not constrained (it has no
-//! grammar yet), and its cache cannot be cut back, so what it shows is that a conversation
+//! over two turns, with thinking off and on, its calls held to their schemas by its grammar.
+//! Its cache cannot be cut back, so what it shows too is that a conversation
 //! rendered as Qwen4's template renders it only grows: no turn runs the conversation again.
 //! Each prints its events (`--nocapture`).
 //!

@@ -26,6 +26,10 @@
 //!
 //! JSON is written as Python's `json.dumps` writes it (`models::py`).
 
+pub mod grammar;
+
+pub use grammar::ToolGrammar;
+
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
 use crate::models::py;
 use serde_json::{Map, Value};
