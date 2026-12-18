@@ -834,8 +834,8 @@ Each entry: the decision, why, and what it rests on. Newest last.
   look-ahead, which the `regex` crate does not take; Hugging Face's tokenizers runs the
   same expression through this crate or Oniguruma. A hand-written splitter would need
   Unicode's category tables anyway.
-- **provable's commands as it now names them**: `provable prove`, `provable job gate`,
-  `provable job build`.
+- **provable's commands as it now names them**: `provable prove`, `provable admit
+  --only-judge` (at first `provable job gate`, the same day), `provable job build`.
 - **Qwen4's outputs move with the CPU's arithmetic more than with how it is driven; barz's
   are LiteRT-LM's to within that.** Its batched prefill and single positions give the same
   likeliest token and part by 3 to 5 of a largest logit of 26, each the same bits every
