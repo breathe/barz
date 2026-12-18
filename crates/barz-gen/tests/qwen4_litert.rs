@@ -119,11 +119,10 @@ fn answers_and_runs_again_from_the_start_what_it_cannot_cut_back() {
 
     // The same prompt one position at a time, on a cache emptied: the same next token. The
     // logits are not close: each way gives the same bits every time, but the two part by
-    // 3 to 5 of a largest logit of 26 (examples/bundle_agree.rs, at 1 thread and at 8), as
-    // one thread and eight part by 1.4 one position at a time. A batched run computes the
-    // layers' states by another method (the operation's chunked mode) over weights of four
-    // bits. Whether LiteRT-LM's own runs part as far is not measured yet (docs/design.md,
-    // TODO); the bound here is that it gets no worse.
+    // 3 to 5 of a largest logit of 26 (examples/bundle_agree.rs). That is this model's
+    // arithmetic and not how it is driven: changing only the CPU's kernels moves its scores
+    // further than either way is from LiteRT-LM's own (docs/design.md, the decision log).
+    // The bound here is that it gets no worse.
     let mut lm = session.into_lm();
     lm.truncate(0).unwrap();
     let mut one_by_one = Vec::new();

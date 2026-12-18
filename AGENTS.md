@@ -16,7 +16,7 @@
   `tests.*`) and reuses a pass until something they read changes. Records are in
   `.provable/`.
 - Before a commit lands: `cargo fmt`, `git add`, `provable prove`, commit, then
-  `provable job gate main`, which judges the commit from the passes alone and runs nothing. A
+  `provable admit --only-judge main`, which judges the commit from the passes alone and runs nothing. A
   file left unstaged after checking is a commit the passes do not cover.
 - On macOS, Claude Code's sandbox blocks Metal: the GPU tests (`*gpu*`) crash inside it
   with SIGSEGV. Run `provable prove` outside the sandbox when those must run.

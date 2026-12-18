@@ -3,8 +3,13 @@
 //! prefill's other kernels, a quantized cache) from a fault in how barz drives it.
 //!
 //! ```sh
-//! cargo run --release -p barz-gen --features litert --example bundle_agree -- BUNDLE TEXT [THREADS] [CONTEXT]
+//! cargo run --release -p barz-gen --features litert --example bundle_agree -- BUNDLE TEXT [THREADS] [CONTEXT] [TARGET]
 //! ```
+//!
+//! With TARGET, a text to follow TEXT, it also prints each way's log-likelihood of each of
+//! TARGET's tokens in turn: what LiteRT-LM's own `run_text_scoring` gives after a prefill of
+//! the same TEXT, to set beside it. With `BARZ_AGREE_DEFAULT_ARITHMETIC` set, the CPU runs
+//! with LiteRT's own arithmetic, not the consistent kind barz asks for.
 //!
 //! Prints, for each pair of ways, how far the logits for the token after TEXT part (the
 //! largest difference, beside the largest logit) and whether the likeliest token is the same.
@@ -33,6 +38,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Some(threads) = args.get(2) {
         options.cpu.num_threads = Some(threads.parse()?);
+    }
+    // LiteRT's own arithmetic on the CPU, not the consistent kind barz asks for: how far
+    // the kernels alone move a model's outputs.
+    if std::env::var_os("BARZ_AGREE_DEFAULT_ARITHMETIC").is_some() {
+        options.cpu.xnnpack_flags = None;
     }
     let mut lm = BundleLm::load(&bundle, options)?;
     let inputs = Input::tokens(&tokenizer.encode(&text));
@@ -74,5 +84,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     report("one at a time, twice", &first, &second);
     report("batched, twice", &third, &fourth);
     report("one at a time and batched", &first, &third);
+
+    if let Some(target) = args.get(4) {
+        let target = tokenizer.encode(target);
+        // The log-likelihood of each target token after what is before it.
+        let score = |lm: &mut BundleLm, mut logits: Vec<f32>| -> Result<Vec<f64>, Box<dyn std::error::Error>> {
+            let mut scores = Vec::new();
+            for &token in &target {
+                let top = logits.iter().fold(f32::MIN, |m, &l| m.max(l)) as f64;
+                let sum: f64 = logits.iter().map(|&l| (l as f64 - top).exp()).sum();
+                scores.push(logits[token as usize] as f64 - top - sum.ln());
+                logits = lm.decode(token)?.to_vec();
+            }
+            Ok(scores)
+        };
+        let after = single(&mut lm)?;
+        println!("one at a time, then {target:?}: {:?}", score(&mut lm, after)?);
+        let after = batched(&mut lm)?;
+        println!("batched, then {target:?}: {:?}", score(&mut lm, after)?);
+    }
     Ok(())
 }

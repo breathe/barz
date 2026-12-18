@@ -902,6 +902,8 @@ impl CausalLm for BundleLm {
                     .position(|s| fits(&s) && s.rows >= rest.len())
                     .or_else(|| self.prefills.iter().rposition(|s| fits(&s))),
                 // A state takes every row a run has, padding too: only runs the rest fills.
+                // (LiteRT-LM pads the rest into its shortest prefill all the same, its padded
+                // rows at position 0; docs/design.md, the decision log, has what that moves.)
                 false => self.prefills.iter().rposition(|s| fits(&s) && s.rows <= rest.len()),
             };
             let Some(i) = pick else {

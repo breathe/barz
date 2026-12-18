@@ -590,10 +590,10 @@ in the log.
   reasoning effort, calls as `<function=…><parameter=…>` tags), its images, and the GPU.
   Keep: it runs text on the CPU from prompts written by hand. The GPU needs states kept on
   the device and a LiteRT whose Metal delegate takes its blockwise int4 layers.
-- **Qwen4 measured against LiteRT-LM's own outputs.** Keep: there is no float reference,
-  and its batched prefill and single positions part by 3 to 5 of a largest logit of 26
-  (deterministically; the likeliest token is the same). Whether LiteRT-LM's part as far,
-  or barz drives something otherwise, is what running LiteRT-LM beside it would say.
+- **Qwen4's short remainders through a padded prefill, as LiteRT-LM runs them.** Measure:
+  barz runs what does not fill a batched prefill one position at a time (10 a second
+  against 35), so that no padded row touches a state. LiteRT-LM pads, and its scores are
+  no worse for it (the decision log).
 - **A state saved and put back** (what LiteRT-LM calls a context): for a model whose cache
   cannot be cut back, a side question (`Ask`) or a changed turn now costs the whole
   conversation again. Keep, with Qwen4's agent.
@@ -819,3 +819,17 @@ Each entry: the decision, why, and what it rests on. Newest last.
   Unicode's category tables anyway.
 - **provable's commands as it now names them**: `provable prove`, `provable job gate`,
   `provable job build`.
+- **Qwen4's outputs move with the CPU's arithmetic more than with how it is driven; barz's
+  are LiteRT-LM's to within that.** Its batched prefill and single positions give the same
+  likeliest token and part by 3 to 5 of a largest logit of 26, each the same bits every
+  time. Set beside LiteRT-LM itself (its nightly of 2026-12-17, `run_text_scoring`, the
+  same tokens), on the log-likelihood of each of a passage's 112 tokens after a prompt of
+  60: barz one position at a time is 0.25 a token from LiteRT-LM's (the passage's total
+  -197.0 against -204.1), and barz with only XNNPACK's arithmetic changed, from the
+  consistent kind to LiteRT's own, is 0.33 a token from itself (-207.7). One thread and
+  eight part by 0.04. So nothing in how barz drives the model shows above what its kernels
+  alone move, in weights of four bits. One difference in driving was found: LiteRT-LM pads
+  a remainder into its shortest prefill, its padded rows at position 0, where barz runs it
+  one position at a time; run LiteRT-LM's way barz's total is -203.95, nearest to its
+  -204.08, and 0.21 a token apart. barz keeps its own way, which no padded row can touch
+  (TODO, for the speed). `examples/bundle_agree.rs` measures barz's side.
