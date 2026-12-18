@@ -617,10 +617,10 @@ in the log.
   kept on the device and a LiteRT whose Metal delegate takes its blockwise int4 layers.
 - **Qwen4's reasoning effort in degrees** (`xhigh`, `low`): the conversation has thinking
   on or off, which its renderer writes as `high` and `off`.
-- **Qwen4's short remainders through a padded prefill, as LiteRT-LM runs them.** Measure:
-  barz runs what does not fill a batched prefill one position at a time (10 a second
-  against 35), so that no padded row touches a state. LiteRT-LM pads, and its scores are
-  no worse for it (the decision log).
+- **Qwen4's short remainders faster.** Reconsider: what does not fill a batched prefill
+  runs one position at a time (10 a second against 35), and padding it is not the same
+  computation (the decision log). A bundle with a shorter prefill signature would do it;
+  barz converts none.
 - **A state saved and put back** (what LiteRT-LM calls a context): for a model whose cache
   cannot be cut back, a side question (`Ask`) or a changed turn now costs the whole
   conversation again. Keep, with Qwen4's agent.
@@ -887,3 +887,12 @@ Each entry: the decision, why, and what it rests on. Newest last.
   is declared and called the same. What a family lacks is refused in words: Qwen4 a photo,
   Gemma 4's detection. The configuration gains `threads`, since one thread, Gemma 4's
   count for exact outputs, is no speed for a model of Qwen4's size.
+- **A padded prefill is not Qwen4's computation, and barz does not run one.** LiteRT-LM
+  pads what does not fill its shortest prefill, and barz's scores run that way came out
+  nearest LiteRT-LM's, so padding looked free. It is not: the same 128 tokens through
+  `prefill_128`, which they fill, and through `prefill_1024`, padded, give logits 12.5 apart
+  of a largest of 17.3, with another token likeliest (5.8 apart with the padded rows at
+  position 0, as LiteRT-LM puts them, and the same token); twice through `prefill_128`
+  they are the same bits. A state takes every row a run has, as the driver assumed. So
+  barz's remainder goes one position at a time, and LiteRT-LM's own scores carry its
+  padding, which is some of why barz's are not its.
