@@ -152,6 +152,41 @@
           ./apps/camera/core
         ];
       };
+
+      # What barz for iOS is built from: the crates, the applications with their Swift, and
+      # the scripts that build and run them.
+      iosSrc = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./rustfmt.toml
+          ./crates
+          ./apps
+          ./scripts/ios
+          ./nix/litert/build-ios.sh
+        ];
+      };
+      # What Nix pins of an iOS build, by name, for a check that has no Nix to ask
+      # (scripts/ios/build.sh --pinned).
+      iosPinned =
+        pkgs:
+        pkgs.linkFarm "barz-ios-pinned" {
+          rust = self.packages.${system pkgs}.rust-ios;
+          litert-source = (litert pkgs).iosSource;
+          accelerator-iphoneos = (litert pkgs).sources.iosAccelerators.iphoneos;
+          accelerator-iphonesimulator = (litert pkgs).sources.iosAccelerators.iphonesimulator;
+          inherit (pkgs) xcodegen cmake ninja;
+        };
+      # The test data a phone can use: all of it but transformers and the original weights.
+      iosTestData =
+        pkgs:
+        builtins.removeAttrs (shellEnv pkgs // testEnv pkgs) [
+          "LITERT_LIB_DIR"
+          "RUSTFLAGS"
+          "BARZ_TRANSFORMERS_PYTHON"
+          "BARZ_GEMMA4_HF"
+        ];
     in
     {
       packages = forSystems (
@@ -229,6 +264,55 @@
             ++ checks.tests-gpu.command;
           };
         }
+        # barz for iOS, on the Mac. Host checks: Xcode's compiler, linker and SDKs are the
+        # machine's, and so is the phone.
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          # Everything of barz that is built for iOS, built: the libraries for a device and
+          # the simulator as XCFrameworks, the camera app from them (unsigned), and every
+          # test binary for a device. A commit that breaks any of it does not land.
+          ios-build = provable.lib.check {
+            host = true;
+            command = [
+              "/bin/bash"
+              "scripts/ios/build.sh"
+              "--pinned"
+              (iosPinned pkgs)
+              "check"
+            ];
+            inputs = iosSrc;
+            cache = [ "BARZ_IOS_OUT" ];
+            timeout = 3600;
+          };
+          # The tests themselves, on the attached iPhone (~/.barz/device): run when named
+          # (`provable check ios-tests`), since it needs the phone attached and unlocked,
+          # and "not now" without it. One at a time on a machine: there is one phone.
+          ios-tests = provable.lib.check {
+            host = true;
+            command = [
+              "/bin/bash"
+              "scripts/ios/device-tests.sh"
+              "--pinned"
+              (iosPinned pkgs)
+              "--build"
+            ]
+            ++ pkgs.lib.concatLists (
+              pkgs.lib.mapAttrsToList (variable: folder: [
+                "--data"
+                variable
+                folder
+              ]) (iosTestData pkgs)
+            );
+            inputs = iosSrc;
+            cache = [ "BARZ_IOS_OUT" ];
+            cacheSlot = "ios-build";
+            needs = [ "ios-build" ];
+            on.named = true;
+            exclusive = [ "iphone" ];
+            notNow = 75;
+            summary = "SUMMARY";
+            timeout = 7200;
+          };
+        }
       );
 
       provable.homes = [ "CARGO_HOME" ];
@@ -274,6 +358,7 @@
           litert-ios-source = (litert pkgs).iosSource;
           litert-ios-accelerator = (litert pkgs).sources.iosAccelerators.iphoneos;
           litert-ios-simulator-accelerator = (litert pkgs).sources.iosAccelerators.iphonesimulator;
+          ios-pinned = iosPinned pkgs;
         }
       );
 
@@ -283,6 +368,7 @@
         "compile"
         "tests"
         "tests-gpu"
+        "ios-build"
       ]);
     };
 }

@@ -5,10 +5,7 @@ use barz_gen::tokenizer::{Error, Tokenizer};
 use std::path::PathBuf;
 
 fn testdata() -> PathBuf {
-    PathBuf::from(
-        std::env::var("BARZ_SPM_TESTDATA")
-            .expect("BARZ_SPM_TESTDATA names the SentencePiece fixtures; the flake's shell sets it"),
-    )
+    barz_testing::data_path("BARZ_SPM_TESTDATA")
 }
 
 fn lines(name: &str) -> Vec<String> {

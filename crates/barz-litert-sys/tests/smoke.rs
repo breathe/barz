@@ -12,9 +12,8 @@ fn ok(status: LiteRtStatus::Type, what: &str) {
 }
 
 fn model_path() -> CString {
-    let dir = std::env::var("BARZ_LITERT_TESTDATA")
-        .expect("BARZ_LITERT_TESTDATA names LiteRT's test models; the flake's shell sets it");
-    CString::new(format!("{dir}/simple_model.tflite")).unwrap()
+    let model = barz_testing::data_path("BARZ_LITERT_TESTDATA").join("simple_model.tflite");
+    CString::new(model.to_str().unwrap()).unwrap()
 }
 
 /// Compiles the model for `accelerators` and returns its output for inputs [1, 2] and [10, 20].

@@ -16,17 +16,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// For BarzEventFn, which each event is told to.
+#include "barz.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 typedef struct BarzCamera BarzCamera;
-
-// Told each event (or null, to drop them): `json` is `len` bytes of UTF-8 (not
-// NUL-terminated), one JSON object, valid only for the call. The same type as barz.h's.
-#ifndef BARZ_H
-typedef void (*BarzEventFn)(void *context, const char *json, size_t len);
-#endif
 
 // Opens the camera's assistant as `config` (a JSON object) says, loading its models. Null
 // if it could not be opened, the reason told as an "error" event first.

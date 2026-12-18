@@ -22,14 +22,15 @@
 # and needs Xcode signed in to it.
 #
 # `data` with no pairs copies barz's own Gemma 4 bundle and LiftFeat from the flake's
-# builds (model.litertlm, 2.8 GB, and liftfeat_480x640.tflite). LiteRT for iphoneos is the
-# one nix/litert/build-ios.sh left in ~/.cache/barz/ios/litert-iphoneos.
+# builds (model.litertlm, 2.8 GB, and liftfeat_480x640.tflite). `build` is
+# scripts/ios/build.sh's: the XCFrameworks, then the app from them, under target/ios.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 app="$root/apps/ios/BarzCamera"
 bundle_id=org.barz.camera
-built="$app/build/Build/Products/Debug-iphoneos/BarzCamera.app"
+derived="$root/target/ios/app"
+built="$derived/Build/Products/Debug-iphoneos/BarzCamera.app"
 # Xcode's tools in a clean environment: the development shell's compiler, linker and SDK
 # settings are Nix's, which Xcode's toolchain must not see.
 x() { env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin:/usr/sbin:/sbin "$@"; }
@@ -40,26 +41,9 @@ shift || true
 case "$command" in
 build)
   team=$(tr -d '[:space:]' <"$HOME/.barz/team")
-  litert="$HOME/.cache/barz/ios/litert-iphoneos/lib"
-  [ -f "$litert/libLiteRt.dylib" ] || { echo "no LiteRT for iphoneos in $litert (nix/litert/build-ios.sh)" >&2; exit 1; }
-  rust=$(nix build --no-link --print-out-paths "$root#packages.aarch64-darwin.rust-ios")
-  (
-    cd "$root"
-    PATH="$rust/bin:$PATH" RUSTC="$rust/bin/rustc" LITERT_LIB_DIR="$litert" \
-      CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$here/xcode-clang" CARGO_TARGET_DIR="$root/target/ios" \
-      cargo build --release --target aarch64-apple-ios -p barz-camera
-  )
-  # What the Xcode project links and embeds, gathered in one folder it can name.
-  rm -rf "$app/Vendor"
-  mkdir -p "$app/Vendor"
-  cp "$root/target/ios/aarch64-apple-ios/release/libbarz_camera.a" "$root/apps/camera/core/include/barz_camera.h" \
-    "$root/crates/barz-ffi/include/barz.h" \
-    "$litert/libLiteRt.dylib" "$litert/libLiteRtMetalAccelerator.dylib" "$app/Vendor/"
-  (cd "$app" && nix run --inputs-from "$root" nixpkgs#xcodegen -- generate --quiet)
-  x /usr/bin/xcodebuild build -project "$app/BarzCamera.xcodeproj" -scheme BarzCamera \
-    -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath "$app/build" \
-    -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" -quiet
-  echo "built $built"
+  # barz and LiteRT as XCFrameworks, then the app from them, signed for the team.
+  "$here/build.sh" xcframeworks
+  "$here/build.sh" app -allowProvisioningUpdates DEVELOPMENT_TEAM="$team"
   ;;
 install)
   device "${1:-}"
@@ -110,11 +94,11 @@ screens)
     echo "$*"
   )
   mkdir -p "$out"
-  result="$app/build/screens.xcresult"
+  result="$derived/screens.xcresult"
   rm -rf "$result"
   failed=0
   x TEST_RUNNER_BARZ_ASK="$ask" TEST_RUNNER_BARZ_PHOTO="${BARZ_PHOTO:-}" /usr/bin/xcodebuild test -project "$app/BarzCamera.xcodeproj" -scheme BarzCamera \
-    -configuration Debug -destination "id=$dev" -derivedDataPath "$app/build" -resultBundlePath "$result" \
+    -configuration Debug -destination "id=$dev" -derivedDataPath "$derived" -resultBundlePath "$result" \
     -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" -quiet || failed=1
   # The pictures taken before a failure are what explains it.
   x /usr/bin/xcrun xcresulttool export attachments --path "$result" --output-path "$out" >/dev/null

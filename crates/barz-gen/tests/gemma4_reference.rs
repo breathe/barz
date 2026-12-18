@@ -24,7 +24,7 @@ use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
@@ -226,8 +226,8 @@ fn inputs() -> Option<(Vec<Text>, Bundle, Tokenizer)> {
     if absent("BARZ_GEMMA4_BUNDLE") || absent("BARZ_GEMMA4_REFERENCE_TESTDATA") {
         return None;
     }
-    let texts = reference(&PathBuf::from(std::env::var("BARZ_GEMMA4_REFERENCE_TESTDATA").unwrap()));
-    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap());
+    let texts = reference(&barz_testing::data_path("BARZ_GEMMA4_REFERENCE_TESTDATA"));
+    let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
     Some((texts, bundle, tokenizer))

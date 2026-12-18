@@ -364,22 +364,43 @@ distant scene.
 ## iOS
 
 What Nix can pin, it pins; Xcode's compiler and the iOS SDK, which only the machine has,
-build for iOS.
+build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a check.
 
 - **LiteRT**: the same pinned source, patches and dependencies, prepared by Nix
   (`litert.passthru.iosSource`), built with Xcode's compiler for `iphoneos` or
   `iphonesimulator` by `nix/litert/build-ios.sh`. One iOS-only patch: no
-  `-framework OpenGL`.
+  `-framework OpenGL`. It is built once for each source the flake pins and kept under
+  `~/.cache/barz/ios`.
 - **The Metal accelerators**: Google's iOS prebuilts of the same commit, pinned by hash.
 - **Rust**: fenix's stable toolchain with iOS's standard libraries (`packages.rust-ios`),
   linked by `scripts/ios/xcode-clang`.
+- **XCFrameworks** (`build.sh xcframeworks`), each for a device and the simulator: `Barz`
+  (`barz-ffi`'s static library with `barz.h`), `BarzCameraCore` (the camera's, which holds
+  that interface too), and `LiteRt` and `LiteRtMetalAccelerator` (the dynamic libraries).
+  The two of barz's carry a module map, so Swift says `import BarzCameraCore` and needs no
+  bridging header; Xcode links them and embeds and signs LiteRT's.
+- **The test host**: a test binary is made an app by its entry. `scripts/ios/test-host.m`,
+  linked into each test binary as its entry point, starts an application and, once it has
+  launched, runs the binary's own `main` (the test harness) on a thread and exits with its
+  status. So iOS's launch watchdog, which kills an app that has not finished launching in
+  20 seconds, is satisfied, and a binary's tests run in one launch however long they take.
 - **Test data**: test-data variables accept `~/`, the app's container on a device
-  (`barz_testing::data_path`).
-- **Running**: in the simulator with `simctl spawn`; on a device with
-  `scripts/ios/run-on-device.sh`, which wraps a test binary as a minimal app, signs it with
-  the team in `~/.barz/team` and the App ID `org.barz.tests`'s own profile and kernel
-  entitlements (`scripts/ios/provision.sh` registers them), installs it, copies test data
-  once, and launches it, with `--each-test` once per test.
+  (`barz_testing::data_path`). `scripts/ios/device-tests.sh` copies each folder to the phone
+  once, under its store path's name, so a changed one is a new copy and never a stale one.
+- **Running**: `scripts/ios/run-on-device.sh` wraps a test binary as the test app, signs it
+  with the team in `~/.barz/team` and the App ID `org.barz.tests`'s own profile and kernel
+  entitlements (`scripts/ios/provision.sh` registers them), installs it and launches it;
+  `device-tests.sh` does that for every test binary of the workspace on the phone named in
+  `~/.barz/device`, one test at a time.
+
+**Two checks**, both host checks (they take Xcode and the phone from the machine):
+- `ios-build`, which the gate requires: the XCFrameworks, the camera app built from them
+  with `xcodebuild` (unsigned, so it needs no team), and every test binary built for a
+  device. A commit that no longer builds for iOS, in Rust or in Swift, does not land.
+- `ios-tests`, run when named (`provable check ios-tests`): the tests on the phone. It
+  holds the machine's `iphone` lock, and without a phone attached and unlocked it says
+  "not now" and fails nothing. The gate does not require it: a commit would otherwise wait
+  for a phone.
 
 ## Applications: the assistant, tools and the C interface
 
@@ -521,8 +542,10 @@ in the log.
   and a `verify` signature, and its README reports up to about twice the GPU decode rate.
 - **Forced runs of tokens fed through prefill**, not one decode each (the grammar forces
   whole stretches of a tool call). Measure, with the grammar's cost.
-- **iOS: a test host that is an app, XCFramework packaging, the iOS builds as provable host
-  checks.** Keep: needed to ship, and to stop working around the launch watchdog.
+- **iOS: the machine's own part of a build pinned** (Xcode and its SDK are outside the
+  `ios-build` check's key, so a new Xcode is not noticed until something else changes), the
+  simulator's slices run and not only built, old test data removed from the phone, and App
+  Store packaging (LiteRT's libraries as frameworks). Keep, as each is needed.
 - **Google's bundle on the GPU: its prefill and decode part** by 0.12–0.20 of the largest
   logit, at any precision and either prefill signature, from a single prefilled token on;
   its CPU and barz's bundle agree exactly. The cause is the GPU delegate's int8 cache: the
@@ -712,3 +735,17 @@ Each entry: the decision, why, and what it rests on. Newest last.
 - **Detections have one writer, and following chooses among them.** `track_objects` used to
   replace what was detected with what it followed; now a thing detected stays detected.
   "it" and "those" name what is drawn, "everything" all that is detected.
+- **iOS is checked: its builds by the gate, its tests on a phone when named.** Until now
+  nothing built barz for iOS but a person running a script, and a test that did not compile
+  for iOS (the transformers one) sat unnoticed. `ios-build` is a host check the gate
+  requires; `ios-tests` runs on the attached phone when asked and is not required, since a
+  required check with no phone attached would hold every commit.
+- **A test binary is an app by its entry point, not by a second program.** iOS lets an app
+  start no other process and load no executable, so a host app cannot run a test binary;
+  the harness has to be in the app's own executable. Linking a small Objective-C entry into
+  each test binary (`-e`, through the target's `rustflags`) does that with no change to any
+  test and no harness of barz's own. It replaces one launch per test. iOS now also refuses
+  an app that has not taken up scenes, so the host declares one.
+- **barz ships to an app as XCFrameworks with module maps**, not loose libraries and a
+  bridging header: one folder per library holds both a device's and the simulator's, Xcode
+  embeds and signs the dynamic ones, and Swift imports the C interface by name.

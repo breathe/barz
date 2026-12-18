@@ -27,9 +27,7 @@ const D_OUT: usize = 8;
 const TOLERANCE: f32 = 1e-5;
 
 fn testdata() -> PathBuf {
-    let dir = std::env::var("BARZ_CONVERTED_TESTDATA")
-        .expect("BARZ_CONVERTED_TESTDATA names the converted test model; the checks' shell sets it");
-    PathBuf::from(dir)
+    barz_testing::data_path("BARZ_CONVERTED_TESTDATA")
 }
 
 fn read_f32s(name: &str) -> Vec<f32> {

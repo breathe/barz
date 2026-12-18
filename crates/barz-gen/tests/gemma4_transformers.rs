@@ -13,8 +13,12 @@
 //!   the whole vocabulary, and the first step the two choose differently is named.
 //!
 //! The data is the checks' shell's only (flake.nix, `testEnv`); a plain `cargo test` skips
-//! this. Not on aarch64-linux, which has no converter.
-#![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
+//! this. Not on aarch64-linux, which has no converter, nor on a phone, which runs no Python.
+#![cfg(all(
+    feature = "litert",
+    not(all(target_os = "linux", target_arch = "aarch64")),
+    not(any(target_os = "ios", target_os = "android"))
+))]
 
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::lockstep::lockstep_stages;

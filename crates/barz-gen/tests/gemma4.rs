@@ -21,9 +21,7 @@ fn absent(var: &str) -> bool {
 }
 
 fn testdata() -> PathBuf {
-    PathBuf::from(std::env::var("BARZ_GEMMA4_TOKENIZER_TESTDATA").expect(
-        "BARZ_GEMMA4_TOKENIZER_TESTDATA names Gemma 4's tokenizer and its reference encodings; the checks' shell sets it",
-    ))
+    barz_testing::data_path("BARZ_GEMMA4_TOKENIZER_TESTDATA")
 }
 
 static TOKENIZER: LazyLock<Tokenizer> =

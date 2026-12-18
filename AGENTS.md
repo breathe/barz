@@ -33,6 +33,10 @@
   run `provable build` (outside the sandbox, at the clean commit): its lock is the new root.
   Nothing does it in the background while barz has no gate. Tell the user first: the cache's
   credentials may ask for Touch ID.
+- iOS: `scripts/ios/build.sh check` is what the `ios-build` check runs (the XCFrameworks,
+  the camera app unsigned, every test binary for a device); `provable check ios-tests` runs
+  the tests on the iPhone named in `~/.barz/device`, and says "not now" without one. Both
+  are host checks: they use the machine's Xcode, outside the sandbox.
 - Nix only sees files Git tracks: `git add` a new file before building.
 - `x86_64-linux` is checked on `max-framework` (`ssh max-framework`; its login shell is
   fish, so run `bash -s`). Push with `git push max-framework main`: its checkout updates in

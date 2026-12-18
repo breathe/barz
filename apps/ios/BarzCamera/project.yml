@@ -2,11 +2,10 @@
 # it finds and follow them in live video. XcodeGen makes the Xcode project from this file
 # (scripts/ios/app.sh); nothing generated is committed.
 #
-# Vendor/ is filled by scripts/ios/app.sh before the project is generated: barz's static
-# library and headers (apps/camera/core, which holds crates/barz-ffi too), and LiteRT with
-# its Metal accelerator built for
-# iphoneos. The app embeds the two dylibs loose in Frameworks, which a development install
-# takes; App Store packaging would need them as frameworks.
+# Vendor/ is filled before the project is generated (scripts/ios/build.sh app) with the
+# XCFrameworks the app is made of: the camera's own library (apps/camera/core, which holds
+# crates/barz-ffi too), and LiteRT with its Metal accelerator. Xcode links them, and embeds
+# and signs the two dynamic ones.
 name: BarzCamera
 options:
   deploymentTarget:
@@ -39,23 +38,18 @@ targets:
         SWIFT_VERSION: "5.0"
         # Optimized even for a development build: frames are converted in Swift.
         SWIFT_OPTIMIZATION_LEVEL: "-O"
-        SWIFT_OBJC_BRIDGING_HEADER: Vendor/barz_camera.h
-        LIBRARY_SEARCH_PATHS: ["$(SRCROOT)/Vendor"]
-        OTHER_LDFLAGS: ["-lbarz_camera", "-lLiteRt", "-liconv"]
+        # What Rust's standard library needs of the system.
+        OTHER_LDFLAGS: ["-liconv"]
         LD_RUNPATH_SEARCH_PATHS: ["@executable_path/Frameworks"]
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
-    postBuildScripts:
-      - name: Embed LiteRT
-        basedOnDependencyAnalysis: false
-        script: |
-          set -euo pipefail
-          frameworks="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
-          mkdir -p "$frameworks"
-          for lib in libLiteRt.dylib libLiteRtMetalAccelerator.dylib; do
-            cp -f "$SRCROOT/Vendor/$lib" "$frameworks/$lib"
-            chmod u+w "$frameworks/$lib"
-            /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$frameworks/$lib"
-          done
+    dependencies:
+      - framework: Vendor/BarzCameraCore.xcframework
+        embed: false
+      - framework: Vendor/LiteRt.xcframework
+        embed: true
+      # Opened by LiteRT by name, beside libLiteRt, when a model is put on the GPU.
+      - framework: Vendor/LiteRtMetalAccelerator.xcframework
+        embed: true
   # The screen driven on a phone, with a picture kept at each step (scripts/ios/app.sh
   # screens). Its runner is a second app on the phone, org.barz.camera.screens.xctrunner.
   BarzCameraScreens:

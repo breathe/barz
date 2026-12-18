@@ -9,7 +9,6 @@
 
 use barz_litert::{Accelerators, CompiledModel, Environment, Error as LiteRtError};
 use barz_litertlm::{Bundle, SectionType};
-use std::path::PathBuf;
 
 /// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
 /// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
@@ -23,7 +22,7 @@ fn absent(var: &str) -> bool {
 }
 
 fn bundle() -> Bundle {
-    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").expect("the checks' shell sets BARZ_GEMMA4_BUNDLE"));
+    let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     Bundle::open(dir.join("model.litertlm")).unwrap()
 }
 
@@ -90,7 +89,7 @@ fn holds_the_published_tokenizer() {
     if absent("BARZ_GEMMA4_BUNDLE") || absent("BARZ_GEMMA4_TOKENIZER_TESTDATA") {
         return;
     }
-    let published = PathBuf::from(std::env::var("BARZ_GEMMA4_TOKENIZER_TESTDATA").unwrap()).join("tokenizer.json");
+    let published = barz_testing::data_path("BARZ_GEMMA4_TOKENIZER_TESTDATA").join("tokenizer.json");
     let inflated = bundle().hf_tokenizer_json().unwrap().expect("an HF tokenizer section");
     assert!(
         inflated == std::fs::read(published).unwrap(),

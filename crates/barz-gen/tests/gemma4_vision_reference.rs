@@ -249,7 +249,7 @@ fn reference_is_well_formed() {
     if absent(VAR) {
         return;
     }
-    let data = load(Path::new(&std::env::var_os(VAR).unwrap()));
+    let data = load(&barz_testing::data_path(VAR));
     assert!(data.images.len() >= 5, "images");
     for image in &data.images {
         assert!(image.path.is_file(), "{}: {}", image.name, image.path.display());
@@ -365,10 +365,9 @@ struct Closeness {
 #[cfg(feature = "litert")]
 fn compare_vision_models(accelerators: barz_litert::Accelerators) -> Closeness {
     use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
-    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let data = load(&barz_testing::data_path(VAR));
     let bundle =
-        barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
-            .unwrap();
+        barz_litertlm::Bundle::open(barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
     let options = VisionOptions {
         accelerators,
         ..VisionOptions::default()
@@ -481,7 +480,7 @@ fn preprocessing_matches_the_processor_exactly() {
     if absent(VAR) {
         return;
     }
-    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let data = load(&barz_testing::data_path(VAR));
     for p in &data.processed {
         let image = data.images.iter().find(|i| i.name == p.image).unwrap();
         let (width, height, rgb) = decode_rgb(&image.path);
@@ -539,13 +538,11 @@ fn image_prompts_match_the_processor() {
     if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") {
         return;
     }
-    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let data = load(&barz_testing::data_path(VAR));
     let cases: Value =
-        serde_json::from_slice(&std::fs::read(PathBuf::from(std::env::var(VAR).unwrap()).join("cases.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(barz_testing::data_path(VAR).join("cases.json")).unwrap()).unwrap();
     let bundle =
-        barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
-            .unwrap();
+        barz_litertlm::Bundle::open(barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
     let tokenizer = barz_gen::tokenizer::Tokenizer::from_bundle(&bundle).unwrap();
     for p in &data.processed {
         let case = format!("{} at {}", p.image, p.max_soft_tokens);
@@ -640,13 +637,11 @@ fn measure_image_prompts(device: barz_gen::models::gemma4::litert::Device) -> Me
     use barz_gen::models::gemma4::litert::{Device, Gemma4LiteRt, Options};
     use barz_gen::models::gemma4::{self, image};
     use std::sync::Arc;
-    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let data = load(&barz_testing::data_path(VAR));
     let cases: Value =
-        serde_json::from_slice(&std::fs::read(PathBuf::from(std::env::var(VAR).unwrap()).join("cases.json")).unwrap())
-            .unwrap();
+        serde_json::from_slice(&std::fs::read(barz_testing::data_path(VAR).join("cases.json")).unwrap()).unwrap();
     let bundle =
-        barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
-            .unwrap();
+        barz_litertlm::Bundle::open(barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
     let tokenizer = barz_gen::tokenizer::Tokenizer::from_bundle(&bundle).unwrap();
     let accelerators = match device {
         Device::Cpu => barz_litert::Accelerators::CPU,
@@ -808,10 +803,9 @@ fn describes_an_image_through_a_session() {
     if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") {
         return;
     }
-    let data = load(&PathBuf::from(std::env::var(VAR).unwrap()));
+    let data = load(&barz_testing::data_path(VAR));
     let bundle =
-        barz_litertlm::Bundle::open(PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap()).join("model.litertlm"))
-            .unwrap();
+        barz_litertlm::Bundle::open(barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
     let tokenizer = barz_gen::tokenizer::Tokenizer::from_bundle(&bundle).unwrap();
     let coffee = data.images.iter().find(|i| i.name == "coffee").unwrap();
     let (width, height, rgb) = decode_rgb(&coffee.path);

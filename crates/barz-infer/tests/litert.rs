@@ -6,9 +6,7 @@ use barz_infer::{DType, Device, Error, LoadedModel, Runtime, Tensor};
 use std::path::PathBuf;
 
 fn model_path() -> PathBuf {
-    let dir = std::env::var("BARZ_LITERT_TESTDATA")
-        .expect("BARZ_LITERT_TESTDATA names LiteRT's test models; the flake's shell sets it");
-    PathBuf::from(dir).join("simple_model.tflite")
+    barz_testing::data_path("BARZ_LITERT_TESTDATA").join("simple_model.tflite")
 }
 
 fn load(device: Device) -> Box<dyn LoadedModel> {

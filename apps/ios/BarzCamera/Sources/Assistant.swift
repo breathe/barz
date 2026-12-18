@@ -1,4 +1,4 @@
-// barz from Swift: the camera's C interface (apps/camera/core, Vendor/barz_camera.h) behind
+// barz from Swift: the camera's C interface (apps/camera/core, the BarzCameraCore module) behind
 // one class.
 //
 // Everything barz does comes back as events, each a JSON object with the order it came in
@@ -7,6 +7,7 @@
 //
 // One thread at a time: every method runs its work before it returns and tells its events
 // from the calling thread. Call from one serial queue, never the main thread.
+import BarzCameraCore
 import Foundation
 
 /// One event barz told.

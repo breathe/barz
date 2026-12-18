@@ -20,9 +20,7 @@ fn absent(var: &str) -> bool {
 }
 
 fn testdata() -> std::path::PathBuf {
-    std::env::var("BARZ_GEMMA4_CHAT_TESTDATA")
-        .expect("BARZ_GEMMA4_CHAT_TESTDATA names the Gemma 4 chat references; the checks' shell sets it")
-        .into()
+    barz_testing::data_path("BARZ_GEMMA4_CHAT_TESTDATA")
 }
 
 fn str_of(v: &Value) -> Option<String> {

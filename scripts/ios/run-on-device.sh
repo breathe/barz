@@ -13,6 +13,9 @@
 # barz_testing::data_path). --each-test launches the app once for each test the binary
 # lists (ARGS filtering them), not once for all: see below. The team id is read from
 # ~/.barz/team; the profile is the App ID's own (provision.sh), else the team's wildcard one.
+#
+# Written for the bash macOS ships (3.2), which a check runs it with: an empty array is
+# expanded only behind a test that it is set.
 set -euo pipefail
 device=$1 lib=$2 binary=$3
 shift 3
@@ -83,6 +86,16 @@ cat >"$app/Info.plist" <<EOF
   <key>MinimumOSVersion</key><string>16.0</string>
   <key>UIDeviceFamily</key><array><integer>1</integer></array>
   <key>UIFileSharingEnabled</key><true/>
+  <key>UILaunchScreen</key><dict/>
+  <key>UIApplicationSceneManifest</key><dict>
+    <key>UIApplicationSupportsMultipleScenes</key><false/>
+    <key>UISceneConfigurations</key><dict>
+      <key>UIWindowSceneSessionRoleApplication</key><array><dict>
+        <key>UISceneConfigurationName</key><string>Default</string>
+        <key>UISceneDelegateClassName</key><string>BarzTestScene</string>
+      </dict></array>
+    </dict>
+  </dict>
 </dict></plist>
 EOF
 cat >"$work/entitlements.plist" <<EOF
@@ -100,7 +113,7 @@ echo "signed $app with: $(/usr/bin/codesign -d --entitlements - --xml "$app" 2>/
 
 x devicectl device install app --device "$device" "$app" >/dev/null
 echo "installed $bundle_id on $device"
-for pair in "${data[@]}"; do
+for pair in ${data[@]+"${data[@]}"}; do
   src=${pair%%=*} dest=${pair#*=}
   if x devicectl device info files --device "$device" --domain-type appDataContainer \
     --domain-identifier "$bundle_id" --subdirectory "$dest" >/dev/null 2>&1; then
@@ -112,29 +125,32 @@ for pair in "${data[@]}"; do
   echo "copied $src to $dest"
 done
 json="{"
-for kv in "${env[@]}"; do json+="\"${kv%%=*}\":\"${kv#*=}\","; done
+for kv in ${env[@]+"${env[@]}"}; do json+="\"${kv%%=*}\":\"${kv#*=}\","; done
 json="${json%,}}"
+# devicectl refuses an environment of nothing.
+environment=()
+if [ "$json" != "{}" ]; then environment=(--environment-variables "$json"); fi
 launch() {
   x devicectl device process launch --device "$device" --console --terminate-existing \
-    --environment-variables "$json" "$bundle_id" "$@"
+    ${environment[@]+"${environment[@]}"} "$bundle_id" "$@"
 }
 if [ "$each" = 0 ]; then
-  launch "${args[@]}"
+  launch ${args[@]+"${args[@]}"}
   exit
 fi
 # One launch a test: iOS kills an app that has not finished launching 20 seconds after it
 # started (the launch watchdog, 0x8BADF00D), and a test binary never tells it it has. A
 # test that passes prints "test result: ok"; the run fails if any does not. (The console
 # ends its lines with CRLF.)
-tests=$(launch --list --format terse "${args[@]}" | tr -d "\r" | sed -n "s/: test\$//p")
+tests=$(launch --list --format terse ${args[@]+"${args[@]}"} | tr -d "\r" | sed -n "s/: test\$//p")
 [ -n "$tests" ] || { echo "no tests listed" >&2; exit 1; }
 failed=()
 while IFS= read -r t <&3; do
   echo "== $t"
-  out=$(launch --exact "$t" "${args[@]}" </dev/null 2>&1 | tr -d "\r") || true
+  out=$(launch --exact "$t" ${args[@]+"${args[@]}"} </dev/null 2>&1 | tr -d "\r") || true
   printf "%s\n" "$out" | grep -vE "^(INFO|WARNING): "
   printf "%s\n" "$out" | grep -q "^test result: ok\. 1 passed" || failed+=("$t")
 done 3<<<"$tests"
 echo "$(($(wc -l <<<"$tests") - ${#failed[@]})) of $(wc -l <<<"$tests") tests passed, each in its own launch"
-for t in "${failed[@]}"; do echo "FAILED: $t"; done
+for t in ${failed[@]+"${failed[@]}"}; do echo "FAILED: $t"; done
 [ ${#failed[@]} = 0 ]

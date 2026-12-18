@@ -24,7 +24,7 @@ use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
 use serde_json::json;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 fn absent(var: &str) -> bool {
@@ -48,7 +48,7 @@ struct Agent {
 
 impl Agent {
     fn load(device: Device) -> Agent {
-        let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap());
+        let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
         let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
         let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
         let environment = EnvironmentOptions {
@@ -230,7 +230,7 @@ fn tool_call(device: Device) {
 /// second asks about the picture without sending it again.
 fn image_then_question(device: Device) {
     let mut agent = Agent::load(device);
-    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA").unwrap());
+    let dir = barz_testing::data_path("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA");
     let (width, height, rgb) = decode_rgb(&dir.join("images/coffee.png"));
     let mut first = Message::text(Role::User, "");
     first.content = Content::Parts(vec![

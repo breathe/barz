@@ -9,7 +9,6 @@
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, PATCH_FLOATS, PATCHES_PER_TOKEN, VisionOptions};
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
-use std::path::PathBuf;
 
 fn absent(var: &str) -> bool {
     let absent = std::env::var_os(var).is_none();
@@ -20,7 +19,7 @@ fn absent(var: &str) -> bool {
 }
 
 fn load(accelerators: Accelerators) -> Gemma4Vision {
-    let dir = PathBuf::from(std::env::var("BARZ_GEMMA4_BUNDLE").unwrap());
+    let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let options = VisionOptions {
         accelerators,
