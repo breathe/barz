@@ -461,9 +461,11 @@ build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a c
 An application of barz is an assistant with tools of the application's own. Nothing of any
 one application is in barz's libraries.
 
-**The assistant** (`barz_agent::assistant::Assistant`) is Gemma 4 from a bundle as a
+**The assistant** (`barz_agent::assistant::Assistant`) is a bundle's model as a
 `barz_agent::Agent`, opened from a JSON configuration, telling everything it does as events.
-It has no tools of its own.
+Its family is the one whose marks the bundle's tokenizer has (`Family::of`): Gemma 4, with
+its vision models, or Qwen4, with text; the `session` event says which, and nothing in the
+configuration does. It has no tools of its own.
 
 **Tools have two doors to one mechanism.** In Rust, `Agent::tool_asking(declaration, run)`.
 In C, `barz_register_tool(barz, declaration, callback, context)`: the callback is handed the
@@ -611,10 +613,8 @@ in the log.
   cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
-- **Qwen4: its images, the GPU, and the assistant.** Keep. The GPU needs states kept on the
-  device and a LiteRT whose Metal delegate takes its blockwise int4 layers.
-  `assistant::Assistant` (and so the C interface) opens Gemma 4 only: it should open
-  whichever family its bundle is.
+- **Qwen4: its images, the GPU, and a bound on its thinking.** Keep. The GPU needs states
+  kept on the device and a LiteRT whose Metal delegate takes its blockwise int4 layers.
 - **Qwen4's reasoning effort in degrees** (`xhigh`, `low`): the conversation has thinking
   on or off, which its renderer writes as `high` and `off`.
 - **Qwen4's short remainders through a padded prefill, as LiteRT-LM runs them.** Measure:
@@ -880,3 +880,10 @@ Each entry: the decision, why, and what it rests on. Newest last.
   neither; the grammar must fix something, and these are what the model is shown of its own
   past calls. On the M5's CPU the grammar changes no speed (39 tokens of a call in 3.9 s
   with it and without).
+- **An assistant's family is read from its bundle, not configured.** `Assistant` held Gemma
+  4's format by type; it now holds whichever family's the bundle's tokenizer shows (a
+  family's format is written in marks no other family's tokenizer has), behind `Format` as
+  a pointer. So the C interface opens Qwen4 with the same calls, and an application's tool
+  is declared and called the same. What a family lacks is refused in words: Qwen4 a photo,
+  Gemma 4's detection. The configuration gains `threads`, since one thread, Gemma 4's
+  count for exact outputs, is no speed for a model of Qwen4's size.

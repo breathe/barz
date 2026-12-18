@@ -94,7 +94,7 @@ pub struct Response {
 }
 
 /// A model family's part of an agent.
-pub trait Format {
+pub trait Format: fmt::Debug {
     /// The prompt for the model's next turn in `conversation` (its turn opened): rendered,
     /// tokenized, and each image (in the order of the conversation's image parts) in place.
     fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error>;
@@ -119,6 +119,35 @@ pub trait Format {
     /// The boxes in the model's answer to [`Format::detection_question`].
     fn detected(&self, _answer: &str) -> Vec<LabelledBox> {
         Vec::new()
+    }
+}
+
+/// A format behind a pointer is that format: what an agent whose family is chosen as it
+/// opens holds (`assistant::Assistant`).
+impl<F: Format + ?Sized> Format for Box<F> {
+    fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error> {
+        (**self).prompt(conversation, images)
+    }
+    fn stop(&self) -> &[TokenId] {
+        (**self).stop()
+    }
+    fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+        (**self).grammar(tools)
+    }
+    fn text(&self, tokens: &[TokenId]) -> String {
+        (**self).text(tokens)
+    }
+    fn thinking(&self, tokens: &[TokenId]) -> String {
+        (**self).thinking(tokens)
+    }
+    fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+        (**self).read(tokens)
+    }
+    fn detection_question(&self, what: &str) -> Option<String> {
+        (**self).detection_question(what)
+    }
+    fn detected(&self, answer: &str) -> Vec<LabelledBox> {
+        (**self).detected(answer)
     }
 }
 

@@ -1,5 +1,7 @@
-//! An assistant: Gemma 4 from a LiteRT-LM bundle as an [`Agent`], opened from a
-//! configuration, that tells everything it does as events ([`crate::record`]).
+//! An assistant: a model from a LiteRT-LM bundle as an [`Agent`], opened from a
+//! configuration, that tells everything it does as events ([`crate::record`]). The model's
+//! family is what the bundle's tokenizer shows it to be ([`Family`]): Gemma 4, with its
+//! vision models, or Qwen4, which takes text only so far.
 //!
 //! It is what an application opens, whatever it is written in: in Rust it registers its
 //! tools on [`Assistant::agent`] and tells events of its own through [`Assistant::events`];
@@ -7,8 +9,9 @@
 //! its own.
 
 use crate::gemma4::Gemma4;
+use crate::qwen4::Qwen4;
 use crate::record::{Events, Recorder, SCHEMA};
-use crate::{Agent, AgentOptions, Image};
+use crate::{Agent, AgentOptions, Format, Image};
 use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
 use barz_gen::tokenizer::Tokenizer;
@@ -21,11 +24,14 @@ use std::time::Instant;
 /// How an assistant is opened.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// The Gemma 4 LiteRT-LM bundle.
+    /// The LiteRT-LM bundle.
     pub bundle: PathBuf,
     /// Where each model runs.
     pub device: Device,
     pub vision_on_gpu: bool,
+    /// The threads the decoder runs on, on the CPU; none for barz's own count, one, with
+    /// which Gemma 4's outputs are exact everywhere. A model the size of Qwen4 wants more.
+    pub threads: Option<u32>,
     /// The context length.
     pub max_positions: usize,
     /// The soft tokens a photo is given: one of the bundle's budgets.
@@ -46,7 +52,8 @@ pub struct Config {
 
 impl Config {
     /// From JSON: `bundle` (required), `device` and `vision_device` (`"gpu"` or `"cpu"`; the
-    /// second defaults to the first), `max_positions` (4096), `image_tokens` (280),
+    /// second defaults to the first), `threads` (the CPU's, 1), `max_positions` (4096),
+    /// `image_tokens` (280),
     /// `max_tokens` (768), `thinking` (false for none, true for as much as the model likes,
     /// or the most tokens before each answer or call; false), `events`,
     /// `xnnpack_weight_cache`. A key it does not know is refused: a misspelt setting is not
@@ -59,11 +66,12 @@ impl Config {
     /// As [`Config::from_json`], from the object itself: an application with settings of its
     /// own takes them out first.
     pub fn from_object(object: &Map<String, Value>) -> Result<Config, String> {
-        const KEYS: [&str; 9] = [
+        const KEYS: [&str; 10] = [
             "thinking",
             "bundle",
             "device",
             "vision_device",
+            "threads",
             "max_positions",
             "image_tokens",
             "max_tokens",
@@ -95,6 +103,10 @@ impl Config {
             bundle: path(object, "bundle")?.ok_or("the configuration names no bundle")?,
             device: if on_gpu { Device::Gpu } else { Device::Cpu },
             vision_on_gpu: self::on_gpu(object, "vision_device", on_gpu)?,
+            threads: match number("threads", 0)? {
+                0 => None,
+                threads => Some(threads as u32),
+            },
             max_positions: number("max_positions", 4096)?,
             image_tokens: number("image_tokens", 280)?,
             max_tokens: number("max_tokens", 768)?,
@@ -125,11 +137,44 @@ pub fn on_gpu(object: &Map<String, Value>, key: &str, default: bool) -> Result<b
     }
 }
 
+/// A model family an assistant can be opened on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Gemma4,
+    Qwen4,
+}
+
+impl Family {
+    /// The family whose tokens `tokenizer` has: a family's format is written in its own
+    /// marks, and no other family's tokenizer has them.
+    pub fn of(tokenizer: &Tokenizer) -> Result<Family, String> {
+        let has = |piece: &str| tokenizer.piece_to_id(piece).is_some();
+        if has("<|turn>") && has("<|tool_call>") {
+            Ok(Family::Gemma4)
+        } else if has("<|im_start|>") && has("<tool_call>") && has("<think>") {
+            Ok(Family::Qwen4)
+        } else {
+            Err("the bundle's tokenizer is neither Gemma 4's nor Qwen4's: barz has no format for this model".into())
+        }
+    }
+
+    /// Its name, as the `session` event tells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Family::Gemma4 => "gemma4",
+            Family::Qwen4 => "qwen4",
+        }
+    }
+}
+
+/// The assistant's agent: a bundle's model, and its family's format.
+pub type AssistantAgent = Agent<BundleLm, Box<dyn Format>>;
+
 /// The assistant: one conversation, told as events.
 #[derive(Debug)]
 pub struct Assistant {
     events: Events,
-    agent: Agent<BundleLm, Gemma4>,
+    agent: AssistantAgent,
 }
 
 impl Assistant {
@@ -143,8 +188,17 @@ impl Assistant {
         }
     }
 
-    fn load(config: &Config, events: &Events) -> Result<Agent<BundleLm, Gemma4>, String> {
+    fn load(config: &Config, events: &Events) -> Result<AssistantAgent, String> {
         let name = |gpu: bool| if gpu { "gpu" } else { "cpu" };
+        // The bundle is opened before anything is told, so the session says its family; a
+        // bundle that cannot be opened is told by the error alone.
+        let opened = Bundle::open(&config.bundle)
+            .map_err(|e| format!("{}: {e}", config.bundle.display()))
+            .and_then(|bundle| {
+                let tokenizer = Tokenizer::from_bundle(&bundle).map_err(|e| e.to_string())?;
+                let family = Family::of(&tokenizer)?;
+                Ok((bundle, tokenizer, family))
+            });
         events.emit(
             "session",
             json!({
@@ -153,6 +207,7 @@ impl Assistant {
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
                 "bundle": config.bundle.file_name().map(|n| n.to_string_lossy()),
+                "family": opened.as_ref().ok().map(|(_, _, family)| family.name()),
                 "max_positions": config.max_positions,
                 "image_tokens": config.image_tokens,
                 "max_tokens": config.max_tokens,
@@ -164,8 +219,7 @@ impl Assistant {
             min_log_severity: Some(LogSeverity::Warning),
             ..EnvironmentOptions::default()
         };
-        let bundle = Bundle::open(&config.bundle).map_err(|e| format!("{}: {e}", config.bundle.display()))?;
-        let tokenizer = Tokenizer::from_bundle(&bundle).map_err(|e| e.to_string())?;
+        let (bundle, tokenizer, family) = opened?;
 
         let lm = events.loading("decoder", name(config.device == Device::Gpu), || {
             let mut options = Options {
@@ -175,30 +229,46 @@ impl Assistant {
                 ..Options::default()
             };
             options.cpu.xnnpack_weight_cache = config.xnnpack_weight_cache.clone();
+            if config.threads.is_some() {
+                options.cpu.num_threads = config.threads;
+            }
             BundleLm::load(&bundle, options).map_err(|e| e.to_string())
         })?;
-        let vision = events.loading("vision", name(config.vision_on_gpu), || {
-            let options = VisionOptions {
-                accelerators: if config.vision_on_gpu {
-                    Accelerators::GPU
-                } else {
-                    Accelerators::CPU
-                },
-                environment: environment.clone(),
-                ..VisionOptions::default()
-            };
-            Gemma4Vision::load(&bundle, options).map_err(|e| e.to_string())
-        })?;
-        if !vision.budgets().contains(&config.image_tokens) {
-            return Err(format!(
-                "a photo of {} tokens; the bundle takes {:?}",
-                config.image_tokens,
-                vision.budgets()
-            ));
-        }
+        let format: Box<dyn Format> = match family {
+            Family::Gemma4 => {
+                let vision = events.loading("vision", name(config.vision_on_gpu), || {
+                    let options = VisionOptions {
+                        accelerators: if config.vision_on_gpu {
+                            Accelerators::GPU
+                        } else {
+                            Accelerators::CPU
+                        },
+                        environment: environment.clone(),
+                        ..VisionOptions::default()
+                    };
+                    Gemma4Vision::load(&bundle, options).map_err(|e| e.to_string())
+                })?;
+                if !vision.budgets().contains(&config.image_tokens) {
+                    return Err(format!(
+                        "a photo of {} tokens; the bundle takes {:?}",
+                        config.image_tokens,
+                        vision.budgets()
+                    ));
+                }
+                Box::new(
+                    Gemma4::new(tokenizer, Some(vision), config.image_tokens).thinking_tokens(config.thinking_tokens),
+                )
+            }
+            Family::Qwen4 => {
+                if config.thinking_tokens.is_some() {
+                    return Err("a bound on thinking; barz has none for Qwen4 yet".into());
+                }
+                Box::new(Qwen4::new(tokenizer).map_err(|e| e.to_string())?)
+            }
+        };
         let mut agent = Agent::new(
             lm,
-            Gemma4::new(tokenizer, Some(vision), config.image_tokens).thinking_tokens(config.thinking_tokens),
+            format,
             AgentOptions {
                 max_tokens: config.max_tokens,
                 ..AgentOptions::default()
@@ -210,7 +280,7 @@ impl Assistant {
     }
 
     /// The agent, to set its system prompt and register tools on.
-    pub fn agent(&mut self) -> &mut Agent<BundleLm, Gemma4> {
+    pub fn agent(&mut self) -> &mut AssistantAgent {
         &mut self.agent
     }
 
@@ -257,6 +327,9 @@ mod tests {
         let config = Config::from_json(r#"{"bundle": "/b/model.litertlm", "device": "cpu"}"#).unwrap();
         assert_eq!(config.bundle, PathBuf::from("/b/model.litertlm"));
         assert_eq!(config.device, Device::Cpu);
+        assert_eq!(config.threads, None, "barz's own count unless one is given");
+        let threads = Config::from_json(r#"{"bundle": "b", "threads": 8}"#).unwrap().threads;
+        assert_eq!(threads, Some(8));
         assert!(!config.vision_on_gpu, "the vision encoder follows the decoder's device");
         assert_eq!(
             (config.max_positions, config.image_tokens, config.max_tokens),

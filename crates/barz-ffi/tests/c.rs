@@ -219,6 +219,85 @@ fn a_tool_of_the_applications_on_the_gpu() {
     barz_testing::on_gpu_hardware(|| a_tool_of_the_applications("gpu"));
 }
 
+/// The application's tool for the second family's test: the weather, from a table.
+extern "C" fn get_weather(context: *mut c_void, call: *mut BarzCall, arguments: *const c_char, len: usize) {
+    let told = unsafe { &mut *(context as *mut Told) };
+    let arguments: Value = serde_json::from_str(&unsafe { lent(arguments, len) }).unwrap();
+    let city = arguments["city"].as_str().unwrap_or_default().to_string();
+    told.arguments.push(arguments);
+    // Detection is Gemma 4's: asked of another family it fails, and says so.
+    let mut len = 0;
+    let thing = CString::new("the cup").unwrap();
+    assert!(unsafe { barz_call_detect(call, thing.as_ptr(), &raw mut len) }.is_null());
+    assert!(!last_error().is_empty());
+    let result = json!({"city": city, "celsius": -4, "sky": "clear"}).to_string();
+    assert!(unsafe { barz_call_result(call, result.as_ptr().cast(), result.len()) });
+}
+
+/// The same interface opens another family: Qwen4, from the bundle published for it, which
+/// the configuration names and nothing else says. Its tool is declared and called the same.
+#[test]
+fn a_tool_of_the_applications_on_qwen4() {
+    if absent("BARZ_QWEN4_BUNDLE") {
+        return;
+    }
+    let bundle = barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm");
+    // Eight threads: on one, the default, a model this size writes a token in seconds.
+    let config = CString::new(
+        json!({"bundle": bundle, "device": "cpu", "threads": 8, "max_positions": 2048, "max_tokens": 300}).to_string(),
+    )
+    .unwrap();
+    let mut told = Told::default();
+    let context = (&raw mut told).cast::<c_void>();
+    let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
+    assert!(!barz.is_null(), "{:?}", told.lines);
+    assert_eq!(told.named("session")[0]["family"], "qwen4");
+    let loaded: Vec<String> = told
+        .named("loaded")
+        .iter()
+        .map(|e| e["model"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(loaded, ["decoder"], "it takes text only so far");
+
+    let system = CString::new("You are terse. Use the tool for any weather question.").unwrap();
+    assert!(unsafe { barz_system(barz, system.as_ptr()) });
+    let declaration = CString::new(
+        json!({"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Gets the current weather in a city.",
+            "parameters": {"type": "object", "properties": {
+                "city": {"type": "string", "description": "The city's name."},
+            }, "required": ["city"]},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(unsafe { barz_register_tool(barz, declaration.as_ptr(), Some(get_weather), context) });
+
+    let text = CString::new("What's the weather in Oslo right now?").unwrap();
+    assert!(unsafe { barz_send(barz, text.as_ptr(), std::ptr::null(), 0, 0) });
+    let calls = told.named("tool_call");
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["arguments"], json!({"city": "Oslo"}));
+    assert_eq!(told.arguments, [json!({"city": "Oslo"})]);
+    let answer: String = told
+        .named("text")
+        .iter()
+        .map(|e| e["delta"].as_str().unwrap().to_string())
+        .collect();
+    assert!(answer.contains("-4") || answer.contains("−4"), "{answer:?}");
+    assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
+
+    // A photo is refused, in words: its images are not built.
+    let (width, height) = (4, 4);
+    let rgb = vec![0u8; width * height * 3];
+    let text = CString::new("What is this?").unwrap();
+    assert!(!unsafe { barz_send(barz, text.as_ptr(), rgb.as_ptr(), width, height) });
+    let refused = told.named("error").pop().unwrap();
+    assert!(refused["message"].as_str().unwrap().contains("image"), "{refused}");
+    unsafe { barz_close(barz) };
+}
+
 #[test]
 fn a_bad_configuration_opens_nothing_and_says_why() {
     let mut told = Told::default();

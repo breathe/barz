@@ -11,7 +11,8 @@
 //! The events of any session, in its order (`assistant::Assistant` tells them; an
 //! application tells its own beside them, through the same [`Events`]):
 //!
-//! - `session`: the events' schema, barz's version, and how it was opened;
+//! - `session`: the events' schema, barz's version, the model's family, and how it was
+//!   opened;
 //! - `loading`, `loaded`: each model, its device and the milliseconds it took;
 //! - `turn_start`: the user's text and whether a new photo came with it;
 //! - `prompt`: a round's prompt is made (a new photo encoded by then), of how many inputs,
