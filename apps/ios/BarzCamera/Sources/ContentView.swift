@@ -39,10 +39,12 @@ struct Boxes: View {
     let drawn: [DrawnBox]
     let followed: [FollowedBox]
     let following: Bool
+    /// The picture's width over its height: the boxes lie where the picture does.
+    var aspect: CGFloat = 3.0 / 4.0
 
     var body: some View {
         GeometryReader { geometry in
-            let frame = fitted(in: geometry.size)
+            let frame = fitted(in: geometry.size, aspect: aspect)
             let place = { (p: CGPoint) in CGPoint(x: frame.minX + p.x * frame.width, y: frame.minY + p.y * frame.height) }
             ZStack(alignment: .topLeading) {
                 if following {
@@ -52,7 +54,7 @@ struct Boxes: View {
                             path.closeSubpath()
                         }
                         .stroke(box.byItsOwn ? Color.green : Color.yellow, lineWidth: 3)
-                        label(box.label, at: place(box.corners.first ?? .zero))
+                        label(box.label, at: place(box.corners.first ?? .zero), in: frame)
                     }
                 } else {
                     ForEach(drawn) { box in
@@ -61,21 +63,33 @@ struct Boxes: View {
                             .stroke(Color.green, lineWidth: 3)
                             .frame(width: box.rect.width * frame.width, height: box.rect.height * frame.height)
                             .offset(x: origin.x, y: origin.y)
-                        label(box.label, at: origin)
+                        label(box.label, at: origin, in: frame)
                     }
                 }
             }
         }
+        // A box followed out of the picture is cut at the picture's edge, not drawn over
+        // the status bar or the rows below.
+        .clipped()
         .allowsHitTesting(false)
     }
 
-    private func label(_ text: String, at point: CGPoint) -> some View {
-        Text(text)
+    /// A box's name: above its corner where the picture has room, else just inside the box,
+    /// and never left of or above the picture.
+    private func label(_ text: String, at point: CGPoint, in frame: CGRect) -> some View {
+        let height: CGFloat = 18
+        let above = point.y - height
+        let y = above >= frame.minY ? above : max(frame.minY, point.y) + 2
+        return Text(text)
             .font(.caption.bold())
+            .lineLimit(1)
             .padding(.horizontal, 4)
-            .background(Color.green)
+            .frame(height: height)
+            // No further than the name itself: a colour as a background otherwise runs on
+            // under the status bar when it touches the top of the screen.
+            .background(Color.green, ignoresSafeAreaEdges: [])
             .foregroundStyle(.black)
-            .offset(x: point.x, y: max(0, point.y - 18))
+            .offset(x: max(frame.minX, point.x), y: y)
     }
 }
 
@@ -120,7 +134,9 @@ struct ContentView: View {
                         Image(decorative: photo, scale: 1).resizable().aspectRatio(contentMode: .fit)
                     }
                 }
-                Boxes(drawn: model.boxes, followed: model.followed, following: model.phase == .following)
+                Boxes(
+                    drawn: model.boxes, followed: model.followed, following: model.phase == .following,
+                    aspect: pictureAspect)
             }
             .frame(maxHeight: .infinity)
             // A tap on the picture puts the keyboard away.
@@ -181,12 +197,16 @@ struct ContentView: View {
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
                     }
-                    // Shorter while the keyboard is up, so the field being typed in and
-                    // some of the picture stay on the screen with it.
-                    .frame(height: typing ? 120 : 230)
+                    // While the keyboard is up the picture has little room: the conversation
+                    // keeps one bubble's height, and none before anything is said.
+                    .frame(height: typing ? (model.chat.isEmpty ? 0 : 56) : 230)
                     // Dragging the conversation down takes the keyboard with it.
                     .scrollDismissesKeyboard(.interactively)
                     .onChange(of: model.chat.last?.text) {
+                        if let last = model.chat.last { scroll.scrollTo(last.id, anchor: .bottom) }
+                    }
+                    // Made shorter or taller, it still ends at the last thing said.
+                    .onChange(of: typing) {
                         if let last = model.chat.last { scroll.scrollTo(last.id, anchor: .bottom) }
                     }
                 }
@@ -275,6 +295,14 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
+    /// The shape of what is showing: the photo's own while it shows, else the camera's
+    /// frame, three wide and four tall. (They differ only when a file stands in for the
+    /// camera; the boxes on a photo that was wider than tall lay beside what they named.)
+    private var pictureAspect: CGFloat {
+        guard model.phase == .photo, let photo = model.photo, photo.height > 0 else { return 3.0 / 4.0 }
+        return CGFloat(photo.width) / CGFloat(photo.height)
+    }
+
     /// Whether there is a photo to talk about.
     private var hasPhoto: Bool { model.phase == .photo || model.phase == .following }
 
@@ -343,7 +371,7 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .padding(.leading, 48)
         case .model:
-            Text(line.text)
+            Text(marked(line.text))
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
@@ -366,6 +394,14 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
+}
+
+/// The model's answer with its Markdown emphasis shown as emphasis: `**two**` in bold, not
+/// between asterisks. Only what lies within a line is read; line breaks and list marks stay
+/// as written, and text whose marks are not yet closed, as while it streams, stays as it is.
+func marked(_ text: String) -> AttributedString {
+    let inline = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    return (try? AttributedString(markdown: text, options: inline)) ?? AttributedString(text)
 }
 
 /// The model's thinking: a small box of its own that scrolls, kept at its newest line while

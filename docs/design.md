@@ -467,7 +467,13 @@ the photo is one of them, so what is followed is what was photographed. Its App 
 own, `org.barz.camera`, with the two kernel capabilities; the models are copied once into
 its Documents folder, where each session's record is kept too. `app.sh selftest` runs a
 session on an image file through the same Swift class, without camera or screen, and prints
-every event: how the app is checked from a terminal.
+every event: how the app is checked from a terminal. `app.sh screens` checks the screen
+itself: a UI test (`UITests/ScreenTests.swift`) takes a photo with the shutter, types and
+sends each request given, and keeps a picture of the screen at each step for someone to look
+at; it asserts only that each step could be taken. With `BARZ_PHOTO` an image file stands in
+for the camera's frames (the app's `--photo`), so the pictures are of a known scene wherever
+the phone points. The keyboard does not show while a test types, so what the screen looks
+like with it up is still checked by hand.
 
 **Gemma 4's thinking** is supported, and bounded if asked: the agent turns it on
 (`Agent::thinking`); the prompt after a tool's result opens the thought channel itself when

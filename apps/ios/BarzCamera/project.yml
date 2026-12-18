@@ -56,3 +56,26 @@ targets:
             chmod u+w "$frameworks/$lib"
             /usr/bin/codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$frameworks/$lib"
           done
+  # The screen driven on a phone, with a picture kept at each step (scripts/ios/app.sh
+  # screens). Its runner is a second app on the phone, org.barz.camera.screens.xctrunner.
+  BarzCameraScreens:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: BarzCamera
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.barz.camera.screens
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: "YES"
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_VERSION: "5.0"
+schemes:
+  BarzCamera:
+    build:
+      targets:
+        BarzCamera: all
+        BarzCameraScreens: [test]
+    test:
+      targets: [BarzCameraScreens]

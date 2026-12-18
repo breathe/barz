@@ -6,6 +6,13 @@
 #   app.sh data DEVICE [SRC=DEST]...   the models into the app's Documents, each once
 #   app.sh selftest DEVICE IMAGE       a session on IMAGE without camera or screen; the
 #                                      events on the console, the last line its verdict
+#   app.sh screens DEVICE DIR [ASK]... the screen driven as a person would (after build): a
+#                                      photo with the shutter, each ASK typed and sent, and
+#                                      a picture of the screen at each step, copied to DIR.
+#                                      With BARZ_PHOTO naming an image in the app's
+#                                      Documents, that image stands in for the camera.
+#                                      The phone must be unlocked, with UI automation
+#                                      allowed in its developer settings
 #   app.sh launch DEVICE               the app itself
 #   app.sh records DEVICE DIR          the sessions' event records, copied to DIR
 #
@@ -90,6 +97,30 @@ selftest)
   printf "%s\n" "$out" | grep -vE "^(INFO|WARNING|[IWE][0-9]{4}) "
   printf "%s\n" "$out" | grep -q "^selftest: ok$"
   ;;
+screens)
+  device "${1:-}"
+  [ -n "${2:-}" ] || { echo "to which directory?" >&2; exit 2; }
+  dev=$1 out=$2
+  shift 2
+  team=$(tr -d '[:space:]' <"$HOME/.barz/team")
+  # The requests reach the test through its runner's environment, which xcodebuild fills
+  # from variables named TEST_RUNNER_*.
+  ask=$(
+    IFS='|'
+    echo "$*"
+  )
+  mkdir -p "$out"
+  result="$app/build/screens.xcresult"
+  rm -rf "$result"
+  failed=0
+  x TEST_RUNNER_BARZ_ASK="$ask" TEST_RUNNER_BARZ_PHOTO="${BARZ_PHOTO:-}" /usr/bin/xcodebuild test -project "$app/BarzCamera.xcodeproj" -scheme BarzCamera \
+    -configuration Debug -destination "id=$dev" -derivedDataPath "$app/build" -resultBundlePath "$result" \
+    -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" -quiet || failed=1
+  # The pictures taken before a failure are what explains it.
+  x /usr/bin/xcrun xcresulttool export attachments --path "$result" --output-path "$out" >/dev/null
+  echo "copied the screens to $out"
+  exit $failed
+  ;;
 launch)
   device "${1:-}"
   x /usr/bin/xcrun devicectl device process launch --device "$1" --terminate-existing "$bundle_id"
@@ -103,7 +134,7 @@ records)
   echo "copied the event records to $2"
   ;;
 *)
-  sed -n '2,20p' "$0" >&2
+  sed -n '2,27p' "$0" >&2
   exit 2
   ;;
 esac

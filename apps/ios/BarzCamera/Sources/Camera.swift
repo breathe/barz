@@ -9,9 +9,18 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let queue = DispatchQueue(label: "barz.camera")
     private let lock = NSLock()
     private var newest: RGBImage?
+    /// Launched with --photo IMAGE, the app takes that file in Documents for every frame
+    /// the camera gives: the screen can then be driven on a known picture wherever the
+    /// phone happens to point (scripts/ios/app.sh screens). The preview stays the camera's.
+    private let standIn: RGBImage? = {
+        let arguments = CommandLine.arguments
+        guard let at = arguments.firstIndex(of: "--photo"), arguments.count > at + 1 else { return nil }
+        return RGBImage(file: Files.documents.appendingPathComponent(arguments[at + 1]))
+    }()
 
     /// The newest frame, if the camera has given one.
     var latest: RGBImage? {
+        if let standIn { return standIn }
         lock.lock()
         defer { lock.unlock() }
         return newest
