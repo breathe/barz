@@ -249,6 +249,20 @@ driver takes it, by what its bundle shows:
   (`ignore_merges`). It matches Hugging Face's tokenizers on every test input
   (`nix/testdata/qwen4-tokenizer.nix`).
 
+- **Its chat format** (`models::qwen4`) is the bundle's own template, LiteRT-LM's for this
+  model: ChatML turns; a system turn of the model's own first, saying the reasoning effort
+  and, with tools, how to call them; thinking in `<think>…</think>`, opened by the prompt
+  and dropped from every past turn; a call as
+  `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`, a
+  value text whatever it stands for, so it is read back by its declared type. It is written
+  so that a conversation's rendering only grows, which a cache that cannot be cut back
+  needs: a tool agent's turns each run only what is new. (Turning thinking on or off
+  changes the first line, and that turn runs the whole conversation again.) `render` is
+  checked string-exact against the template run by Jinja, and against what LiteRT-LM itself
+  rendered for four conversations (`nix/testdata/qwen4-chat.nix`).
+- **As an agent** (`barz_agent::qwen4::Qwen4`): it calls a tool with arguments of the
+  declared types and answers from the result, thinking on or off.
+
 There is no float reference for it (TODO). On the M5's CPU with 8 threads it reads 35
 inputs a second and writes 9.6 tokens a second, from a bundle of 29 GB loaded in 4 s.
 
@@ -586,10 +600,13 @@ in the log.
   cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
-- **Qwen4: its chat format, tool calls and grammar** (ChatML turns, `<think>` with a
-  reasoning effort, calls as `<function=…><parameter=…>` tags), its images, and the GPU.
-  Keep: it runs text on the CPU from prompts written by hand. The GPU needs states kept on
-  the device and a LiteRT whose Metal delegate takes its blockwise int4 layers.
+- **Qwen4: a grammar for its tool calls, its images, the GPU, and the assistant.** Keep.
+  Its calls are read and not constrained, so one the model writes wrongly fails the turn.
+  The GPU needs states kept on the device and a LiteRT whose Metal delegate takes its
+  blockwise int4 layers. `assistant::Assistant` (and so the C interface) opens Gemma 4
+  only: it should open whichever family its bundle is.
+- **Qwen4's reasoning effort in degrees** (`xhigh`, `low`): the conversation has thinking
+  on or off, which its renderer writes as `high` and `off`.
 - **Qwen4's short remainders through a padded prefill, as LiteRT-LM runs them.** Measure:
   barz runs what does not fill a batched prefill one position at a time (10 a second
   against 35), so that no padded row touches a state. LiteRT-LM pads, and its scores are
@@ -833,3 +850,12 @@ Each entry: the decision, why, and what it rests on. Newest last.
   one position at a time; run LiteRT-LM's way barz's total is -203.95, nearest to its
   -204.08, and 0.21 a token apart. barz keeps its own way, which no padded row can touch
   (TODO, for the speed). `examples/bundle_agree.rs` measures barz's side.
+- **Qwen4's chat format is its bundle's template, not its Hugging Face repository's.** The
+  two differ on purpose: LiteRT-LM's drops thinking from every past turn (the repository's
+  only before the last user turn), so that an earlier turn is never rendered anew when a
+  later one arrives. barz runs the bundle, on a cache that cannot be cut back, so it wants
+  the same. The reference is that template through Jinja, with four cases LiteRT-LM itself
+  rendered to hold the reading of it to LiteRT-LM's.
+- **A Qwen4 call's values are typed by the tool's declaration.** In its format a value is
+  text between tags, `3` and `"3"` alike, so the reader takes a parameter declared a string
+  as its text and any other as JSON.

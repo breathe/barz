@@ -82,6 +82,25 @@ pub(crate) fn float(x: f64) -> String {
     }
 }
 
+/// Python's `json.dumps(value, ensure_ascii=False)`: `", "` between items, `": "` after a
+/// key, keys in the map's own order, floats as `repr` writes them, and text as it is but
+/// for what JSON must escape.
+pub(crate) fn json_dumps(value: &Value) -> String {
+    match value {
+        Value::Number(n) => number(n),
+        Value::Array(items) => format!("[{}]", items.iter().map(json_dumps).collect::<Vec<_>>().join(", ")),
+        Value::Object(map) => {
+            let items: Vec<String> = map
+                .iter()
+                .map(|(k, v)| format!("{}: {}", Value::String(k.clone()), json_dumps(v)))
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
+        // null, true, false, and a string, whose escapes serde_json writes as Python does.
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

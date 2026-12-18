@@ -123,6 +123,10 @@
             inherit (converters pkgs) litert-torch;
             qwen4-35b-a3b-hf = pkgs.callPackage ./models/sources/qwen4-35b-a3b.nix { };
           };
+          # Qwen4's chat template (the bundle's) rendering barz's test conversations.
+          BARZ_QWEN4_CHAT_TESTDATA = pkgs.callPackage ./nix/testdata/qwen4-chat.nix {
+            inherit (converters pkgs) litert-torch;
+          };
           BARZ_TRANSFORMERS_PYTHON = "${(converters pkgs).litert-torch}/bin/python3";
           BARZ_GEMMA4_HF = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
         };

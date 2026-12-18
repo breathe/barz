@@ -6,14 +6,15 @@
 //! one position at a time, and a session that would have cut its cache back runs it again
 //! from the start, to the same logits.
 //!
-//! The prompts are written out in the model's chat format (ChatML, with its reasoning
-//! effort): barz has no renderer for this family yet. The bundle is test data of the
-//! checks' shell only (flake.nix, `testEnv`); a plain `cargo test` skips these. Not on
-//! aarch64-linux, which has no converter environment for the tokenizer's reference.
+//! The bundle is test data of the checks' shell only (flake.nix, `testEnv`); a plain
+//! `cargo test` skips these. Not on aarch64-linux, which has no converter environment for
+//! the tokenizer's reference.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
 use barz_gen::bundle::{BundleLm, Options};
 use barz_gen::causal_lm::{CausalLm, Input};
+use barz_gen::chat::{Conversation, Message, Role};
+use barz_gen::models::qwen4;
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::{Session, Stop};
 use barz_gen::tokenizer::Tokenizer;
@@ -48,10 +49,13 @@ fn load() -> (BundleLm, Tokenizer) {
 
 /// A user's turn in Qwen4's chat format, the model's turn opened, without thinking.
 fn prompt(tokenizer: &Tokenizer, question: &str) -> Vec<Input> {
-    Input::tokens(&tokenizer.encode(&format!(
-        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n{question}<|im_end|>\n\
-         <|im_start|>assistant\n<think></think>"
-    )))
+    let text = qwen4::render(&Conversation {
+        messages: vec![Message::text(Role::User, question)],
+        add_generation_prompt: true,
+        ..Conversation::default()
+    })
+    .unwrap();
+    Input::tokens(&tokenizer.encode(&text))
 }
 
 fn greatest(logits: &[f32]) -> usize {
@@ -77,6 +81,25 @@ fn the_bundles_tokenizer_is_the_references() {
         checked += 1;
     }
     assert!(checked > 50, "only {checked} inputs");
+}
+
+/// The template barz's renderer is checked against (nix/testdata/qwen4-chat.nix) is the
+/// one this bundle carries, in its metadata.
+#[test]
+fn the_bundles_chat_template_is_the_one_barz_renders() {
+    if absent("BARZ_QWEN4_BUNDLE") {
+        return;
+    }
+    let bundle = Bundle::open(barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm")).unwrap();
+    let metadata = bundle
+        .section(barz_litertlm::SectionType::LlmMetadataProto, None)
+        .expect("the bundle has its metadata");
+    let metadata = bundle.bytes(metadata).unwrap();
+    let template = include_bytes!("../testdata/qwen4-chat-template.jinja");
+    assert!(
+        metadata.windows(template.len()).any(|window| window == template),
+        "the bundle's template is not testdata/qwen4-chat-template.jinja"
+    );
 }
 
 #[test]

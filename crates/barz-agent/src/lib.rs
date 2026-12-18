@@ -17,6 +17,8 @@
 pub mod assistant;
 #[cfg(feature = "litert")]
 pub mod gemma4;
+#[cfg(feature = "litert")]
+pub mod qwen4;
 pub mod record;
 
 use barz_gen::causal_lm::{self, CausalLm, Input};

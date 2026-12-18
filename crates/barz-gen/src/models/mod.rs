@@ -3,3 +3,4 @@
 
 pub mod gemma4;
 pub(crate) mod py;
+pub mod qwen4;

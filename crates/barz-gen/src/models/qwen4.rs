@@ -1,0 +1,319 @@
+//! Qwen4: its chat format, as the bundle published for LiteRT-LM carries it.
+//!
+//! [`render`] writes a [`Conversation`] exactly as the bundle's own template does (kept as
+//! `testdata/qwen4-chat-template.jinja`, and checked to be the bundle's), which is LiteRT-LM's
+//! for this model and not the one the model's Hugging Face repository has: it differs so
+//! that a conversation's rendering only grows from turn to turn, which a cache that cannot
+//! be cut back needs. Checked string-exact against that template run by Jinja, and against
+//! what LiteRT-LM itself renders (`nix/testdata/qwen4-chat.nix`). The template's rules:
+//!
+//! - first a system turn of the model's own: `Reasoning effort is set to {effort}.`, `high`
+//!   with thinking on and `off` without, and, if tools are offered, how to call them and each
+//!   tool's declaration as JSON, a line each, in `<tools>…</tools>`;
+//! - each user or system message is `<|im_start|>{role}\n{content}<|im_end|>\n`, its content
+//!   as it is; an image part is `<|vision_start|><|image_pad|><|vision_end|>`, a video
+//!   `<|video_pad|>` between the same, audio `<|audio_start|><|audio_pad|><|audio_end|>`;
+//! - an assistant message opens `<|im_start|>assistant\n<think>…</think>`, its thinking
+//!   there only with `preserve_thinking` (and empty otherwise: thinking is dropped from
+//!   every past turn, not only those before the last user's), then its content, trimmed,
+//!   then each tool call as
+//!   `<tool_call>\n<function={name}>\n<parameter={key}>\n{value}\n</parameter>\n…</function>\n</tool_call>`,
+//!   a string's value as it is and any other as JSON;
+//! - a tool's result is a turn of its own, `<|im_start|>tool\n{result}\n<|im_end|>\n`, an
+//!   object or a list as JSON and anything else as text;
+//! - the model's turn is opened with `<|im_start|>assistant\n<think>`, and closed at once
+//!   (`</think>`) when thinking is off.
+//!
+//! JSON is written as Python's `json.dumps` writes it (`models::py`).
+
+use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
+use crate::models::py;
+use serde_json::{Map, Value};
+
+/// What the template cannot render.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Qwen4 chat format: {}", self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// The pieces a turn stops at: the end of a turn, and the end of text.
+pub const STOP: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
+
+/// How the model's system turn tells it to call a tool.
+const HOW_TO_CALL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n\
+                           <function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n\
+                           </parameter>\n</function>\n</tool_call>";
+
+/// A message's content as the template's `format_content` writes it.
+fn format_content(content: &Content, out: &mut String) {
+    match content {
+        Content::None => {}
+        Content::Text(text) => out.push_str(text),
+        Content::Parts(parts) => {
+            for part in parts {
+                match part {
+                    Part::Text(text) => out.push_str(text),
+                    Part::Image => out.push_str("<|vision_start|><|image_pad|><|vision_end|>"),
+                    Part::Video => out.push_str("<|vision_start|><|video_pad|><|vision_end|>"),
+                    Part::Audio => out.push_str("<|audio_start|><|audio_pad|><|audio_end|>"),
+                }
+            }
+        }
+    }
+}
+
+/// A tool's result as its turn holds it: JSON for an object or a list (a result given as
+/// text that is one is read as one), and the text itself otherwise.
+fn tool_result(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(value @ (Value::Object(_) | Value::Array(_))) => py::json_dumps(&value),
+        _ => text.to_owned(),
+    }
+}
+
+/// Renders `conversation` as Qwen4's template does.
+pub fn render(conversation: &Conversation) -> Result<String, Error> {
+    let effort = if conversation.enable_thinking { "high" } else { "off" };
+    let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    if !conversation.tools.is_empty() {
+        out.push_str(
+            "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for tool in &conversation.tools {
+            out.push_str(&py::json_dumps(tool));
+            out.push('\n');
+        }
+        out.push_str(HOW_TO_CALL);
+    }
+    out.push_str("<|im_end|>\n");
+
+    for message in &conversation.messages {
+        match message.role {
+            Role::User | Role::System => {
+                out.push_str("<|im_start|>");
+                out.push_str(message.role.as_str());
+                out.push('\n');
+                format_content(&message.content, &mut out);
+                out.push_str("<|im_end|>\n");
+            }
+            Role::Assistant => assistant(message, conversation.preserve_thinking, &mut out),
+            Role::Tool => match &message.content {
+                // Each part a result of its own, as the template takes a list of them.
+                Content::Parts(parts) => {
+                    for part in parts {
+                        out.push_str("<|im_start|>tool\n");
+                        format_content(&Content::Parts(vec![part.clone()]), &mut out);
+                        out.push_str("\n<|im_end|>\n");
+                    }
+                }
+                Content::Text(text) => {
+                    out.push_str("<|im_start|>tool\n");
+                    out.push_str(&tool_result(text));
+                    out.push_str("\n<|im_end|>\n");
+                }
+                Content::None => {}
+            },
+            // The template has no branch for it: such a message would be dropped unsaid.
+            Role::Developer => return Err(Error("a developer message; Qwen4 has system messages".into())),
+        }
+    }
+    if conversation.add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n<think>");
+        if !conversation.enable_thinking {
+            out.push_str("</think>");
+        }
+    }
+    Ok(out)
+}
+
+fn assistant(message: &Message, preserve_thinking: bool, out: &mut String) {
+    let mut content = String::new();
+    format_content(&message.content, &mut content);
+    out.push_str("<|im_start|>assistant\n<think>");
+    if preserve_thinking {
+        out.push_str(py::strip(message.reasoning.as_deref().unwrap_or("")));
+    }
+    out.push_str("</think>");
+    out.push_str(py::strip(&content));
+    for call in &message.tool_calls {
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(&call.name);
+        out.push_str(">\n");
+        for (name, value) in call.arguments.iter().flatten() {
+            out.push_str("<parameter=");
+            out.push_str(name);
+            out.push_str(">\n");
+            match value {
+                Value::String(text) => out.push_str(text),
+                other => out.push_str(&py::json_dumps(other)),
+            }
+            out.push_str("\n</parameter>\n");
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
+    out.push_str("<|im_end|>\n");
+}
+
+/// What the model wrote in one turn: its text, its thinking, and the tools it called.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Response {
+    pub content: String,
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+/// Reads what the model generated in a turn, the inverse of how [`render`] writes an
+/// assistant message. The prompt opened `<think>` for it, so what comes before `</think>`
+/// is its thinking (none if the prompt closed it too, thinking being off; all of it if the
+/// model never closed it, having run out of tokens). After it, each
+/// `<tool_call>…</tool_call>` is a call, and the rest the content, trimmed. A trailing
+/// `<|im_end|>` or `<|endoftext|>`, where the model stopped, is dropped.
+///
+/// A parameter's value is text in this format whatever it stands for, so `tools` says which
+/// it is: one whose declared type is `string` is the text itself, and any other is read as
+/// JSON (`3`, `true`, `[1, 2]`), or kept as text if it is not JSON.
+pub fn parse_response(text: &str, tools: &[Tool], thinking: bool) -> Result<Response, Error> {
+    let mut text = text;
+    for stop in STOP {
+        text = text.strip_suffix(stop).unwrap_or(text);
+    }
+    let (reasoning, mut rest) = match (text.split_once("</think>"), thinking) {
+        (Some((thought, rest)), _) => (thought.strip_prefix("<think>").unwrap_or(thought), rest),
+        (None, true) => (text.strip_prefix("<think>").unwrap_or(text), ""),
+        (None, false) => ("", text),
+    };
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    while let Some((before, after)) = rest.split_once("<tool_call>") {
+        content.push_str(before);
+        let (body, after) = after
+            .split_once("</tool_call>")
+            .ok_or_else(|| Error("a <tool_call> that is not closed".into()))?;
+        tool_calls.push(call(body, tools)?);
+        rest = after;
+    }
+    content.push_str(rest);
+    let reasoning = py::strip(reasoning);
+    Ok(Response {
+        content: py::strip(&content).to_owned(),
+        reasoning: (!reasoning.is_empty()).then(|| reasoning.to_owned()),
+        tool_calls,
+    })
+}
+
+/// One call from the text between its fences: `<function=NAME>` and each
+/// `<parameter=KEY>\nVALUE\n</parameter>`.
+fn call(body: &str, tools: &[Tool]) -> Result<ToolCall, Error> {
+    let bad = || Error(format!("a tool call that is not one: {body:?}"));
+    let (_, after) = body.split_once("<function=").ok_or_else(bad)?;
+    let (name, after) = after.split_once('>').ok_or_else(bad)?;
+    let (mut parameters, _) = after.rsplit_once("</function>").ok_or_else(bad)?;
+    if name.is_empty() || name.contains('\n') {
+        return Err(bad());
+    }
+    // The declared type of each of this tool's parameters.
+    let declared = tools.iter().find_map(|tool| {
+        let function = tool.get("function").unwrap_or(tool);
+        (function.get("name")?.as_str()? == name).then(|| function.get("parameters")?.get("properties"))?
+    });
+    let mut arguments = Map::new();
+    while let Some((_, after)) = parameters.split_once("<parameter=") {
+        let (key, after) = after.split_once('>').ok_or_else(bad)?;
+        let (value, after) = after.split_once("</parameter>").ok_or_else(bad)?;
+        let value = value.strip_prefix('\n').unwrap_or(value);
+        let value = value.strip_suffix('\n').unwrap_or(value);
+        let is_string = declared
+            .and_then(|properties| properties.get(key)?.get("type")?.as_str())
+            .is_some_and(|ty| ty == "string");
+        let value = match serde_json::from_str::<Value>(value) {
+            Ok(read) if !is_string => read,
+            _ => Value::String(value.to_owned()),
+        };
+        arguments.insert(key.to_owned(), value);
+        parameters = after;
+    }
+    Ok(ToolCall {
+        id: None,
+        name: name.to_owned(),
+        arguments: Some(arguments),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tools() -> Vec<Tool> {
+        vec![
+            json!({"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object",
+            "properties": {"city": {"type": "string"}, "days": {"type": "integer"}, "zip": {"type": "string"},
+                           "opts": {"type": "object"}}}}}),
+        ]
+    }
+
+    #[test]
+    fn reads_back_the_calls_it_renders() {
+        let arguments = json!({"city": "Zürich <b>", "days": 3, "zip": "8001", "opts": {"b": [1, 2.5, null, true]}});
+        let mut message = Message::text(Role::Assistant, "  Looking.  ");
+        message.tool_calls = vec![ToolCall {
+            id: None,
+            name: "get_weather".into(),
+            arguments: arguments.as_object().cloned(),
+        }];
+        let mut rendered = String::new();
+        assistant(&message, false, &mut rendered);
+        // What the model would have written after the prompt's `<think>`: from `</think>`.
+        let written = rendered.strip_prefix("<|im_start|>assistant\n<think>").unwrap();
+        let response = parse_response(written.trim_end(), &tools(), true).unwrap();
+        assert_eq!(response.content, "Looking.");
+        assert_eq!(response.reasoning, None);
+        assert_eq!(response.tool_calls, message.tool_calls);
+        // A string that reads as a number stays a string, by its declared type.
+        assert_eq!(response.tool_calls[0].arguments.as_ref().unwrap()["zip"], json!("8001"));
+    }
+
+    #[test]
+    fn reads_thinking_whether_or_not_it_was_closed() {
+        let closed = parse_response("  It is Paris.\n</think>\n\nParis.<|im_end|>", &[], true).unwrap();
+        assert_eq!(closed.reasoning.as_deref(), Some("It is Paris."));
+        assert_eq!(closed.content, "Paris.");
+        let cut = parse_response("It is probably", &[], true).unwrap();
+        assert_eq!(
+            (cut.reasoning.as_deref(), cut.content.as_str()),
+            (Some("It is probably"), "")
+        );
+        // With thinking off the prompt closed it: all the model wrote is its answer.
+        let off = parse_response("Paris.<|im_end|>", &[], false).unwrap();
+        assert_eq!((off.reasoning, off.content.as_str()), (None, "Paris."));
+    }
+
+    #[test]
+    fn refuses_a_call_it_cannot_read() {
+        for bad in [
+            "<tool_call>\n<function=f>\n",
+            "<tool_call>no function</tool_call>",
+            "<tool_call><function=f><parameter=a>1</function></tool_call>",
+        ] {
+            assert!(parse_response(bad, &[], false).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_tools_result_is_json_only_if_it_is_an_object_or_a_list() {
+        assert_eq!(
+            tool_result(r#"{"temp":21,"sky":"clear"}"#),
+            r#"{"temp": 21, "sky": "clear"}"#
+        );
+        assert_eq!(tool_result("[1,2]"), "[1, 2]");
+        assert_eq!(tool_result("21"), "21");
+        assert_eq!(tool_result("12:00"), "12:00");
+    }
+}
