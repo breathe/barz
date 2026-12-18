@@ -149,6 +149,7 @@
           ./Cargo.lock
           ./rustfmt.toml
           ./crates
+          ./apps/camera/core
         ];
       };
     in

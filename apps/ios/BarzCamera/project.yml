@@ -3,7 +3,8 @@
 # (scripts/ios/app.sh); nothing generated is committed.
 #
 # Vendor/ is filled by scripts/ios/app.sh before the project is generated: barz's static
-# library and header (crates/barz-ffi), and LiteRT with its Metal accelerator built for
+# library and headers (apps/camera/core, which holds crates/barz-ffi too), and LiteRT with
+# its Metal accelerator built for
 # iphoneos. The app embeds the two dylibs loose in Frameworks, which a development install
 # takes; App Store packaging would need them as frameworks.
 name: BarzCamera
@@ -38,9 +39,9 @@ targets:
         SWIFT_VERSION: "5.0"
         # Optimized even for a development build: frames are converted in Swift.
         SWIFT_OPTIMIZATION_LEVEL: "-O"
-        SWIFT_OBJC_BRIDGING_HEADER: Vendor/barz.h
+        SWIFT_OBJC_BRIDGING_HEADER: Vendor/barz_camera.h
         LIBRARY_SEARCH_PATHS: ["$(SRCROOT)/Vendor"]
-        OTHER_LDFLAGS: ["-lbarz_ffi", "-lLiteRt", "-liconv"]
+        OTHER_LDFLAGS: ["-lbarz_camera", "-lLiteRt", "-liconv"]
         LD_RUNPATH_SEARCH_PATHS: ["@executable_path/Frameworks"]
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
     postBuildScripts:

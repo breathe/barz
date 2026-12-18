@@ -40,12 +40,13 @@ build)
     cd "$root"
     PATH="$rust/bin:$PATH" RUSTC="$rust/bin/rustc" LITERT_LIB_DIR="$litert" \
       CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$here/xcode-clang" CARGO_TARGET_DIR="$root/target/ios" \
-      cargo build --release --target aarch64-apple-ios -p barz-ffi
+      cargo build --release --target aarch64-apple-ios -p barz-camera
   )
   # What the Xcode project links and embeds, gathered in one folder it can name.
   rm -rf "$app/Vendor"
   mkdir -p "$app/Vendor"
-  cp "$root/target/ios/aarch64-apple-ios/release/libbarz_ffi.a" "$root/crates/barz-ffi/include/barz.h" \
+  cp "$root/target/ios/aarch64-apple-ios/release/libbarz_camera.a" "$root/apps/camera/core/include/barz_camera.h" \
+    "$root/crates/barz-ffi/include/barz.h" \
     "$litert/libLiteRt.dylib" "$litert/libLiteRtMetalAccelerator.dylib" "$app/Vendor/"
   (cd "$app" && nix run --inputs-from "$root" nixpkgs#xcodegen -- generate --quiet)
   x /usr/bin/xcodebuild build -project "$app/BarzCamera.xcodeproj" -scheme BarzCamera \

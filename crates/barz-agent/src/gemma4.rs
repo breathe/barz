@@ -1,12 +1,12 @@
 //! Gemma 4 as an agent's [`Format`]: its chat format, its images (preprocessed and encoded
 //! by the bundle's vision models, once per image), its tool grammar, and reading its turns.
 
-use crate::{Error, Format, Image, Response};
+use crate::{Error, Format, Image, LabelledBox, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::{Bounded, Constraint};
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
-use barz_gen::models::gemma4::{self, TokenTexts, ToolGrammar, image};
+use barz_gen::models::gemma4::{self, TokenTexts, ToolGrammar, detection, image};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -195,5 +195,22 @@ impl Format for Gemma4 {
             reasoning: r.reasoning,
             tool_calls: r.tool_calls,
         })
+    }
+
+    fn detection_question(&self, what: &str) -> Option<String> {
+        Some(detection::question(what))
+    }
+
+    fn detected(&self, answer: &str) -> Vec<LabelledBox> {
+        detection::boxes(answer)
+            .into_iter()
+            .map(|found| LabelledBox {
+                label: found.label,
+                x0: found.x0,
+                y0: found.y0,
+                x1: found.x1,
+                y1: found.y1,
+            })
+            .collect()
     }
 }

@@ -1,4 +1,5 @@
-// barz from Swift: the C interface of crates/barz-ffi (Vendor/barz.h) behind one class.
+// barz from Swift: the camera's C interface (apps/camera/core, Vendor/barz_camera.h) behind
+// one class.
 //
 // Everything barz does comes back as events, each a JSON object with the order it came in
 // (`seq`), milliseconds since the session opened (`ms`) and what happened (`event`). The
@@ -56,29 +57,29 @@ final class Assistant {
     private let handle: OpaquePointer
     private let sink: Sink
 
-    /// Loads the models `config` names (crates/barz-ffi, `Config::from_json`), telling
+    /// Loads the models `config` names (apps/camera/core, `Config::from_json`), telling
     /// `tell` every event from the first. Nil if it could not be opened; the last event
     /// then says why.
     init?(config: [String: Any], tell: @escaping (BarzEvent) -> Void) {
         let sink = Sink(tell)
         guard let json = try? JSONSerialization.data(withJSONObject: config),
             let text = String(data: json, encoding: .utf8),
-            let handle = text.withCString({ barz_open($0, onEvent, Unmanaged.passUnretained(sink).toOpaque()) })
+            let handle = text.withCString({ barz_camera_open($0, onEvent, Unmanaged.passUnretained(sink).toOpaque()) })
         else { return nil }
         self.handle = handle
         self.sink = sink
     }
 
-    deinit { barz_close(handle) }
+    deinit { barz_camera_close(handle) }
 
     /// The user's turn, with a new photo or about the one it has. Returns when the turn is
     /// over; false if it failed (an `error` event says why).
     @discardableResult
     func send(_ text: String, photo: RGBImage? = nil) -> Bool {
         text.withCString { text in
-            guard let photo else { return barz_send(handle, text, nil, 0, 0) }
+            guard let photo else { return barz_camera_send(handle, text, nil, 0, 0) }
             return photo.rgb.withUnsafeBufferPointer {
-                barz_send(handle, text, $0.baseAddress, photo.width, photo.height)
+                barz_camera_send(handle, text, $0.baseAddress, photo.width, photo.height)
             }
         }
     }
@@ -86,11 +87,11 @@ final class Assistant {
     /// One later frame of the scene being followed: tells a `track_frame` event.
     @discardableResult
     func track(_ frame: RGBImage) -> Bool {
-        frame.rgb.withUnsafeBufferPointer { barz_track_frame(handle, $0.baseAddress, frame.width, frame.height) }
+        frame.rgb.withUnsafeBufferPointer { barz_camera_track_frame(handle, $0.baseAddress, frame.width, frame.height) }
     }
 
-    func stopTracking() { barz_stop_tracking(handle) }
+    func stopTracking() { barz_camera_stop_tracking(handle) }
 
     /// Turns the model's thinking on or off, from its next turn.
-    func setThinking(_ on: Bool) { barz_set_thinking(handle, on) }
+    func setThinking(_ on: Bool) { barz_camera_set_thinking(handle, on) }
 }

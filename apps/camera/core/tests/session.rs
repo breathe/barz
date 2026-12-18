@@ -1,4 +1,4 @@
-//! The assistant through its C interface, as an application drives it: a photo and a
+//! The camera's assistant through its C interface, as an application drives it: a photo and a
 //! question, a request to find something, a request to follow it, and frames to follow it
 //! in. Checked on what the callback was told, which is all an application sees.
 //!
@@ -6,7 +6,10 @@
 //! a plain `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 
-use barz_ffi::{barz_close, barz_open, barz_send, barz_stop_tracking, barz_track_frame};
+use barz_camera::ffi::{
+    barz_camera_close as barz_close, barz_camera_open as barz_open, barz_camera_send as barz_send,
+    barz_camera_stop_tracking as barz_stop_tracking, barz_camera_track_frame as barz_track_frame,
+};
 use serde_json::{Value, json};
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
@@ -65,7 +68,7 @@ fn session(device: &str) {
     let bundle = barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm");
     let tracker = barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA").join("liftfeat_480x640.tflite");
     let images = barz_testing::data_path("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA").join("images");
-    let record = std::env::temp_dir().join(format!("barz-ffi-{device}-{}.jsonl", std::process::id()));
+    let record = std::env::temp_dir().join(format!("barz-camera-{device}-{}.jsonl", std::process::id()));
     let _ = std::fs::remove_file(&record);
     let config = CString::new(
         json!({

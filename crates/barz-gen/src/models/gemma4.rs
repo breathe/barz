@@ -22,6 +22,7 @@
 //!   left without its result (which ends `<|tool_response>`, for the result to follow), and
 //!   tool results that end the conversation with no content after them.
 
+pub mod detection;
 pub mod grammar;
 pub mod image;
 #[cfg(feature = "litert")]

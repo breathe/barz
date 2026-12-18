@@ -10,7 +10,8 @@
 //! about the same photo. With none given, a list of its own. The bundle and the tracker are
 //! `BARZ_GEMMA4_BUNDLE` and `BARZ_LIFTFEAT_TESTDATA`, the checks' shell's; `BARZ_DEVICE`
 //! (`gpu`, the default, or `cpu`).
-use barz_ffi::assistant::{Assistant, Config, photo};
+use barz_agent::Image;
+use barz_camera::{Camera, Config};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -64,7 +65,7 @@ fn main() {
     .unwrap();
     let told: Rc<RefCell<Vec<Value>>> = Rc::default();
     let sink = told.clone();
-    let mut assistant = Assistant::open(&config, move |line| {
+    let mut assistant = Camera::open(&config, move |line| {
         sink.borrow_mut().push(serde_json::from_str(line).unwrap());
     })
     .unwrap();
@@ -77,7 +78,7 @@ fn main() {
     for request in requests {
         let from = told.borrow().len();
         for (i, turn) in request.split(">>").map(str::trim).enumerate() {
-            let with = (i == 0).then(|| photo(&rgb, width, height).unwrap());
+            let with = (i == 0).then(|| Image::from_rgb(&rgb, width, height).unwrap());
             if let Err(e) = assistant.send(turn, with) {
                 println!("{request:<46} FAILED: {e}");
             }

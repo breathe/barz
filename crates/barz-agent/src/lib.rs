@@ -14,7 +14,10 @@
 //! incremental again; the rebuild is an event (docs/design.md, "Conversation").
 
 #[cfg(feature = "litert")]
+pub mod assistant;
+#[cfg(feature = "litert")]
 pub mod gemma4;
+pub mod record;
 
 use barz_gen::causal_lm::{self, CausalLm, Input};
 use barz_gen::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
@@ -34,6 +37,50 @@ pub struct Image {
     pub width: usize,
     pub height: usize,
     pub pixels: Arc<[u8]>,
+}
+
+impl Image {
+    /// An image from `height` rows of `width` RGB pixels, copied.
+    pub fn from_rgb(rgb: &[u8], width: usize, height: usize) -> Result<Image, String> {
+        if width == 0 || height == 0 || Some(rgb.len()) != width.checked_mul(height).and_then(|n| n.checked_mul(3)) {
+            return Err(format!(
+                "an image of {} bytes is not {width} by {height} RGB",
+                rgb.len()
+            ));
+        }
+        Ok(Image {
+            width,
+            height,
+            pixels: Arc::from(rgb),
+        })
+    }
+}
+
+/// A box on an image, in fractions of it: 0 at its left and top, 1 at its right and bottom,
+/// so a caller draws it on whatever size it shows the image at.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelledBox {
+    pub label: String,
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+impl LabelledBox {
+    /// As an event tells it.
+    pub fn json(&self) -> Value {
+        serde_json::json!({"label": self.label, "x0": self.x0, "y0": self.y0, "x1": self.x1, "y1": self.y1})
+    }
+}
+
+/// The model asked to find a thing in an image ([`Ask::detect`]): what it was asked, what
+/// it wrote, and the boxes read from that.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detection {
+    pub question: String,
+    pub answer: String,
+    pub boxes: Vec<LabelledBox>,
 }
 
 /// What the model wrote in one turn, read back by its format.
@@ -62,6 +109,15 @@ pub trait Format {
     }
     /// What the model wrote in a turn.
     fn read(&self, tokens: &[TokenId]) -> Result<Response, Error>;
+    /// The question that has the model place boxes around `what` in an image, in the form
+    /// the family was trained to answer; none (the default) for a family with no such form.
+    fn detection_question(&self, _what: &str) -> Option<String> {
+        None
+    }
+    /// The boxes in the model's answer to [`Format::detection_question`].
+    fn detected(&self, _answer: &str) -> Vec<LabelledBox> {
+        Vec::new()
+    }
 }
 
 /// What happens in a turn, as it happens.
@@ -181,12 +237,23 @@ pub trait Ask {
     /// The model's answer to `text` about `images`, as a conversation of that one message:
     /// no system prompt, no tools, no thinking, at most `max_tokens`.
     fn ask(&mut self, text: &str, images: &[Image], max_tokens: usize) -> Result<String, Error>;
+    /// Has the model find `what` in `image`, asked and read in its family's own form for
+    /// boxes ([`Format::detection_question`]). An error for a family that has none.
+    fn detect(&mut self, what: &str, image: &Image) -> Result<Detection, Error>;
+    /// The conversation's newest image, if it still holds one: what a tool that was handed
+    /// no image of its own asks about.
+    fn last_image(&self) -> Option<Image>;
 }
+
+/// The most tokens an answer to [`Ask::detect`] may take.
+const DETECT_TOKENS: usize = 256;
 
 /// An agent's model and format, lent to a tool while it runs.
 struct Aside<'a, M, F> {
     session: &'a mut Session<M>,
     format: &'a mut F,
+    /// The conversation's images, by message.
+    images: &'a [Vec<Image>],
 }
 
 impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
@@ -206,6 +273,24 @@ impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
             .session
             .generate(&prompt, max_tokens, self.format.stop(), &mut sampler, |_| true)?;
         Ok(self.format.text(&out))
+    }
+
+    fn detect(&mut self, what: &str, image: &Image) -> Result<Detection, Error> {
+        let question = self
+            .format
+            .detection_question(what)
+            .ok_or_else(|| Error::Format("this model family has no form for boxes".into()))?;
+        let answer = self.ask(&question, std::slice::from_ref(image), DETECT_TOKENS)?;
+        let boxes = self.format.detected(&answer);
+        Ok(Detection {
+            question,
+            answer,
+            boxes,
+        })
+    }
+
+    fn last_image(&self) -> Option<Image> {
+        self.images.iter().flatten().last().cloned()
     }
 }
 
@@ -455,6 +540,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                     let mut aside = Aside {
                         session: &mut self.session,
                         format: &mut self.format,
+                        images: &self.images,
                     };
                     let result = (tool.run)(&arguments, &mut aside);
                     on_event(&Event::ToolResult {

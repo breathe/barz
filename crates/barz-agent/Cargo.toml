@@ -7,11 +7,14 @@ license.workspace = true
 
 [features]
 default = ["litert"]
-# Gemma 4 on LiteRT as an agent's format (barz_agent::gemma4).
-litert = ["barz-gen/litert"]
+# Gemma 4 on LiteRT as an agent's format (barz_agent::gemma4), and the assistant opened
+# from a bundle (barz_agent::assistant).
+litert = ["barz-gen/litert", "dep:barz-litert", "dep:barz-litertlm"]
 
 [dependencies]
 barz-gen.workspace = true
+barz-litert = { workspace = true, optional = true }
+barz-litertlm = { workspace = true, optional = true }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

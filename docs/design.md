@@ -33,11 +33,15 @@ barz-infer      pure inference: Runtime (loads) and LoadedModel (inspects, runs 
 barz-gen        tokenizer, chat rendering, image preprocessing, sampler, constrained
                 decoding, CausalLm and Session, one module per model family, the
                 transformers backend and lockstep comparison
-barz-agent      transcript, history policy, tools, the agent loop
-barz-track      boxes followed between images by a local feature model's matches
+barz-agent      transcript, history policy, tools, the agent loop; the assistant an
+                application opens, and its events
+barz-track      boxes followed between images by a local feature model's matches, and
+                the model itself run on images
+barz-ffi        the C interface: an assistant, an application's tools, the tracker
+apps/           applications: each one's own logic as a crate (apps/camera/core) and its
+                platform code (apps/ios)
 barz-cli        development harness
 barz-testing    test helpers (dev only): GPU proof, memory, test data paths
-bindings/       UniFFI for Swift and Kotlin, PyO3 for Python (TODO)
 ```
 
 Each layer depends only on those above it. Models that are not language models use
@@ -377,45 +381,84 @@ build for iOS.
   entitlements (`scripts/ios/provision.sh` registers them), installs it, copies test data
   once, and launches it, with `--each-test` once per test.
 
+## Applications: the assistant, tools and the C interface
+
+An application of barz is an assistant with tools of the application's own. Nothing of any
+one application is in barz's libraries.
+
+**The assistant** (`barz_agent::assistant::Assistant`) is Gemma 4 from a bundle as a
+`barz_agent::Agent`, opened from a JSON configuration, telling everything it does as events.
+It has no tools of its own.
+
+**Tools have two doors to one mechanism.** In Rust, `Agent::tool_asking(declaration, run)`.
+In C, `barz_register_tool(barz, declaration, callback, context)`: the callback is handed the
+arguments and a call (`BarzCall`), valid only while it runs, through which it gives its
+result (`barz_call_result`) and may ask the model on the side (`barz_call_ask`,
+`barz_call_detect`). No caller in C ever holds the session, and the answer's bytes are the
+call's to keep. A declaration is an OpenAI-style function; the grammar holds the model's
+calls to its schema whichever door it came through.
+
+**Side questions** (`barz_agent::Ask`): a tool may ask the model something apart from the
+conversation, a conversation of that one message (no system prompt, tools or thinking,
+greedy), answered before the tool returns, about an image of the tool's own or the
+conversation's newest (`Ask::last_image`). The question takes the session's cache while it
+lasts, and the conversation is prefilled again after.
+
+**Boxes are the family's** (`barz_gen::models::gemma4::detection`, beside its chat and
+tool-call formats): the question "Detect {what}. Answer with a JSON list of box_2d and
+label.", and reading Gemma 4's trained answer, a JSON list of `{"box_2d": [top, left,
+bottom, right], "label"}` in thousandths, into boxes in fractions of the image. A `Format`
+says whether its family has such a form (`detection_question`, `detected`), and a tool
+reaches it as `Ask::detect`. Another family brings its own, or has none.
+
+**Events are the interface** (`barz_agent::record`): every thing an assistant does is one
+JSON object a line, with its order (`seq`) and time (`ms`): the session, each model's
+loading, each round's prompt, first token and `round` (what it reused, read and wrote, and
+the time reading and writing, from which its two speeds follow), the thinking and the answer
+a piece at a time, tool calls and results, context rebuilds, and the turn's end. An
+application tells events of its own through the same `Events`. The same lines go to the
+caller, which draws from them, and to a file when one is named: the session's record,
+holding exactly what the caller was told. The shape has a version (`schema`, 1), named by
+each session's first event.
+
+**The tracker is an object of its own** (`barz_track::liftfeat::ImageTracker`, the `litert`
+feature; in C `barz_tracker_open`, `_reference`, `_follow`, `_stop`, `_close`): LiftFeat on
+LiteRT, a reference image, and where boxes drawn on it are in later frames, in fractions of
+the image. A tall frame is turned over its diagonal into LiftFeat's wide one, so an upright
+phone frame fills it. It needs no assistant.
+
+**The C interface** (`crates/barz-ffi/include/barz.h`, a static library) is the boundary and
+nothing else: `barz_open` (a JSON configuration, a callback and its context), `barz_system`,
+`barz_register_tool` and the calls of a `BarzCall`, `barz_send` (text, with or without a new
+photo as RGB bytes), `barz_set_thinking`, `barz_close`, the tracker's calls, and
+`barz_last_error` for the calls that tell no event. One thread at a time; each call returns
+when its work is done, having told its events and run its tools from the calling thread; no
+panic crosses it; pixel sizes are checked, and a null callback drops the events.
+
 ## The camera app
 
 Take a photo, ask Gemma 4 about it, have it box what it finds, and have it follow the
 boxes in live video: barz's first application, on an iPhone.
 
-**The assistant** (`barz-ffi`, `assistant::Assistant`) holds the application's logic in
-Rust, so a binding holds none. It is a `barz_agent::Agent` on Gemma 4 with two tools:
-- `detect_objects(what)` asks the model on the side, in the form it was trained to answer
-  (below), draws the boxes it gives, and tells the model what it found;
-- `track_objects(what)` follows the named things with LiftFeat (`barz-track`) into later
-  frames, first detecting, by the same question into the same state, any it names that are
-  not yet detected, so a request to track is one call whether or not the thing was found.
+**Its logic** (`apps/camera/core`, the crate `barz-camera`) is in Rust, so a binding holds
+none, and it is the app's own crate, not a library's: an assistant with a system prompt and
+two tools registered through the Rust door, as any application's would be.
+- `detect_objects(what)` has the model find the thing (`Ask::detect`), keeps the boxes it
+  gives, and tells the model what it found;
+- `track_objects(what)` follows the named things with the tracker into later frames, first
+  detecting, by the same routine into the same state, any it names that are not yet
+  detected, so a request to track is one call whether or not the thing was found.
 
-The system prompt names one tool for each kind of request. Thinking is off unless asked for
-(`barz_set_thinking`). Positions leave it as fractions of the image. A tall frame is turned
-over its diagonal into LiftFeat's wide one, so an upright phone frame fills it.
+What is detected has one writer, `detect`; following chooses among it and takes nothing
+away, so a thing detected stays detected whatever is followed. The boxes drawn are the
+followed things when some are chosen, and otherwise all that is detected.
 
-**Side questions** (`barz_agent::Ask`, `Agent::tool_asking`): a tool may ask the model
-something apart from the conversation, a conversation of that one message (no system prompt,
-tools or thinking, greedy), answered before the tool returns. `detect_objects` asks "Detect
-{what}." and reads Gemma 4's trained answer, a JSON list of `{"box_2d": [top, left, bottom,
-right], "label"}` in thousandths. The question takes the session's cache while it lasts, and
-the conversation is prefilled again after.
-
-**Events are the interface** (`record`): every thing the assistant does is one JSON object a
-line, with its order (`seq`) and time (`ms`): the session, each model's loading, each
-round's prompt, first token and `round` (what it reused, read and wrote, and the time
-reading and writing, from which its two speeds follow), the thinking and the answer a piece
-at a time, tool calls and results, context rebuilds, the turn's end, boxes, tracking, and
-each followed frame. The same lines go to the caller, which draws from them, and to a file
-when one is named: the session's record, holding exactly what the caller was told. The agent
-emits `Event::{Prompt, FirstToken, Thinking, Round}` for them.
-
-**The C interface** (`crates/barz-ffi/include/barz.h`, a static library): `barz_open` (a
-JSON configuration, a callback and its context), `barz_send` (text, with or without a new
-photo as RGB bytes), `barz_track_frame`, `barz_stop_tracking`, `barz_set_thinking`,
-`barz_close`. One thread at a time; each call returns when its work is done, having told its
-events from the calling thread; no panic crosses it; pixel sizes are checked, and a null
-callback drops the events.
+The system prompt names one tool for each kind of request. Thinking is off unless asked for.
+The crate tells four events of its own (`detect`, `boxes`, `tracking`, `track_frame`) and has
+its own C calls (`include/barz_camera.h`: `barz_camera_open`, `_send`, `_track_frame`,
+`_stop_tracking`, `_set_thinking`, `_close`); its static library, the one the app links,
+holds barz's C interface too. `examples/requests.rs` runs a list of requests through it and
+prints what each did.
 
 **The app** (`apps/ios/BarzCamera`, SwiftUI made into an Xcode project by XcodeGen, built,
 installed and run by `scripts/ios/app.sh`): `Assistant.swift` wraps the calls, `Model.swift`
@@ -451,10 +494,9 @@ Designed or wanted, not built, each with what to do about it: **keep** (build it
 something changes). An item leaves this list when it is built or decided; the decision goes
 in the log.
 
-- **Kotlin over the C interface, and Python.** Keep: Swift wraps `barz.h` already; Android
-  and scripts need the same.
-- **Tools an application declares** (the camera app's two are compiled into `barz-ffi`).
-  Keep: an app should not need Rust to add a tool.
+- **Kotlin over the C interface, and Python.** Keep: Swift wraps the camera's calls
+  already; Android and scripts need the same, and a Swift wrapper of `barz.h` itself (tools
+  written in Swift) has no user yet.
 - **A side question without losing the conversation's cache.** Measure: `Ask` takes the
   session's cache, and the conversation is prefilled again after (about a second on the
   iPhone's GPU, more on a CPU). A second cache for side questions costs its memory.
@@ -642,3 +684,25 @@ Each entry: the decision, why, and what it rests on. Newest last.
   a 600 by 400 photo, reading prompts at about 500 inputs a second and writing at 27–32
   tokens a second; the cup's box is the Mac GPU's exactly; a followed frame takes 25 ms in the
   network and 18 matching, 22 frames a second.
+
+### 2026-12-18
+
+- **barz's own Gemma 4 bundle stays the default; Google's is a second.** Google's has
+  quantization-aware training and an int8 cache that takes less memory, but on the GPU its
+  prefill and decode part (the TODO), and barz's own agrees with the reference everywhere.
+  Looked at again when LiteRT's int8 cache on the GPU is fixed.
+- **Nothing of an application is in barz's libraries: tools are declared by the
+  application, in Rust or through C.** The camera's two tools were compiled into `barz-ffi`,
+  so a second application would have meant a second library or a fork. Now `barz-ffi` is the
+  boundary alone, the assistant and its events are `barz-agent`'s, and the camera's logic is
+  its own crate (`apps/camera/core`, with `examples/requests.rs`) registering its tools as any
+  Rust application does. The C door hands a tool a call handle and no return value, so the
+  result's bytes and the side question have one owner and one lifetime, the callback's.
+- **Gemma 4's form for boxes is the family's, in `barz-gen`**, not a tool's or an
+  application's: it is what the model was trained on, like its call syntax, and a format
+  says whether its family has one.
+- **The camera's logic stays in Rust, as the app's crate**, not in Swift: bindings hold no
+  logic, or Kotlin would hold it again. No crate of shared tools yet, from one user.
+- **Detections have one writer, and following chooses among them.** `track_objects` used to
+  replace what was detected with what it followed; now a thing detected stays detected.
+  "it" and "those" name what is drawn, "everything" all that is detected.

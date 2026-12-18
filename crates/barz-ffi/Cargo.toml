@@ -1,22 +1,18 @@
 [package]
 name = "barz-ffi"
-description = "barz behind a C interface: an assistant that looks at a photo, draws boxes and follows them, telling its caller each thing it does"
+description = "barz behind a C interface: an assistant an application gives its tools to, and a tracker, telling its caller each thing it does"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lib]
 # A static library for an app to link (Swift, through include/barz.h), and a Rust library
-# for the tests.
+# for the tests and for an app whose own static library holds this one (apps/camera/core).
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 barz-agent.workspace = true
-barz-gen.workspace = true
-barz-infer.workspace = true
-barz-litert.workspace = true
-barz-litertlm.workspace = true
-barz-track.workspace = true
+barz-track = { workspace = true, features = ["litert"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

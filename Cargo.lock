@@ -21,6 +21,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "barz-camera"
+version = "0.0.1"
+dependencies = [
+ "barz-agent",
+ "barz-ffi",
+ "barz-gen",
+ "barz-testing",
+ "barz-track",
+ "png",
+ "serde_json",
+]
+
+[[package]]
 name = "barz-cli"
 version = "0.0.1"
 dependencies = [
@@ -32,10 +45,6 @@ name = "barz-ffi"
 version = "0.0.1"
 dependencies = [
  "barz-agent",
- "barz-gen",
- "barz-infer",
- "barz-litert",
- "barz-litertlm",
  "barz-testing",
  "barz-track",
  "png",

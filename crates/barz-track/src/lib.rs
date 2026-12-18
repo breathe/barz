@@ -11,11 +11,15 @@
 //! - [`Tracker`]: a reference image's features, and where a box drawn on it is in another
 //!   image, by the similarity (scale, turn and shift) most matches inside the box agree on.
 //!
-//! No model runs here and nothing depends on a runtime: the inputs are the model's two
-//! outputs as slices. The arithmetic is double precision and every choice is fixed (ties in
+//! No model runs in these and they depend on no runtime: the inputs are the model's two
+//! outputs as slices. (With the `litert` feature, [`liftfeat`] runs the model itself on
+//! images.) The arithmetic is double precision and every choice is fixed (ties in
 //! a fixed order, a seeded generator for the pairs tried), so the same inputs give the same
 //! boxes on every machine; the reference it is checked against is
 //! `models/converters/liftfeat/track.py`.
+
+#[cfg(feature = "litert")]
+pub mod liftfeat;
 
 /// How many pixels a descriptor's cell is across.
 pub const CELL: usize = 8;
@@ -310,6 +314,16 @@ pub enum By {
     /// Too few inside it agreed: the whole image's matches, which is right for a scene
     /// that moved as one and wrong for a thing that moved in it.
     Whole,
+}
+
+impl By {
+    /// Its name, as an event tells it.
+    pub fn name(self) -> &'static str {
+        match self {
+            By::Own => "own",
+            By::Whole => "whole",
+        }
+    }
 }
 
 /// Where a box is in the other image.

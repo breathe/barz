@@ -5,7 +5,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# LiftFeat itself on LiteRT, following boxes from image to image (barz_track::liftfeat).
+# Without it the crate is arithmetic on the model's outputs and depends on no runtime.
+litert = ["dep:barz-infer", "dep:barz-litert"]
+
 [dependencies]
+barz-infer = { workspace = true, optional = true }
+barz-litert = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The integration test runs the converted model, then follows boxes through its outputs.
