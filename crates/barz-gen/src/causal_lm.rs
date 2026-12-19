@@ -117,8 +117,9 @@ pub trait CausalLm {
 
     /// The cache as it is, saved whole, to be put back later ([`CausalLm::restore`]) after
     /// something else has used it: how a cache that cannot be cut back gives way to a
-    /// question on the side and takes its sequence up again. None for a cache that keeps no
-    /// such thing (the default): one that can be cut back is run on from what it shares.
+    /// question on the side and takes its sequence up again, and how one that can spares
+    /// itself running its sequence again after. None for a cache that keeps no such thing
+    /// (the default): one that can be cut back is then run on from what it shares.
     fn save(&mut self) -> Result<Option<Saved>> {
         Ok(None)
     }

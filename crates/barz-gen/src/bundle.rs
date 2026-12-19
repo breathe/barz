@@ -559,7 +559,9 @@ type Held = Vec<u8>;
 
 /// A cache saved whole ([`CausalLm::save`]): every buffer's values, the position, and the
 /// tokens before it. The keys' and values' buffers are saved at their whole length, which
-/// grows with the context (Qwen4's are 0.5 MB a thousand positions a layer, int8).
+/// grows with the context (Qwen4's are 0.5 MB a thousand positions a layer, int8; Gemma 4
+/// E2B's, in barz's conversion, 36 KiB a position in all, f32: 147 MB at 4,096 positions,
+/// held for as long as the question on the side takes).
 struct SavedCache {
     position: usize,
     recent: Vec<i32>,
@@ -908,10 +910,9 @@ impl CausalLm for BundleLm {
     }
 
     fn save(&mut self) -> Result<Option<Saved>> {
-        // A cache that can be cut back is run on from what it shares: nothing to save.
-        if self.cache.rewindable() {
-            return Ok(None);
-        }
+        // One that can be cut back is saved too: a question on the side shares nothing with
+        // the conversation but its first token, and putting the cache back costs a copy
+        // where running the conversation again costs the conversation.
         let keep = |buffer: &TensorBuffer| -> Result<Held> { Ok(buffer.bytes().map_err(runtime)?.to_vec()) };
         Ok(Some(Saved(Box::new(SavedCache {
             position: self.position,

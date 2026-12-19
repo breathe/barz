@@ -201,6 +201,19 @@ fn a_tool_of_the_applications(device: &str) {
     // Its result went back to the model, which answered from it.
     let results = told.named("tool_result");
     assert_eq!(results[0]["result"]["count"], 1, "{results:?}");
+    // The questions on the side took the cache and gave it back: the round after the tool
+    // kept the conversation, photo and all, and ran only the call and its result.
+    let rounds = told.named("round");
+    let (kept, prefilled) = (
+        rounds[1]["kept"].as_u64().unwrap(),
+        rounds[1]["prefilled"].as_u64().unwrap(),
+    );
+    assert!(kept > 280 && prefilled < 80, "{rounds:?}");
+    assert!(
+        told.named("context_rebuilt").is_empty(),
+        "{:?}",
+        told.named("context_rebuilt")
+    );
     let answer: String = told
         .named("text")
         .iter()

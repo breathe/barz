@@ -512,7 +512,8 @@ calls to its schema whichever door it came through.
 conversation, a conversation of that one message (no system prompt, tools or thinking,
 greedy), answered before the tool returns, about an image of the tool's own or the
 conversation's newest (`Ask::last_image`). The question takes the session's cache while it
-lasts, and the conversation is prefilled again after.
+lasts; the conversation's is saved before and put back after (`CausalLm::save`), so the
+round after the tool runs only what is new.
 
 **Boxes are the family's** (`barz_gen::models::gemma4::detection`, beside its chat and
 tool-call formats): the question "Detect {what}. Answer with a JSON list of box_2d and
@@ -613,10 +614,6 @@ in the log.
 - **Kotlin over the C interface, and Python.** Keep: Swift wraps the camera's calls
   already; Android and scripts need the same, and a Swift wrapper of `barz.h` itself (tools
   written in Swift) has no user yet.
-- **A side question without losing the conversation's cache, for Gemma 4.** Measure: `Ask`
-  takes the session's cache, and the conversation is prefilled again after (about a second
-  on the iPhone's GPU, more on a CPU). Qwen4's cache is saved and put back
-  (`CausalLm::save`); Gemma 4's could be, at 36 KiB a position in f32.
 - **The thinking bound's closed thought running on as the answer.** Keep, before the bound
   is anyone's default: when `Bounded` closes a thought, the model may write what it was
   thinking as its answer.
@@ -1043,3 +1040,21 @@ Each entry: the decision, why, and what it rests on. Newest last.
   at `low`, 84 at `high` and 85 at `xhigh`, and answered right at each. The bound
   (`thinking_tokens`) is the ceiling; this is what the model is asked for under it.
   Gemma 4 has no degrees and takes no notice.
+- **A side question no longer costs Gemma 4 its conversation.** Its cache can be cut back,
+  so nothing was saved, and a question on the side, which shares with the conversation
+  only its first token, left the whole conversation to run again after (about a second on
+  the iPhone's GPU). It is now saved and put back like Qwen4's: a copy of the cache at its
+  whole length (147 MB at 4,096 positions for barz's bundle, while the question lasts)
+  where there was a prefill. Through the C interface, with a photo and a tool asking twice
+  on the side, the round after the tool runs 17 inputs and keeps 372, on the CPU and the
+  GPU.
+- **Apple's Neural Engine through LiteRT's Core AI backend: read about, not taken up.** It
+  was a lead for speed on Apple hardware. By the published figures it is not one on a
+  Mac: Gemma 4 E2B decodes at 55 tokens a second on an M4 Pro's Neural Engine and 160 on
+  an M4 Max's GPU (two machines, so not a like comparison), in 0.5 GB for 1.6. Its case
+  is memory and power, on a phone. It asks for macOS or iOS 27, a bundle of its own
+  (`gemma-4-E2B-it_coreai_4k.litertlm`: the decoder as dispatch ops over Core AI models,
+  the cache as host tensors that a CPU signature writes each run's slices into, masks and
+  rotary embeddings as inputs), which barz's driver does not drive, and on iOS a dispatch
+  framework LiteRT-LM does not yet package. Reconsider when a phone's memory is what
+  limits.
