@@ -210,11 +210,14 @@ pub struct BundleLm {
 }
 
 /// Where a [`BundleLm`]'s time has gone since it loaded: writing each run's inputs (the
-/// embedders, once a token, and the mask and positions) and running the decoder.
+/// embedders, once a token, and the mask and positions), running the decoder, and reading
+/// its logits. A delegate may return from a run before the GPU has done it (LiteRT's
+/// WebGPU one does), and the wait is then in the reading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Timings {
     pub inputs: std::time::Duration,
     pub decoder: std::time::Duration,
+    pub logits: std::time::Duration,
     /// Positions run, and decoder runs (a prefill of many positions is one).
     pub positions: usize,
     pub runs: usize,
@@ -1011,8 +1014,10 @@ impl CausalLm for BundleLm {
     fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
         self.check(std::slice::from_ref(input))?;
         self.decode_step(input)?;
+        let reading = std::time::Instant::now();
         let logits = self.decode.logits.as_ref().expect("checked in load");
         self.logits.copy_from_slice(&logits.read::<f32>().map_err(runtime)?);
+        self.timings.logits += reading.elapsed();
         Ok(&self.logits)
     }
 }

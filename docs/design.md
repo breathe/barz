@@ -648,10 +648,6 @@ in the log.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
 - **Qwen4: video.** Keep. (Its encoder takes two frames; barz gives it one image twice.)
-- **The GPU's cache folder through the assistant, and Qwen4's speed on Linux.** Measure:
-  `GpuOptions::serialization_dir` (where the delegate keeps its compiled programs, which
-  shortens a load) is the driver's option and no key of the assistant's configuration yet.
-  Qwen4's tests pass on the Radeon through WebGPU; its speed there is not measured.
 - **Qwen4's reasoning effort in degrees** (`xhigh`, `low`): the conversation has thinking
   on or off, which its renderer writes as `high` and `off`.
 - **Qwen4's short remainders faster.** Reconsider: what does not fill a batched prefill
@@ -1014,8 +1010,8 @@ Each entry: the decision, why, and what it rests on. Newest last.
   environment; the system has none), MAX writes it at 43 tokens a second, with or
   without that recording, and barz on LiteRT's WebGPU at 82 to 87. Both wrote sane text
   on both machines. So LiteRT is ahead on each, by 14 times and by 2; and of barz's 3.5 s
-  on the Radeon only 0.35 s is inside the decoder's run calls, which is the next thing to
-  look at there.
+  on the Radeon only 0.35 s is inside the decoder's run calls (the entry after next says
+  where the rest is).
   Why, looked into so that MAX had a fair hearing: its kernels are not slow. On the M5,
   35 MLPs of E2B's size run in 2.8 ms in bfloat16 and the product with the vocabulary in
   1.9; lookups, the cache's size (1 to 77 GB) and its older cache change nothing. But
@@ -1030,3 +1026,15 @@ Each entry: the decision, why, and what it rests on. Newest last.
   of that. MAX's Gemma 4 takes bfloat16 alone, so the same weights could not be tried.
   Nothing of this is how MAX was configured, and nothing goes to the host and back but
   a token.
+- **The GPU's cache folder is a setting of the assistant** (`gpu_cache`). The delegate
+  keeps the programs it compiles for the decoder there, under a name made of the bundle's
+  path, size and time of change. On the M5 a second opening of Gemma 4 takes 0.5 s for
+  1.6, and of Qwen4 4.8 s for 11.3 (12 and 77 MB kept). Not a default: the folder is the
+  application's to choose and to clear.
+- **On the Radeon barz is at about half the M5's speed, and the time is the GPU's.** Gemma
+  4 E2B writes 82 to 88 tokens a second there (170 on the M5) and Qwen4 40 to 43 (78 to
+  84). LiteRT's WebGPU delegate returns from a run before the GPU has done it, so the
+  decoder's run calls take a tenth of the time and the wait is in reading the logits
+  (3.1 s of 3.4 for Gemma 4; `Timings::logits` now says so). It is not a fixed delay of
+  reading back: the two models wait 10 and 18 ms a token there, each about twice what its
+  whole token takes on the M5.

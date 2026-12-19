@@ -114,7 +114,13 @@ fn coffee() -> (usize, usize, Vec<u8>) {
 
 fn a_tool_of_the_applications(device: &str) {
     let bundle = barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm");
-    let config = CString::new(json!({"bundle": bundle, "device": device}).to_string()).unwrap();
+    // On the GPU, with a folder for the delegate's compiled programs: it is filled.
+    let gpu_cache = std::env::temp_dir().join(format!("barz-ffi-gpu-cache-{}", std::process::id()));
+    let mut settings = json!({"bundle": bundle, "device": device});
+    if device == "gpu" {
+        settings["gpu_cache"] = json!(gpu_cache);
+    }
+    let config = CString::new(settings.to_string()).unwrap();
     let mut told = Told::default();
     let context = (&raw mut told).cast::<c_void>();
     let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
@@ -125,6 +131,11 @@ fn a_tool_of_the_applications(device: &str) {
         .map(|e| e["model"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(loaded, ["decoder", "vision"], "an assistant has no tracker of its own");
+    if device == "gpu" {
+        let kept = std::fs::read_dir(&gpu_cache).unwrap().count();
+        std::fs::remove_dir_all(&gpu_cache).unwrap();
+        assert!(kept > 0, "the delegate kept nothing in its folder");
+    }
 
     let system =
         CString::new("You look at one photo with the user. To count things in it, call count_things.").unwrap();

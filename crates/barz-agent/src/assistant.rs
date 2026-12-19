@@ -50,6 +50,11 @@ pub struct Config {
     pub events: Option<PathBuf>,
     /// A file for the CPU's packed weights (`CpuOptions::xnnpack_weight_cache`).
     pub xnnpack_weight_cache: Option<PathBuf>,
+    /// A folder the application owns, where the GPU's delegate keeps the programs it
+    /// compiles for the decoder (`GpuOptions::serialization_dir`), under a name made of the
+    /// bundle's path, size and time of change. With it a second opening is quicker: on an
+    /// M5, Gemma 4 in 0.5 s for 1.6, Qwen4 in 4.8 s for 11.3.
+    pub gpu_cache: Option<PathBuf>,
 }
 
 impl Config {
@@ -58,7 +63,7 @@ impl Config {
     /// `image_tokens` (280),
     /// `max_tokens` (768), `thinking` (false for none, true for as much as the model likes,
     /// or the most tokens before each answer or call; false), `events`,
-    /// `xnnpack_weight_cache`. A key it does not know is refused: a misspelt setting is not
+    /// `xnnpack_weight_cache`, `gpu_cache`. A key it does not know is refused: a misspelt setting is not
     /// left to act as its default.
     pub fn from_json(text: &str) -> Result<Config, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("the configuration: {e}"))?;
@@ -68,7 +73,7 @@ impl Config {
     /// As [`Config::from_json`], from the object itself: an application with settings of its
     /// own takes them out first.
     pub fn from_object(object: &Map<String, Value>) -> Result<Config, String> {
-        const KEYS: [&str; 10] = [
+        const KEYS: [&str; 11] = [
             "thinking",
             "bundle",
             "device",
@@ -79,6 +84,7 @@ impl Config {
             "max_tokens",
             "events",
             "xnnpack_weight_cache",
+            "gpu_cache",
         ];
         if let Some(unknown) = object.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return Err(format!("the configuration has no setting {unknown:?}"));
@@ -116,8 +122,29 @@ impl Config {
             thinking_tokens,
             events: path(object, "events")?,
             xnnpack_weight_cache: path(object, "xnnpack_weight_cache")?,
+            gpu_cache: path(object, "gpu_cache")?,
         })
     }
+}
+
+/// The name the GPU's delegate keeps a bundle's compiled programs under: the bundle's
+/// path, with its size and time of change, so that another file put at the same path is
+/// not taken for it.
+fn cache_key(bundle: &std::path::Path) -> Result<String, String> {
+    let said = |e: std::io::Error| format!("{}: {e}", bundle.display());
+    let path = bundle.canonicalize().map_err(said)?;
+    let meta = path.metadata().map_err(said)?;
+    let changed = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let name: String = path
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    Ok(format!("{name}_{}_{changed}", meta.len()))
 }
 
 /// A configuration's `key` as a path, if it is set.
@@ -233,6 +260,11 @@ impl Assistant {
             options.cpu.xnnpack_weight_cache = config.xnnpack_weight_cache.clone();
             if config.threads.is_some() {
                 options.cpu.num_threads = config.threads;
+            }
+            if let Some(folder) = &config.gpu_cache {
+                std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+                options.gpu.serialization_dir = Some(folder.clone());
+                options.gpu.model_cache_key = Some(cache_key(&config.bundle)?);
             }
             BundleLm::load(&bundle, options).map_err(|e| e.to_string())
         })?;

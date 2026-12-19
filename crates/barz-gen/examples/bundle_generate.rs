@@ -74,9 +74,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("tokens {out:?}, stopped by {stopped:?}");
     let timings = session.lm().timings();
     eprintln!(
-        "of {:.2} s after the first token: decoder {:.2} s, inputs {:.2} s, {} runs",
+        "of {:.2} s after the first token: decoder {:.2} s, reading logits {:.2} s, inputs {:.2} s, {} runs",
         first.elapsed().as_secs_f64(),
         timings.decoder.as_secs_f64(),
+        timings.logits.as_secs_f64(),
         timings.inputs.as_secs_f64(),
         timings.runs
     );
