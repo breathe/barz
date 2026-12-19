@@ -995,7 +995,7 @@ Each entry: the decision, why, and what it rests on. Newest last.
   on, and boxes the cup. The encoder's rows are not the same on the two: its weights are
   int8, multiplied as integers on the CPU and as floats on the GPU (a median cosine of
   0.996 between them, the least row 0.83).
-- **MAX (Modular) as a second runtime on the Mac: measured, and not taken.** The question
+- **MAX (Modular) as a second runtime: measured on the Mac and the Radeon, and not taken.** The question
   was speed beyond LiteRT's delegate. MAX 26.8 has what a backend would need: a C library
   (`libmax`, headers in the wheel) that loads a graph compiled ahead and runs it without
   Python, weights from safetensors. But on the M5's GPU it writes Gemma 4 E2B at 12.5
@@ -1005,7 +1005,14 @@ Each entry: the decision, why, and what it rests on. Newest last.
   from C would not change it. Getting there took: the older of MAX's two Gemma 4 graphs
   (the newer has no double-wide layers, which E2B has), its rule for skipped weights
   widened to E2B's audio tower, MAX's own Metal packager (`MODULAR_METAL_INTREE_METALLIB`;
-  Apple's linker crashed on the model's kernels), and a Metal toolchain, which this Xcode
-  had not installed. MAX's Gemma 4 graph does not run on a CPU at all, and it has no
-  Qwen4. Not tried: the Radeon, where MAX needs AMD's HIP runtime, which the Linux machine
-  does not have.
+  Apple's linker crashed on the model's kernels, with this Xcode's own Metal toolchain
+  too). MAX's Gemma 4 graph does not run on a CPU at all, and it has no Qwen4. A run of
+  20 tokens and a run of one both took 80 ms on the M5: the cost is each run's, the
+  launching of its many kernels, which MAX answers elsewhere by recording a run and
+  replaying it, on CUDA and HIP alone.
+  On the Linux machine's Radeon 8060S, through HIP (ROCm 7.2 from nixpkgs in an FHS
+  environment; the system has none), MAX writes it at 43 tokens a second, with or
+  without that recording, and barz on LiteRT's WebGPU at 82 to 87. Both wrote sane text
+  on both machines. So LiteRT is ahead on each, by 14 times and by 2; and of barz's 3.5 s
+  on the Radeon only 0.35 s is inside the decoder's run calls, which is the next thing to
+  look at there.
