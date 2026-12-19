@@ -4,7 +4,7 @@
 use crate::{Error, Format, Image, LabelledBox, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
-use barz_gen::constraint::{Bounded, Constraint};
+use barz_gen::constraint::{Bounded, Constraint, Unconstrained};
 use barz_gen::grammar::TokenTexts;
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
 use barz_gen::models::gemma4::{self, ToolGrammar, detection, image};
@@ -69,8 +69,7 @@ impl Gemma4 {
 
     /// Holds the model's thinking to `tokens` before each answer or tool call: past that its
     /// thought is closed for it and it must go on. Gemma 4 has thinking on or off and no
-    /// degrees of it; this is the degree. It acts where tool calls are constrained (the
-    /// bound rides on the tool grammar).
+    /// degrees of it; this is the degree. With tools or without.
     pub fn thinking_tokens(mut self, tokens: Option<usize>) -> Self {
         self.thinking_tokens = tokens;
         self
@@ -146,24 +145,32 @@ impl Format for Gemma4 {
 
     fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
         let format = |e: gemma4::Error| Error::Format(e.to_string());
-        let texts = match self.texts.get() {
-            Some(texts) => texts.clone(),
-            None => {
-                let texts = Arc::new(gemma4::grammar::token_texts(&self.tokenizer).map_err(format)?);
-                self.texts.get_or_init(|| texts).clone()
+        let grammar: Option<Box<dyn Constraint>> = match tools.is_empty() {
+            true => None,
+            false => {
+                let texts = match self.texts.get() {
+                    Some(texts) => texts.clone(),
+                    None => {
+                        let texts = Arc::new(gemma4::grammar::token_texts(&self.tokenizer).map_err(format)?);
+                        self.texts.get_or_init(|| texts).clone()
+                    }
+                };
+                Some(Box::new(ToolGrammar::with_texts(tools, texts).map_err(format)?))
             }
         };
-        let grammar = ToolGrammar::with_texts(tools, texts).map_err(format)?;
-        let grammar: Box<dyn Constraint> = Box::new(grammar);
         let channel = |piece: &str| self.tokenizer.piece_to_id(piece);
-        Ok(Some(
+        Ok(
             match (self.thinking_tokens, channel("<|channel>"), channel("<channel|>")) {
-                (Some(budget), Some(open), Some(close)) => {
-                    Box::new(Bounded::new(grammar, open, close, budget, self.open_thought))
-                }
+                (Some(budget), Some(open), Some(close)) => Some(Box::new(Bounded::new(
+                    grammar.unwrap_or_else(|| Box::new(Unconstrained)),
+                    open,
+                    close,
+                    budget,
+                    self.open_thought,
+                ))),
                 _ => grammar,
             },
-        ))
+        )
     }
 
     fn text(&self, tokens: &[TokenId]) -> String {

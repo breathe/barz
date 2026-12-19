@@ -274,6 +274,10 @@ driver takes it, by what its bundle shows:
   each, bound as an output alone and updated in place (`states_in_place`), which is how
   LiteRT-LM binds them. The cache still cannot be cut back, and is saved and put back the
   same.
+- **Its thinking is bounded if asked** (`Qwen4::thinking_tokens`, the assistant's
+  `thinking` given as a number): the prompt opens the thought, and past the budget
+  `</think>` is the one token it may write (`constraint::Bounded`), in every round, with
+  tools or without. A turn is kept as its tokens, the forced one among them.
 - **Its images** are specified by what LiteRT-LM does with this bundle, the only
   implementation it has (`models::qwen4::image`, `models::qwen4::vision`):
   - the size is Gemma 4's rule with other numbers: scaled to the most pixels the image's
@@ -585,7 +589,7 @@ like with it up is still checked by hand.
 (`Agent::thinking`); the prompt after a tool's result opens the thought channel itself when
 thinking is on, and the format reads what follows as thought; thinking streams apart from
 the answer; `constraint::Bounded` (`Gemma4::thinking_tokens`) closes a thought after a budget
-of tokens, riding on the tool grammar. `parse_response` drops a trailing `<eos>` and reads a
+of tokens, with tools (on their grammar) or without. `parse_response` drops a trailing `<eos>` and reads a
 thought the model did not close as thought to its end.
 
 ## Build
@@ -643,8 +647,7 @@ in the log.
   cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
-- **Qwen4: a bound on its thinking, and video.** Keep. (Its encoder takes two frames; barz
-  gives it one image twice.)
+- **Qwen4: video.** Keep. (Its encoder takes two frames; barz gives it one image twice.)
 - **The GPU's cache folder through the assistant, and Qwen4's speed on Linux.** Measure:
   `GpuOptions::serialization_dir` (where the delegate keeps its compiled programs, which
   shortens a load) is the driver's option and no key of the assistant's configuration yet.
@@ -973,6 +976,14 @@ Each entry: the decision, why, and what it rests on. Newest last.
   answer. So barz keeps full precision, and what would be faster is another runtime or a
   faster delegate, not another way of driving this one. (A cache kept in half precision
   is now zeroed, saved and put back as bytes, so it loads; it did not.)
+- **A bound on thinking holds without tools, and Qwen4 has one.** The bound was part of the
+  tool grammar's turn, so a turn with no tools was never bound; now a format says what a
+  turn is held to, tools or none (`Format::grammar`), for Gemma 4 as for Qwen4. Qwen4, its
+  thought closed for it after 16 tokens in the middle of a sum ("17 - 5 + 9 = 21 sheep.
+  2"), went on to the same worked answer it gives unbound, and to a tool call and an
+  answer from its result: no thought ran on as the answer, as Gemma 4's has. It thinks
+  little of its own accord (47 tokens on that question), so the bound is a ceiling more
+  than a brake.
 - **Qwen4's images are LiteRT-LM's, but for the resize.** There is no float reference to
   hold them to, so what the bundle's own runtime does is the specification: its size rule,
   its squares and positions, the image given as both frames, the per-layer embedder asked

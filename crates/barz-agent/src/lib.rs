@@ -100,7 +100,9 @@ pub trait Format: fmt::Debug {
     fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error>;
     /// The tokens a turn stops at.
     fn stop(&self) -> &[TokenId];
-    /// A grammar keeping the model's tool calls to `tools`, if the family has one.
+    /// What the model's turn is held to, if anything: a grammar keeping its tool calls to
+    /// `tools` (none are given when calls are not to be held), and what the format itself
+    /// bounds (its thinking).
     fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error>;
     /// The text of `tokens` as a user sees it, for streaming: none of the turn's markup.
     fn text(&self, tokens: &[TokenId]) -> String;
@@ -478,10 +480,13 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 round,
                 inputs: prompt.len(),
             });
-            let mut grammar = match self.options.constrain_tools && !self.tools.is_empty() {
-                true => self.format.grammar(&self.conversation.tools)?,
-                false => None,
+            // The tools' grammar, if their calls are held to it, and whatever else the
+            // format holds a turn to (a bound on its thinking), with tools or without.
+            let constrained: &[Tool] = match self.options.constrain_tools {
+                true => &self.conversation.tools,
+                false => &[],
             };
+            let mut grammar = self.format.grammar(constrained)?;
             let mut unconstrained = barz_gen::constraint::Unconstrained;
             let constraint: &mut dyn Constraint = match grammar.as_deref_mut() {
                 Some(g) => g,

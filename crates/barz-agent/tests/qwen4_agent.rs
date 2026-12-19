@@ -36,6 +36,11 @@ fn agent(device: Device) -> Agent<BundleLm, Qwen4> {
 /// The agent, taking images, if `vision` says where its vision models run, as 280 tokens
 /// each.
 fn seeing(device: Device, vision: Option<Accelerators>) -> Agent<BundleLm, Qwen4> {
+    built(device, vision, None)
+}
+
+/// The agent, its thinking held to `thinking_tokens` if any.
+fn built(device: Device, vision: Option<Accelerators>, thinking_tokens: Option<usize>) -> Agent<BundleLm, Qwen4> {
     let dir = barz_testing::data_path("BARZ_QWEN4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
@@ -50,7 +55,7 @@ fn seeing(device: Device, vision: Option<Accelerators>) -> Agent<BundleLm, Qwen4
     };
     // Eight threads: on one, the default, a model this size writes a token in seconds.
     options.cpu.num_threads = Some(8);
-    let mut format = Qwen4::new(tokenizer).unwrap();
+    let mut format = Qwen4::new(tokenizer).unwrap().thinking_tokens(thinking_tokens);
     if let Some(accelerators) = vision {
         let mut vision = VisionOptions {
             accelerators,
@@ -382,4 +387,89 @@ fn a_tool_has_it_find_a_thing(mut agent: Agent<BundleLm, Qwen4>) {
     assert_eq!(rebuilt, 0);
     let (kept, prefilled) = rounds[1];
     assert!(kept > 260 && prefilled < 80, "{rounds:?}");
+}
+
+#[test]
+fn a_thought_past_its_bound_is_closed_and_an_answer_follows_on_the_cpu() {
+    if absent("BARZ_QWEN4_BUNDLE") {
+        return;
+    }
+    a_thought_past_its_bound_is_closed(|bound| built(Device::Cpu, None, bound));
+}
+
+#[test]
+fn a_thought_past_its_bound_is_closed_and_an_answer_follows_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    a_thought_past_its_bound_is_closed(|bound| barz_testing::on_gpu_hardware(|| built(Device::Gpu, None, bound)));
+}
+
+/// A question the model thinks about at length, with no tools: unbound it thinks for more
+/// than the bound; bound, its thought is closed at the bound and it answers all the same.
+/// Then with a tool, whose grammar the bound sits on: the same.
+fn a_thought_past_its_bound_is_closed(agent: impl Fn(Option<usize>) -> Agent<BundleLm, Qwen4>) {
+    const BOUND: usize = 16;
+    let question = "A farmer has 17 sheep and 4 pens. He sells 5 sheep, buys 9, then splits them evenly among \
+                    the pens, keeping the remainder in the yard. How many sheep are in each pen, and how many \
+                    in the yard?";
+    let dir = barz_testing::data_path("BARZ_QWEN4_BUNDLE");
+    let tokenizer = Tokenizer::from_bundle(&Bundle::open(dir.join("model.litertlm")).unwrap()).unwrap();
+    let ask = |agent: &mut Agent<BundleLm, Qwen4>, text: &str| {
+        let mut thought = String::new();
+        let reply = agent
+            .send(text, &[], |event| {
+                if let Event::Thinking(delta) = event {
+                    thought.push_str(delta);
+                }
+            })
+            .unwrap();
+        let thought_tokens = tokenizer.encode(&thought).len();
+        eprintln!(
+            "thought ({thought_tokens} tokens): {thought:?}\nanswer: {:?}",
+            reply.text
+        );
+        (reply, thought_tokens)
+    };
+
+    let mut free = agent(None);
+    free.thinking(true);
+    let (reply, unbound) = ask(&mut free, question);
+    assert!(
+        unbound > BOUND * 2,
+        "it thought for {unbound} tokens unbound: no test of a bound"
+    );
+    assert!(reply.text.contains('5') && reply.text.contains('1'), "{reply:?}");
+    drop(free);
+
+    let mut bound = agent(Some(BOUND));
+    bound.thinking(true);
+    let (reply, thought) = ask(&mut bound, question);
+    // The thought's text, tokenized apart from what came before it, may differ by a token.
+    assert!(thought <= BOUND + 2, "{thought} tokens of thought, bound to {BOUND}");
+    assert!(
+        thought >= BOUND - 2,
+        "it was closed at the bound, not before: {thought}"
+    );
+    assert!(!reply.text.trim().is_empty(), "an answer follows: {reply:?}");
+    assert!(!reply.text.contains("think>"), "{reply:?}");
+    assert!(reply.text.contains('5') && reply.text.contains('1'), "{reply:?}");
+
+    // With a tool: the call is still held to its schema, and each round's thought to the bound.
+    bound.tool(
+        json!({"type": "function", "function": {
+            "name": "get_weather",
+            "description": "Gets the current weather in a city.",
+            "parameters": {"type": "object", "properties": {
+                "city": {"type": "string", "description": "The city's name."}
+            }, "required": ["city"]}
+        }}),
+        |arguments| {
+            let city = arguments.get("city").and_then(Value::as_str).unwrap_or_default();
+            json!({"city": city, "celsius": -4, "sky": "clear"})
+        },
+    );
+    let (reply, _) = ask(&mut bound, "Use the tool: what's the weather in Oslo right now?");
+    assert_eq!(reply.tool_calls, 1, "{reply:?}");
+    assert!(reply.text.contains("-4") || reply.text.contains("−4"), "{reply:?}");
 }

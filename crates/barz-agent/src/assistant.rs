@@ -43,8 +43,8 @@ pub struct Config {
     /// Whether the model thinks before it answers or calls a tool (`Agent::thinking`): slower,
     /// and what lets it take a request in steps.
     pub thinking: bool,
-    /// The most tokens it may think before each answer or call (`Gemma4::thinking_tokens`),
-    /// or no bound.
+    /// The most tokens it may think before each answer or call (`Gemma4::thinking_tokens`,
+    /// `Qwen4::thinking_tokens`), or no bound.
     pub thinking_tokens: Option<usize>,
     /// A file every event is appended to.
     pub events: Option<PathBuf>,
@@ -262,10 +262,9 @@ impl Assistant {
                 )
             }
             Family::Qwen4 => {
-                if config.thinking_tokens.is_some() {
-                    return Err("a bound on thinking; barz has none for Qwen4 yet".into());
-                }
-                let qwen4 = Qwen4::new(tokenizer).map_err(|e| e.to_string())?;
+                let qwen4 = Qwen4::new(tokenizer)
+                    .map_err(|e| e.to_string())?
+                    .thinking_tokens(config.thinking_tokens);
                 // A bundle cut down to text has no vision models, and takes no photo.
                 if !qwen4_vision::present(&bundle) {
                     Box::new(qwen4)

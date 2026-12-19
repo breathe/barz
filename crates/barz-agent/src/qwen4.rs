@@ -4,7 +4,7 @@
 use crate::{Error, Format, Image, LabelledBox, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
-use barz_gen::constraint::Constraint;
+use barz_gen::constraint::{Bounded, Constraint, Unconstrained};
 use barz_gen::grammar::TokenTexts;
 use barz_gen::models::qwen4::vision::Qwen4Vision;
 use barz_gen::models::qwen4::{self, ToolGrammar, detection, image};
@@ -30,6 +30,8 @@ pub struct Qwen4 {
     /// The tokenizer's texts for the tool grammar, made at the first turn that needs one
     /// and kept: the grammar is built anew each round, its index is not.
     texts: OnceLock<Arc<TokenTexts>>,
+    /// The most tokens the model may think before each answer or call, if it is bound.
+    thinking_tokens: Option<usize>,
 }
 
 impl Qwen4 {
@@ -53,7 +55,16 @@ impl Qwen4 {
             thinking: false,
             tools: Vec::new(),
             texts: OnceLock::new(),
+            thinking_tokens: None,
         })
+    }
+
+    /// Holds the model's thinking to `tokens` before each answer or tool call: past that its
+    /// thought is closed for it (`</think>` is the one token it may write) and it must go
+    /// on. With tools or without.
+    pub fn thinking_tokens(mut self, tokens: Option<usize>) -> Self {
+        self.thinking_tokens = tokens;
+        self
     }
 
     /// Takes images, through `vision` (the bundle's), each as at most `image_tokens` tokens
@@ -146,14 +157,36 @@ impl Format for Qwen4 {
 
     fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
         let format = |e: qwen4::Error| Error::Format(e.to_string());
-        let texts = match self.texts.get() {
-            Some(texts) => texts.clone(),
-            None => {
-                let texts = Arc::new(qwen4::grammar::token_texts(&self.tokenizer).map_err(format)?);
-                self.texts.get_or_init(|| texts).clone()
+        let grammar: Option<Box<dyn Constraint>> = match tools.is_empty() {
+            true => None,
+            false => {
+                let texts = match self.texts.get() {
+                    Some(texts) => texts.clone(),
+                    None => {
+                        let texts = Arc::new(qwen4::grammar::token_texts(&self.tokenizer).map_err(format)?);
+                        self.texts.get_or_init(|| texts).clone()
+                    }
+                };
+                Some(Box::new(ToolGrammar::with_texts(tools, texts).map_err(format)?))
             }
         };
-        Ok(Some(Box::new(ToolGrammar::with_texts(tools, texts).map_err(format)?)))
+        // The prompt opened the thought, when thinking is on: it is bound from the first
+        // token, with tools or without.
+        let Some(budget) = self.thinking_tokens else {
+            return Ok(grammar);
+        };
+        let mark = |piece: &str| {
+            self.tokenizer
+                .piece_to_id(piece)
+                .ok_or_else(|| Error::Format(format!("the tokenizer has no {piece}")))
+        };
+        Ok(Some(Box::new(Bounded::new(
+            grammar.unwrap_or_else(|| Box::new(Unconstrained)),
+            mark("<think>")?,
+            mark("</think>")?,
+            budget,
+            self.thinking,
+        ))))
     }
 
     fn text(&self, tokens: &[TokenId]) -> String {
