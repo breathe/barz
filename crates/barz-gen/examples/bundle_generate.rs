@@ -10,7 +10,8 @@
 //! backslash-n in it is a line break), and the model writes on from it, greedily, on the
 //! CPU (or, with GPU_CACHE_DIR, on the GPU, which keeps its own form of the model in that
 //! folder), until STOP_PIECE (`<|im_end|>` by default) or MAX_TOKENS (64). It prints what it
-//! wrote, each token's id, and the two speeds.
+//! wrote, each token's id, the two speeds, and how much of the time was the decoder's runs.
+//! With `BARZ_GENERATE_HALF_PRECISION` set, the GPU computes in half precision.
 use barz_gen::bundle::{BundleLm, Options};
 use barz_gen::causal_lm::Input;
 use barz_gen::sampler::{Sampler, SamplerState};
@@ -51,6 +52,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to_str()
             .map(|p| p.replace('/', "_"));
     }
+    // The GPU's arithmetic in half precision, not the full that barz asks for.
+    if std::env::var_os("BARZ_GENERATE_HALF_PRECISION").is_some() {
+        options.gpu.precision = Some(barz_litert::GpuPrecision::Fp16);
+    }
     let loading = Instant::now();
     let lm = BundleLm::load(&bundle, options)?;
     eprintln!("loaded in {:.1} s", loading.elapsed().as_secs_f64());
@@ -67,6 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let first = first.unwrap_or(start);
     println!("{}", tokenizer.decode(&out)?);
     eprintln!("tokens {out:?}, stopped by {stopped:?}");
+    let timings = session.lm().timings();
+    eprintln!(
+        "of {:.2} s after the first token: decoder {:.2} s, inputs {:.2} s, {} runs",
+        first.elapsed().as_secs_f64(),
+        timings.decoder.as_secs_f64(),
+        timings.inputs.as_secs_f64(),
+        timings.runs
+    );
     eprintln!(
         "read {} inputs at {:.1} a second, wrote {} tokens at {:.1} a second",
         prompt.len(),

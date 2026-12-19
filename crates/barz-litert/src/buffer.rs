@@ -29,6 +29,41 @@ impl TensorBuffer {
         Ok(size)
     }
 
+    /// Locks the buffer for reading, as its bytes whatever they hold: for copying a buffer
+    /// out whole. (An accelerator may keep a tensor in another form than its type says: a
+    /// float32 tensor in half precision is half the bytes.)
+    pub fn bytes(&self) -> Result<ReadLock<'_, u8>> {
+        let (ptr, len) = self.lock_bytes(sys::LiteRtTensorBufferLockMode::kLiteRtTensorBufferLockModeRead)?;
+        Ok(ReadLock {
+            buffer: self.raw,
+            ptr,
+            len,
+            _borrow: PhantomData,
+        })
+    }
+
+    /// Locks the buffer for writing, as its bytes: for filling it or copying one back.
+    pub fn bytes_mut(&mut self) -> Result<WriteLock<'_, u8>> {
+        let (ptr, len) = self.lock_bytes(sys::LiteRtTensorBufferLockMode::kLiteRtTensorBufferLockModeWrite)?;
+        Ok(WriteLock {
+            buffer: self.raw,
+            ptr,
+            len,
+            _borrow: PhantomData,
+        })
+    }
+
+    fn lock_bytes(&self, mode: sys::LiteRtTensorBufferLockMode::Type) -> Result<(*mut u8, usize)> {
+        let size = self.size()?;
+        let mut host = ptr::null_mut();
+        unsafe { call!(LiteRtLockTensorBuffer(self.raw, &mut host, mode))? };
+        if host.is_null() {
+            unsafe { sys::LiteRtUnlockTensorBuffer(self.raw) };
+            return Err(Error::Invalid("LiteRT gave a null host address".into()));
+        }
+        Ok((host.cast(), size))
+    }
+
     /// Locks the buffer for reading, as `[T]`.
     pub fn read<T: Element>(&self) -> Result<ReadLock<'_, T>> {
         let (ptr, len) = self.lock::<T>(sys::LiteRtTensorBufferLockMode::kLiteRtTensorBufferLockModeRead)?;

@@ -942,3 +942,13 @@ Each entry: the decision, why, and what it rests on. Newest last.
   iPhone 16 Pro's tests (138 in 34 of 34 binaries) and x86_64-linux's 71 checks pass with
   it, the WebGPU accelerator built from its source as before, and Qwen4's GPU tests on the
   Radeon through WebGPU among them.
+- **Qwen4's speed on the M5's GPU is the delegate's: 78 to 84 tokens a second, whatever
+  barz changes.** Over an answer of 400 tokens (`examples/bundle_generate.rs`): 68 a
+  second in a first run, while the per-layer embedder's 10 GB table is paged in, and 78 to
+  84 after. All but a hundredth of the time is inside the decoder's runs, 12 ms each;
+  barz's own part (embedding lookups, the mask, reading the logits back) is 0.03 s of 5.
+  The context's length changes nothing (1,024, 4,096 and 32,768 positions alike), and
+  half precision on the GPU next to nothing (84 against 81), at the cost of another
+  answer. So barz keeps full precision, and what would be faster is another runtime or a
+  faster delegate, not another way of driving this one. (A cache kept in half precision
+  is now zeroed, saved and put back as bytes, so it loads; it did not.)

@@ -43,7 +43,7 @@
 use crate::causal_lm::{CausalLm, Error, Input, Result, Saved, Stages};
 use crate::tokenizer::TokenId;
 use barz_litert::{
-    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, ElementType, Environment, EnvironmentOptions, F16,
+    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, ElementType, Environment, EnvironmentOptions,
     GpuOptions, GpuPrecision, MagicNumber, Signature, TensorBuffer, XnnpackFlags,
 };
 use barz_litertlm::Bundle;
@@ -544,12 +544,8 @@ impl Cache {
     }
 }
 
-/// A cache buffer's values, saved.
-enum Held {
-    F32(Vec<f32>),
-    I8(Vec<i8>),
-    F16(Vec<F16>),
-}
+/// A cache buffer's bytes, saved.
+type Held = Vec<u8>;
 
 /// A cache saved whole ([`CausalLm::save`]): every buffer's values, the position, and the
 /// tokens before it. The keys' and values' buffers are saved at their whole length, which
@@ -568,13 +564,9 @@ fn is_state(name: &str) -> bool {
 
 /// Fills a cache buffer with zeros, whatever it holds: f32 in barz's conversion of Gemma 4,
 /// int8 in the bundles Google publishes, which quantize the cache, float16 in Qwen4's indexes.
-fn zero(buffer: &mut TensorBuffer, name: &str) -> Result<()> {
-    match buffer.tensor_type().map_err(runtime)?.element {
-        ElementType::Float32 => buffer.write::<f32>().map_err(runtime)?.fill(0.0),
-        ElementType::Int8 => buffer.write::<i8>().map_err(runtime)?.fill(0),
-        ElementType::Float16 => buffer.write::<F16>().map_err(runtime)?.fill(F16(0)),
-        other => return Err(invalid(format!("a {name:?} cache of {other:?}"))),
-    }
+fn zero(buffer: &mut TensorBuffer, _name: &str) -> Result<()> {
+    // Every form a cache is kept in (float32, half floats, int8) is zero as zero bytes.
+    buffer.bytes_mut().map_err(runtime)?.fill(0);
     Ok(())
 }
 
@@ -910,14 +902,7 @@ impl CausalLm for BundleLm {
         if self.cache.rewindable() {
             return Ok(None);
         }
-        let keep = |buffer: &TensorBuffer| -> Result<Held> {
-            Ok(match buffer.tensor_type().map_err(runtime)?.element {
-                ElementType::Float32 => Held::F32(buffer.read::<f32>().map_err(runtime)?.to_vec()),
-                ElementType::Int8 => Held::I8(buffer.read::<i8>().map_err(runtime)?.to_vec()),
-                ElementType::Float16 => Held::F16(buffer.read::<F16>().map_err(runtime)?.to_vec()),
-                other => return Err(invalid(format!("a cache of {other:?}"))),
-            })
-        };
+        let keep = |buffer: &TensorBuffer| -> Result<Held> { Ok(buffer.bytes().map_err(runtime)?.to_vec()) };
         Ok(Some(Saved(Box::new(SavedCache {
             position: self.position,
             recent: self.recent.clone(),
@@ -938,27 +923,11 @@ impl CausalLm for BundleLm {
             .filter(|s| s.buffers.len() == self.cache.buffers.len() && s.states.len() == self.cache.states.len())
             .ok_or_else(|| invalid("a saved cache that is not this model's"))?;
         let put = |held: &Held, buffer: &mut TensorBuffer| -> Result<()> {
-            let fits = |len: usize, held: usize| match len == held {
-                true => Ok(()),
-                false => Err(invalid("a saved cache of another size")),
-            };
-            match held {
-                Held::F32(values) => {
-                    let mut into = buffer.write::<f32>().map_err(runtime)?;
-                    fits(into.len(), values.len())?;
-                    into.copy_from_slice(values);
-                }
-                Held::I8(values) => {
-                    let mut into = buffer.write::<i8>().map_err(runtime)?;
-                    fits(into.len(), values.len())?;
-                    into.copy_from_slice(values);
-                }
-                Held::F16(values) => {
-                    let mut into = buffer.write::<F16>().map_err(runtime)?;
-                    fits(into.len(), values.len())?;
-                    into.copy_from_slice(values);
-                }
+            let mut into = buffer.bytes_mut().map_err(runtime)?;
+            if into.len() != held.len() {
+                return Err(invalid("a saved cache of another size"));
             }
+            into.copy_from_slice(held);
             Ok(())
         };
         for (held, buffer) in saved.buffers.iter().zip(&mut self.cache.buffers) {
