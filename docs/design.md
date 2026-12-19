@@ -254,10 +254,13 @@ driver takes it, by what its bundle shows:
   and, with tools, how to call them; thinking in `<think>…</think>`, opened by the prompt
   and dropped from every past turn; a call as
   `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`, a
-  value text whatever it stands for, so it is read back by its declared type. It is written
-  so that a conversation's rendering only grows, which a cache that cannot be cut back
-  needs: a tool agent's turns each run only what is new. (Turning thinking on or off
-  changes the first line, and that turn runs the whole conversation again.) `render` is
+  value text whatever it stands for, so it is read back by its declared type. A cache that
+  cannot be cut back needs a conversation's prompt only to grow, and the template alone
+  does not give that: it writes a past turn without its thinking and trimmed, which is not
+  what the model wrote. So the agent keeps each turn as the tokens the model wrote
+  (`Message::written`) and `qwen4::prompt` puts them back as they are; a tool agent's turns
+  then each run only what is new. (Turning thinking on or off changes the first line, and
+  that turn runs the whole conversation again.) `render` is
   checked string-exact against the template run by Jinja, and against what LiteRT-LM itself
   rendered for four conversations (`nix/testdata/qwen4-chat.nix`).
 - **Its tool grammar** (`models::qwen4::ToolGrammar`): a parameter's value is text between
@@ -906,3 +909,14 @@ Each entry: the decision, why, and what it rests on. Newest last.
   the one saved to the bit (the next logits are those of a run nothing came between). In
   the agent a tool's question now costs itself: the round after it kept 236 inputs and ran
   19. A cache that can be cut back saves nothing and behaves as before.
+- **A turn the model wrote goes back into Qwen4's prompt as its tokens, not rendered
+  again.** The template was said to make a conversation's rendering only grow. It does not
+  once the model thinks: on x86_64-linux Qwen4 thought before a call ("Call the tool."),
+  the next round's prompt rendered that turn with its thinking dropped, the cache no longer
+  matched, and the whole conversation ran again (on the Mac the model happened not to
+  think, and the test passed). LiteRT-LM never meets this, since it renders only what is
+  new and never compares; barz compares the whole prompt with the cache, which is what
+  lets one session serve any change. So the message keeps the tokens (`Message::written`),
+  the family's prompt splices them in at special tokens, and what was read of the turn
+  (its text, its calls) is for everything else. Gemma 4, whose cache is cut back for the
+  price of the difference, still renders every turn.

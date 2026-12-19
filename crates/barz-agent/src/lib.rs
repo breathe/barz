@@ -111,6 +111,12 @@ pub trait Format: fmt::Debug {
     }
     /// What the model wrote in a turn.
     fn read(&self, tokens: &[TokenId]) -> Result<Response, Error>;
+    /// The turn the model wrote as `tokens`, as its message keeps it (`Message::written`),
+    /// for a family whose prompt puts a past turn back as it was written; none (the default)
+    /// for one that renders every turn from what was read of it.
+    fn written(&self, _tokens: &[TokenId]) -> Result<Option<Vec<TokenId>>, Error> {
+        Ok(None)
+    }
     /// The question that has the model place boxes around `what` in an image, in the form
     /// the family was trained to answer; none (the default) for a family with no such form.
     fn detection_question(&self, _what: &str) -> Option<String> {
@@ -142,6 +148,9 @@ impl<F: Format + ?Sized> Format for Box<F> {
     }
     fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
         (**self).read(tokens)
+    }
+    fn written(&self, tokens: &[TokenId]) -> Result<Option<Vec<TokenId>>, Error> {
+        (**self).written(tokens)
     }
     fn detection_question(&self, what: &str) -> Option<String> {
         (**self).detection_question(what)
@@ -543,6 +552,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             let mut reply = Message::text(Role::Assistant, response.content.clone());
             reply.reasoning = response.reasoning.clone();
             reply.tool_calls = response.tool_calls.clone();
+            reply.written = self.format.written(&out)?;
             if response.tool_calls.is_empty() || stop == Stop::Length {
                 self.push(reply);
                 on_event(&Event::TurnEnd { usage });

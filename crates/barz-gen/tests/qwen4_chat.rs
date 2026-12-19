@@ -89,6 +89,7 @@ fn message(m: &Value) -> Message {
         tool_responses,
         tool_call_id: str_of(&m["tool_call_id"]),
         name: str_of(&m["name"]),
+        written: None,
     }
 }
 

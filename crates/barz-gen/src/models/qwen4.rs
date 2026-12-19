@@ -32,6 +32,7 @@ pub use grammar::ToolGrammar;
 
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
 use crate::models::py;
+use crate::tokenizer::{TokenId, Tokenizer};
 use serde_json::{Map, Value};
 
 /// What the template cannot render.
@@ -83,6 +84,67 @@ fn tool_result(text: &str) -> String {
 
 /// Renders `conversation` as Qwen4's template does.
 pub fn render(conversation: &Conversation) -> Result<String, Error> {
+    let segments = segments(conversation, false)?;
+    Ok(segments
+        .into_iter()
+        .map(|segment| match segment {
+            Segment::Text(text) => text,
+            Segment::Written(_) => unreachable!("not asked for"),
+        })
+        .collect())
+}
+
+/// `conversation` as the tokens of its prompt: [`render`]'s text in `tokenizer`'s tokens,
+/// but for each assistant message that keeps the tokens the model wrote it as
+/// ([`Message::written`]), which stand as they are, not rendered again from what was read
+/// of them. The template writes a past turn without its thinking and trimmed, which is not
+/// what the model wrote: rendered so, a turn the cache holds would have to be run again,
+/// and with it, on a cache that cannot be cut back, the whole conversation.
+///
+/// The tokens join the text around them at special tokens (a turn's opening and its
+/// thinking's), where the tokenizer splits the same whatever is on either side.
+pub fn prompt(conversation: &Conversation, tokenizer: &Tokenizer) -> Result<Vec<TokenId>, Error> {
+    let mut tokens = Vec::new();
+    for segment in segments(conversation, true)? {
+        match segment {
+            Segment::Text(text) => tokens.extend(tokenizer.encode(&text)),
+            Segment::Written(written) => tokens.extend_from_slice(written),
+        }
+    }
+    Ok(tokens)
+}
+
+/// What an assistant's turn the model wrote is kept as ([`Message::written`]): what the
+/// prompt put after the turn's opening (the thinking's mark, closed too if thinking was
+/// off), then `generated`, the turn's end added if it did not end with it.
+pub fn written(generated: &[TokenId], thinking: bool, tokenizer: &Tokenizer) -> Result<Vec<TokenId>, Error> {
+    let id = |piece: &str| {
+        tokenizer
+            .piece_to_id(piece)
+            .ok_or_else(|| Error(format!("the tokenizer has no {piece}")))
+    };
+    let mut tokens = vec![id("<think>")?];
+    if !thinking {
+        tokens.push(id("</think>")?);
+    }
+    tokens.extend_from_slice(generated);
+    let end = id(STOP[0])?;
+    if tokens.last() != Some(&end) {
+        tokens.push(end);
+    }
+    Ok(tokens)
+}
+
+/// A stretch of a rendered conversation: text, or the tokens of a turn as it was written.
+enum Segment<'a> {
+    Text(String),
+    Written(&'a [TokenId]),
+}
+
+/// `conversation` as the template renders it, in stretches: all text, unless `written`
+/// asks for the turns that keep their tokens as those tokens.
+fn segments(conversation: &Conversation, written: bool) -> Result<Vec<Segment<'_>>, Error> {
+    let mut done = Vec::new();
     let effort = if conversation.enable_thinking { "high" } else { "off" };
     let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
     if !conversation.tools.is_empty() {
@@ -107,7 +169,15 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
                 format_content(&message.content, &mut out);
                 out.push_str("<|im_end|>\n");
             }
-            Role::Assistant => assistant(message, conversation.preserve_thinking, &mut out),
+            Role::Assistant => match (&message.written, written) {
+                (Some(tokens), true) => {
+                    out.push_str("<|im_start|>assistant\n");
+                    done.push(Segment::Text(std::mem::take(&mut out)));
+                    done.push(Segment::Written(tokens));
+                    out.push('\n');
+                }
+                _ => assistant(message, conversation.preserve_thinking, &mut out),
+            },
             Role::Tool => match &message.content {
                 // Each part a result of its own, as the template takes a list of them.
                 Content::Parts(parts) => {
@@ -134,7 +204,8 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
             out.push_str("</think>");
         }
     }
-    Ok(out)
+    done.push(Segment::Text(out));
+    Ok(done)
 }
 
 fn assistant(message: &Message, preserve_thinking: bool, out: &mut String) {

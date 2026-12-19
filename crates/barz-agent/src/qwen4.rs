@@ -72,14 +72,22 @@ impl Format for Qwen4 {
         if !images.is_empty() {
             return Err(Error::Format("an image; barz does not yet give Qwen4 images".into()));
         }
-        let text = qwen4::render(&Conversation {
+        let conversation = Conversation {
             add_generation_prompt: true,
             ..conversation.clone()
-        })
-        .map_err(|e| Error::Format(e.to_string()))?;
+        };
+        let tokens = qwen4::prompt(&conversation, &self.tokenizer).map_err(|e| Error::Format(e.to_string()))?;
         self.thinking = conversation.enable_thinking;
         self.tools = conversation.tools.clone();
-        Ok(Input::tokens(&self.tokenizer.encode(&text)))
+        Ok(Input::tokens(&tokens))
+    }
+
+    // A past turn goes back into the prompt as the model wrote it, thinking and all: its
+    // cache cannot be cut back, so it is never to be shown another rendering of a turn.
+    fn written(&self, tokens: &[TokenId]) -> Result<Option<Vec<TokenId>>, Error> {
+        qwen4::written(tokens, self.thinking, &self.tokenizer)
+            .map(Some)
+            .map_err(|e| Error::Format(e.to_string()))
     }
 
     fn stop(&self) -> &[TokenId] {

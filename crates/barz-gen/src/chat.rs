@@ -77,6 +77,11 @@ pub struct Message {
     /// For a `Tool` message: the call it answers, and the tool's name.
     pub tool_call_id: Option<String>,
     pub name: Option<String>,
+    /// For an assistant's message the model wrote: the tokens it wrote it as, from where its
+    /// turn opened through where it ended, if whoever kept the message kept them. A family
+    /// whose renderer puts them back as they are shows the model its own turn exactly, and
+    /// a cache that holds that turn is never asked for another rendering of it.
+    pub written: Option<Vec<crate::tokenizer::TokenId>>,
 }
 
 impl Message {
@@ -90,6 +95,7 @@ impl Message {
             tool_responses: Vec::new(),
             tool_call_id: None,
             name: None,
+            written: None,
         }
     }
 }

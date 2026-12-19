@@ -333,3 +333,60 @@ fn the_tool_grammar_refuses_schemas_it_cannot_constrain_fully() {
         assert!(ToolGrammar::with_texts(&[tool], TEXTS.clone()).is_err(), "{why}");
     }
 }
+
+/// A turn the model wrote goes back into the next prompt as the tokens it wrote, so the
+/// next prompt is the last one, what the model wrote after it, and more: whatever the model
+/// wrote (thinking, blank lines, spaces the template would have trimmed away), and whether
+/// thinking was on or off.
+#[test]
+fn a_prompt_holding_a_turn_as_written_only_grows() {
+    use barz_gen::chat::{Conversation, Message, Role};
+    use barz_gen::models::qwen4;
+    if absent("BARZ_QWEN4_TOKENIZER_TESTDATA") {
+        return;
+    }
+    let t = &*TOKENIZER;
+    for (thinking, wrote) in [
+        (
+            true,
+            "The user asks for a capital.\nIt is Paris.\n</think>\n\n  Paris, of course. \n<|im_end|>",
+        ),
+        (
+            true,
+            "Call the tool.</think>\n\n<tool_call>\n<function=f>\n</function>\n</tool_call><|im_end|>",
+        ),
+        (false, "\n Paris. <|im_end|>"),
+        // Cut off before its end: the turn is ended for it.
+        (true, "Still thinking about"),
+    ] {
+        let mut conversation = Conversation {
+            messages: vec![Message::text(Role::User, "The capital of France?")],
+            add_generation_prompt: true,
+            enable_thinking: thinking,
+            ..Conversation::default()
+        };
+        let before = qwen4::prompt(&conversation, t).unwrap();
+        assert_eq!(before, t.encode(&qwen4::render(&conversation).unwrap()));
+        let generated = t.encode(wrote);
+        // The turn as the agent keeps it: what was read of it, and the tokens themselves.
+        let mut reply = Message::text(Role::Assistant, "whatever was read of it");
+        reply.written = Some(qwen4::written(&generated, thinking, t).unwrap());
+        conversation.messages.push(reply);
+        conversation.messages.push(Message::text(Role::User, "And of Spain?"));
+        let after = qwen4::prompt(&conversation, t).unwrap();
+        let held = [before, generated].concat();
+        assert!(
+            after.starts_with(&held),
+            "after {wrote:?} the prompt does not go on from what the cache holds:\n{:?}\n{:?}",
+            t.decode(&held).unwrap(),
+            t.decode(&after).unwrap()
+        );
+        let more = t.decode(&after[held.len()..]).unwrap();
+        assert!(
+            more.ends_with("<|im_start|>user\nAnd of Spain?<|im_end|>\n<|im_start|>assistant\n<think>") || !thinking
+        );
+        // Rendered from what was read of it, as the template would, it does not.
+        conversation.messages[1].written = None;
+        assert!(!qwen4::prompt(&conversation, t).unwrap().starts_with(&held));
+    }
+}
