@@ -639,9 +639,10 @@ in the log.
   batched prefill kernel and the one-row decode kernel quantize the same keys and values
   differently (over three prefilled tokens, 403 of the bytes differ by a sign wrap, 127
   against -128, 6,402 by one, 3,447 by more), so one of them wraps where the other
-  saturates. barz's f32 cache has no such step. Keep: report it to LiteRT with the
-  reproduction, and until it is fixed run Google's bundle on the GPU only knowing a prefilled
-  cache is not the decoded one.
+  saturates. barz's f32 cache has no such step. Keep: report it to LiteRT (a draft with the
+  reproduction, measured again on the LiteRT of 2026-12-17, where the two part by 3.2 of
+  24.7: `docs/upstream/litert-gpu-int8-cache.md`), and until it is fixed run Google's
+  bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
 - **Qwen4: video.** Keep. (Its encoder takes two frames; barz gives it one image twice.)
@@ -1065,3 +1066,9 @@ Each entry: the decision, why, and what it rests on. Newest last.
   followed), in 0.9 to 6.8 s a request. With thinking on, 12: it answered "where is the
   spoon?" in words and did not try to track the bicycle. A session of it is a check
   (`a_session_on_qwen4_on_the_gpu`). On a laptop only: the bundle is 29 GB.
+- **MLX on the M5, for Gemma 4 E2B: faster at 4 bits, slower at 8.** `mlx_lm` 0.32 with
+  mlx-community's conversions, the same prompt, 300 tokens, the machine idle: 220 tokens a
+  second at 4 bits (2.7 GB at its peak) and 153 at 8 (5.0 GB); barz on LiteRT, 169 to 173
+  with its bundle of mixed 4 and 8 bits. So on this model MLX's lead is 1.3 times at most,
+  and is the weights' width as much as the runtime. Qwen4 is not measured: no released
+  `mlx_lm` has its architecture (a pull request does).
