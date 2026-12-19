@@ -40,7 +40,7 @@
 //! passing none, and the kernels write the slots `param_tensor` names. The embedders stay on
 //! the CPU. A model with states is not yet run there.
 
-use crate::causal_lm::{CausalLm, Error, Input, Result, Stages};
+use crate::causal_lm::{CausalLm, Error, Input, Result, Saved, Stages};
 use crate::tokenizer::TokenId;
 use barz_litert::{
     Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, ElementType, Environment, EnvironmentOptions, F16,
@@ -537,6 +537,23 @@ impl Cache {
     }
 }
 
+/// A cache buffer's values, saved.
+enum Held {
+    F32(Vec<f32>),
+    I8(Vec<i8>),
+    F16(Vec<F16>),
+}
+
+/// A cache saved whole ([`CausalLm::save`]): every buffer's values, the position, and the
+/// tokens before it. The keys' and values' buffers are saved at their whole length, which
+/// grows with the context (Qwen4's are 0.5 MB a thousand positions a layer, int8).
+struct SavedCache {
+    position: usize,
+    recent: Vec<i32>,
+    buffers: Vec<Held>,
+    states: Vec<Held>,
+}
+
 /// Whether the cache tensor `name` is a state: any of the cache but a layer's keys or values.
 fn is_state(name: &str) -> bool {
     name.starts_with("kv_cache_") && !(name.starts_with("kv_cache_k_") || name.starts_with("kv_cache_v_"))
@@ -878,6 +895,74 @@ impl CausalLm for BundleLm {
 
     fn rewindable(&self) -> bool {
         self.cache.rewindable()
+    }
+
+    fn save(&mut self) -> Result<Option<Saved>> {
+        // A cache that can be cut back is run on from what it shares: nothing to save.
+        if self.cache.rewindable() {
+            return Ok(None);
+        }
+        let keep = |buffer: &TensorBuffer| -> Result<Held> {
+            Ok(match buffer.tensor_type().map_err(runtime)?.element {
+                ElementType::Float32 => Held::F32(buffer.read::<f32>().map_err(runtime)?.to_vec()),
+                ElementType::Int8 => Held::I8(buffer.read::<i8>().map_err(runtime)?.to_vec()),
+                ElementType::Float16 => Held::F16(buffer.read::<F16>().map_err(runtime)?.to_vec()),
+                other => return Err(invalid(format!("a cache of {other:?}"))),
+            })
+        };
+        Ok(Some(Saved(Box::new(SavedCache {
+            position: self.position,
+            recent: self.recent.clone(),
+            buffers: self.cache.buffers.iter().map(keep).collect::<Result<_>>()?,
+            states: self
+                .cache
+                .states
+                .iter()
+                .map(|(read, _)| keep(read))
+                .collect::<Result<_>>()?,
+        }))))
+    }
+
+    fn restore(&mut self, saved: &Saved) -> Result<()> {
+        let saved = saved
+            .0
+            .downcast_ref::<SavedCache>()
+            .filter(|s| s.buffers.len() == self.cache.buffers.len() && s.states.len() == self.cache.states.len())
+            .ok_or_else(|| invalid("a saved cache that is not this model's"))?;
+        let put = |held: &Held, buffer: &mut TensorBuffer| -> Result<()> {
+            let fits = |len: usize, held: usize| match len == held {
+                true => Ok(()),
+                false => Err(invalid("a saved cache of another size")),
+            };
+            match held {
+                Held::F32(values) => {
+                    let mut into = buffer.write::<f32>().map_err(runtime)?;
+                    fits(into.len(), values.len())?;
+                    into.copy_from_slice(values);
+                }
+                Held::I8(values) => {
+                    let mut into = buffer.write::<i8>().map_err(runtime)?;
+                    fits(into.len(), values.len())?;
+                    into.copy_from_slice(values);
+                }
+                Held::F16(values) => {
+                    let mut into = buffer.write::<F16>().map_err(runtime)?;
+                    fits(into.len(), values.len())?;
+                    into.copy_from_slice(values);
+                }
+            }
+            Ok(())
+        };
+        for (held, buffer) in saved.buffers.iter().zip(&mut self.cache.buffers) {
+            put(held, buffer)?;
+        }
+        for (held, (read, _)) in saved.states.iter().zip(&mut self.cache.states) {
+            put(held, read)?;
+        }
+        self.position = saved.position;
+        self.recent = saved.recent.clone();
+        self.decoded = false;
+        Ok(())
     }
 
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {

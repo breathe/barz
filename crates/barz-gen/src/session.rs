@@ -101,6 +101,23 @@ impl<M: CausalLm> Session<M> {
         Ok(self.logits.insert(logits))
     }
 
+    /// Runs `aside` with the session, for a sequence apart from the one it holds (a question
+    /// on the side), and has the session hold its own again after. A cache that can be saved
+    /// is saved before and put back, to the bit, so the sequence goes on as if nothing had
+    /// come between; one that cannot is left holding what `aside` ran, and the next feed
+    /// runs what the two do not share.
+    pub fn aside<T>(&mut self, aside: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let Some(saved) = self.lm.save()? else {
+            return aside(self);
+        };
+        let held = (self.inputs.clone(), self.logits.clone(), self.last_plan);
+        let result = aside(self);
+        // Put back whether or not it failed: the sequence is not the side question's to lose.
+        self.lm.restore(&saved)?;
+        (self.inputs, self.logits, self.last_plan) = held;
+        result
+    }
+
     /// Feeds `prompt`, then generates up to `max_tokens`, stopping at any of `stop`. Each
     /// token is passed to `on_token`, which returns false to stop. Returns the generated
     /// tokens and why it stopped; the cache then holds the prompt and all of them.

@@ -580,9 +580,10 @@ in the log.
 - **Kotlin over the C interface, and Python.** Keep: Swift wraps the camera's calls
   already; Android and scripts need the same, and a Swift wrapper of `barz.h` itself (tools
   written in Swift) has no user yet.
-- **A side question without losing the conversation's cache.** Measure: `Ask` takes the
-  session's cache, and the conversation is prefilled again after (about a second on the
-  iPhone's GPU, more on a CPU). A second cache for side questions costs its memory.
+- **A side question without losing the conversation's cache, for Gemma 4.** Measure: `Ask`
+  takes the session's cache, and the conversation is prefilled again after (about a second
+  on the iPhone's GPU, more on a CPU). Qwen4's cache is saved and put back
+  (`CausalLm::save`); Gemma 4's could be, at 36 KiB a position in f32.
 - **The thinking bound's closed thought running on as the answer.** Keep, before the bound
   is anyone's default: when `Bounded` closes a thought, the model may write what it was
   thinking as its answer.
@@ -621,9 +622,11 @@ in the log.
   runs one position at a time (10 a second against 35), and padding it is not the same
   computation (the decision log). A bundle with a shorter prefill signature would do it;
   barz converts none.
-- **A state saved and put back** (what LiteRT-LM calls a context): for a model whose cache
-  cannot be cut back, a side question (`Ask`) or a changed turn now costs the whole
-  conversation again. Keep, with Qwen4's agent.
+- **A cache that cannot be cut back, when a conversation's start changes.** Reconsider:
+  turning thinking on or off, or dropping the oldest turns, changes what Qwen4's cache
+  holds from near its first line, and the whole conversation runs again. Saving the cache
+  does not help (what is saved comes after the change). The saved cache's keys and values
+  are also copied whole, which grows with the context.
 - **A tensor-ops trait, MLX and ONNX.** Wait for a model that needs them.
 - **`barz diff`, and stages inside the decoder** (a conversion with intermediate outputs).
   Reconsider: lockstep and the stages barz already sees cover most of it.
@@ -896,3 +899,10 @@ Each entry: the decision, why, and what it rests on. Newest last.
   they are the same bits. A state takes every row a run has, as the driver assumed. So
   barz's remainder goes one position at a time, and LiteRT-LM's own scores carry its
   padding, which is some of why barz's are not its.
+- **A cache that cannot be cut back is saved for a side question and put back.** `Ask`
+  gave Qwen4's cache to the question and the conversation then ran again whole.
+  `CausalLm::save` and `restore` copy the cache out and in (states, keys and values, the
+  position), and `Session::aside` wraps a sequence apart in them; put back, the cache is
+  the one saved to the bit (the next logits are those of a run nothing came between). In
+  the agent a tool's question now costs itself: the round after it kept 236 inputs and ran
+  19. A cache that can be cut back saves nothing and behaves as before.

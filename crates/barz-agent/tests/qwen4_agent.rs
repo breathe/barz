@@ -125,6 +125,56 @@ fn calls_a_tool_and_answers_from_its_result_over_two_turns() {
     assert!(rebuilt.len() <= 1, "{rebuilt:?}");
 }
 
+/// A tool that asks the model something on the side: the question takes the cache, which
+/// cannot be cut back, so the conversation's is saved and put back, and the round after the
+/// tool runs only what is new.
+#[test]
+fn a_tools_side_question_does_not_cost_the_conversation() {
+    if absent("BARZ_QWEN4_BUNDLE") {
+        return;
+    }
+    let mut agent = agent();
+    agent.system("You are a terse assistant. Use the tool to translate.");
+    let asked: Rc<RefCell<Vec<String>>> = Rc::default();
+    let answers = asked.clone();
+    agent.tool_asking(
+        json!({"type": "function", "function": {
+            "name": "translate_to_french",
+            "description": "Translates an English word to French.",
+            "parameters": {"type": "object", "properties": {
+                "word": {"type": "string", "description": "The English word."}
+            }, "required": ["word"]}
+        }}),
+        move |arguments, model| {
+            let word = arguments.get("word").and_then(Value::as_str).unwrap_or_default();
+            let question =
+                format!("Translate the English word \"{word}\" to French. Answer with the French word only.");
+            let answer = model.ask(&question, &[], 16).unwrap();
+            answers.borrow_mut().push(answer.clone());
+            json!({"french": answer.trim()})
+        },
+    );
+    let mut rounds = Vec::new();
+    let mut rebuilt = 0;
+    let reply = agent
+        .send("Use the tool: what is \"cat\" in French?", &[], |event| {
+            eprintln!("{event:?}");
+            match event {
+                Event::Round { kept, prefilled, .. } => rounds.push((*kept, *prefilled)),
+                Event::ContextRebuilt { .. } => rebuilt += 1,
+                _ => {}
+            }
+        })
+        .unwrap();
+    assert_eq!(reply.tool_calls, 1, "{reply:?}");
+    assert!(asked.borrow()[0].to_lowercase().contains("chat"), "{asked:?}");
+    assert!(reply.text.to_lowercase().contains("chat"), "{reply:?}");
+    // The round after the tool kept the conversation and ran only the call and its result.
+    assert_eq!(rebuilt, 0);
+    let (kept, prefilled) = rounds[1];
+    assert!(kept >= rounds[0].1 && prefilled < 80, "{rounds:?}");
+}
+
 #[test]
 fn a_conversation_that_only_grows_never_runs_again() {
     if absent("BARZ_QWEN4_BUNDLE") {

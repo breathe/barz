@@ -84,6 +84,15 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// A cache saved by [`CausalLm::save`]: what the causal LM that made it reads back.
+pub struct Saved(pub Box<dyn std::any::Any>);
+
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Saved")
+    }
+}
+
 /// One sequence's KV cache on a runtime.
 pub trait CausalLm {
     /// The positions the cache holds at most.
@@ -104,6 +113,20 @@ pub trait CausalLm {
     /// again from its start.
     fn rewindable(&self) -> bool {
         true
+    }
+
+    /// The cache as it is, saved whole, to be put back later ([`CausalLm::restore`]) after
+    /// something else has used it: how a cache that cannot be cut back gives way to a
+    /// question on the side and takes its sequence up again. None for a cache that keeps no
+    /// such thing (the default): one that can be cut back is run on from what it shares.
+    fn save(&mut self) -> Result<Option<Saved>> {
+        Ok(None)
+    }
+
+    /// Puts back a cache this causal LM saved: it then holds exactly what it held, to the
+    /// bit. Fails for one that is not its own.
+    fn restore(&mut self, _saved: &Saved) -> Result<()> {
+        Err(Error::Invalid("this causal LM saves no cache".into()))
     }
 
     /// Appends `tokens` to the cache. No logits.

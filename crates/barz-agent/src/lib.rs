@@ -300,9 +300,12 @@ impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
         let prompt = self.format.prompt(&conversation, images)?;
         // Greedy, whatever the conversation samples with: a tool's question has one answer.
         let mut sampler = SamplerState::new(Sampler::Greedy);
+        let stop = self.format.stop();
+        // On a cache that cannot be cut back the conversation's is saved and put back, so
+        // the question costs only itself.
         let (out, _) = self
             .session
-            .generate(&prompt, max_tokens, self.format.stop(), &mut sampler, |_| true)?;
+            .aside(|session| session.generate(&prompt, max_tokens, stop, &mut sampler, |_| true))?;
         Ok(self.format.text(&out))
     }
 

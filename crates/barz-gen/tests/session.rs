@@ -78,6 +78,15 @@ impl CausalLm for Toy {
     fn rewindable(&self) -> bool {
         !self.fixed
     }
+    fn save(&mut self) -> Result<Option<barz_gen::causal_lm::Saved>> {
+        Ok(self
+            .fixed
+            .then(|| barz_gen::causal_lm::Saved(Box::new(self.cache.clone()))))
+    }
+    fn restore(&mut self, saved: &barz_gen::causal_lm::Saved) -> Result<()> {
+        self.cache = saved.0.downcast_ref::<Vec<TokenId>>().expect("its own").clone();
+        Ok(())
+    }
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
         tokens.iter().try_for_each(|&t| self.append(t))
     }
@@ -143,6 +152,28 @@ fn a_cache_that_cannot_be_cut_back_is_emptied_and_run_again() {
     }
     let plan = s.last_plan().unwrap();
     assert_eq!((plan.keep, plan.rewind, plan.prefill), (0, 7, 4));
+}
+
+#[test]
+fn a_sequence_on_the_side_costs_only_itself_where_the_cache_is_saved() {
+    for fixed in [true, false] {
+        let mut s = Session::new(Toy { fixed, ..Toy::new(64) }).unwrap();
+        let conversation = [1, 2, 3, 4, 5, 6, 7];
+        s.feed(&Input::tokens(&conversation)).unwrap();
+        let before = s.lm().computed;
+        let side = [9, 9, 9];
+        let logits = s.aside(|s| Ok(s.feed(&Input::tokens(&side))?.to_vec())).unwrap();
+        assert_eq!(logits, Toy::logits_for(&side));
+        assert_eq!(s.lm().computed - before, 3, "the side sequence ran whole");
+        // The conversation goes on by one turn.
+        let next = [&conversation[..], &[8, 9]].concat();
+        let before = s.lm().computed;
+        let logits = s.feed(&Input::tokens(&next)).unwrap().to_vec();
+        assert_eq!(logits, Toy::logits_for(&next));
+        // A cache that was saved holds the conversation again and runs only the new turn; one
+        // that can be cut back holds the side sequence, and runs the conversation again.
+        assert_eq!(s.lm().computed - before, if fixed { 2 } else { 9 }, "fixed: {fixed}");
+    }
 }
 
 #[test]

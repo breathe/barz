@@ -164,4 +164,16 @@ fn answers_and_runs_again_from_the_start_what_it_cannot_cut_back() {
 
     // What it cannot do is refused, not done wrongly.
     assert!(lm.truncate(lm.position() - 1).is_err());
+
+    // Its cache saved, used for something else, and put back holds what it held to the bit:
+    // the next token's logits are those of a run nothing came between.
+    let next = Input::Token(greatest(&one_by_one) as u32);
+    let saved = lm.save().unwrap().expect("a cache that cannot be cut back is saved");
+    let uninterrupted = lm.decode_input(&next).unwrap().to_vec();
+    lm.truncate(0).unwrap();
+    lm.prefill_inputs(&france).unwrap();
+    lm.restore(&saved).unwrap();
+    assert_eq!(lm.position(), recall.len());
+    let resumed = lm.decode_input(&next).unwrap().to_vec();
+    assert!(resumed == uninterrupted, "a cache put back is the cache saved");
 }
