@@ -9,9 +9,10 @@
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
 use barz_agent::qwen4::Qwen4;
-use barz_agent::{Agent, AgentOptions, Event, Image};
+use barz_agent::{Agent, AgentOptions, Event, Image, Media, Video};
 use barz_gen::bundle::{BundleLm, Device, Options, VisionOptions};
 use barz_gen::chat::Effort;
+use barz_gen::models::qwen4::video;
 use barz_gen::models::qwen4::vision::Qwen4Vision;
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
@@ -512,4 +513,58 @@ fn it_thinks_less_at_a_low_effort_than_at_the_highest_on_the_gpu() {
         thought_at(Effort::XHigh),
     );
     assert!(low <= most, "low {low}, high {high}, xhigh {most}");
+}
+
+/// Six frames of a red square crossing a white field, from the left unless `leftward`, two
+/// a second.
+fn crossing(leftward: bool) -> Video {
+    const FRAMES: usize = 6;
+    let (width, height, side) = (384, 256, 64);
+    let frames = (0..FRAMES)
+        .map(|i| {
+            let step = if leftward { FRAMES - 1 - i } else { i };
+            let left = step * (width - side) / (FRAMES - 1);
+            let mut pixels = vec![255u8; width * height * 3];
+            for y in 96..96 + side {
+                for x in left..left + side {
+                    pixels[(y * width + x) * 3..][..3].copy_from_slice(&[220, 0, 0]);
+                }
+            }
+            Image {
+                width,
+                height,
+                pixels: Arc::from(pixels),
+            }
+        })
+        .collect();
+    Video {
+        frames,
+        seconds: video::times(FRAMES, video::FRAMES_A_SECOND),
+    }
+}
+
+/// A video is seen as frames in time: which way a thing moves is in no one frame, and the
+/// same frames in the other order are the other answer.
+#[test]
+fn says_which_way_a_thing_moves_in_a_video_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    let mut agent = barz_testing::on_gpu_hardware(|| seeing(Device::Gpu, Some(Accelerators::GPU)));
+    let question = "Which way does the red square move across the video: to the left or to the right? \
+                    Answer with one word.";
+    for (leftward, way, other) in [(false, "right", "left"), (true, "left", "right")] {
+        let mut inputs = 0;
+        let reply = agent
+            .send_with(question, &[Media::Video(crossing(leftward))], |event| {
+                eprintln!("{event:?}");
+                if let Event::Prompt { inputs: n, .. } = event {
+                    inputs = *n;
+                }
+            })
+            .unwrap();
+        let lower = reply.text.to_lowercase();
+        assert!(lower.contains(way) && !lower.contains(other), "{:?}", reply.text);
+        eprintln!("moving {way}: a prompt of {inputs} inputs");
+    }
 }

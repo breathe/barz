@@ -1,13 +1,13 @@
-//! Qwen4 as an agent's [`Format`]: its chat format, its images (preprocessed and encoded by
-//! the bundle's vision models, once per image), its tool grammar, and reading its turns.
+//! Qwen4 as an agent's [`Format`]: its chat format, its images and videos (preprocessed and
+//! encoded by the bundle's vision models, once each), its tool grammar, and reading its turns.
 
-use crate::{Error, Format, Image, LabelledBox, Response};
+use crate::{Error, Format, Image, LabelledBox, Media, Response, Video};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::{Bounded, Constraint, Unconstrained};
 use barz_gen::grammar::TokenTexts;
 use barz_gen::models::qwen4::vision::Qwen4Vision;
-use barz_gen::models::qwen4::{self, ToolGrammar, detection, image};
+use barz_gen::models::qwen4::{self, ToolGrammar, VideoRows, detection, image, video};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -22,6 +22,10 @@ pub struct Qwen4 {
     /// Images encoded, by their pixels' address and size: an image is encoded once for as
     /// long as its pixels are shared.
     encoded: HashMap<(usize, usize), Vec<Arc<[f32]>>>,
+    /// Videos encoded, by their frames' pixels' addresses.
+    videos: HashMap<Vec<usize>, VideoRows>,
+    /// The tokens a video takes over all its pairs of frames.
+    video_tokens: usize,
     stop: Vec<TokenId>,
     /// Of the last prompt: whether it left the model's thinking open, and the tools it
     /// offered, by whose declarations a call's parameters are read.
@@ -51,6 +55,8 @@ impl Qwen4 {
             vision: None,
             image_tokens: 0,
             encoded: HashMap::new(),
+            videos: HashMap::new(),
+            video_tokens: video::TOKENS,
             stop,
             thinking: false,
             tools: Vec::new(),
@@ -100,9 +106,42 @@ impl Qwen4 {
         )
         .map_err(|e| Error::Format(e.to_string()))?;
         let rows = vision
-            .encode(&squares.squares, &squares.positions)
+            .encode([&squares.squares, &squares.squares], &squares.positions)
             .map_err(|e| Error::Format(e.to_string()))?;
         self.encoded.insert(key, rows.clone());
+        Ok(rows)
+    }
+
+    /// A video's pairs of frames, each as its time and its rows. Encoded once, for as long
+    /// as its frames' pixels are shared.
+    fn encode_video(&mut self, video: &Video) -> Result<VideoRows, Error> {
+        let key: Vec<usize> = video.frames.iter().map(|f| f.pixels.as_ptr() as usize).collect();
+        if let Some(rows) = self.videos.get(&key) {
+            return Ok(rows.clone());
+        }
+        let vision = self
+            .vision
+            .as_mut()
+            .ok_or_else(|| Error::Format("a video, but no vision models were given".into()))?;
+        let frames: Vec<barz_gen::image::Rgb8> = video
+            .frames
+            .iter()
+            .map(|f| barz_gen::image::Rgb8 {
+                width: f.width,
+                height: f.height,
+                pixels: &f.pixels,
+            })
+            .collect();
+        let format = |e: image::Error| Error::Format(e.to_string());
+        let pairs = video::preprocess(&frames, &video.seconds, self.video_tokens, self.image_tokens).map_err(format)?;
+        let mut rows = VideoRows::with_capacity(pairs.len());
+        for pair in pairs {
+            let encoded = vision
+                .encode([&pair.first.squares, &pair.second], &pair.first.positions)
+                .map_err(|e| Error::Format(e.to_string()))?;
+            rows.push((pair.seconds, encoded));
+        }
+        self.videos.insert(key, rows.clone());
         Ok(rows)
     }
 
@@ -130,13 +169,19 @@ impl Qwen4 {
 }
 
 impl Format for Qwen4 {
-    fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error> {
+    fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error> {
         let conversation = Conversation {
             add_generation_prompt: true,
             ..conversation.clone()
         };
-        let rows = images.iter().map(|i| self.encode(i)).collect::<Result<Vec<_>, _>>()?;
-        let inputs = qwen4::prompt_with_images(&conversation, &self.tokenizer, &rows)
+        let (mut rows, mut videos) = (Vec::new(), Vec::new());
+        for shown in media {
+            match shown {
+                Media::Image(image) => rows.push(self.encode(image)?),
+                Media::Video(video) => videos.push(self.encode_video(video)?),
+            }
+        }
+        let inputs = qwen4::prompt_with_images(&conversation, &self.tokenizer, &rows, &videos)
             .map_err(|e| Error::Format(e.to_string()))?;
         self.thinking = conversation.enable_thinking;
         self.tools = conversation.tools.clone();

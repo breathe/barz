@@ -135,18 +135,25 @@ impl Qwen4Vision {
         self.capacity
     }
 
-    /// Encodes an image's `squares` ([`SQUARE_FLOATS`] each) at their `positions` (an
-    /// `[x, y]` pair a square): an embedding of the decoder's width for each, in order.
-    pub fn encode(&mut self, squares: &[f32], positions: &[i32]) -> Result<Vec<Arc<[f32]>>> {
+    /// Encodes two `frames` of a video, or an image as both: each frame's squares
+    /// ([`SQUARE_FLOATS`] each) at the `positions` they share (an `[x, y]` pair a square).
+    /// An embedding of the decoder's width for each square, in order.
+    pub fn encode(&mut self, frames: [&[f32]; 2], positions: &[i32]) -> Result<Vec<Arc<[f32]>>> {
         let n = positions.len() / 2;
-        if n == 0 || n > self.capacity || squares.len() != n * SQUARE_FLOATS || positions.len() != n * 2 {
+        let [squares, second] = frames;
+        if n == 0
+            || n > self.capacity
+            || squares.len() != n * SQUARE_FLOATS
+            || second.len() != squares.len()
+            || positions.len() != n * 2
+        {
             return Err(invalid(format!(
-                "an image of {} floats at {n} positions; the encoder takes 1 to {} squares of {SQUARE_FLOATS} floats",
+                "frames of {} floats at {n} positions; the encoder takes 1 to {} squares of {SQUARE_FLOATS} floats, in each of two frames",
                 squares.len(),
                 self.capacity
             )));
         }
-        for frame in [self.images, self.second_frame] {
+        for (frame, squares) in [(self.images, squares), (self.second_frame, second)] {
             let mut input = self.inputs[frame].write::<f32>().map_err(runtime)?;
             input[..squares.len()].copy_from_slice(squares);
             input[squares.len()..].fill(0.0);

@@ -390,3 +390,80 @@ fn a_prompt_holding_a_turn_as_written_only_grows() {
         assert!(!qwen4::prompt(&conversation, t).unwrap().starts_with(&held));
     }
 }
+
+/// A video's part becomes its pairs of frames, each marked with its time, each between its
+/// own marks; an image's rows stand where its pad was. The tokens around them are what the
+/// whole text tokenizes to, the embeddings left out.
+#[test]
+fn a_prompts_images_and_videos_stand_where_their_parts_were() {
+    use barz_gen::causal_lm::Input;
+    use barz_gen::chat::{Content, Conversation, Message, Part, Role};
+    use barz_gen::models::qwen4;
+    use std::sync::Arc;
+    if absent("BARZ_QWEN4_TOKENIZER_TESTDATA") {
+        return;
+    }
+    let t = &*TOKENIZER;
+    let mut message = Message::text(Role::User, "");
+    message.content = Content::Parts(vec![
+        Part::Text("First ".into()),
+        Part::Image,
+        Part::Text(" then".into()),
+        Part::Video,
+        Part::Text("what moves?".into()),
+    ]);
+    let conversation = Conversation {
+        messages: vec![message],
+        add_generation_prompt: true,
+        ..Conversation::default()
+    };
+    let row = |v: f32| -> Arc<[f32]> { Arc::from(vec![v; 4]) };
+    let image = vec![row(1.0), row(2.0)];
+    let video: qwen4::VideoRows = vec![(0.25, vec![row(3.0)]), (1.0, vec![row(4.0), row(5.0)])];
+    let inputs = qwen4::prompt_with_images(
+        &conversation,
+        t,
+        std::slice::from_ref(&image),
+        std::slice::from_ref(&video),
+    )
+    .unwrap();
+
+    // The rows, in order, and the text between them.
+    let mut texts = vec![Vec::new()];
+    let mut rows = Vec::new();
+    for input in &inputs {
+        match input {
+            Input::Token(token) => texts.last_mut().unwrap().push(*token),
+            Input::Embedding(row) => {
+                if !texts.last().unwrap().is_empty() || rows.is_empty() {
+                    texts.push(Vec::new());
+                }
+                rows.push(row[0]);
+            }
+        }
+    }
+    assert_eq!(rows, [1.0, 2.0, 3.0, 4.0, 5.0]);
+    let texts: Vec<String> = texts.iter().map(|tokens| t.decode(tokens).unwrap()).collect();
+    assert_eq!(texts.len(), 4, "{texts:?}");
+    assert!(
+        texts[0].ends_with("<|im_start|>user\nFirst <|vision_start|>"),
+        "{texts:?}"
+    );
+    assert_eq!(texts[1], "<|vision_end|> then<0.2 seconds><|vision_start|>");
+    assert_eq!(texts[2], "<|vision_end|><1.0 seconds><|vision_start|>");
+    assert!(texts[3].starts_with("<|vision_end|>what moves?<|im_end|>"), "{texts:?}");
+
+    // Tokenized in the pieces LiteRT-LM tokenizes, which here is as the whole text is.
+    let tokens: Vec<u32> = inputs
+        .iter()
+        .filter_map(|i| match i {
+            Input::Token(token) => Some(*token),
+            Input::Embedding(_) => None,
+        })
+        .collect();
+    assert_eq!(tokens, t.encode(&texts.concat()));
+
+    // A part with nothing given for it is refused, and so is a video given for no part.
+    assert!(qwen4::prompt_with_images(&conversation, t, std::slice::from_ref(&image), &[]).is_err());
+    assert!(qwen4::prompt_with_images(&conversation, t, &[image], &[video.clone(), video]).is_err());
+}

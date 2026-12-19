@@ -30,6 +30,7 @@
 pub mod detection;
 pub mod grammar;
 pub mod image;
+pub mod video;
 #[cfg(feature = "litert")]
 pub mod vision;
 
@@ -125,41 +126,65 @@ pub fn prompt(conversation: &Conversation, tokenizer: &Tokenizer) -> Result<Vec<
 /// `<|vision_end|>`.
 pub const IMAGE_PAD: &str = "<|image_pad|>";
 
+/// What a video part is rendered as. All of it is replaced: each pair of the video's frames
+/// has its own `<|vision_start|>` and `<|vision_end|>`.
+pub const VIDEO_MARK: &str = "<|vision_start|><|video_pad|><|vision_end|>";
+
+/// A video as the decoder takes it: for each pair of its frames, when it is (seconds) and
+/// its embeddings, a row a token.
+pub type VideoRows = Vec<(f64, Vec<Arc<[f32]>>)>;
+
 /// [`prompt`], with each image part's mark replaced by that image's embeddings, a row for
 /// each of its tokens: `images` gives them, in the conversation's order. The marks around
-/// it stay as the tokens they are. A turn kept as the model wrote it is not looked into: a
-/// mark the model wrote is a token like any other.
+/// it stay as the tokens they are. Each video part is replaced whole by its pairs of
+/// frames, in order, each `<1.5 seconds><|vision_start|>`, its rows, `<|vision_end|>`
+/// ([`video::mark`]); the text before a video, each pair's opening and its end are tokenized
+/// apart, as LiteRT-LM does. A turn kept as the model wrote it is not looked into: a mark
+/// the model wrote is a token like any other.
 pub fn prompt_with_images(
     conversation: &Conversation,
     tokenizer: &Tokenizer,
     images: &[Vec<Arc<[f32]>>],
+    videos: &[VideoRows],
 ) -> Result<Vec<Input>, Error> {
     let pad = tokenizer
         .piece_to_id(IMAGE_PAD)
         .ok_or_else(|| Error(format!("the tokenizer has no {IMAGE_PAD}")))?;
     let mut inputs = Vec::new();
-    let mut placed = 0;
+    let (mut placed, mut shown) = (0, 0);
     for segment in segments(conversation, true)? {
         match segment {
             Segment::Text(text) => {
-                for token in tokenizer.encode(&text) {
-                    if token != pad {
-                        inputs.push(Input::Token(token));
-                    } else if let Some(image) = images.get(placed) {
-                        inputs.extend(image.iter().map(|row| Input::Embedding(row.clone())));
-                        placed += 1;
-                    } else {
-                        placed += 1;
+                for (i, piece) in text.split(VIDEO_MARK).enumerate() {
+                    if i > 0 {
+                        for (seconds, rows) in videos.get(shown).into_iter().flatten() {
+                            let opening = format!("{}<|vision_start|>", video::mark(*seconds));
+                            inputs.extend(tokenizer.encode(&opening).into_iter().map(Input::Token));
+                            inputs.extend(rows.iter().map(|row| Input::Embedding(row.clone())));
+                            inputs.extend(tokenizer.encode("<|vision_end|>").into_iter().map(Input::Token));
+                        }
+                        shown += 1;
+                    }
+                    for token in tokenizer.encode(piece) {
+                        if token != pad {
+                            inputs.push(Input::Token(token));
+                        } else if let Some(image) = images.get(placed) {
+                            inputs.extend(image.iter().map(|row| Input::Embedding(row.clone())));
+                            placed += 1;
+                        } else {
+                            placed += 1;
+                        }
                     }
                 }
             }
             Segment::Written(written) => inputs.extend(written.iter().map(|&t| Input::Token(t))),
         }
     }
-    if placed != images.len() {
+    if placed != images.len() || shown != videos.len() {
         return Err(Error(format!(
-            "{placed} image parts in the prompt, {} images given",
-            images.len()
+            "{placed} image parts and {shown} video parts in the prompt, {} images and {} videos given",
+            images.len(),
+            videos.len()
         )));
     }
     Ok(inputs)

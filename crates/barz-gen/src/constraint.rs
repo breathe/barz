@@ -42,13 +42,21 @@ impl Constraint for Unconstrained {
 /// is kept short whatever the model would have written: the span ends, and it must go on
 /// to its answer. Outside the span, and inside it within the bound, the other constraint
 /// decides.
+///
+/// A span cut where the model had more to write may go on after its close, the thought
+/// written as the answer. So the close can be given last words ([`Bounded::last_words`]):
+/// tokens written for the model before the close when the budget is spent, saying the
+/// thought is over. A span the model closes itself has none.
 pub struct Bounded {
     inner: Box<dyn Constraint>,
     open: TokenId,
-    close: [TokenId; 1],
+    /// What ends a span whose budget is spent: any last words, then the close.
+    ending: Vec<TokenId>,
     budget: usize,
     inside: bool,
     used: usize,
+    /// How much of `ending` has been written.
+    ended: usize,
 }
 
 impl std::fmt::Debug for Bounded {
@@ -68,18 +76,29 @@ impl Bounded {
         Bounded {
             inner,
             open,
-            close: [close],
+            ending: vec![close],
             budget,
             inside,
             used: 0,
+            ended: 0,
         }
+    }
+
+    /// Has `words` written before the close of a span whose budget is spent.
+    pub fn last_words(mut self, words: &[TokenId]) -> Bounded {
+        self.ending.splice(0..self.ending.len() - 1, words.iter().copied());
+        self
+    }
+
+    fn close(&self) -> TokenId {
+        self.ending[self.ending.len() - 1]
     }
 }
 
 impl Constraint for Bounded {
     fn allowed(&self) -> Allowed<'_> {
         if self.inside && self.used >= self.budget {
-            Allowed::Only(&self.close)
+            Allowed::Only(&self.ending[self.ended..self.ended + 1])
         } else {
             self.inner.allowed()
         }
@@ -87,9 +106,11 @@ impl Constraint for Bounded {
 
     fn advance(&mut self, token: TokenId) {
         if token == self.open {
-            (self.inside, self.used) = (true, 0);
-        } else if token == self.close[0] {
+            (self.inside, self.used, self.ended) = (true, 0, 0);
+        } else if token == self.close() {
             self.inside = false;
+        } else if self.inside && self.used >= self.budget {
+            self.ended += 1;
         } else if self.inside {
             self.used += 1;
         }
@@ -138,6 +159,23 @@ mod tests {
         // A second span has the whole budget again; one closed early is never forced.
         bounded.advance(OPEN);
         bounded.advance(1);
+        bounded.advance(CLOSE);
+        assert_eq!(bounded.allowed(), Allowed::Any);
+    }
+
+    #[test]
+    fn a_span_cut_at_its_budget_is_given_its_last_words_and_one_closed_early_is_not() {
+        let mut bounded = Bounded::new(Box::new(Unconstrained), OPEN, CLOSE, 1, false).last_words(&[20, 21]);
+        for _ in 0..2 {
+            bounded.advance(OPEN);
+            bounded.advance(1);
+            for forced in [20, 21, CLOSE] {
+                assert_eq!(bounded.allowed(), Allowed::Only(&[forced]));
+                bounded.advance(forced);
+            }
+            assert_eq!(bounded.allowed(), Allowed::Any);
+        }
+        bounded.advance(OPEN);
         bounded.advance(CLOSE);
         assert_eq!(bounded.allowed(), Allowed::Any);
     }

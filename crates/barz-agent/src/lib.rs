@@ -96,8 +96,9 @@ pub struct Response {
 /// A model family's part of an agent.
 pub trait Format: fmt::Debug {
     /// The prompt for the model's next turn in `conversation` (its turn opened): rendered,
-    /// tokenized, and each image (in the order of the conversation's image parts) in place.
-    fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error>;
+    /// tokenized, and each image and video (`media`, in the order of the conversation's
+    /// image and video parts) in place.
+    fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error>;
     /// The tokens a turn stops at.
     fn stop(&self) -> &[TokenId];
     /// What the model's turn is held to, if anything: a grammar keeping its tool calls to
@@ -133,8 +134,8 @@ pub trait Format: fmt::Debug {
 /// A format behind a pointer is that format: what an agent whose family is chosen as it
 /// opens holds (`assistant::Assistant`).
 impl<F: Format + ?Sized> Format for Box<F> {
-    fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error> {
-        (**self).prompt(conversation, images)
+    fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error> {
+        (**self).prompt(conversation, media)
     }
     fn stop(&self) -> &[TokenId] {
         (**self).stop()
@@ -290,12 +291,35 @@ pub trait Ask {
 /// The most tokens an answer to [`Ask::detect`] may take.
 const DETECT_TOKENS: usize = 256;
 
+/// A video in a message: its frames, all one size, and when each is, in seconds.
+#[derive(Debug, Clone)]
+pub struct Video {
+    pub frames: Vec<Image>,
+    pub seconds: Vec<f64>,
+}
+
+/// What a message shows the model beside its text.
+#[derive(Debug, Clone)]
+pub enum Media {
+    Image(Image),
+    Video(Video),
+}
+
+impl Media {
+    fn part(&self) -> Part {
+        match self {
+            Media::Image(_) => Part::Image,
+            Media::Video(_) => Part::Video,
+        }
+    }
+}
+
 /// An agent's model and format, lent to a tool while it runs.
 struct Aside<'a, M, F> {
     session: &'a mut Session<M>,
     format: &'a mut F,
-    /// The conversation's images, by message.
-    images: &'a [Vec<Image>],
+    /// What the conversation's messages show, by message.
+    media: &'a [Vec<Media>],
 }
 
 impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
@@ -308,7 +332,8 @@ impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
             messages: vec![message],
             ..Conversation::default()
         };
-        let prompt = self.format.prompt(&conversation, images)?;
+        let media: Vec<Media> = images.iter().cloned().map(Media::Image).collect();
+        let prompt = self.format.prompt(&conversation, &media)?;
         // Greedy, whatever the conversation samples with: a tool's question has one answer.
         let mut sampler = SamplerState::new(Sampler::Greedy);
         let stop = self.format.stop();
@@ -335,7 +360,10 @@ impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
     }
 
     fn last_image(&self) -> Option<Image> {
-        self.images.iter().flatten().last().cloned()
+        self.media.iter().flatten().rev().find_map(|m| match m {
+            Media::Image(image) => Some(image.clone()),
+            Media::Video(_) => None,
+        })
     }
 }
 
@@ -376,8 +404,8 @@ pub struct Agent<M, F> {
     session: Session<M>,
     format: F,
     conversation: Conversation,
-    /// Each message's images, in the order of its image parts.
-    images: Vec<Vec<Image>>,
+    /// What each message shows, in the order of its image and video parts.
+    media: Vec<Vec<Media>>,
     tools: Vec<RegisteredTool>,
     options: AgentOptions,
     sampler: SamplerState,
@@ -400,7 +428,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             session: Session::new(lm)?,
             format,
             conversation: Conversation::default(),
-            images: Vec::new(),
+            media: Vec::new(),
             tools: Vec::new(),
             sampler: SamplerState::new(options.sampler.clone()),
             options,
@@ -414,7 +442,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             Some(m) if m.role == Role::System => self.conversation.messages[0] = message,
             _ => {
                 self.conversation.messages.insert(0, message);
-                self.images.insert(0, Vec::new());
+                self.media.insert(0, Vec::new());
             }
         }
     }
@@ -465,22 +493,29 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
 
     /// Runs the user's turn: `text` and `images` (placed before the text), to the model's
     /// answer, calling tools on the way. `on_event` sees each [`Event`] as it happens.
-    pub fn send(&mut self, text: &str, images: &[Image], mut on_event: impl FnMut(&Event)) -> Result<Reply, Error> {
+    pub fn send(&mut self, text: &str, images: &[Image], on_event: impl FnMut(&Event)) -> Result<Reply, Error> {
+        let media: Vec<Media> = images.iter().cloned().map(Media::Image).collect();
+        self.send_with(text, &media, on_event)
+    }
+
+    /// [`send`](Self::send), the turn showing `media`: images and videos, in that order
+    /// before the text. A model family that takes no video refuses one.
+    pub fn send_with(&mut self, text: &str, media: &[Media], mut on_event: impl FnMut(&Event)) -> Result<Reply, Error> {
         let mut message = Message::text(Role::User, text);
-        if !images.is_empty() {
-            let mut parts: Vec<Part> = images.iter().map(|_| Part::Image).collect();
+        if !media.is_empty() {
+            let mut parts: Vec<Part> = media.iter().map(Media::part).collect();
             parts.push(Part::Text(text.into()));
             message.content = Content::Parts(parts);
         }
         self.conversation.messages.push(message);
-        self.images.push(images.to_vec());
+        self.media.push(media.to_vec());
 
         let mut usage = Usage::default();
         let mut calls = 0;
         for round in 0..self.options.max_rounds {
             let trimmed = self.fit()?;
-            let all_images: Vec<Image> = self.images.iter().flatten().cloned().collect();
-            let prompt = self.format.prompt(&self.conversation, &all_images)?;
+            let all_media: Vec<Media> = self.media.iter().flatten().cloned().collect();
+            let prompt = self.format.prompt(&self.conversation, &all_media)?;
             on_event(&Event::Prompt {
                 round,
                 inputs: prompt.len(),
@@ -594,7 +629,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                     let mut aside = Aside {
                         session: &mut self.session,
                         format: &mut self.format,
-                        images: &self.images,
+                        media: &self.media,
                     };
                     let result = (tool.run)(&arguments, &mut aside);
                     on_event(&Event::ToolResult {
@@ -618,7 +653,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
 
     fn push(&mut self, message: Message) {
         self.conversation.messages.push(message);
-        self.images.push(Vec::new());
+        self.media.push(Vec::new());
     }
 
     /// Drops the oldest turns (never a system prompt, the tools, or the turn in progress)
@@ -627,8 +662,8 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     fn fit(&mut self) -> Result<bool, Error> {
         let max = self.session.lm().max_positions();
         let fits = |agent: &mut Self, budget: usize| -> Result<(bool, usize), Error> {
-            let images: Vec<Image> = agent.images.iter().flatten().cloned().collect();
-            let needed = agent.format.prompt(&agent.conversation, &images)?.len() + agent.options.max_tokens;
+            let media: Vec<Media> = agent.media.iter().flatten().cloned().collect();
+            let needed = agent.format.prompt(&agent.conversation, &media)?.len() + agent.options.max_tokens;
             Ok((needed <= budget, needed))
         };
         if fits(self, max)?.0 {
@@ -657,7 +692,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             }
             let (start, end) = (users[0], users[1]);
             self.conversation.messages.drain(start..end);
-            self.images.drain(start..end);
+            self.media.drain(start..end);
             if fits(self, target)?.0 {
                 return Ok(true);
             }
@@ -713,7 +748,7 @@ mod tests {
     struct Bytes;
 
     impl Format for Bytes {
-        fn prompt(&mut self, conversation: &Conversation, _: &[Image]) -> Result<Vec<Input>, Error> {
+        fn prompt(&mut self, conversation: &Conversation, _: &[Media]) -> Result<Vec<Input>, Error> {
             let mut out = Vec::new();
             for m in &conversation.messages {
                 out.push(Input::Token(1));

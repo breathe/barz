@@ -73,7 +73,9 @@ fn coffee(vision: &mut Qwen4Vision, tokens: usize) -> Vec<Arc<[f32]>> {
     assert_eq!(squares.tokens(), (squares.width / SIDE) * (squares.height / SIDE));
     assert!(squares.tokens() <= tokens);
     let start = std::time::Instant::now();
-    let rows = vision.encode(&squares.squares, &squares.positions).unwrap();
+    let rows = vision
+        .encode([&squares.squares, &squares.squares], &squares.positions)
+        .unwrap();
     eprintln!("encoded in {:?}", start.elapsed());
     assert_eq!(rows.len(), squares.tokens());
     rows

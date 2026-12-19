@@ -60,16 +60,27 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The model's patches (16×16 pixels) in a square: 2×2, merged into one token.
+pub const PATCHES_A_SQUARE: usize = 4;
+
 /// The size (height, width) an image of `height × width` is resized to, to take at most
 /// `tokens` image tokens.
 pub fn target_size(height: usize, width: usize, tokens: usize) -> Result<(usize, usize), Error> {
+    size_in_patches(height, width, tokens * PATCHES_A_SQUARE)
+}
+
+/// [`target_size`], the allowance given in the model's patches: a video's frames are
+/// allowed a share of its patches, which need not be whole tokens.
+pub fn size_in_patches(height: usize, width: usize, patches: usize) -> Result<(usize, usize), Error> {
+    let tokens = patches / PATCHES_A_SQUARE;
     if tokens == 0 {
         return Err(Error("an image of no tokens".into()));
     }
     if height == 0 || width == 0 {
         return Err(Error(format!("an image of {width}×{height}")));
     }
-    let factor = ((tokens * SIDE * SIDE) as f64 / (height * width) as f64).sqrt();
+    let pixels = patches * SIDE * SIDE / PATCHES_A_SQUARE;
+    let factor = (pixels as f64 / (height * width) as f64).sqrt();
     let mut h = (factor * height as f64 / SIDE as f64).floor() as usize * SIDE;
     let mut w = (factor * width as f64 / SIDE as f64).floor() as usize * SIDE;
     let longest = tokens * SIDE;
@@ -90,6 +101,12 @@ pub fn target_size(height: usize, width: usize, tokens: usize) -> Result<(usize,
 
 /// `image` resized and cut into squares, at most `tokens` of them.
 pub fn preprocess(image: Rgb8, tokens: usize) -> Result<Squares, Error> {
+    let (height, width) = target_size(image.height, image.width, tokens)?;
+    cut(image, height, width)
+}
+
+/// `image` resized to `height × width` (multiples of [`SIDE`]) and cut into squares.
+pub fn cut(image: Rgb8, height: usize, width: usize) -> Result<Squares, Error> {
     if image.pixels.len() != image.width * image.height * 3 {
         return Err(Error(format!(
             "{} bytes for {}×{} RGB pixels",
@@ -98,7 +115,9 @@ pub fn preprocess(image: Rgb8, tokens: usize) -> Result<Squares, Error> {
             image.height
         )));
     }
-    let (height, width) = target_size(image.height, image.width, tokens)?;
+    if height == 0 || width == 0 || !height.is_multiple_of(SIDE) || !width.is_multiple_of(SIDE) {
+        return Err(Error(format!("squares of {SIDE} do not cut {width}×{height}")));
+    }
     let pixels = resize(image, height, width);
     let (across, down) = (width / SIDE, height / SIDE);
     let mut squares = vec![0.0f32; across * down * SQUARE_FLOATS];

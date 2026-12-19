@@ -297,6 +297,14 @@ driver takes it, by what its bundle shows:
   - asked to locate a thing it answers with boxes in its family's form, a JSON list of
     `{"bbox_2d": [left, top, right, bottom], "label"}` in thousandths
     (`models::qwen4::detection`), which is what `Ask::detect` asks it for.
+- **Its videos** (`models::qwen4::video`, `Agent::send_with` with a `Media::Video`) are
+  LiteRT-LM's too, which follows the family's Hugging Face processor: a video is frames
+  and the time of each (two a second if nothing says); frames go to the encoder two at a
+  time, as the two frames its patches span, an odd last one with itself; a video's 768
+  tokens are shared among its pairs, so more frames are smaller frames, all one size; and
+  each pair is written `<1.5 seconds><|vision_start|>`, its rows, `<|vision_end|>`, the
+  time the mean of its frames'. Only the agent takes one so far: not the assistant's
+  configuration, the C interface, or the camera app.
 
 There is no float reference for it (TODO). On the M5 it writes 66 tokens a second on the
 GPU and reads 480 inputs a second (9.6 and 35 on the CPU with 8 threads), from a bundle of
@@ -590,7 +598,9 @@ like with it up is still checked by hand.
 (`Agent::thinking`); the prompt after a tool's result opens the thought channel itself when
 thinking is on, and the format reads what follows as thought; thinking streams apart from
 the answer; `constraint::Bounded` (`Gemma4::thinking_tokens`) closes a thought after a budget
-of tokens, with tools (on their grammar) or without. `parse_response` drops a trailing `<eos>` and reads a
+of tokens, with tools (on their grammar) or without, and a thought it cuts ends with words
+written for the model (`gemma4::LAST_WORDS`: "That is enough thinking; now the answer."), so
+that what follows is an answer. `parse_response` drops a trailing `<eos>` and reads a
 thought the model did not close as thought to its end.
 
 ## Build
@@ -614,9 +624,8 @@ in the log.
 - **Kotlin over the C interface, and Python.** Keep: Swift wraps the camera's calls
   already; Android and scripts need the same, and a Swift wrapper of `barz.h` itself (tools
   written in Swift) has no user yet.
-- **The thinking bound's closed thought running on as the answer.** Keep, before the bound
-  is anyone's default: when `Bounded` closes a thought, the model may write what it was
-  thinking as its answer.
+- **Qwen4's bounded thought: does it run on as the answer?** Measure: Gemma 4's did, and
+  is given last words (the decision log); Qwen4's is closed with `</think>` alone.
 - **The camera app: the camera and the screen checked** (only the self-test runs without a
   person), a photo sharper than the video frame, memory measured in the app, following a
   thing that itself moves. Keep.
@@ -645,7 +654,8 @@ in the log.
   bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
-- **Qwen4: video.** Keep. (Its encoder takes two frames; barz gives it one image twice.)
+- **Video through the assistant, the C interface and the camera app.** Keep: the agent
+  takes a video for Qwen4 (`Agent::send_with`); nothing above it does yet.
 - **Qwen4's short remainders faster.** Reconsider: what does not fill a batched prefill
   runs one position at a time (10 a second against 35), and padding it is not the same
   computation (the decision log). A bundle with a shorter prefill signature would do it;
@@ -1072,3 +1082,17 @@ Each entry: the decision, why, and what it rests on. Newest last.
   with its bundle of mixed 4 and 8 bits. So on this model MLX's lead is 1.3 times at most,
   and is the weights' width as much as the runtime. Qwen4 is not measured: no released
   `mlx_lm` has its architecture (a pull request does).
+- **Qwen4 sees video as LiteRT-LM gives it one.** Pairs of frames in one encoder call,
+  each pair marked with its time, the video's tokens shared among the pairs
+  (`Qwen4VideoInputExpander`). Shown six frames of a red square crossing a white field,
+  two a second (three pairs of 260 tokens, a prompt of 812 inputs, read in 1.6 s on the
+  M5's GPU), it says the square moves right, and left for the same frames in the other
+  order: what no one frame says. The agent's messages show `Media`, an image or a video;
+  Gemma 4 refuses a video.
+- **A thought cut at its bound is given last words.** Cut with its closing mark alone,
+  Gemma 4 went on thinking as its answer (a numbered list's next step, "The user wants to
+  know..."): of five questions at bounds of 4, 8 and 16 tokens, 8 answers of 15; at 24 and
+  64, none. `Bounded::last_words` writes words for the model before the close when the
+  budget is spent, and with "...\n\nThat is enough thinking; now the answer." none of the
+  15 run on. A thought the model closes itself gets none. The words are part of the
+  thought, shown as such.

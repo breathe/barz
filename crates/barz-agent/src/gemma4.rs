@@ -1,7 +1,7 @@
 //! Gemma 4 as an agent's [`Format`]: its chat format, its images (preprocessed and encoded
 //! by the bundle's vision models, once per image), its tool grammar, and reading its turns.
 
-use crate::{Error, Format, Image, LabelledBox, Response};
+use crate::{Error, Format, Image, LabelledBox, Media, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::{Bounded, Constraint, Unconstrained};
@@ -40,6 +40,11 @@ pub struct Gemma4 {
 /// How Gemma 4 opens its thinking.
 const THOUGHT: &str = "<|channel>thought\n";
 
+/// What a thought cut at its bound ends with, written for the model before the thought's
+/// close: without it the model, cut where it had more to think, goes on thinking as its
+/// answer (with a bound of 4 to 16 tokens, 8 answers of 15; with these words, none).
+pub const LAST_WORDS: &str = "...\n\nThat is enough thinking; now the answer.";
+
 impl std::fmt::Debug for Gemma4 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gemma4")
@@ -68,7 +73,7 @@ impl Gemma4 {
     }
 
     /// Holds the model's thinking to `tokens` before each answer or tool call: past that its
-    /// thought is closed for it and it must go on. Gemma 4 has thinking on or off and no
+    /// thought is closed for it, after [`LAST_WORDS`], and it must go on. Gemma 4 has thinking on or off and no
     /// degrees of it; this is the degree. With tools or without.
     pub fn thinking_tokens(mut self, tokens: Option<usize>) -> Self {
         self.thinking_tokens = tokens;
@@ -128,14 +133,24 @@ impl Gemma4 {
 }
 
 impl Format for Gemma4 {
-    fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error> {
+    fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error> {
+        let images = media
+            .iter()
+            .map(|m| match m {
+                Media::Image(image) => Ok(image),
+                Media::Video(_) => Err(Error::Format("Gemma 4 takes no video".into())),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let text = gemma4::render(&Conversation {
             add_generation_prompt: true,
             ..conversation.clone()
         })
         .map_err(|e| Error::Format(e.to_string()))?;
         self.open_thought = text.ends_with(THOUGHT);
-        let rows = images.iter().map(|i| self.encode(i)).collect::<Result<Vec<_>, _>>()?;
+        let rows = images
+            .into_iter()
+            .map(|i| self.encode(i))
+            .collect::<Result<Vec<_>, _>>()?;
         gemma4::expand_images(&self.tokenizer.encode(&text), &rows).map_err(|e| Error::Format(e.to_string()))
     }
 
@@ -161,13 +176,16 @@ impl Format for Gemma4 {
         let channel = |piece: &str| self.tokenizer.piece_to_id(piece);
         Ok(
             match (self.thinking_tokens, channel("<|channel>"), channel("<channel|>")) {
-                (Some(budget), Some(open), Some(close)) => Some(Box::new(Bounded::new(
-                    grammar.unwrap_or_else(|| Box::new(Unconstrained)),
-                    open,
-                    close,
-                    budget,
-                    self.open_thought,
-                ))),
+                (Some(budget), Some(open), Some(close)) => Some(Box::new(
+                    Bounded::new(
+                        grammar.unwrap_or_else(|| Box::new(Unconstrained)),
+                        open,
+                        close,
+                        budget,
+                        self.open_thought,
+                    )
+                    .last_words(&self.tokenizer.encode(LAST_WORDS)),
+                )),
                 _ => grammar,
             },
         )

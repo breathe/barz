@@ -26,6 +26,11 @@ fn absent(var: &str) -> bool {
 }
 
 fn agent(device: Device, max_positions: usize) -> Agent<BundleLm, Gemma4> {
+    built(device, max_positions, None)
+}
+
+/// The agent, its thinking held to `thinking_tokens` if any.
+fn built(device: Device, max_positions: usize, thinking_tokens: Option<usize>) -> Agent<BundleLm, Gemma4> {
     let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
@@ -68,7 +73,12 @@ fn agent(device: Device, max_positions: usize) -> Agent<BundleLm, Gemma4> {
         max_tokens: 96,
         ..AgentOptions::default()
     };
-    Agent::new(lm, Gemma4::new(tokenizer, Some(vision), 280), options).unwrap()
+    Agent::new(
+        lm,
+        Gemma4::new(tokenizer, Some(vision), 280).thinking_tokens(thinking_tokens),
+        options,
+    )
+    .unwrap()
 }
 
 /// Sends `text` (and `images`), printing every event, and checks that the streamed text is
@@ -289,4 +299,43 @@ fn long_conversation_on_the_gpu() {
         return;
     }
     long_conversation(Device::Gpu);
+}
+
+/// A thought cut at its bound ends with words that say it is over, and what follows is an
+/// answer: not the thought's next step, which is what follows a thought cut with no word.
+fn a_cut_thought(device: Device) {
+    let label = format!("{device:?}");
+    let mut agent = built(device, 1024, Some(8));
+    agent.thinking(true);
+    let (reply, events) = send(&mut agent, &label, "Is 91 a prime number?", &[]);
+    let thought: String = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Thinking(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(thought.ends_with(barz_agent::gemma4::LAST_WORDS), "{thought:?}");
+    // Its thought was a numbered list, one step in.
+    assert!(
+        !reply.text.starts_with(|c: char| c.is_ascii_digit() || c == '*'),
+        "{:?}",
+        reply.text
+    );
+}
+
+#[test]
+fn a_thought_cut_at_its_bound_is_followed_by_an_answer_on_the_cpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    a_cut_thought(Device::Cpu);
+}
+
+#[test]
+fn a_thought_cut_at_its_bound_is_followed_by_an_answer_on_the_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    a_cut_thought(Device::Gpu);
 }
