@@ -26,14 +26,20 @@
 //!
 //! JSON is written as Python's `json.dumps` writes it (`models::py`).
 
+pub mod detection;
 pub mod grammar;
+pub mod image;
+#[cfg(feature = "litert")]
+pub mod vision;
 
 pub use grammar::ToolGrammar;
 
+use crate::causal_lm::Input;
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
 use crate::models::py;
 use crate::tokenizer::{TokenId, Tokenizer};
 use serde_json::{Map, Value};
+use std::sync::Arc;
 
 /// What the template cannot render.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +118,50 @@ pub fn prompt(conversation: &Conversation, tokenizer: &Tokenizer) -> Result<Vec<
         }
     }
     Ok(tokens)
+}
+
+/// The piece an image part's place is marked with, between `<|vision_start|>` and
+/// `<|vision_end|>`.
+pub const IMAGE_PAD: &str = "<|image_pad|>";
+
+/// [`prompt`], with each image part's mark replaced by that image's embeddings, a row for
+/// each of its tokens: `images` gives them, in the conversation's order. The marks around
+/// it stay as the tokens they are. A turn kept as the model wrote it is not looked into: a
+/// mark the model wrote is a token like any other.
+pub fn prompt_with_images(
+    conversation: &Conversation,
+    tokenizer: &Tokenizer,
+    images: &[Vec<Arc<[f32]>>],
+) -> Result<Vec<Input>, Error> {
+    let pad = tokenizer
+        .piece_to_id(IMAGE_PAD)
+        .ok_or_else(|| Error(format!("the tokenizer has no {IMAGE_PAD}")))?;
+    let mut inputs = Vec::new();
+    let mut placed = 0;
+    for segment in segments(conversation, true)? {
+        match segment {
+            Segment::Text(text) => {
+                for token in tokenizer.encode(&text) {
+                    if token != pad {
+                        inputs.push(Input::Token(token));
+                    } else if let Some(image) = images.get(placed) {
+                        inputs.extend(image.iter().map(|row| Input::Embedding(row.clone())));
+                        placed += 1;
+                    } else {
+                        placed += 1;
+                    }
+                }
+            }
+            Segment::Written(written) => inputs.extend(written.iter().map(|&t| Input::Token(t))),
+        }
+    }
+    if placed != images.len() {
+        return Err(Error(format!(
+            "{placed} image parts in the prompt, {} images given",
+            images.len()
+        )));
+    }
+    Ok(inputs)
 }
 
 /// What an assistant's turn the model wrote is kept as ([`Message::written`]): what the

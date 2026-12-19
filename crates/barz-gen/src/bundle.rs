@@ -255,13 +255,14 @@ impl TokenModel {
         })
     }
 
-    /// Runs the model on `token`, which follows `before` (the tokens before it, the nearest
-    /// last, as many as are known), and copies its output into `out`.
-    fn run(&mut self, before: &[i32], token: TokenId, out: &mut [f32]) -> Result<()> {
+    /// Runs the model on `token` (or [`NO_TOKEN`], for a position that is not one), which
+    /// follows `before` (the tokens before it, the nearest last, as many as are known), and
+    /// copies its output into `out`.
+    fn run(&mut self, before: &[i32], token: i32, out: &mut [f32]) -> Result<()> {
         {
             let mut ids = self.input.write::<i32>().map_err(runtime)?;
             let last = ids.len() - 1;
-            ids[last] = token as i32;
+            ids[last] = token;
             // The tokens before it, right-aligned; where there are none, the mark of none.
             for back in 1..=last {
                 ids[last - back] = before.len().checked_sub(back).map_or(NO_TOKEN, |i| before[i]);
@@ -370,7 +371,8 @@ impl Step {
     /// Writes this step's inputs for `inputs` at positions `position..`, the rows past them
     /// padding (zero embeddings, fully masked). A token's row is the embedders'; an
     /// embedding's is itself, with `pad_per_layer`, the per-layer embedding of `<pad>`, as
-    /// transformers gives an image's soft tokens. `before` is the tokens before `position`,
+    /// transformers gives an image's soft tokens (or, of an embedder that reads a window of
+    /// tokens, what it gives for no token there). `before` is the tokens before `position`,
     /// the nearest last, for an embedder that reads a token with those before it.
     #[allow(clippy::too_many_arguments)]
     fn fill(
@@ -389,7 +391,7 @@ impl Step {
             rows.fill(0.0);
             for (row, input) in rows.chunks_exact_mut(embedder.width).zip(inputs) {
                 match input {
-                    Input::Token(t) => embedder.run(&[], *t, row)?,
+                    Input::Token(t) => embedder.run(&[], *t as i32, row)?,
                     Input::Embedding(e) => row.copy_from_slice(e),
                 }
             }
@@ -401,7 +403,12 @@ impl Step {
             let mut so_far = before.to_vec();
             for (row, input) in rows.chunks_exact_mut(per_layer_embedder.width).zip(inputs) {
                 match input {
-                    Input::Token(t) => per_layer_embedder.run(&so_far, *t, row)?,
+                    Input::Token(t) => per_layer_embedder.run(&so_far, *t as i32, row)?,
+                    // An embedder that reads the tokens before is asked for this row too,
+                    // as the position of no token it is, which is how LiteRT-LM asks it.
+                    Input::Embedding(_) if per_layer_embedder.window > 1 => {
+                        per_layer_embedder.run(&so_far, NO_TOKEN, row)?
+                    }
                     Input::Embedding(_) => row.copy_from_slice(pad_per_layer),
                 }
                 so_far.push(input.token().map_or(NO_TOKEN, |t| t as i32));
@@ -1016,4 +1023,40 @@ pub(crate) fn runtime(e: impl std::error::Error + Send + Sync + 'static) -> Erro
 
 pub(crate) fn invalid(what: impl Into<String>) -> Error {
     Error::Invalid(what.into())
+}
+
+/// How to load a bundle's vision models.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionOptions {
+    pub environment: EnvironmentOptions,
+    /// Where the encoder runs. The adapter (one matrix) and whatever else there is run on
+    /// the CPU, as LiteRT-LM runs them.
+    pub accelerators: Accelerators,
+    /// How the encoder runs on the GPU, when it does. The default is LiteRT-LM's vision
+    /// executor's: fp32 (LiteRT's GPU default is fp16, too coarse for the encoder: its output
+    /// differed from the CPU's almost entirely) and constants shared between signatures.
+    pub gpu: GpuOptions,
+    /// How the encoder runs on the CPU, when it does: by default on [`CPU_THREADS`]
+    /// threads.
+    pub cpu: CpuOptions,
+}
+
+impl Default for VisionOptions {
+    fn default() -> Self {
+        VisionOptions {
+            environment: EnvironmentOptions::default(),
+            accelerators: Accelerators::CPU,
+            cpu: CpuOptions {
+                num_threads: Some(CPU_THREADS),
+                ..CpuOptions::default()
+            },
+            gpu: GpuOptions {
+                precision: Some(GpuPrecision::Fp32),
+                constant_tensors_sharing: Some(true),
+                use_metal_argument_buffers: cfg!(target_os = "macos").then_some(true),
+                prefer_texture_weights: cfg!(target_os = "macos").then_some(false),
+                ..GpuOptions::default()
+            },
+        }
+    }
 }

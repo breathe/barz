@@ -10,6 +10,7 @@ pub mod chat;
 pub mod constraint;
 pub mod context;
 pub mod grammar;
+pub mod image;
 pub mod lockstep;
 pub mod models;
 pub mod sampler;

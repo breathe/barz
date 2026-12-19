@@ -1,19 +1,27 @@
-//! Qwen4 as an agent's [`Format`]: its chat format, its tool grammar, and reading its turns.
-//! Text only: its images are not built (docs/design.md, TODO).
+//! Qwen4 as an agent's [`Format`]: its chat format, its images (preprocessed and encoded by
+//! the bundle's vision models, once per image), its tool grammar, and reading its turns.
 
-use crate::{Error, Format, Image, Response};
+use crate::{Error, Format, Image, LabelledBox, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::Constraint;
 use barz_gen::grammar::TokenTexts;
-use barz_gen::models::qwen4::{self, ToolGrammar};
+use barz_gen::models::qwen4::vision::Qwen4Vision;
+use barz_gen::models::qwen4::{self, ToolGrammar, detection, image};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 /// Qwen4's part of an agent.
 #[derive(Debug)]
 pub struct Qwen4 {
     tokenizer: Tokenizer,
+    vision: Option<Qwen4Vision>,
+    /// The most tokens an image is encoded as.
+    image_tokens: usize,
+    /// Images encoded, by their pixels' address and size: an image is encoded once for as
+    /// long as its pixels are shared.
+    encoded: HashMap<(usize, usize), Vec<Arc<[f32]>>>,
     stop: Vec<TokenId>,
     /// Of the last prompt: whether it left the model's thinking open, and the tools it
     /// offered, by whose declarations a call's parameters are read.
@@ -25,7 +33,8 @@ pub struct Qwen4 {
 }
 
 impl Qwen4 {
-    /// Qwen4 with `tokenizer` (the bundle's).
+    /// Qwen4 with `tokenizer` (the bundle's), refusing images until it is given
+    /// [`vision`](Self::vision).
     pub fn new(tokenizer: Tokenizer) -> Result<Self, Error> {
         let stop = qwen4::STOP
             .iter()
@@ -37,11 +46,53 @@ impl Qwen4 {
             .collect::<Result<_, _>>()?;
         Ok(Qwen4 {
             tokenizer,
+            vision: None,
+            image_tokens: 0,
+            encoded: HashMap::new(),
             stop,
             thinking: false,
             tools: Vec::new(),
             texts: OnceLock::new(),
         })
+    }
+
+    /// Takes images, through `vision` (the bundle's), each as at most `image_tokens` tokens
+    /// (no more than the encoder takes: [`Qwen4Vision::capacity`]).
+    pub fn vision(mut self, vision: Qwen4Vision, image_tokens: usize) -> Result<Self, Error> {
+        if image_tokens == 0 || image_tokens > vision.capacity() {
+            return Err(Error::Format(format!(
+                "an image of {image_tokens} tokens; the bundle takes 1 to {}",
+                vision.capacity()
+            )));
+        }
+        self.vision = Some(vision);
+        self.image_tokens = image_tokens;
+        Ok(self)
+    }
+
+    fn encode(&mut self, image: &Image) -> Result<Vec<Arc<[f32]>>, Error> {
+        let key = (image.pixels.as_ptr() as usize, image.pixels.len());
+        if let Some(rows) = self.encoded.get(&key) {
+            return Ok(rows.clone());
+        }
+        let vision = self
+            .vision
+            .as_mut()
+            .ok_or_else(|| Error::Format("an image, but no vision models were given".into()))?;
+        let squares = image::preprocess(
+            barz_gen::image::Rgb8 {
+                width: image.width,
+                height: image.height,
+                pixels: &image.pixels,
+            },
+            self.image_tokens,
+        )
+        .map_err(|e| Error::Format(e.to_string()))?;
+        let rows = vision
+            .encode(&squares.squares, &squares.positions)
+            .map_err(|e| Error::Format(e.to_string()))?;
+        self.encoded.insert(key, rows.clone());
+        Ok(rows)
     }
 
     /// What the model wrote in `tokens`, up to where it stopped, as (its thinking, what
@@ -69,17 +120,16 @@ impl Qwen4 {
 
 impl Format for Qwen4 {
     fn prompt(&mut self, conversation: &Conversation, images: &[Image]) -> Result<Vec<Input>, Error> {
-        if !images.is_empty() {
-            return Err(Error::Format("an image; barz does not yet give Qwen4 images".into()));
-        }
         let conversation = Conversation {
             add_generation_prompt: true,
             ..conversation.clone()
         };
-        let tokens = qwen4::prompt(&conversation, &self.tokenizer).map_err(|e| Error::Format(e.to_string()))?;
+        let rows = images.iter().map(|i| self.encode(i)).collect::<Result<Vec<_>, _>>()?;
+        let inputs = qwen4::prompt_with_images(&conversation, &self.tokenizer, &rows)
+            .map_err(|e| Error::Format(e.to_string()))?;
         self.thinking = conversation.enable_thinking;
         self.tools = conversation.tools.clone();
-        Ok(Input::tokens(&tokens))
+        Ok(inputs)
     }
 
     // A past turn goes back into the prompt as the model wrote it, thinking and all: its
@@ -126,5 +176,22 @@ impl Format for Qwen4 {
             reasoning: r.reasoning,
             tool_calls: r.tool_calls,
         })
+    }
+
+    fn detection_question(&self, what: &str) -> Option<String> {
+        Some(detection::question(what))
+    }
+
+    fn detected(&self, answer: &str) -> Vec<LabelledBox> {
+        detection::boxes(answer)
+            .into_iter()
+            .map(|found| LabelledBox {
+                label: found.label,
+                x0: found.x0,
+                y0: found.y0,
+                x1: found.x1,
+                y1: found.y1,
+            })
+            .collect()
     }
 }

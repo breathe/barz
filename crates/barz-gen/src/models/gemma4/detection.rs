@@ -6,18 +6,8 @@
 //! overlapped 0.90 of its true box against 0.72 at best; docs/design.md, the camera app), so
 //! this is the family's own form for boxes, beside its chat and tool-call formats.
 
+pub use crate::image::Detected;
 use serde_json::Value;
-
-/// A box the model placed, in fractions of the image: 0 at its left and top, 1 at its right
-/// and bottom.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Detected {
-    pub label: String,
-    pub x0: f64,
-    pub y0: f64,
-    pub x1: f64,
-    pub y1: f64,
-}
 
 /// The question that has the model box `what`. "Detect the cup." alone is answered with
 /// boxes; an unusual thing to detect ("the three ornaments on the tree") was answered in

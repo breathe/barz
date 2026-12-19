@@ -11,11 +11,11 @@
 //! What patches and positions an image becomes, and where its embeddings go in a prompt, is
 //! the model family's (`models::gemma4`); this runs the models.
 
-use crate::bundle::{CPU_THREADS, invalid, runtime};
+pub use crate::bundle::VisionOptions;
+use crate::bundle::{invalid, runtime};
 use crate::causal_lm::Result;
 use barz_litert::{
-    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, EnvironmentOptions, GpuOptions,
-    GpuPrecision, TensorBuffer,
+    Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, GpuOptions, TensorBuffer,
 };
 use barz_litertlm::Bundle;
 
@@ -27,42 +27,6 @@ const END_OF_VISION: &str = "tf_lite_end_of_vision";
 pub const PATCH_FLOATS: usize = 16 * 16 * 3;
 /// Patches that pool into one soft token: 3×3.
 pub const PATCHES_PER_TOKEN: usize = 9;
-
-/// How to load the vision models.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VisionOptions {
-    pub environment: EnvironmentOptions,
-    /// Where the encoder runs. The adapter (one matrix) and the end-of-image embedding run on
-    /// the CPU, as LiteRT-LM runs them.
-    pub accelerators: Accelerators,
-    /// How the encoder runs on the GPU, when it does. The default is LiteRT-LM's vision
-    /// executor's: fp32 (LiteRT's GPU default is fp16, too coarse for the encoder: its output
-    /// differed from the CPU's almost entirely) and constants shared between signatures.
-    pub gpu: GpuOptions,
-    /// How the encoder runs on the CPU, when it does: by default on [`CPU_THREADS`]
-    /// threads.
-    pub cpu: CpuOptions,
-}
-
-impl Default for VisionOptions {
-    fn default() -> Self {
-        VisionOptions {
-            environment: EnvironmentOptions::default(),
-            accelerators: Accelerators::CPU,
-            cpu: CpuOptions {
-                num_threads: Some(CPU_THREADS),
-                ..CpuOptions::default()
-            },
-            gpu: GpuOptions {
-                precision: Some(GpuPrecision::Fp32),
-                constant_tensors_sharing: Some(true),
-                use_metal_argument_buffers: cfg!(target_os = "macos").then_some(true),
-                prefer_texture_weights: cfg!(target_os = "macos").then_some(false),
-                ..GpuOptions::default()
-            },
-        }
-    }
-}
 
 /// An image encoded: one embedding of the decoder's width per soft token, and which of them
 /// are the image's (the rest pad a small image to the budget).

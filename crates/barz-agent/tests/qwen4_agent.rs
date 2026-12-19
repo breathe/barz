@@ -9,14 +9,17 @@
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
 use barz_agent::qwen4::Qwen4;
-use barz_agent::{Agent, AgentOptions, Event};
-use barz_gen::bundle::{BundleLm, Device, Options};
+use barz_agent::{Agent, AgentOptions, Event, Image};
+use barz_gen::bundle::{BundleLm, Device, Options, VisionOptions};
+use barz_gen::models::qwen4::vision::Qwen4Vision;
 use barz_gen::tokenizer::Tokenizer;
-use barz_litert::{EnvironmentOptions, LogSeverity};
+use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
 use serde_json::{Value, json};
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 fn absent(var: &str) -> bool {
     let absent = std::env::var_os(var).is_none();
@@ -27,6 +30,12 @@ fn absent(var: &str) -> bool {
 }
 
 fn agent(device: Device) -> Agent<BundleLm, Qwen4> {
+    seeing(device, None)
+}
+
+/// The agent, taking images, if `vision` says where its vision models run, as 280 tokens
+/// each.
+fn seeing(device: Device, vision: Option<Accelerators>) -> Agent<BundleLm, Qwen4> {
     let dir = barz_testing::data_path("BARZ_QWEN4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
@@ -41,10 +50,20 @@ fn agent(device: Device) -> Agent<BundleLm, Qwen4> {
     };
     // Eight threads: on one, the default, a model this size writes a token in seconds.
     options.cpu.num_threads = Some(8);
+    let mut format = Qwen4::new(tokenizer).unwrap();
+    if let Some(accelerators) = vision {
+        let mut vision = VisionOptions {
+            accelerators,
+            environment: options.environment.clone(),
+            ..VisionOptions::default()
+        };
+        vision.cpu.num_threads = Some(8);
+        format = format.vision(Qwen4Vision::load(&bundle, vision).unwrap(), 280).unwrap();
+    }
     let lm = BundleLm::load(&bundle, options).unwrap();
     Agent::new(
         lm,
-        Qwen4::new(tokenizer).unwrap(),
+        format,
         AgentOptions {
             max_tokens: 400,
             ..AgentOptions::default()
@@ -218,4 +237,149 @@ fn a_conversation_that_only_grows_never_runs_again() {
     }
     assert_eq!(rebuilt, 0, "a cache that cannot be cut back was never asked to be");
     assert!(kept[0] == 0 && kept[1] > 0 && kept[2] > kept[1], "{kept:?}");
+}
+
+fn decode_rgb(path: &Path) -> (usize, usize, Vec<u8>) {
+    let file = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let mut reader = png::Decoder::new(file).read_info().unwrap();
+    let mut buffer = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut buffer).unwrap();
+    assert_eq!(frame.color_type, png::ColorType::Rgb);
+    let bytes = buffer[..frame.buffer_size()].to_vec();
+    (frame.width as usize, frame.height as usize, bytes)
+}
+
+#[test]
+fn says_what_is_in_an_image_and_answers_about_it_after_on_the_cpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
+        return;
+    }
+    says_what_is_in_an_image(seeing(Device::Cpu, Some(Accelerators::CPU)));
+}
+
+#[test]
+fn says_what_is_in_an_image_and_answers_about_it_after_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") || !barz_testing::gpu_present() {
+        return;
+    }
+    says_what_is_in_an_image(barz_testing::on_gpu_hardware(|| {
+        seeing(Device::Gpu, Some(Accelerators::GPU))
+    }));
+}
+
+/// An image, then a question about it: the second turn keeps the first, the image's rows
+/// too, in a cache that cannot be cut back, and the image is not encoded again.
+fn says_what_is_in_an_image(mut agent: Agent<BundleLm, Qwen4>) {
+    let dir = barz_testing::data_path("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA");
+    let (width, height, rgb) = decode_rgb(&dir.join("images/coffee.png"));
+    let coffee = Image {
+        width,
+        height,
+        pixels: Arc::from(rgb),
+    };
+    let mut rebuilt = 0;
+    let mut turn = |agent: &mut Agent<BundleLm, Qwen4>, text: &str, images: &[Image]| {
+        agent
+            .send(text, images, |event| {
+                eprintln!("{event:?}");
+                if let Event::ContextRebuilt { .. } = event {
+                    rebuilt += 1;
+                }
+            })
+            .unwrap()
+    };
+    let first = turn(&mut agent, "What is in this image? One sentence.", &[coffee]);
+    let lower = first.text.to_lowercase();
+    assert!(lower.contains("cup") || lower.contains("coffee"), "{:?}", first.text);
+    // The image is most of the prompt: 260 rows of its own.
+    assert!(first.usage.prefilled > 260, "{:?}", first.usage);
+    let second = turn(&mut agent, "What is the cup sitting on? One word.", &[]);
+    assert!(second.text.to_lowercase().contains("saucer"), "{:?}", second.text);
+    assert!(second.usage.kept > 260, "{:?}", second.usage);
+    assert_eq!(rebuilt, 0);
+}
+
+#[test]
+fn a_tool_has_it_find_a_thing_in_the_conversations_image_on_the_cpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
+        return;
+    }
+    a_tool_has_it_find_a_thing(seeing(Device::Cpu, Some(Accelerators::CPU)));
+}
+
+#[test]
+fn a_tool_has_it_find_a_thing_in_the_conversations_image_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") || !barz_testing::gpu_present() {
+        return;
+    }
+    a_tool_has_it_find_a_thing(barz_testing::on_gpu_hardware(|| {
+        seeing(Device::Gpu, Some(Accelerators::GPU))
+    }));
+}
+
+/// A tool asks the model, on the side, to box a thing in the conversation's image: the
+/// question is Qwen4's own form for boxes, the image is not encoded again, and the
+/// conversation's cache, which the question took, is put back.
+fn a_tool_has_it_find_a_thing(mut agent: Agent<BundleLm, Qwen4>) {
+    agent.system("You look at one photo with the user. To find where a thing is in it, call find.");
+    let found: Rc<RefCell<Vec<barz_agent::Detection>>> = Rc::default();
+    let detections = found.clone();
+    agent.tool_asking(
+        json!({"type": "function", "function": {
+            "name": "find",
+            "description": "Finds a thing in the photo: how many of it there are, and where, in fractions of the photo.",
+            "parameters": {"type": "object", "properties": {
+                "what": {"type": "string", "description": "What to find: \"the cup\"."}
+            }, "required": ["what"]}
+        }}),
+        move |arguments, model| {
+            let what = arguments.get("what").and_then(Value::as_str).unwrap_or_default();
+            let image = model.last_image().expect("the conversation has a photo");
+            let detection = model.detect(what, &image).unwrap();
+            let places: Vec<Value> = detection
+                .boxes
+                .iter()
+                .map(|b| json!({"left": b.x0, "top": b.y0, "right": b.x1, "bottom": b.y1}))
+                .collect();
+            detections.borrow_mut().push(detection);
+            json!({"count": places.len(), "where": places})
+        },
+    );
+    let dir = barz_testing::data_path("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA");
+    let (width, height, rgb) = decode_rgb(&dir.join("images/coffee.png"));
+    let coffee = Image {
+        width,
+        height,
+        pixels: Arc::from(rgb),
+    };
+    let mut rounds = Vec::new();
+    let mut rebuilt = 0;
+    let reply = agent
+        .send("Find the cup in this photo.", &[coffee], |event| {
+            eprintln!("{event:?}");
+            match event {
+                Event::Round { kept, prefilled, .. } => rounds.push((*kept, *prefilled)),
+                Event::ContextRebuilt { .. } => rebuilt += 1,
+                _ => {}
+            }
+        })
+        .unwrap();
+    // It may ask again before it answers; each asking is held to the same.
+    assert!(reply.tool_calls >= 1, "{reply:?}");
+    let found = found.borrow();
+    eprintln!("{:?}", found[0]);
+    assert!(found[0].question.starts_with("Locate "), "{:?}", found[0]);
+    assert!(found[0].answer.contains("bbox_2d"), "{:?}", found[0]);
+    let [cup] = found[0].boxes.as_slice() else {
+        panic!("one cup: {:?}", found[0]);
+    };
+    // The cup is the photo's middle, and most of it.
+    let (across, down) = ((cup.x0 + cup.x1) / 2.0, (cup.y0 + cup.y1) / 2.0);
+    assert!((0.3..0.7).contains(&across) && (0.3..0.7).contains(&down), "{cup:?}");
+    assert!(cup.x1 - cup.x0 > 0.3 && cup.y1 - cup.y0 > 0.3, "{cup:?}");
+    assert!(reply.text.to_lowercase().contains("cup"), "{reply:?}");
+    // The round after the tool kept the conversation, image and all.
+    assert_eq!(rebuilt, 0);
+    let (kept, prefilled) = rounds[1];
+    assert!(kept > 260 && prefilled < 80, "{rounds:?}");
 }

@@ -274,10 +274,30 @@ driver takes it, by what its bundle shows:
   each, bound as an output alone and updated in place (`states_in_place`), which is how
   LiteRT-LM binds them. The cache still cannot be cut back, and is saved and put back the
   same.
+- **Its images** are specified by what LiteRT-LM does with this bundle, the only
+  implementation it has (`models::qwen4::image`, `models::qwen4::vision`):
+  - the size is Gemma 4's rule with other numbers: scaled to the most pixels the image's
+    tokens allow, each side rounded down to a multiple of 32, growing as well as
+    shrinking. A token is a 32 x 32 square (2 x 2 of the model's patches), at most 576 of
+    them (a square image of 768 pixels a side); the assistant's `image_tokens` is the
+    most an image takes, any number up to that;
+  - the resize is barz's own, the antialiased bicubic the model's Hugging Face processor
+    uses; LiteRT-LM uses stb's Catmull-Rom in linear light. Pixels are scaled to -1..1;
+  - the encoder has one signature, which takes the squares (the image's first, then zeros
+    at position (-1, -1)) twice over, as the two frames its patches span in time, and
+    returns a row a square; the adapter maps the image's rows to the decoder's width;
+  - in the prompt the rows stand where `<|image_pad|>` was, between `<|vision_start|>` and
+    `<|vision_end|>`, which stay tokens; the per-layer embedder, reading a window of
+    tokens, is asked for each row as the position of no token (-1), and sees -1 there
+    from the tokens after;
+  - asked to locate a thing it answers with boxes in its family's form, a JSON list of
+    `{"bbox_2d": [left, top, right, bottom], "label"}` in thousandths
+    (`models::qwen4::detection`), which is what `Ask::detect` asks it for.
 
 There is no float reference for it (TODO). On the M5 it writes 66 tokens a second on the
 GPU and reads 480 inputs a second (9.6 and 35 on the CPU with 8 threads), from a bundle of
-29 GB loaded in 5 to 17 s.
+29 GB loaded in 5 to 17 s. An image of 260 tokens is encoded in 0.4 s on the GPU (1.1 s on
+the CPU) and read with its question in 0.8 s (14 s on the CPU).
 
 ## Correctness: the reference and the oracle
 
@@ -473,8 +493,8 @@ one application is in barz's libraries.
 **The assistant** (`barz_agent::assistant::Assistant`) is a bundle's model as a
 `barz_agent::Agent`, opened from a JSON configuration, telling everything it does as events.
 Its family is the one whose marks the bundle's tokenizer has (`Family::of`): Gemma 4, with
-its vision models, or Qwen4, with text; the `session` event says which, and nothing in the
-configuration does. It has no tools of its own.
+its vision models, or Qwen4, with its own if its bundle has them; the `session` event says
+which, and nothing in the configuration does. It has no tools of its own.
 
 **Tools have two doors to one mechanism.** In Rust, `Agent::tool_asking(declaration, run)`.
 In C, `barz_register_tool(barz, declaration, callback, context)`: the callback is handed the
@@ -623,7 +643,8 @@ in the log.
   cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
-- **Qwen4: its images, and a bound on its thinking.** Keep.
+- **Qwen4: a bound on its thinking, and video.** Keep. (Its encoder takes two frames; barz
+  gives it one image twice.)
 - **The GPU's cache folder through the assistant, and Qwen4's speed on Linux.** Measure:
   `GpuOptions::serialization_dir` (where the delegate keeps its compiled programs, which
   shortens a load) is the driver's option and no key of the assistant's configuration yet.
@@ -952,3 +973,14 @@ Each entry: the decision, why, and what it rests on. Newest last.
   answer. So barz keeps full precision, and what would be faster is another runtime or a
   faster delegate, not another way of driving this one. (A cache kept in half precision
   is now zeroed, saved and put back as bytes, so it loads; it did not.)
+- **Qwen4's images are LiteRT-LM's, but for the resize.** There is no float reference to
+  hold them to, so what the bundle's own runtime does is the specification: its size rule,
+  its squares and positions, the image given as both frames, the per-layer embedder asked
+  for an image's rows as no token. The resize alone is barz's (PIL's bicubic, byte-exact
+  with transformers, which is also what the model's Hugging Face processor resizes with),
+  not stb's: one resize for every family, and the nearer to what the model was trained
+  on. What shows it right is the model: of the test photo it says "A cup of coffee with a
+  spoon on a wooden table.", on the CPU and on the GPU alike, answers what the cup sits
+  on, and boxes the cup. The encoder's rows are not the same on the two: its weights are
+  int8, multiplied as integers on the CPU and as floats on the GPU (a median cosine of
+  0.996 between them, the least row 0.83).

@@ -1,7 +1,7 @@
 //! An assistant: a model from a LiteRT-LM bundle as an [`Agent`], opened from a
 //! configuration, that tells everything it does as events ([`crate::record`]). The model's
 //! family is what the bundle's tokenizer shows it to be ([`Family`]): Gemma 4, with its
-//! vision models, or Qwen4, which takes text only so far.
+//! vision models, or Qwen4, with its own if the bundle has them.
 //!
 //! It is what an application opens, whatever it is written in: in Rust it registers its
 //! tools on [`Assistant::agent`] and tells events of its own through [`Assistant::events`];
@@ -12,8 +12,10 @@ use crate::gemma4::Gemma4;
 use crate::qwen4::Qwen4;
 use crate::record::{Events, Recorder, SCHEMA};
 use crate::{Agent, AgentOptions, Format, Image};
+use barz_gen::bundle::VisionOptions;
 use barz_gen::bundle::{BundleLm, Device, Options};
-use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
+use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
+use barz_gen::models::qwen4::vision::{self as qwen4_vision, Qwen4Vision};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
@@ -263,7 +265,25 @@ impl Assistant {
                 if config.thinking_tokens.is_some() {
                     return Err("a bound on thinking; barz has none for Qwen4 yet".into());
                 }
-                Box::new(Qwen4::new(tokenizer).map_err(|e| e.to_string())?)
+                let qwen4 = Qwen4::new(tokenizer).map_err(|e| e.to_string())?;
+                // A bundle cut down to text has no vision models, and takes no photo.
+                if !qwen4_vision::present(&bundle) {
+                    Box::new(qwen4)
+                } else {
+                    let vision = events.loading("vision", name(config.vision_on_gpu), || {
+                        let options = VisionOptions {
+                            accelerators: if config.vision_on_gpu {
+                                Accelerators::GPU
+                            } else {
+                                Accelerators::CPU
+                            },
+                            environment: environment.clone(),
+                            ..VisionOptions::default()
+                        };
+                        Qwen4Vision::load(&bundle, options).map_err(|e| e.to_string())
+                    })?;
+                    Box::new(qwen4.vision(vision, config.image_tokens).map_err(|e| e.to_string())?)
+                }
             }
         };
         let mut agent = Agent::new(

@@ -238,7 +238,7 @@ extern "C" fn get_weather(context: *mut c_void, call: *mut BarzCall, arguments: 
 /// the configuration names and nothing else says. Its tool is declared and called the same.
 #[test]
 fn a_tool_of_the_applications_on_qwen4() {
-    if absent("BARZ_QWEN4_BUNDLE") {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
         return;
     }
     let bundle = barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm");
@@ -257,7 +257,7 @@ fn a_tool_of_the_applications_on_qwen4() {
         .iter()
         .map(|e| e["model"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(loaded, ["decoder"], "it takes text only so far");
+    assert_eq!(loaded, ["decoder", "vision"]);
 
     let system = CString::new("You are terse. Use the tool for any weather question.").unwrap();
     assert!(unsafe { barz_system(barz, system.as_ptr()) });
@@ -288,13 +288,18 @@ fn a_tool_of_the_applications_on_qwen4() {
     assert!(answer.contains("-4") || answer.contains("−4"), "{answer:?}");
     assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
 
-    // A photo is refused, in words: its images are not built.
-    let (width, height) = (4, 4);
-    let rgb = vec![0u8; width * height * 3];
-    let text = CString::new("What is this?").unwrap();
-    assert!(!unsafe { barz_send(barz, text.as_ptr(), rgb.as_ptr(), width, height) });
-    let refused = told.named("error").pop().unwrap();
-    assert!(refused["message"].as_str().unwrap().contains("image"), "{refused}");
+    // A photo goes to it the same way.
+    let before = told.named("text").len();
+    let (width, height, rgb) = coffee();
+    let text = CString::new("Now leave the weather. What is in this photo? One sentence.").unwrap();
+    assert!(unsafe { barz_send(barz, text.as_ptr(), rgb.as_ptr(), width, height) });
+    let answer: String = told.named("text")[before..]
+        .iter()
+        .map(|e| e["delta"].as_str().unwrap().to_string())
+        .collect();
+    let lower = answer.to_lowercase();
+    assert!(lower.contains("cup") || lower.contains("coffee"), "{answer:?}");
+    assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
     unsafe { barz_close(barz) };
 }
 
