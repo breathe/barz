@@ -1,5 +1,5 @@
 //! The camera app's own logic, in Rust so that no binding holds any: an assistant that looks
-//! at a photo with its user (`barz_agent::assistant::Assistant`, Gemma 4) with the app's two
+//! at a photo with its user (`barz_agent::assistant::Assistant`: Gemma 4, or Qwen4) with the app's two
 //! tools, `detect_objects` and `track_objects`, and LiftFeat following the detected things
 //! into later frames of the same scene.
 //!
@@ -202,8 +202,8 @@ impl Camera {
         //
         // The boxes are the model's own, but not written as a tool's arguments: Gemma 4 asked
         // to "detect" a thing answers in a form it was trained on, and places them far better
-        // so (`barz_gen::models::gemma4::detection`). So the tool asks the model that, on the
-        // side (`Ask::detect`).
+        // so (`barz_gen::models::gemma4::detection`; Qwen4 has a form of its own). So the tool asks
+        // the model that, on the side (`Ask::detect`), in its family's form.
         //
         // Finds `what` in the photo by asking the model, and keeps what it found: where the
         // found things are among the detected, none if there are none.

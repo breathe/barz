@@ -1058,3 +1058,10 @@ Each entry: the decision, why, and what it rests on. Newest last.
   rotary embeddings as inputs), which barz's driver does not drive, and on iOS a dispatch
   framework LiteRT-LM does not yet package. Reconsider when a phone's memory is what
   limits.
+- **The camera's assistant runs on Qwen4 as it is.** Nothing of the camera's changed: its
+  family comes from the bundle, its boxes from `Ask::detect` in Qwen4's own form. Of the
+  14 requests of `examples/requests.rs` on the test photo, on the M5's GPU without
+  thinking: all 14 done as asked (found, followed, a bicycle that is not there not
+  followed), in 0.9 to 6.8 s a request. With thinking on, 12: it answered "where is the
+  spoon?" in words and did not try to track the bicycle. A session of it is a check
+  (`a_session_on_qwen4_on_the_gpu`). On a laptop only: the bundle is 29 GB.

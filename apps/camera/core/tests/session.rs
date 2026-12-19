@@ -351,3 +351,81 @@ fn a_session_on_the_gpu() {
     }
     barz_testing::on_gpu_hardware(|| session("gpu"));
 }
+
+/// The same camera on another family: Qwen4, from its published bundle, with nothing of the
+/// camera's changed. It finds the cup in a photo, boxing it in its own form for boxes, and
+/// follows it when asked to; a thing that is not there it does not follow.
+#[test]
+fn a_session_on_qwen4_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE")
+        || absent("BARZ_LIFTFEAT_TESTDATA")
+        || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA")
+        || !barz_testing::gpu_present()
+    {
+        return;
+    }
+    let config = barz_camera::Config::from_json(
+        &json!({
+            "bundle": barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm"),
+            "tracker": barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA").join("liftfeat_480x640.tflite"),
+            "device": "gpu",
+            "max_positions": 2048,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let told: std::rc::Rc<std::cell::RefCell<Vec<Value>>> = Default::default();
+    let sink = told.clone();
+    let mut camera = barz_testing::on_gpu_hardware(|| {
+        barz_camera::Camera::open(&config, move |line| {
+            sink.borrow_mut().push(serde_json::from_str(line).unwrap());
+        })
+        .unwrap()
+    });
+    assert_eq!(told.borrow()[0]["family"], "qwen4");
+    let images = barz_testing::data_path("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA").join("images");
+    let (width, height, rgb) = decode_rgb(&images.join("coffee.png"));
+    let photo = || barz_agent::Image::from_rgb(&rgb, width, height).unwrap();
+    let calls = |told: &[Value], from: usize| -> Vec<String> {
+        told[from..]
+            .iter()
+            .filter(|e| e["event"] == "tool_call")
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let from = told.borrow().len();
+    camera.send("Find the cup.", Some(photo())).unwrap();
+    assert_eq!(
+        calls(&told.borrow(), from),
+        ["detect_objects"],
+        "{:?}",
+        &told.borrow()[from..]
+    );
+    let boxes = camera.boxes();
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let across = (boxes[0].x0 + boxes[0].x1) / 2.0;
+    assert!((0.3..0.7).contains(&across), "the cup is the photo's middle: {boxes:?}");
+    assert!(!camera.following());
+
+    let from = told.borrow().len();
+    camera.send("Now track it.", None).unwrap();
+    assert_eq!(
+        calls(&told.borrow(), from),
+        ["track_objects"],
+        "{:?}",
+        &told.borrow()[from..]
+    );
+    assert!(camera.following());
+
+    camera.stop_following();
+    camera.send("track the bicycle", Some(photo())).unwrap();
+    assert!(!camera.following(), "there is no bicycle");
+    let errors: Vec<Value> = told
+        .borrow()
+        .iter()
+        .filter(|e| e["event"] == "error")
+        .cloned()
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+}
