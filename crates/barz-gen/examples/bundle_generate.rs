@@ -3,12 +3,13 @@
 //!
 //! ```sh
 //! cargo run --release -p barz-gen --features litert --example bundle_generate -- \
-//!     BUNDLE TEXT [MAX_TOKENS] [STOP_PIECE] [CONTEXT] [THREADS]
+//!     BUNDLE TEXT [MAX_TOKENS] [STOP_PIECE] [CONTEXT] [THREADS] [GPU_CACHE_DIR]
 //! ```
 //!
 //! TEXT is tokenized with the bundle's tokenizer, special tokens read as themselves (a
 //! backslash-n in it is a line break), and the model writes on from it, greedily, on the
-//! CPU, until STOP_PIECE (`<|im_end|>` by default) or MAX_TOKENS (64). It prints what it
+//! CPU (or, with GPU_CACHE_DIR, on the GPU, which keeps its own form of the model in that
+//! folder), until STOP_PIECE (`<|im_end|>` by default) or MAX_TOKENS (64). It prints what it
 //! wrote, each token's id, and the two speeds.
 use barz_gen::bundle::{BundleLm, Options};
 use barz_gen::causal_lm::Input;
@@ -40,6 +41,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if let Some(threads) = args.get(5) {
         options.cpu.num_threads = Some(threads.parse()?);
+    }
+    // On the GPU, with the delegate's own form of the model kept in this folder.
+    if let Some(cache) = args.get(6) {
+        options.device = barz_gen::bundle::Device::Gpu;
+        options.gpu.serialization_dir = Some(cache.into());
+        options.gpu.model_cache_key = std::path::Path::new(path)
+            .canonicalize()?
+            .to_str()
+            .map(|p| p.replace('/', "_"));
     }
     let loading = Instant::now();
     let lm = BundleLm::load(&bundle, options)?;

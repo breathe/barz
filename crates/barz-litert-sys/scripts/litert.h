@@ -15,3 +15,4 @@
 #include "litert/c/litert_tensor_buffer_types.h"
 #include "litert/c/litert_tensor_buffer_requirements.h"
 #include "litert/barz/barz_external_weights.h"
+#include "litert/barz/barz_custom_ops.h"

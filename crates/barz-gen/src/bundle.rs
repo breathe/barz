@@ -179,6 +179,8 @@ impl Default for Options {
                 hint_fully_delegated_to_single_delegate: Some(true),
                 use_metal_argument_buffers: cfg!(target_os = "macos").then_some(true),
                 prefer_texture_weights: cfg!(target_os = "macos").then_some(false),
+                serialization_dir: None,
+                model_cache_key: None,
             },
         }
     }
@@ -466,6 +468,8 @@ struct Cache {
     state_names: HashMap<String, usize>,
     /// Each state's buffers: read, written.
     states: Vec<(TensorBuffer, TensorBuffer)>,
+    /// The states kept on the device, among `buffers`: each one buffer, updated in place.
+    states_in_place: Vec<usize>,
     /// Whether the device keeps the cache (the GPU's external tensors): its buffers are then
     /// the outputs' and the inputs pass none. Otherwise (the CPU) they are the inputs', passed
     /// as both input and output.
@@ -490,12 +494,9 @@ impl Cache {
                 ))
             })
         };
-        if is_state(name) {
-            if self.on_device {
-                return Err(invalid(format!(
-                    "{name:?} is a state, which barz does not yet keep on the GPU"
-                )));
-            }
+        // On the device a state is kept as the keys and values are: one buffer, bound as an
+        // output alone, which the delegate's kernels update where it is.
+        if is_state(name) && !self.on_device {
             let mut read = decoder.input_buffer(index, position(&sig.inputs)?).map_err(runtime)?;
             let mut written = decoder.output_buffer(index, position(&sig.outputs)?).map_err(runtime)?;
             zero(&mut read, name)?;
@@ -512,6 +513,9 @@ impl Cache {
         .map_err(runtime)?;
         zero(&mut buffer, name)?;
         self.buffers.push(buffer);
+        if is_state(name) {
+            self.states_in_place.push(self.buffers.len() - 1);
+        }
         self.names.insert(name.to_string(), self.buffers.len() - 1);
         Ok(Slot::Cache(self.buffers.len() - 1))
     }
@@ -528,12 +532,15 @@ impl Cache {
         for (read, _) in &mut self.states {
             zero(read, "a state")?;
         }
+        for &state in &self.states_in_place {
+            zero(&mut self.buffers[state], "a state")?;
+        }
         Ok(())
     }
 
     /// Whether every position can be forgotten by masking: no state holds what it wrote over.
     fn rewindable(&self) -> bool {
-        self.states.is_empty()
+        self.states.is_empty() && self.states_in_place.is_empty()
     }
 }
 
@@ -634,6 +641,7 @@ impl BundleLm {
             buffers: Vec::new(),
             state_names: HashMap::new(),
             states: Vec::new(),
+            states_in_place: Vec::new(),
             on_device: on_gpu,
         };
         let mut decode = None;

@@ -4,7 +4,7 @@
 # here, pinned by hash, and handed to CMake as directories.
 #
 # LiteRT is pinned at a commit of its main branch where Google refreshed its prebuilt GPU
-# accelerators (2026-12-02, "Update prebuilt binaries of LiteRT"), not at a release tag:
+# accelerators (2026-12-17, "Update prebuilt binaries of LiteRT"), not at a release tag:
 # the accelerators are binaries that call into the runtime through C++ objects (its weight
 # loader), so they must be built from the source the runtime is. The v2.4.2 tag ships
 # accelerators from October, before the weight loader's methods stopped returning
@@ -87,18 +87,18 @@ let
 in
 {
   # The commit, as Nix versions name an unreleased revision.
-  version = "2.4.2-unstable-2026-12-02";
-  commit = "0bc51c511bc91ddc60f52f7b8d3940653198956b";
+  version = "2.4.2-unstable-2026-12-17";
+  commit = "727e05e58ba3779d6c7b35c6a2058ecf5cb903d7";
   litert =
-    src "litert" "https://github.com/google-ai-edge/LiteRT/archive/0bc51c511bc91ddc60f52f7b8d3940653198956b.tar.gz"
-      "sha256-279BmhFi7Gv8iyKDEc1i8AULtDMwSI781NlXNxD5Tfs=";
+    src "litert" "https://github.com/google-ai-edge/LiteRT/archive/727e05e58ba3779d6c7b35c6a2058ecf5cb903d7.tar.gz"
+      "sha256-heIcSdNm+AhWh2NMoLp8obRhYNlIgFv0eG+kCG8o2Pc=";
   "abseil-cpp" =
     src "abseil-cpp" "https://github.com/abseil/abseil-cpp/archive/refs/tags/20260526.0.tar.gz"
       "sha256-O9ClnGm4WSTX3g1Q2VYTMhUtGG52XBwxzgHtWW9WSG0=";
   cpuinfo =
     src "cpuinfo"
-      "https://github.com/pytorch/cpuinfo/archive/731932997e55e84900e6f95aefb6edd167b0edcc.tar.gz"
-      "sha256-BfndQo6FTnCHDhrV5qW6rmej9/ImEpIqrWNUXCDXSao=";
+      "https://github.com/pytorch/cpuinfo/archive/783a616b2197d7e48d6507210d1d0009fbf1f590.tar.gz"
+      "sha256-U5m6rpfmIFTej+gYhNPgJY5gUO42idx2IZIQE8rytkg=";
   egl_headers =
     src "egl_headers"
       "https://github.com/KhronosGroup/EGL-Registry/archive/649981109e263b737e7735933c90626c29a306f2.tar.gz"
@@ -155,8 +155,8 @@ in
       "sha256-drdsTSvhhsWqit94G0Nkg5obCp3UaC5F/1/ZwjOmots=";
   xnnpack =
     src "xnnpack"
-      "https://github.com/google/XNNPACK/archive/edecd8af5e45bde84a36fa8220c80d6878824de2.tar.gz"
-      "sha256-LoucjZ9+fbzm8rw0LNLnXzPWXg3JGGcHYMRCOJqNPEY=";
+      "https://github.com/google/XNNPACK/archive/e445d90a182e292084e1dc6c6e6d28d4b8a133cb.tar.gz"
+      "sha256-zWvJzvrvIzv9iNNA6zIUv58vIOAM8IaJjrYwHIve/cc=";
   # pthreadpool downloads FXdiv at `master`; FXdiv is archived, and this is its last commit.
   fxdiv =
     src "fxdiv"
@@ -164,8 +164,8 @@ in
       "sha256-LjX5kivfHbqCIA5pF9qUvswG1gjOFo3CMpX0VR+Cn38=";
   pthreadpool =
     src "pthreadpool"
-      "https://github.com/google/pthreadpool/archive/15a6644ba1c45f1acc16ac1e883efc3e56c6bed2.tar.gz"
-      "sha256-YJD9n8cxoqTrTQJHKuZFW2qnlNcNmh5rQlBpnlF46to=";
+      "https://github.com/google/pthreadpool/archive/29d52fac2d329118e0223a9348c5ca761bceda5e.tar.gz"
+      "sha256-+nyW59Lxeaz8YdKvDFZIJKeOXF5YnzefThFN4uthFkI=";
   kleidiai =
     src "kleidiai"
       "https://gitlab.arm.com/kleidi/kleidiai/-/archive/0ec849c4ee7eecc8e79e6808d20bcdd10e8d137f/kleidiai-0ec849c4ee7eecc8e79e6808d20bcdd10e8d137f.tar.gz"
@@ -176,8 +176,8 @@ in
       "sha256-hLLlaQXZLHtsfkKnZB7KBYLhfFACJsIDOEHnur2iW3A=";
   ml_drift =
     src "ml_drift"
-      "https://github.com/google-ai-edge/ml-drift/archive/1b18771f44c0be3d972847b31a80f6dc3d6964b5.tar.gz"
-      "sha256-CLZ9OoaK5+tcKAahWl/uBd4x/YWZmH9Ejlo1kRks0Q4=";
+      "https://github.com/google-ai-edge/ml-drift/archive/22c0ba79714537e735efaa5cbb79589f066d5c95.tar.gz"
+      "sha256-QauKZgAPQvJmIU/46bbD2TuuSjEb+eNH5Du/eU+Uk6Q=";
   # Google's prebuilt GPU accelerators, from the release's Git LFS objects. The runtime loads
   # one from the directory holding libLiteRt, and accepts only one built for its own ABI, so
   # they move with the release. Each sha256 is the LFS pointer's oid at the tag. Only macOS's
@@ -186,8 +186,8 @@ in
   accelerators = {
     aarch64-darwin = fetchurl {
       name = "libLiteRtMetalAccelerator.dylib";
-      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/macos_arm64/libLiteRtMetalAccelerator.dylib";
-      sha256 = "ae0d4d300aacf702deb1fa0f9e02bf7afda42baeff51490e134bec9bf83f8fbc";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/727e05e58ba3779d6c7b35c6a2058ecf5cb903d7/litert/prebuilt/macos_arm64/libLiteRtMetalAccelerator.dylib";
+      sha256 = "e2aa4c09fcff21f705332986d2411e782e90bb20bfb482a84feb34d52b95b9f7";
     };
   };
   # The same for iOS, a device and the simulator (Apple silicon), for libLiteRt built for iOS
@@ -195,13 +195,13 @@ in
   iosAccelerators = {
     iphoneos = fetchurl {
       name = "libLiteRtMetalAccelerator.dylib";
-      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/ios_arm64/libLiteRtMetalAccelerator.dylib";
-      sha256 = "e3a1254d39c0a735939ee140e22342e4dfb5e69c95928db3aef576f7a0884b10";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/727e05e58ba3779d6c7b35c6a2058ecf5cb903d7/litert/prebuilt/ios_arm64/libLiteRtMetalAccelerator.dylib";
+      sha256 = "a6557b3e52fbb439b625a70bce2c0ff2054f000b279776f1fcf77bd23d4366ad";
     };
     iphonesimulator = fetchurl {
       name = "libLiteRtMetalAccelerator.dylib";
-      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/0bc51c511bc91ddc60f52f7b8d3940653198956b/litert/prebuilt/ios_sim_arm64/libLiteRtMetalAccelerator.dylib";
-      sha256 = "1897fb555a69cfde945edfb17667bf09e3f547221e3d676b5d7340b50f592f84";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/727e05e58ba3779d6c7b35c6a2058ecf5cb903d7/litert/prebuilt/ios_sim_arm64/libLiteRtMetalAccelerator.dylib";
+      sha256 = "aaada78776569d797159ed05075cc11af7a69cfda2a17fc8755ed8791d41e823";
     };
   };
   tensorflow_headers = runCommand "litert-dep-tensorflow-headers-${tensorflowRef}" { } (

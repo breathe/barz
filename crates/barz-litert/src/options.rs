@@ -122,6 +122,14 @@ pub struct GpuOptions {
     pub use_metal_argument_buffers: Option<bool>,
     /// A hint that one delegate runs the whole model.
     pub hint_fully_delegated_to_single_delegate: Option<bool>,
+    /// A folder the delegate keeps its own form of the model in, under `model_cache_key`:
+    /// its compiled programs, and for a model whose weights it converts (Qwen4's, 18 GB of
+    /// them) the converted weights, written at the first load and mapped at the next. A
+    /// model that needs it does not load on the GPU without both.
+    pub serialization_dir: Option<std::path::PathBuf>,
+    /// What names a model's entries in `serialization_dir`: of the model and of nothing
+    /// else, since the delegate reads back whatever it finds under it.
+    pub model_cache_key: Option<String>,
 }
 
 impl GpuOptions {
@@ -141,6 +149,19 @@ impl GpuOptions {
             cstrings(&self.external_tensor_patterns)?,
             cstrings(&self.buffer_storage_tensor_patterns)?,
         );
+        let nul = |_| Error::Invalid("a GPU cache's folder or key holds a NUL byte".into());
+        let serialization_dir = self
+            .serialization_dir
+            .as_ref()
+            .map(|dir| CString::new(dir.as_os_str().as_encoded_bytes()))
+            .transpose()
+            .map_err(nul)?;
+        let model_cache_key = self
+            .model_cache_key
+            .as_ref()
+            .map(|key| CString::new(key.as_str()))
+            .transpose()
+            .map_err(nul)?;
         let mut gpu = ptr::null_mut();
         unsafe { call!(LrtCreateGpuOptions(&mut gpu))? };
         // Serialized into the opaque options' payload; the object is ours to destroy.
@@ -184,6 +205,15 @@ impl GpuOptions {
                 hint_fully_delegated_to_single_delegate,
                 LrtSetGpuOptionsHintFullyDelegatedToSingleDelegate
             );
+            if let Some(dir) = &serialization_dir {
+                call!(LrtSetGpuAcceleratorCompilationOptionsSerializationDir(
+                    gpu,
+                    dir.as_ptr()
+                ))?;
+            }
+            if let Some(key) = &model_cache_key {
+                call!(LrtSetGpuAcceleratorCompilationOptionsModelCacheKey(gpu, key.as_ptr()))?;
+            }
             let (mut identifier, mut payload, mut deleter) = (ptr::null(), ptr::null_mut(), None);
             call!(LrtGetOpaqueGpuOptionsData(
                 gpu,

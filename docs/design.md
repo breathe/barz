@@ -270,8 +270,14 @@ driver takes it, by what its bundle shows:
 - **As an agent** (`barz_agent::qwen4::Qwen4`): it calls a tool with arguments of the
   declared types and answers from the result, thinking on or off.
 
-There is no float reference for it (TODO). On the M5's CPU with 8 threads it reads 35
-inputs a second and writes 9.6 tokens a second, from a bundle of 29 GB loaded in 4 s.
+- **On the GPU** the delegate keeps the states as it keeps the keys and values: one buffer
+  each, bound as an output alone and updated in place (`states_in_place`), which is how
+  LiteRT-LM binds them. The cache still cannot be cut back, and is saved and put back the
+  same.
+
+There is no float reference for it (TODO). On the M5 it writes 66 tokens a second on the
+GPU and reads 480 inputs a second (9.6 and 35 on the CPU with 8 threads), from a bundle of
+29 GB loaded in 5 to 17 s.
 
 ## Correctness: the reference and the oracle
 
@@ -617,8 +623,11 @@ in the log.
   cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
-- **Qwen4: its images, the GPU, and a bound on its thinking.** Keep. The GPU needs states
-  kept on the device and a LiteRT whose Metal delegate takes its blockwise int4 layers.
+- **Qwen4: its images, and a bound on its thinking.** Keep.
+- **Qwen4 on Linux's GPU, and the GPU's cache folder through the assistant.** Measure: it
+  runs on Metal; WebGPU is not tried. `GpuOptions::serialization_dir` (where the delegate
+  keeps its compiled programs, which shortens a load) is the driver's option and no key of
+  the assistant's configuration yet.
 - **Qwen4's reasoning effort in degrees** (`xhigh`, `low`): the conversation has thinking
   on or off, which its renderer writes as `high` and `off`.
 - **Qwen4's short remainders faster.** Reconsider: what does not fill a batched prefill
@@ -920,3 +929,12 @@ Each entry: the decision, why, and what it rests on. Newest last.
   the family's prompt splices them in at special tokens, and what was read of the turn
   (its text, its calls) is for everything else. Gemma 4, whose cache is cut back for the
   price of the difference, still renders every turn.
+- **LiteRT moved to its commit of 2026-12-17 for Qwen4 on the GPU.** The Metal accelerator
+  of 2026-12-02 refused Qwen4's decoder (its blockwise int4 layers); the next commit where
+  Google refreshed the accelerators takes it. The pins that moved with it: XNNPACK,
+  cpuinfo, pthreadpool, ML Drift, and the three Metal accelerators; barz's patches and its
+  two C entry points applied unchanged, and the bindings regenerated with two more calls
+  (the GPU's cache folder and key). LiteRT-LM's own nightly of that date runs Qwen4 on the
+  M5's GPU at 65 tokens a second, and barz at 66. LiteRT-LM needs a writable folder for
+  the delegate's converted weights (18 GB); barz has the delegate convert them on the GPU
+  as it loads, as it does for Gemma 4, and needs none.

@@ -10,7 +10,7 @@
 
 use barz_agent::qwen4::Qwen4;
 use barz_agent::{Agent, AgentOptions, Event};
-use barz_gen::bundle::{BundleLm, Options};
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
@@ -26,12 +26,13 @@ fn absent(var: &str) -> bool {
     absent
 }
 
-fn agent() -> Agent<BundleLm, Qwen4> {
+fn agent(device: Device) -> Agent<BundleLm, Qwen4> {
     let dir = barz_testing::data_path("BARZ_QWEN4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
     let mut options = Options {
         max_positions: 2048,
+        device,
         environment: EnvironmentOptions {
             min_log_severity: Some(LogSeverity::Error),
             ..EnvironmentOptions::default()
@@ -53,11 +54,22 @@ fn agent() -> Agent<BundleLm, Qwen4> {
 }
 
 #[test]
-fn calls_a_tool_and_answers_from_its_result_over_two_turns() {
+fn calls_a_tool_and_answers_from_its_result_over_two_turns_on_the_cpu() {
     if absent("BARZ_QWEN4_BUNDLE") {
         return;
     }
-    let mut agent = agent();
+    calls_a_tool(agent(Device::Cpu));
+}
+
+#[test]
+fn calls_a_tool_and_answers_from_its_result_over_two_turns_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    calls_a_tool(barz_testing::on_gpu_hardware(|| agent(Device::Gpu)));
+}
+
+fn calls_a_tool(mut agent: Agent<BundleLm, Qwen4>) {
     agent.system("You are a terse assistant. Use the tool for any weather question.");
     let asked: Rc<RefCell<Vec<Value>>> = Rc::default();
     let seen = asked.clone();
@@ -129,11 +141,22 @@ fn calls_a_tool_and_answers_from_its_result_over_two_turns() {
 /// cannot be cut back, so the conversation's is saved and put back, and the round after the
 /// tool runs only what is new.
 #[test]
-fn a_tools_side_question_does_not_cost_the_conversation() {
+fn a_tools_side_question_does_not_cost_the_conversation_on_the_cpu() {
     if absent("BARZ_QWEN4_BUNDLE") {
         return;
     }
-    let mut agent = agent();
+    a_tools_side_question(agent(Device::Cpu));
+}
+
+#[test]
+fn a_tools_side_question_does_not_cost_the_conversation_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    a_tools_side_question(barz_testing::on_gpu_hardware(|| agent(Device::Gpu)));
+}
+
+fn a_tools_side_question(mut agent: Agent<BundleLm, Qwen4>) {
     agent.system("You are a terse assistant. Use the tool to translate.");
     let asked: Rc<RefCell<Vec<String>>> = Rc::default();
     let answers = asked.clone();
@@ -180,7 +203,7 @@ fn a_conversation_that_only_grows_never_runs_again() {
     if absent("BARZ_QWEN4_BUNDLE") {
         return;
     }
-    let mut agent = agent();
+    let mut agent = agent(Device::Cpu);
     let mut rebuilt = 0;
     let mut kept = Vec::new();
     for question in ["Name a primary colour.", "Another.", "And the third?"] {

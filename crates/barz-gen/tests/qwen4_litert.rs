@@ -11,7 +11,7 @@
 //! the tokenizer's reference.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
-use barz_gen::bundle::{BundleLm, Options};
+use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::chat::{Conversation, Message, Role};
 use barz_gen::models::qwen4;
@@ -29,12 +29,13 @@ fn absent(var: &str) -> bool {
     absent
 }
 
-fn load() -> (BundleLm, Tokenizer) {
+fn load(device: Device) -> (BundleLm, Tokenizer) {
     let dir = barz_testing::data_path("BARZ_QWEN4_BUNDLE");
     let bundle = Bundle::open(dir.join("model.litertlm")).unwrap();
     let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
     let mut options = Options {
         max_positions: 1024,
+        device,
         environment: EnvironmentOptions {
             min_log_severity: Some(LogSeverity::Error),
             ..EnvironmentOptions::default()
@@ -103,11 +104,23 @@ fn the_bundles_chat_template_is_the_one_barz_renders() {
 }
 
 #[test]
-fn answers_and_runs_again_from_the_start_what_it_cannot_cut_back() {
+fn answers_and_runs_again_from_the_start_what_it_cannot_cut_back_on_the_cpu() {
     if absent("BARZ_QWEN4_BUNDLE") {
         return;
     }
-    let (lm, tokenizer) = load();
+    answers_and_runs_again(load(Device::Cpu));
+}
+
+/// The same on the GPU, where the delegate keeps the states and updates them in place.
+#[test]
+fn answers_and_runs_again_from_the_start_what_it_cannot_cut_back_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    answers_and_runs_again(barz_testing::on_gpu_hardware(|| load(Device::Gpu)));
+}
+
+fn answers_and_runs_again((lm, tokenizer): (BundleLm, Tokenizer)) {
     assert!(!lm.rewindable(), "its layers' states cannot be cut back");
     assert_eq!(lm.vocab_size(), 248320);
     let stop = [tokenizer.piece_to_id("<|im_end|>").unwrap()];
