@@ -1016,3 +1016,17 @@ Each entry: the decision, why, and what it rests on. Newest last.
   on both machines. So LiteRT is ahead on each, by 14 times and by 2; and of barz's 3.5 s
   on the Radeon only 0.35 s is inside the decoder's run calls, which is the next thing to
   look at there.
+  Why, looked into so that MAX had a fair hearing: its kernels are not slow. On the M5,
+  35 MLPs of E2B's size run in 2.8 ms in bfloat16 and the product with the vocabulary in
+  1.9; lookups, the cache's size (1 to 77 GB) and its older cache change nothing. But
+  each kernel is launched as a Metal command buffer of its own: 27 microseconds apiece,
+  41 at 500 in a run and 140 at 2,000, where the thread that launches them waits on
+  Metal's limit of command buffers in flight (the process's sampled stacks: all of that
+  thread's time is making command buffers and binding their resources, 42% of it blocked
+  there). A token of E2B is some two thousand kernels, by that arithmetic, so about 70 of
+  its 80 ms is launching and 10 computing. On the Radeon a launch is 2.5 microseconds, 5
+  ms a token; the other 18 are reading the model itself, 3 GB of bfloat16 a token (35
+  MLPs: 5.8 ms; the vocabulary: 3.6), where barz's bundle is quantized to about a third
+  of that. MAX's Gemma 4 takes bfloat16 alone, so the same weights could not be tried.
+  Nothing of this is how MAX was configured, and nothing goes to the host and back but
+  a token.
