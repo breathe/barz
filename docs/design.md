@@ -624,10 +624,10 @@ in the log.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
 - **Qwen4: its images, and a bound on its thinking.** Keep.
-- **Qwen4 on Linux's GPU, and the GPU's cache folder through the assistant.** Measure: it
-  runs on Metal; WebGPU is not tried. `GpuOptions::serialization_dir` (where the delegate
-  keeps its compiled programs, which shortens a load) is the driver's option and no key of
-  the assistant's configuration yet.
+- **The GPU's cache folder through the assistant, and Qwen4's speed on Linux.** Measure:
+  `GpuOptions::serialization_dir` (where the delegate keeps its compiled programs, which
+  shortens a load) is the driver's option and no key of the assistant's configuration yet.
+  Qwen4's tests pass on the Radeon through WebGPU; its speed there is not measured.
 - **Qwen4's reasoning effort in degrees** (`xhigh`, `low`): the conversation has thinking
   on or off, which its renderer writes as `high` and `off`.
 - **Qwen4's short remainders faster.** Reconsider: what does not fill a batched prefill
@@ -938,3 +938,7 @@ Each entry: the decision, why, and what it rests on. Newest last.
   M5's GPU at 65 tokens a second, and barz at 66. LiteRT-LM needs a writable folder for
   the delegate's converted weights (18 GB); barz has the delegate convert them on the GPU
   as it loads, as it does for Gemma 4, and needs none.
+- **The LiteRT of 2026-12-17 on every platform barz checks.** The Mac's 72 checks, the
+  iPhone 16 Pro's tests (138 in 34 of 34 binaries) and x86_64-linux's 71 checks pass with
+  it, the WebGPU accelerator built from its source as before, and Qwen4's GPU tests on the
+  Radeon through WebGPU among them.
