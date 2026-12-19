@@ -995,3 +995,17 @@ Each entry: the decision, why, and what it rests on. Newest last.
   on, and boxes the cup. The encoder's rows are not the same on the two: its weights are
   int8, multiplied as integers on the CPU and as floats on the GPU (a median cosine of
   0.996 between them, the least row 0.83).
+- **MAX (Modular) as a second runtime on the Mac: measured, and not taken.** The question
+  was speed beyond LiteRT's delegate. MAX 26.8 has what a backend would need: a C library
+  (`libmax`, headers in the wheel) that loads a graph compiled ahead and runs it without
+  Python, weights from safetensors. But on the M5's GPU it writes Gemma 4 E2B at 12.5
+  tokens a second (80 ms a token, the original weights in bfloat16), and barz on LiteRT
+  writes the same model at 170 (its bundle, quantized), same prompt, 300 tokens, warmed.
+  The time is the engine's (98.5% inside its execute call), not Python's, so driving it
+  from C would not change it. Getting there took: the older of MAX's two Gemma 4 graphs
+  (the newer has no double-wide layers, which E2B has), its rule for skipped weights
+  widened to E2B's audio tower, MAX's own Metal packager (`MODULAR_METAL_INTREE_METALLIB`;
+  Apple's linker crashed on the model's kernels), and a Metal toolchain, which this Xcode
+  had not installed. MAX's Gemma 4 graph does not run on a CPU at all, and it has no
+  Qwen4. Not tried: the Radeon, where MAX needs AMD's HIP runtime, which the Linux machine
+  does not have.
