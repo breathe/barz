@@ -12,6 +12,8 @@
 - Run tests by hand with `cargo nextest run` (or `provable run <check>`), not `cargo test`:
   nextest gives each test its own process, as the checks do, so one test's memory, GPU state
   or redirected standard error cannot reach another's.
+  GPU tests (`*gpu*`) run one at a time (`.config/nextest.toml`): each Qwen4 one puts the
+  whole model on the GPU.
 - `provable prove` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
   `tests.*`) and reuses a pass until something they read changes. Records are in
   `.provable/`.

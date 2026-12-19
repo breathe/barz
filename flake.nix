@@ -160,6 +160,7 @@
           ./Cargo.toml
           ./Cargo.lock
           ./rustfmt.toml
+          ./.config/nextest.toml
           ./crates
           ./apps/camera/core
         ];
