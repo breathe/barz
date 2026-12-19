@@ -14,6 +14,7 @@ use crate::record::{Events, Recorder, SCHEMA};
 use crate::{Agent, AgentOptions, Format, Image};
 use barz_gen::bundle::VisionOptions;
 use barz_gen::bundle::{BundleLm, Device, Options};
+use barz_gen::chat::Effort;
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
 use barz_gen::models::qwen4::vision::{self as qwen4_vision, Qwen4Vision};
 use barz_gen::tokenizer::Tokenizer;
@@ -46,6 +47,9 @@ pub struct Config {
     /// The most tokens it may think before each answer or call (`Gemma4::thinking_tokens`,
     /// `Qwen4::thinking_tokens`), or no bound.
     pub thinking_tokens: Option<usize>,
+    /// How hard it thinks, when it thinks, for a family with degrees of it (Qwen4: `low`,
+    /// `high`, `xhigh`).
+    pub effort: Effort,
     /// A file every event is appended to.
     pub events: Option<PathBuf>,
     /// A file for the CPU's packed weights (`CpuOptions::xnnpack_weight_cache`).
@@ -63,7 +67,8 @@ impl Config {
     /// `image_tokens` (280),
     /// `max_tokens` (768), `thinking` (false for none, true for as much as the model likes,
     /// or the most tokens before each answer or call; false), `events`,
-    /// `xnnpack_weight_cache`, `gpu_cache`. A key it does not know is refused: a misspelt setting is not
+    /// `effort` (`"low"`, `"high"` or `"xhigh"`, for a family with degrees of thinking;
+    /// high), `xnnpack_weight_cache`, `gpu_cache`. A key it does not know is refused: a misspelt setting is not
     /// left to act as its default.
     pub fn from_json(text: &str) -> Result<Config, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("the configuration: {e}"))?;
@@ -73,7 +78,8 @@ impl Config {
     /// As [`Config::from_json`], from the object itself: an application with settings of its
     /// own takes them out first.
     pub fn from_object(object: &Map<String, Value>) -> Result<Config, String> {
-        const KEYS: [&str; 11] = [
+        const KEYS: [&str; 12] = [
+            "effort",
             "thinking",
             "bundle",
             "device",
@@ -120,6 +126,13 @@ impl Config {
             max_tokens: number("max_tokens", 768)?,
             thinking,
             thinking_tokens,
+            effort: match object.get("effort") {
+                None | Some(Value::Null) => Effort::default(),
+                Some(given) => given
+                    .as_str()
+                    .and_then(Effort::named)
+                    .ok_or(format!("effort is \"low\", \"high\" or \"xhigh\", not {given}"))?,
+            },
             events: path(object, "events")?,
             xnnpack_weight_cache: path(object, "xnnpack_weight_cache")?,
             gpu_cache: path(object, "gpu_cache")?,
@@ -242,6 +255,7 @@ impl Assistant {
                 "max_tokens": config.max_tokens,
                 "thinking": config.thinking,
                 "thinking_tokens": config.thinking_tokens,
+                "effort": config.effort.name(),
             }),
         );
         let environment = EnvironmentOptions {
@@ -327,6 +341,7 @@ impl Assistant {
         )
         .map_err(|e| e.to_string())?;
         agent.thinking(config.thinking);
+        agent.effort(config.effort);
         Ok(agent)
     }
 

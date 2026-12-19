@@ -96,6 +96,8 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
         add_generation_prompt,
         enable_thinking,
         preserve_thinking,
+        // Gemma 4 thinks or does not: it has no degrees.
+        effort: _,
     } = conversation;
     let mut out = String::from("<bos>");
     let mut prev_type: Option<&str> = None;

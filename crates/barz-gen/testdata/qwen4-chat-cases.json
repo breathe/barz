@@ -2,6 +2,9 @@
  {"name": "one user message", "messages": [{"role": "user", "content": "Hello!"}]},
  {"name": "generation prompt, thinking off", "add_generation_prompt": true, "messages": [{"role": "user", "content": "  What is 2+2?\n"}]},
  {"name": "thinking on", "enable_thinking": true, "add_generation_prompt": true, "messages": [{"role": "user", "content": "Think about it."}]},
+ {"name": "thinking a little", "enable_thinking": true, "reasoning_effort": "low", "add_generation_prompt": true, "messages": [{"role": "user", "content": "Think about it."}]},
+ {"name": "thinking as hard as it can", "enable_thinking": true, "reasoning_effort": "xhigh", "add_generation_prompt": true, "messages": [{"role": "user", "content": "Think about it."}]},
+ {"name": "an effort with thinking off is off", "reasoning_effort": "xhigh", "add_generation_prompt": true, "messages": [{"role": "user", "content": "Do not think."}]},
  {"name": "no messages", "add_generation_prompt": true, "messages": []},
  {"name": "system and turns", "add_generation_prompt": true, "messages": [
    {"role": "system", "content": "  You are terse.\n"},

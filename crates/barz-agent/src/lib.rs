@@ -22,7 +22,7 @@ pub mod qwen4;
 pub mod record;
 
 use barz_gen::causal_lm::{self, CausalLm, Input};
-use barz_gen::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
+use barz_gen::chat::{Content, Conversation, Effort, Message, Part, Role, Tool, ToolCall};
 use barz_gen::constraint::Constraint;
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::{Session, Stop};
@@ -452,6 +452,11 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     /// thinking, it reasons that it must find the thing first, and does.
     pub fn thinking(&mut self, on: bool) {
         self.conversation.enable_thinking = on;
+    }
+
+    /// How hard the model thinks, when it does, where its family has degrees of it (Qwen4).
+    pub fn effort(&mut self, effort: Effort) {
+        self.conversation.effort = effort;
     }
 
     pub fn session(&self) -> &Session<M> {

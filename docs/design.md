@@ -648,8 +648,6 @@ in the log.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
 - **Qwen4: video.** Keep. (Its encoder takes two frames; barz gives it one image twice.)
-- **Qwen4's reasoning effort in degrees** (`xhigh`, `low`): the conversation has thinking
-  on or off, which its renderer writes as `high` and `off`.
 - **Qwen4's short remainders faster.** Reconsider: what does not fill a batched prefill
   runs one position at a time (10 a second against 35), and padding it is not the same
   computation (the decision log). A bundle with a shorter prefill signature would do it;
@@ -1038,3 +1036,10 @@ Each entry: the decision, why, and what it rests on. Newest last.
   (3.1 s of 3.4 for Gemma 4; `Timings::logits` now says so). It is not a fixed delay of
   reading back: the two models wait 10 and 18 ms a token there, each about twice what its
   whole token takes on the M5.
+- **Qwen4's reasoning effort has its degrees** (`chat::Effort`: `low`, `high`, `xhigh`;
+  `Agent::effort`, the assistant's `effort`), written into the model's own system turn as
+  its template writes them, and checked against the template for each. It moves little
+  where the model thinks little: on a problem of three unknowns it thought for 64 tokens
+  at `low`, 84 at `high` and 85 at `xhigh`, and answered right at each. The bound
+  (`thinking_tokens`) is the ceiling; this is what the model is asked for under it.
+  Gemma 4 has no degrees and takes no notice.

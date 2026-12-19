@@ -111,6 +111,7 @@ fn renders_every_case_as_gemma4s_template_does() {
             add_generation_prompt: flag("add_generation_prompt"),
             enable_thinking: flag("enable_thinking"),
             preserve_thinking: flag("preserve_thinking"),
+            ..Conversation::default()
         };
         let got = gemma4::render(&conversation).unwrap();
         let want = want["text"].as_str().unwrap();

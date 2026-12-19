@@ -7,8 +7,9 @@
 //! be cut back needs. Checked string-exact against that template run by Jinja, and against
 //! what LiteRT-LM itself renders (`nix/testdata/qwen4-chat.nix`). The template's rules:
 //!
-//! - first a system turn of the model's own: `Reasoning effort is set to {effort}.`, `high`
-//!   with thinking on and `off` without, and, if tools are offered, how to call them and each
+//! - first a system turn of the model's own: `Reasoning effort is set to {effort}.`, the
+//!   conversation's effort (`low`, `high` or `xhigh`) with thinking on and `off` without,
+//!   and, if tools are offered, how to call them and each
 //!   tool's declaration as JSON, a line each, in `<tools>…</tools>`;
 //! - each user or system message is `<|im_start|>{role}\n{content}<|im_end|>\n`, its content
 //!   as it is; an image part is `<|vision_start|><|image_pad|><|vision_end|>`, a video
@@ -195,7 +196,11 @@ enum Segment<'a> {
 /// asks for the turns that keep their tokens as those tokens.
 fn segments(conversation: &Conversation, written: bool) -> Result<Vec<Segment<'_>>, Error> {
     let mut done = Vec::new();
-    let effort = if conversation.enable_thinking { "high" } else { "off" };
+    let effort = if conversation.enable_thinking {
+        conversation.effort.name()
+    } else {
+        "off"
+    };
     let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
     if !conversation.tools.is_empty() {
         out.push_str(

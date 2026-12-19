@@ -5,7 +5,7 @@
 //! Not on aarch64-linux, where the flake has no transformers to make the reference.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 
-use barz_gen::chat::{Content, Conversation, Message, Part, Role, ToolCall, ToolResponse};
+use barz_gen::chat::{Content, Conversation, Effort, Message, Part, Role, ToolCall, ToolResponse};
 use barz_gen::models::qwen4;
 use serde_json::Value;
 
@@ -112,6 +112,9 @@ fn renders_every_case_as_qwen4s_template_does() {
             add_generation_prompt: flag("add_generation_prompt"),
             enable_thinking: flag("enable_thinking"),
             preserve_thinking: flag("preserve_thinking"),
+            effort: case["reasoning_effort"]
+                .as_str()
+                .map_or(Effort::default(), |name| Effort::named(name).unwrap()),
         };
         let got = qwen4::render(&conversation).unwrap();
         let want = want["text"].as_str().unwrap();

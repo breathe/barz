@@ -104,6 +104,37 @@ impl Message {
 /// description, parameters (a JSON schema), response?}}`.
 pub type Tool = Value;
 
+/// How hard a model that has degrees of thinking is asked to think, when it thinks at all
+/// ([`Conversation::enable_thinking`]). Qwen4 has these three; a family with thinking only
+/// on or off (Gemma 4) takes no notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Effort {
+    Low,
+    #[default]
+    High,
+    XHigh,
+}
+
+impl Effort {
+    /// The effort a setting names: `low`, `high` or `xhigh`.
+    pub fn named(name: &str) -> Option<Effort> {
+        match name {
+            "low" => Some(Effort::Low),
+            "high" => Some(Effort::High),
+            "xhigh" => Some(Effort::XHigh),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::High => "high",
+            Effort::XHigh => "xhigh",
+        }
+    }
+}
+
 /// What to render.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Conversation {
@@ -113,6 +144,8 @@ pub struct Conversation {
     pub add_generation_prompt: bool,
     /// Ask the model to think before answering.
     pub enable_thinking: bool,
+    /// How hard, for a family that has degrees of it.
+    pub effort: Effort,
     /// Keep the thinking of earlier assistant messages that made tool calls.
     pub preserve_thinking: bool,
 }

@@ -11,6 +11,7 @@
 use barz_agent::qwen4::Qwen4;
 use barz_agent::{Agent, AgentOptions, Event, Image};
 use barz_gen::bundle::{BundleLm, Device, Options, VisionOptions};
+use barz_gen::chat::Effort;
 use barz_gen::models::qwen4::vision::Qwen4Vision;
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
@@ -472,4 +473,43 @@ fn a_thought_past_its_bound_is_closed(agent: impl Fn(Option<usize>) -> Agent<Bun
     let (reply, _) = ask(&mut bound, "Use the tool: what's the weather in Oslo right now?");
     assert_eq!(reply.tool_calls, 1, "{reply:?}");
     assert!(reply.text.contains("-4") || reply.text.contains("−4"), "{reply:?}");
+}
+
+#[test]
+fn it_thinks_less_at_a_low_effort_than_at_the_highest_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    let dir = barz_testing::data_path("BARZ_QWEN4_BUNDLE");
+    let tokenizer = Tokenizer::from_bundle(&Bundle::open(dir.join("model.litertlm")).unwrap()).unwrap();
+    let question = "Three friends split a bill of 87 dollars. Ana pays twice what Ben pays, and Cy pays 3 dollars \
+                    more than Ben. How much does each pay?";
+    // A conversation of its own for each effort, on a model loaded for it.
+    let thought_at = |effort: Effort| {
+        let mut agent = barz_testing::on_gpu_hardware(|| agent(Device::Gpu));
+        agent.thinking(true);
+        agent.effort(effort);
+        let mut thought = String::new();
+        let reply = agent
+            .send(question, &[], |event| {
+                if let Event::Thinking(delta) = event {
+                    thought.push_str(delta);
+                }
+            })
+            .unwrap();
+        let tokens = tokenizer.encode(&thought).len();
+        eprintln!("{effort:?}: {tokens} tokens of thought; answer {:?}", reply.text);
+        // 4 b + 3 = 87: Ben 21, Ana 42, Cy 24.
+        assert!(
+            reply.text.contains("21") && reply.text.contains("42") && reply.text.contains("24"),
+            "{reply:?}"
+        );
+        tokens
+    };
+    let (low, high, most) = (
+        thought_at(Effort::Low),
+        thought_at(Effort::High),
+        thought_at(Effort::XHigh),
+    );
+    assert!(low <= most, "low {low}, high {high}, xhigh {most}");
 }

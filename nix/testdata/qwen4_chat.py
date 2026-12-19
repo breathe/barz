@@ -51,6 +51,7 @@ def render(case):
         tools=case.get("tools") or None,
         add_generation_prompt=case.get("add_generation_prompt", False),
         enable_thinking=case.get("enable_thinking", False),
+        **({"reasoning_effort": case["reasoning_effort"]} if "reasoning_effort" in case else {}),
         preserve_thinking=case.get("preserve_thinking", False),
     )
 
