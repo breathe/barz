@@ -10,6 +10,7 @@ pub type mlx_optional_float = mlx_optional_float_;
 pub type mlx_optional_dtype = mlx_optional_dtype_;
 pub type mlx_stream = mlx_stream_;
 pub type mlx_vector_array = mlx_vector_array_;
+pub type mlx_closure = mlx_closure_;
 pub type mlx_error_handler_func =
     ::core::option::Option<unsafe extern "C" fn(msg: *const ::core::ffi::c_char, data: *mut ::core::ffi::c_void)>;
 #[repr(C)]
@@ -59,6 +60,11 @@ pub struct mlx_stream_ {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct mlx_vector_array_ {
+    pub ctx: *mut ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct mlx_closure_ {
     pub ctx: *mut ::core::ffi::c_void,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -126,6 +132,12 @@ const _: () = {
     ["Alignment of mlx_vector_array_"][::core::mem::align_of::<mlx_vector_array_>() - 8usize];
     ["Offset of field: mlx_vector_array_::ctx"][::core::mem::offset_of!(mlx_vector_array_, ctx) - 0usize];
 };
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of mlx_closure_"][::core::mem::size_of::<mlx_closure_>() - 8usize];
+    ["Alignment of mlx_closure_"][::core::mem::align_of::<mlx_closure_>() - 8usize];
+    ["Offset of field: mlx_closure_::ctx"][::core::mem::offset_of!(mlx_closure_, ctx) - 0usize];
+};
 pub mod mlx_dtype_ {
     pub type Type = ::core::ffi::c_uint;
     pub const MLX_BOOL: Type = 0;
@@ -160,6 +172,7 @@ unsafe extern "C" {
     pub fn mlx_array_shape(arr: mlx_array) -> *const ::core::ffi::c_int;
     pub fn mlx_array_dtype(arr: mlx_array) -> mlx_dtype;
     pub fn mlx_array_eval(arr: mlx_array) -> ::core::ffi::c_int;
+    pub fn mlx_array_item_uint32(res: *mut u32, arr: mlx_array) -> ::core::ffi::c_int;
     pub fn mlx_array_item_float32(res: *mut f32, arr: mlx_array) -> ::core::ffi::c_int;
     pub fn mlx_array_data_float32(arr: mlx_array) -> *const f32;
     pub fn mlx_map_string_to_array_new() -> mlx_map_string_to_array;
@@ -178,9 +191,33 @@ unsafe extern "C" {
     pub fn mlx_default_gpu_stream_new() -> mlx_stream;
     pub fn mlx_vector_array_new() -> mlx_vector_array;
     pub fn mlx_vector_array_free(vec: mlx_vector_array) -> ::core::ffi::c_int;
+    pub fn mlx_vector_array_set_data(
+        vec: *mut mlx_vector_array,
+        data: *const mlx_array,
+        size: usize,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_vector_array_append_value(vec: mlx_vector_array, val: mlx_array) -> ::core::ffi::c_int;
     pub fn mlx_vector_array_size(vec: mlx_vector_array) -> usize;
     pub fn mlx_vector_array_get(res: *mut mlx_array, vec: mlx_vector_array, idx: usize) -> ::core::ffi::c_int;
+    pub fn mlx_closure_new() -> mlx_closure;
+    pub fn mlx_closure_free(cls: mlx_closure) -> ::core::ffi::c_int;
+    pub fn mlx_closure_new_func_payload(
+        fun: ::core::option::Option<
+            unsafe extern "C" fn(
+                arg1: *mut mlx_vector_array,
+                arg2: mlx_vector_array,
+                arg3: *mut ::core::ffi::c_void,
+            ) -> ::core::ffi::c_int,
+        >,
+        payload: *mut ::core::ffi::c_void,
+        dtor: ::core::option::Option<unsafe extern "C" fn(arg1: *mut ::core::ffi::c_void)>,
+    ) -> mlx_closure;
+    pub fn mlx_closure_apply(
+        res: *mut mlx_vector_array,
+        cls: mlx_closure,
+        input: mlx_vector_array,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_compile(res: *mut mlx_closure, fun: mlx_closure, shapeless: bool) -> ::core::ffi::c_int;
     pub fn mlx_set_error_handler(
         handler: mlx_error_handler_func,
         data: *mut ::core::ffi::c_void,
@@ -225,6 +262,7 @@ unsafe extern "C" {
     pub fn mlx_clear_cache() -> ::core::ffi::c_int;
     pub fn mlx_get_peak_memory(res: *mut usize) -> ::core::ffi::c_int;
     pub fn mlx_reset_peak_memory() -> ::core::ffi::c_int;
+    pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> ::core::ffi::c_int;
     pub fn mlx_add(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_arange(
         res: *mut mlx_array,
@@ -341,5 +379,6 @@ unsafe extern "C" {
         y: mlx_array,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
+    pub fn mlx_async_eval(outputs: mlx_vector_array) -> ::core::ffi::c_int;
     pub fn mlx_eval(outputs: mlx_vector_array) -> ::core::ffi::c_int;
 }

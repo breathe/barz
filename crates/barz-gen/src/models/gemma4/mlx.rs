@@ -22,7 +22,7 @@
 
 use crate::causal_lm::{CausalLm, Error, Result};
 use crate::tokenizer::TokenId;
-use barz_mlx::{Array, Device, Mask, Quantized, Stream, dtype};
+use barz_mlx::{Array, Device, Function, Mask, Quantized, Stream, dtype};
 use std::path::Path;
 
 /// How the weights are held, which is what the arithmetic is done in.
@@ -140,13 +140,48 @@ struct Numbers {
     projection: Array,
     /// One over the root of two, which scales the sum of the two per-layer inputs.
     per_layer_sum: Array,
-    /// Where the logits are softly capped.
-    softcap: Array,
-    /// GELU's tanh approximation: 0.044715, the root of 2 over pi, a half, and one.
-    cubic: Array,
-    root: Array,
-    half: Array,
-    one: Array,
+}
+
+/// The decoder's runs of elementwise operations, each compiled by MLX into one kernel:
+/// written out they are a dozen kernels, twice a layer, for every token.
+#[derive(Debug)]
+struct Fused {
+    /// GELU (by its tanh approximation) of the first, times the second: the gate of the
+    /// feed-forward, and of the per-layer input.
+    gated: Function,
+    /// The logits, capped softly: the cap times tanh of them over the cap.
+    capped: Function,
+}
+
+impl Fused {
+    fn new(device: Device, number: impl Fn(f32) -> Result<Array>, softcap: f32) -> Result<Fused> {
+        let (cubic, root) = (number(0.044715)?, number((2.0 / std::f32::consts::PI).sqrt())?);
+        let (half, one, cap) = (number(0.5)?, number(1.0)?, number(softcap)?);
+        let gated = Function::compile(move |inputs| {
+            let s = Stream::new(device);
+            let x = &inputs[0];
+            let cube = s.multiply(&s.multiply(x, x)?, x)?;
+            let inner = s.add(x, &s.multiply(&cubic, &cube)?)?;
+            let tanh = s.tanh(&s.multiply(&root, &inner)?)?;
+            let gelu = s.multiply(&s.multiply(&half, x)?, &s.add(&one, &tanh)?)?;
+            Ok(vec![s.multiply(&gelu, &inputs[1])?])
+        });
+        let capped = Function::compile(move |inputs| {
+            let s = Stream::new(device);
+            Ok(vec![s.multiply(&s.tanh(&s.divide(&inputs[0], &cap)?)?, &cap)?])
+        });
+        Ok(Fused {
+            gated: gated.map_err(runtime)?,
+            capped: capped.map_err(runtime)?,
+        })
+    }
+}
+
+/// The one array a compiled function of ours returns.
+fn one(mut outputs: Vec<Array>) -> barz_mlx::Result<Array> {
+    outputs
+        .pop()
+        .ok_or_else(|| barz_mlx::Error("a compiled function returned nothing".into()))
 }
 
 /// A layer's keys and values over the positions held, each `[1, 1, positions, head_dim]`.
@@ -157,6 +192,7 @@ type Cached = (Array, Array);
 pub struct Gemma4Mlx {
     s: Stream,
     numbers: Numbers,
+    fused: Fused,
     layers: Vec<Layer>,
     embedding: Matrix,
     per_layer_embedding: Matrix,
@@ -302,14 +338,15 @@ impl Gemma4Mlx {
             per_layer_embedding: number((per_layer as f32).sqrt())?,
             projection: number((hidden as f32).powf(-0.5))?,
             per_layer_sum: number(2f32.powf(-0.5))?,
-            softcap: number(float(&text["final_logit_softcapping"], "final_logit_softcapping")? as f32)?,
-            cubic: number(0.044715)?,
-            root: number((2.0 / std::f32::consts::PI).sqrt())?,
-            half: number(0.5)?,
-            one: number(1.0)?,
         };
+        let fused = Fused::new(
+            options.device,
+            number,
+            float(&text["final_logit_softcapping"], "final_logit_softcapping")? as f32,
+        )?;
         let model = Gemma4Mlx {
             numbers,
+            fused,
             embedding: matrix(vector("embed_tokens.weight")?)?,
             per_layer_embedding: matrix(vector("embed_tokens_per_layer.weight")?)?,
             per_layer_model_projection: matrix(vector("per_layer_model_projection.weight")?)?,
@@ -354,11 +391,6 @@ impl Gemma4Mlx {
             &n.per_layer_embedding,
             &n.projection,
             &n.per_layer_sum,
-            &n.softcap,
-            &n.cubic,
-            &n.root,
-            &n.half,
-            &n.one,
         ];
         for matrix in [
             &self.embedding,
@@ -397,15 +429,6 @@ impl Gemma4Mlx {
         all
     }
 
-    /// GELU, by its tanh approximation.
-    fn gelu(&self, x: &Array) -> barz_mlx::Result<Array> {
-        let (s, n) = (&self.s, &self.numbers);
-        let cube = s.multiply(&s.multiply(x, x)?, x)?;
-        let inner = s.add(x, &s.multiply(&n.cubic, &cube)?)?;
-        let tanh = s.tanh(&s.multiply(&n.root, &inner)?)?;
-        s.multiply(&s.multiply(&n.half, x)?, &s.add(&n.one, &tanh)?)
-    }
-
     /// Appends `tokens` to the cache; the logits after the last of them if `logits`.
     fn run(&mut self, tokens: &[TokenId], logits: bool) -> Result<()> {
         if tokens.is_empty() {
@@ -435,6 +458,43 @@ impl Gemma4Mlx {
         self.cache = caches.into_iter().map(Some).collect();
         self.position = start + count;
         Ok(())
+    }
+
+    /// `count` tokens after `first`, each the most likely after those before it, all
+    /// appended to the cache. The same tokens as decoding one at a time and taking the
+    /// largest logit, sooner: each is chosen on the GPU, where reading the logits would
+    /// wait for them and copy a vocabulary of floats, and the next token's computation is
+    /// built from it and started before it is known here.
+    pub fn greedy(&mut self, first: TokenId, count: usize) -> Result<Vec<TokenId>> {
+        if self.position + count > self.max_positions {
+            return Err(Error::ContextFull {
+                needed: self.position + count,
+                max: self.max_positions,
+            });
+        }
+        let mut tokens = Vec::with_capacity(count);
+        let mut pending: Option<Array> = None;
+        let mut ids = Array::from_i32(&[first as i32], &[1, 1]);
+        for _ in 0..count {
+            let (caches, logits) = self.forward(&ids, self.position, true).map_err(runtime)?;
+            let logits = logits.expect("asked for");
+            let next = self.s.argmax(&logits, -1).map_err(runtime)?;
+            let mut started: Vec<&Array> = caches.iter().flat_map(|(k, v)| [k, v]).collect();
+            started.push(&next);
+            barz_mlx::async_eval(&started).map_err(runtime)?;
+            // The token before, which was running while this one was built.
+            if let Some(before) = pending.take() {
+                tokens.push(before.item_u32().map_err(runtime)?);
+            }
+            ids = next.clone();
+            pending = Some(next);
+            self.cache = caches.into_iter().map(Some).collect();
+            self.position += 1;
+        }
+        if let Some(last) = pending {
+            tokens.push(last.item_u32().map_err(runtime)?);
+        }
+        Ok(tokens)
     }
 
     /// The decoder over `ids` (`[1, count]`) at positions `start..`: every caching layer's
@@ -519,7 +579,10 @@ impl Gemma4Mlx {
             h = s.add(&h, &s.rms_norm(&attended, Some(&layer.post_attention_norm), self.eps)?)?;
 
             let x = s.rms_norm(&h, Some(&layer.pre_feedforward_norm), self.eps)?;
-            let gated = s.multiply(&self.gelu(&layer.gate.linear(s, &x)?)?, &layer.up.linear(s, &x)?)?;
+            let gated = one(self
+                .fused
+                .gated
+                .call(&[&layer.gate.linear(s, &x)?, &layer.up.linear(s, &x)?])?)?;
             let fed = layer.down.linear(s, &gated)?;
             h = s.add(&h, &s.rms_norm(&fed, Some(&layer.post_feedforward_norm), self.eps)?)?;
 
@@ -531,7 +594,7 @@ impl Gemma4Mlx {
                 )?,
                 &[1, count, self.per_layer],
             )?;
-            let gate = s.multiply(&self.gelu(&layer.per_layer_gate.linear(s, &h)?)?, &input)?;
+            let gate = one(self.fused.gated.call(&[&layer.per_layer_gate.linear(s, &h)?, &input])?)?;
             let gate = layer.per_layer_projection.linear(s, &gate)?;
             h = s.add(&h, &s.rms_norm(&gate, Some(&layer.post_per_layer_norm), self.eps)?)?;
             h = s.multiply(&h, &layer.scalar)?;
@@ -542,8 +605,7 @@ impl Gemma4Mlx {
             let out = self
                 .embedding
                 .linear(s, &s.rms_norm(&last, Some(&self.norm), self.eps)?)?;
-            let cap = &self.numbers.softcap;
-            Some(s.multiply(&s.tanh(&s.divide(&out, cap)?)?, cap)?)
+            Some(one(self.fused.capped.call(&[&out])?)?)
         } else {
             None
         };

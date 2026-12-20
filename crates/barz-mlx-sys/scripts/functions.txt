@@ -7,6 +7,7 @@ mlx_array_dtype
 mlx_array_eval
 mlx_array_free
 mlx_array_item_float32
+mlx_array_item_uint32
 mlx_array_ndim
 mlx_array_new
 mlx_array_new_data
@@ -15,7 +16,13 @@ mlx_array_set
 mlx_array_shape
 mlx_array_size
 mlx_astype
+mlx_async_eval
 mlx_clear_cache
+mlx_closure_apply
+mlx_closure_free
+mlx_closure_new
+mlx_closure_new_func_payload
+mlx_compile
 mlx_concatenate_axis
 mlx_contiguous
 mlx_default_cpu_stream_new
@@ -46,6 +53,7 @@ mlx_quantized_matmul
 mlx_reset_peak_memory
 mlx_reshape
 mlx_set_error_handler
+mlx_set_wired_limit
 mlx_slice
 mlx_stream_free
 mlx_subtract
@@ -57,5 +65,6 @@ mlx_vector_array_append_value
 mlx_vector_array_free
 mlx_vector_array_get
 mlx_vector_array_new
+mlx_vector_array_set_data
 mlx_vector_array_size
 mlx_where

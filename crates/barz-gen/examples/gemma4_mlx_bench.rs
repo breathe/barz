@@ -84,6 +84,9 @@ fn main() {
         .unwrap();
         tokenizer.encode(&text)
     };
+    if let Ok(gib) = std::env::var("BARZ_BENCH_WIRED_GIB") {
+        barz_mlx::set_wired_limit(gib.parse::<usize>().unwrap() << 30);
+    }
     let start = Instant::now();
     let mut lm = Gemma4Mlx::load(
         &dir,
@@ -126,6 +129,13 @@ fn main() {
     println!(
         "decode after a question: 300 tokens, {:.1} tokens/s",
         decode(&mut lm, first, 300)
+    );
+    let (_, first) = first_token(&mut lm, &question);
+    let start = Instant::now();
+    let chosen = lm.greedy(first, 300).unwrap();
+    println!(
+        "the same 300 chosen on the GPU: {:.1} tokens/s",
+        chosen.len() as f64 / start.elapsed().as_secs_f64()
     );
     memory("decoding");
 }

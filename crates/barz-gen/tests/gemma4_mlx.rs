@@ -73,3 +73,49 @@ fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
     assert!(all.mean_kl() <= 0.67, "mean KL {:.4}", all.mean_kl());
     assert!(all.ppl_ratio() <= 1.3, "perplexity ratio {:.4}", all.ppl_ratio());
 }
+
+/// Choosing each token on the GPU, the next one started before it is read, gives the tokens
+/// that decoding one at a time and taking the largest logit does, and leaves the cache where
+/// that does.
+#[test]
+fn tokens_chosen_on_the_gpu_are_those_of_the_largest_logits() {
+    use barz_gen::causal_lm::CausalLm;
+    if absent("BARZ_GEMMA4_HF") {
+        return;
+    }
+    let dir = barz_testing::data_path("BARZ_GEMMA4_HF");
+    let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
+    let mut lm = Gemma4Mlx::load(
+        &dir,
+        Options {
+            device: Device::Gpu,
+            weights: Weights::Stored,
+            max_positions: 256,
+        },
+    )
+    .unwrap();
+    let prompt = tokenizer.encode("The three primary colours are");
+    let (last, before) = prompt.split_last().unwrap();
+    let argmax = |logits: &[f32]| {
+        (0..logits.len())
+            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
+            .unwrap() as u32
+    };
+
+    lm.prefill(before).unwrap();
+    let mut one_at_a_time = Vec::new();
+    let mut token = *last;
+    for _ in 0..24 {
+        token = argmax(lm.decode(token).unwrap());
+        one_at_a_time.push(token);
+    }
+    lm.truncate(before.len()).unwrap();
+    let chosen = lm.greedy(*last, 24).unwrap();
+    assert_eq!(chosen, one_at_a_time, "{:?}", tokenizer.decode(&chosen));
+    assert_eq!(lm.position(), before.len() + 24);
+    // And the cache goes on from there as the other did.
+    let after = argmax(lm.decode(*chosen.last().unwrap()).unwrap());
+    lm.truncate(before.len() + 23).unwrap();
+    assert_eq!(argmax(lm.decode(chosen[22]).unwrap()), chosen[23]);
+    assert_eq!(argmax(lm.decode(chosen[23]).unwrap()), after);
+}

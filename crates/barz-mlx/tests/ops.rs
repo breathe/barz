@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
-use barz_mlx::{Array, Device, Mask, Stream};
+use barz_mlx::{Array, Device, Function, Mask, Stream};
 
 fn close(got: &[f32], want: &[f32], within: f32) {
     assert_eq!(got.len(), want.len());
@@ -87,4 +87,22 @@ fn what_mlx_refuses_is_an_error() {
         s.load_safetensors(std::path::Path::new("/nonexistent.safetensors"))
             .is_err()
     );
+}
+
+#[test]
+fn a_compiled_function_computes_what_its_body_does_on_the_gpu() {
+    let s = Stream::new(Device::Gpu);
+    let three = Array::scalar(3.0);
+    // a times 3, plus b: for any shape, after being traced for one.
+    let function = Function::compile(move |inputs| {
+        let s = Stream::new(Device::Gpu);
+        Ok(vec![s.add(&s.multiply(&inputs[0], &three)?, &inputs[1])?])
+    })
+    .unwrap();
+    for size in [2, 5] {
+        let a = Array::from_f32(&vec![2.0; size], &[size as i32]);
+        let b = Array::from_f32(&vec![1.0; size], &[size as i32]);
+        let out = function.call(&[&a, &b]).unwrap();
+        assert_eq!(s.to_f32(&out[0]).unwrap(), vec![7.0; size]);
+    }
 }

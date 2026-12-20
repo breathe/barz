@@ -161,6 +161,15 @@ impl Array {
         unsafe { sys::mlx_array_dtype(self.0) }
     }
 
+    /// The one element of an array of unsigned 32-bit integers (what [`Stream::argmax`]
+    /// gives), evaluated first.
+    pub fn item_u32(&self) -> Result<u32> {
+        handle_errors();
+        let mut value = 0;
+        check(unsafe { sys::mlx_array_item_uint32(&mut value, self.0) })?;
+        Ok(value)
+    }
+
     /// Runs the computation this array names, if it has not run.
     pub fn eval(&self) -> Result<()> {
         handle_errors();
@@ -173,6 +182,22 @@ pub fn eval(arrays: &[&Array]) -> Result<()> {
     handle_errors();
     let list = List::of(arrays);
     check(unsafe { sys::mlx_eval(list.0) })
+}
+
+/// Starts evaluating `arrays` and returns at once: what reads one of them later waits for
+/// it then. So the next computation can be built, and started, while this one runs.
+pub fn async_eval(arrays: &[&Array]) -> Result<()> {
+    handle_errors();
+    let list = List::of(arrays);
+    check(unsafe { sys::mlx_async_eval(list.0) })
+}
+
+/// Lets MLX keep up to `bytes` of its memory wired, which the system then neither
+/// compresses nor pages out; 0 wires none. Returns what the limit was.
+pub fn set_wired_limit(bytes: usize) -> usize {
+    let mut before = 0;
+    unsafe { sys::mlx_set_wired_limit(&mut before, bytes) };
+    before
 }
 
 /// The most memory MLX has held at once, in bytes, since [`reset_peak_memory`].
@@ -213,6 +238,72 @@ impl List {
 impl Drop for List {
     fn drop(&mut self) {
         unsafe { sys::mlx_vector_array_free(self.0) };
+    }
+}
+
+/// What a [`Function`] computes: arrays from arrays.
+type Body = Box<dyn Fn(&[Array]) -> Result<Vec<Array>>>;
+
+/// A computation MLX has compiled: traced once, its elementwise operations fused into one
+/// kernel, and run again for inputs of any shape. For a run of small operations done many
+/// times a token (an activation written out, say), each of which is otherwise a kernel of
+/// its own. Arrays the computation names besides its inputs are its constants.
+pub struct Function(sys::mlx_closure);
+
+impl Drop for Function {
+    fn drop(&mut self) {
+        unsafe { sys::mlx_closure_free(self.0) };
+    }
+}
+
+impl fmt::Debug for Function {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Function")
+    }
+}
+
+unsafe extern "C" fn call_body(
+    result: *mut sys::mlx_vector_array,
+    inputs: sys::mlx_vector_array,
+    body: *mut c_void,
+) -> c_int {
+    let body = unsafe { &*(body as *const Body) };
+    // The inputs are MLX's to free.
+    let inputs = std::mem::ManuallyDrop::new(List(inputs));
+    match inputs.arrays().and_then(|inputs| body(&inputs)) {
+        Ok(outputs) => {
+            let outputs: Vec<sys::mlx_array> = outputs.iter().map(|a| a.0).collect();
+            unsafe { sys::mlx_vector_array_set_data(result, outputs.as_ptr(), outputs.len()) }
+        }
+        Err(Error(message)) => {
+            LAST.with(|last| *last.borrow_mut() = Some(message));
+            1
+        }
+    }
+}
+
+unsafe extern "C" fn drop_body(body: *mut c_void) {
+    drop(unsafe { Box::from_raw(body as *mut Body) });
+}
+
+impl Function {
+    /// `body`, compiled. It is run when first called, to be traced, and then not again.
+    pub fn compile(body: impl Fn(&[Array]) -> Result<Vec<Array>> + 'static) -> Result<Function> {
+        handle_errors();
+        let body: *mut Body = Box::into_raw(Box::new(Box::new(body)));
+        let plain = unsafe { sys::mlx_closure_new_func_payload(Some(call_body), body.cast(), Some(drop_body)) };
+        let mut compiled = Function(unsafe { sys::mlx_closure_new() });
+        let status = unsafe { sys::mlx_compile(&mut compiled.0, plain, true) };
+        unsafe { sys::mlx_closure_free(plain) };
+        check(status)?;
+        Ok(compiled)
+    }
+
+    pub fn call(&self, inputs: &[&Array]) -> Result<Vec<Array>> {
+        let inputs = List::of(inputs);
+        let mut outputs = List(unsafe { sys::mlx_vector_array_new() });
+        check(unsafe { sys::mlx_closure_apply(&mut outputs.0, self.0, inputs.0) })?;
+        outputs.arrays()
     }
 }
 
