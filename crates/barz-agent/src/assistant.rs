@@ -140,26 +140,6 @@ impl Config {
     }
 }
 
-/// The name the GPU's delegate keeps a bundle's compiled programs under: the bundle's
-/// path, with its size and time of change, so that another file put at the same path is
-/// not taken for it.
-fn cache_key(bundle: &std::path::Path) -> Result<String, String> {
-    let said = |e: std::io::Error| format!("{}: {e}", bundle.display());
-    let path = bundle.canonicalize().map_err(said)?;
-    let meta = path.metadata().map_err(said)?;
-    let changed = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    let name: String = path
-        .to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect();
-    Ok(format!("{name}_{}_{changed}", meta.len()))
-}
-
 /// A configuration's `key` as a path, if it is set.
 pub fn path(object: &Map<String, Value>, key: &str) -> Result<Option<PathBuf>, String> {
     match object.get(key) {
@@ -276,9 +256,9 @@ impl Assistant {
                 options.cpu.num_threads = config.threads;
             }
             if let Some(folder) = &config.gpu_cache {
-                std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-                options.gpu.serialization_dir = Some(folder.clone());
-                options.gpu.model_cache_key = Some(cache_key(&config.bundle)?);
+                options
+                    .keep_gpu_programs(folder, &bundle)
+                    .map_err(|e| format!("{}: {e}", folder.display()))?;
             }
             BundleLm::load(&bundle, options).map_err(|e| e.to_string())
         })?;

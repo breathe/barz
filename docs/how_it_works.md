@@ -766,3 +766,14 @@ test host above; on Android they are built for a device.
   (`barz-ffi`, the camera's core) and every test binary, built for `aarch64-linux-android`.
   A commit that no longer builds for Android does not land.
 - **Tests** run by hand with nextest, as the checks run them: one process a test.
+- **When a test runs again.** `compile` builds every test binary, and each binary is a
+  check of its own (`tests.<crate>.<binary>`, the GPU's in `tests-gpu`), run again when its
+  binary, its shell or what it reads from the tree changes. That last is only the
+  workspace's `Cargo.toml` and `.config/nextest.toml` (`data` in the flake): the tests take
+  their data from the store, by the `BARZ_*` variables of the checks' shell, so a change to
+  any test data changes that shell and runs every test again. The checks build without
+  incremental compilation (`CARGO_INCREMENTAL=0`), so the same sources give the same binary
+  and a binary changes only when its code does, or when lines of code it links move.
+- **On the GPU in a check**, Metal compiles every shader each run: a confined check cannot
+  write Metal's cache of compiled shaders, which is the user's, outside its scratch. For
+  Qwen4-35B-A3B that is some 280 s of each GPU test's 290.

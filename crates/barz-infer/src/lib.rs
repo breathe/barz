@@ -19,7 +19,7 @@
 //!
 //! This layer copies tensors in and out of the runtime's own buffers on every run. The
 //! generation layer drives runtimes through a lower seam of its own (docs/design.md,
-//! "Backends and generation") that keeps state such as the KV cache on the device.
+//! "Inference and generation") that keeps state such as the KV cache on the device.
 
 mod error;
 mod info;

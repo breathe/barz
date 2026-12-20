@@ -155,6 +155,46 @@ pub enum Device {
     Gpu,
 }
 
+impl Options {
+    /// Keeps the programs the GPU delegate compiles for the decoder in `folder`, and loads
+    /// them from there the next time (on the M5, Qwen4-35B-A3B opens in 4.8 s for 11.3). They
+    /// are kept under a name of the bundle (its path, size and time of change) and of these
+    /// GPU options, so other options or another bundle compile their own. Set it after the
+    /// GPU options. The folder is the caller's to choose and to clear; a new LiteRT should
+    /// start with an empty one. (Metal's own cache of compiled shaders is another matter: where
+    /// a process cannot write it, as in a confined check, every shader is compiled again, some
+    /// 280 s of a Qwen4 load, and kept programs do not spare that.)
+    pub fn keep_gpu_programs(&mut self, folder: &std::path::Path, bundle: &Bundle) -> std::io::Result<()> {
+        std::fs::create_dir_all(folder)?;
+        let path = bundle.path().canonicalize()?;
+        let meta = path.metadata()?;
+        let changed = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let name: String = path
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let options = GpuOptions {
+            serialization_dir: None,
+            model_cache_key: None,
+            ..self.gpu.clone()
+        };
+        let digest = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            format!("{options:?}").hash(&mut hasher);
+            hasher.finish()
+        };
+        self.gpu.serialization_dir = Some(folder.to_path_buf());
+        self.gpu.model_cache_key = Some(format!("{name}_{}_{changed}_{digest:016x}", meta.len()));
+        Ok(())
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         let state = || vec!["kv_cache_".to_string(), "param_tensor".to_string()];

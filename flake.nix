@@ -219,6 +219,11 @@
           shellEnv pkgs
           // testEnv pkgs
           // {
+            # No incremental compilation: with it a build is not reproducible (the same
+            # sources gave the Qwen4 tests another binary, and a reworded doc comment did
+            # too), and every test whose binary changes runs again. The development shell
+            # keeps it, for speed.
+            CARGO_INCREMENTAL = "0";
             packages = [
               pkgs.cargo
               pkgs.rustc
@@ -384,6 +389,17 @@
             inherit pkgs;
             src = cargoSrc;
             shell = self.devShells.${system pkgs}.checks;
+            # What the tests read from the tree when they run: only what nextest needs. They
+            # take their data from the store, by the BARZ_* variables of the checks' shell,
+            # or embed it when compiled; so an edit that leaves a test's binary as it was
+            # runs it again for nothing, and a test that reads more fails here.
+            data = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./Cargo.toml
+                ./.config/nextest.toml
+              ];
+            };
             apart.gpu = "test(/gpu/)";
           };
         in

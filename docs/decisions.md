@@ -665,6 +665,33 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 - **2026-12-18 — provable's commands as it now names them**: `provable prove`, `provable
   admit --only-judge` (at first `provable job gate`, the same day), `provable prove
   --builds` (at first `provable job build`).
+- **2026-12-20 — A test runs again only for what it reads.** Of 29 runs of the Qwen4 GPU
+  tests, 24 were for a changed binary and 4 for files they never read. The tests read
+  nothing of the tree when they run but what nextest needs, so provable's `lib.cargo` is
+  given that alone as their `data` (it was the whole source tree). And the checks build
+  without incremental compilation: with it, the same sources rebuilt gave the Qwen4 test
+  binary other bytes, and so did a doc comment reworded; without it, both give the same
+  binary, and only an edit that moves lines of code the binary links (its panics name
+  lines) changes it. A test-data change still runs every test, the data being in the one
+  shell every test is keyed by (a request to provable: data declared for each binary). The
+  binaries also hold the path of the folder they are built in, which is named by the
+  shell; mapping it away (`--remap-path-prefix`; Cargo's `trim-paths` is nightly only in
+  1.99 and 1.100) waits until a shell change no longer runs every test anyway.
+  Measured at the commit adding this entry (`git log -S 'runs again only for what it
+  reads' -- docs/decisions.md`) on the M5 Mac: `provable show keys`, and the Qwen4 test
+  binary's sha256 after single edits (`cargo test --no-run -p barz-agent --test
+  qwen4_agent`, with and without `CARGO_INCREMENTAL=0`).
+- **2026-12-20 — The Qwen4 GPU tests are slow in a check for want of Metal's shader cache.**
+  One test takes 12.5-13.8 s by hand and 280.6 s under `provable run`: the test 5 s, the
+  rest Metal compiling the decoder's three graphs' shaders, since a confined check cannot
+  write Metal's per-user cache. LiteRT's own cache of its programs (`keep_gpu_programs`, in
+  a kept folder) filled and saved nothing: Metal still compiles their source. Asked of
+  provable: a GPU check allowed a private Metal cache. The kept programs' name now holds a
+  digest of the GPU options too, so programs compiled under other options are not loaded.
+  Measured at the commit adding this entry on the M5 Mac: `provable run
+  tests-gpu.barz-agent.qwen4_agent` with SELECT_TESTS naming
+  `calls_a_tool_and_answers_from_its_result_over_two_turns_on_the_gpu`, against `cargo
+  nextest run -p barz-agent --test qwen4_agent` the same.
 
 ## Generation and sampling
 
