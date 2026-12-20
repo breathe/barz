@@ -505,12 +505,15 @@ be worth keeping beside it? MLX has no file of a compiled graph as LiteRT has; a
 its weights and code.
 
 - **MLX and its C interface** (`packages.mlx`, `nix/mlx`): mlx-c and the MLX it names,
-  built from source in Nix with the GPU. One file is not built here: the Metal kernels
-  (`mlx.metallib`), which only Xcode's `metal` compiles, are Apple's of the same release,
-  from its `mlx-metal` wheel for macOS 26.2 and later, pinned by hash. What else the build
-  asks `metal` (its language version; the order of a kernel's headers) `nix/mlx/xcrun.sh`
+  built from source in Nix with the GPU. The Metal kernels (`mlx.metallib`), which only
+  Xcode's `metal` compiles, are a derivation of their own, built outside Nix's sandbox by
+  the machine's Xcode and only by the one the recipe names (27.3, by its build and its
+  `metal`'s version); another is refused, saying which is wanted. So kernels can be
+  changed or added. The library is built inside the sandbox: what else its build asks
+  `metal` (its language version; the order of a kernel's headers) `nix/mlx/xcrun.sh`
   answers without Xcode, and the 53 kernel sources it makes are byte for byte those Xcode
-  27.3 makes.
+  makes. Apple's compiled kernels of the same release are kept to measure against
+  (`mlx.withAppleKernels`).
 - **`barz-mlx-sys`**: bindgen's declarations of the functions barz calls, committed, as
   `barz-litert-sys` has LiteRT's. Empty off macOS. Its test multiplies two matrices on the
   CPU and on the GPU.
@@ -1147,12 +1150,13 @@ Each entry: the decision, why, and what it rests on. Newest last.
   so no machine needs its own setting or an impure build. LiteRT for Android is a
   derivation (the NDK is Nix's, where iOS's compiler is the machine's), and
   `android-build` an ordinary check, not a host check.
-- **MLX is built in Nix, all but its compiled shaders.** nixpkgs builds MLX without the
-  GPU, there being no `metal` compiler outside Xcode. Tried first: MLX's own option to
-  compile kernels when first used (`MLX_METAL_JIT`), but a dozen kernels are compiled
-  ahead even then. So the C++ is built here and the shader library is Apple's, pinned, as
-  LiteRT's Metal accelerator is Google's: a derivation like any other, in the development
-  shell and the binary cache, with no step for the machine's Xcode. The other way, the
-  whole of it built by Xcode outside Nix as LiteRT for iOS is, stays open if the kernels
-  ever need changing. barz wraps mlx-c itself and does not take the `mlx-rs` crate, whose
-  build script builds an MLX of its own.
+- **MLX is built in Nix, its shaders by the machine's Xcode in a derivation that checks
+  which.** nixpkgs builds MLX without the GPU, there being no `metal` compiler outside
+  Xcode. Tried first: MLX's own option to compile kernels when first used
+  (`MLX_METAL_JIT`), but a dozen kernels are compiled ahead even then. Then Apple's
+  compiled kernels, pinned, as LiteRT's Metal accelerator is Google's: it works, and barz
+  could then not change a kernel. So the kernels are compiled here, in the one derivation
+  built outside the sandbox (`__noChroot`; the Mac's Nix has `sandbox = relaxed`), which
+  first compares Xcode's and `metal`'s versions with the recipe's, since Nix cannot hash
+  an Xcode. Its output is cached and rooted like any other. barz wraps mlx-c itself and
+  does not take the `mlx-rs` crate, whose build script builds an MLX of its own.

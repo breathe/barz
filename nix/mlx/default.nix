@@ -1,19 +1,22 @@
 # MLX, Apple's array library for Apple silicon, with its C interface (mlx-c): libmlxc and
 # libmlx, for the build host, a Mac.
 #
-# Built from source with CMake, the GPU included, but for one file. MLX's Metal kernels
-# are compiled to a library of shaders (mlx.metallib) by Xcode's `metal`, which is not open
-# source and which Nix does not have; nixpkgs' MLX is built without the GPU for that
-# reason. Here the shaders are the ones Apple compiled for the same release, taken from
-# its `mlx-metal` wheel and pinned by hash, as LiteRT's Metal accelerator is Google's; the
-# C++ that calls them is built here, for the same macOS, so both have the same kernels.
+# Built from source with CMake, the GPU included. MLX's Metal kernels are compiled to a
+# library of shaders (mlx.metallib) by Xcode's `metal`, which is not open source and which
+# Nix does not have; nixpkgs' MLX is built without the GPU for that reason. Here the
+# kernels are a derivation of their own (`metallib`), the only one that uses the machine's
+# Xcode: built outside Nix's sandbox, and only by the Xcode it names. Its output is in the
+# store like any other, so a machine without that Xcode takes it from the binary cache.
 #
-# The build still asks `metal` two things that are not compilations: its language version,
-# and the order a kernel's headers are included in (for the kernels MLX carries as source
-# and has Metal compile when first used). ./xcrun.sh answers both, the second with clang's
-# preprocessor, so the build needs no Xcode.
+# The library itself is built inside the sandbox. Its build still asks `metal` two things
+# that are not compilations: its language version, and the order a kernel's headers are
+# included in (for the kernels MLX carries as source and has Metal compile when first
+# used). ./xcrun.sh answers both, the second with clang's preprocessor.
 #
-# mlx-c names the MLX it is written against; the three pins move together.
+# Apple's own compiled kernels of the same release (`appleMetallib`, from its `mlx-metal`
+# wheel) are kept to measure against: `withAppleKernels` is the library on them.
+#
+# mlx-c names the MLX it is written against; the pins move together.
 {
   lib,
   stdenv,
@@ -43,8 +46,8 @@ let
     tag = "v0.32.4";
     hash = "sha256-Bs8c1+GvJuUsrB/KrW6Sjfe8noS8P+M7dwBQY0XJtaU=";
   };
-  # The compiled kernels of that release, for macOS 26 (built for 26.2 and later).
-  metallib =
+  # Apple's compiled kernels of that release, for macOS 26 (built for 26.2 and later).
+  appleMetallib =
     runCommand "mlx-metallib-0.32.4"
       {
         nativeBuildInputs = [ unzip ];
@@ -80,68 +83,128 @@ let
   sw_vers = writeShellScriptBin "sw_vers" ''
     echo ${macos}
   '';
-in
-stdenv.mkDerivation {
-  pname = "mlx-c";
-  version = "0.8.0";
-  src = fetchFromGitHub {
-    owner = "ml-explore";
-    repo = "mlx-c";
-    tag = "v0.8.0";
-    hash = "sha256-pgbWKWBY4ii+FPPpj4W79GXQjPT4EMZ8juJdn/Ug+5o=";
+  # The Xcode whose `metal` compiles the kernels, by what it says of itself. Another one
+  # is refused: Nix cannot see Xcode, so its version is checked in place of its hash.
+  xcode = {
+    version = "Xcode 27.3 (27C47)";
+    metal = "Apple metal version 32023.928 (metalfe-32023.928.1)";
   };
-
-  nativeBuildInputs = [
-    cmake
-    ninja
-    # MLX's CMake asks Metal's version through it.
-    zsh
-    xcrun
-    sw_vers
-  ];
-  buildInputs = [
-    fmt
-    apple-sdk_27
-    (darwinMinVersionHook macos)
-  ];
-
-  # MLX's build writes generated sources beside its own. In place of compiling the
-  # kernels, the compiled ones are copied in: MLX finds mlx.metallib beside libmlx.
-  preConfigure = ''
+  # The machine's own `xcrun`, away from the SDK and compiler settings of Nix's.
+  xcodeXcrun = writeShellScriptBin "xcrun" ''
+    exec /usr/bin/env -i HOME=/var/empty PATH=/usr/bin:/bin /usr/bin/xcrun "$@"
+  '';
+  common = {
+    version = "0.8.0";
+    src = fetchFromGitHub {
+      owner = "ml-explore";
+      repo = "mlx-c";
+      tag = "v0.8.0";
+      hash = "sha256-pgbWKWBY4ii+FPPpj4W79GXQjPT4EMZ8juJdn/Ug+5o=";
+    };
+    buildInputs = [
+      fmt
+      apple-sdk_27
+      (darwinMinVersionHook macos)
+    ];
+    cmakeFlags = [
+      "-DBUILD_SHARED_LIBS=ON"
+      "-DMLX_C_BUILD_EXAMPLES=OFF"
+      "-DMLX_BUILD_GGUF=OFF"
+      "-DMLX_USE_CCACHE=OFF"
+      "-DUSE_SYSTEM_FMT=ON"
+      "-DCMAKE_OSX_DEPLOYMENT_TARGET=${macos}"
+      "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
+      "-DFETCHCONTENT_SOURCE_DIR_METAL_CPP=${metal-cpp}"
+      "-DFETCHCONTENT_SOURCE_DIR_JSON=${nlohmann_json.src}"
+    ];
+  };
+  # MLX's build writes generated sources beside its own, so it is given a copy.
+  copyMlx = ''
     cp -R ${mlx} "$NIX_BUILD_TOP/mlx"
     chmod -R u+w "$NIX_BUILD_TOP/mlx"
-    cat > "$NIX_BUILD_TOP/mlx/mlx/backend/metal/kernels/CMakeLists.txt" <<'EOF'
-    add_custom_command(
-      OUTPUT ''${MLX_METAL_PATH}/mlx.metallib
-      COMMAND ''${CMAKE_COMMAND} -E copy ${metallib}/mlx.metallib ''${MLX_METAL_PATH}/mlx.metallib)
-    add_custom_target(mlx-metallib DEPENDS ''${MLX_METAL_PATH}/mlx.metallib)
-    add_dependencies(mlx mlx-metallib)
-    include(GNUInstallDirs)
-    install(FILES ''${MLX_METAL_PATH}/mlx.metallib DESTINATION ''${CMAKE_INSTALL_LIBDIR} COMPONENT metallib)
-    EOF
     cmakeFlagsArray+=("-DFETCHCONTENT_SOURCE_DIR_MLX=$NIX_BUILD_TOP/mlx")
   '';
-
-  cmakeFlags = [
-    "-DBUILD_SHARED_LIBS=ON"
-    "-DMLX_C_BUILD_EXAMPLES=OFF"
-    "-DMLX_BUILD_GGUF=OFF"
-    "-DMLX_USE_CCACHE=OFF"
-    "-DUSE_SYSTEM_FMT=ON"
-    "-DCMAKE_OSX_DEPLOYMENT_TARGET=${macos}"
-    "-DFETCHCONTENT_FULLY_DISCONNECTED=ON"
-    "-DFETCHCONTENT_SOURCE_DIR_METAL_CPP=${metal-cpp}"
-    "-DFETCHCONTENT_SOURCE_DIR_JSON=${nlohmann_json.src}"
-  ];
-
-  passthru = {
-    inherit mlx metal-cpp metallib;
-  };
-
-  meta = {
-    description = "MLX with its C interface (libmlxc), built from source with Metal";
-    homepage = "https://github.com/ml-explore/mlx-c";
-    license = lib.licenses.mit;
-    platforms = [ "aarch64-darwin" ];
-  };
-}
+  # The Metal kernels, compiled: the one part of the build that is the machine's Xcode's,
+  # and so the one derivation built outside Nix's sandbox (`__noChroot`, which a Nix whose
+  # `sandbox` is `relaxed` allows). The same CMake tree as the library's, built as far as
+  # the kernels.
+  metallib = stdenv.mkDerivation (
+    common
+    // {
+      pname = "mlx-metallib";
+      __noChroot = true;
+      nativeBuildInputs = [
+        cmake
+        ninja
+        zsh
+        xcodeXcrun
+        sw_vers
+      ];
+      preConfigure = ''
+        found="$(/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/xcodebuild -version | /usr/bin/paste -sd' ' - | /usr/bin/sed 's/ Build version \(.*\)/ (\1)/')"
+        metal="$(xcrun -sdk macosx metal --version | /usr/bin/head -1)"
+        if [ "$found" != ${lib.escapeShellArg xcode.version} ] || [ "$metal" != ${lib.escapeShellArg xcode.metal} ]; then
+          echo "MLX's Metal kernels are compiled by ${xcode.version}, whose metal is" >&2
+          echo "  ${xcode.metal}" >&2
+          echo "and this machine has $found, whose metal is" >&2
+          echo "  $metal" >&2
+          echo "Install that Xcode, or move the pin (nix/mlx/default.nix, xcode)." >&2
+          exit 1
+        fi
+        ${copyMlx}
+      '';
+      ninjaFlags = [ "mlx-metallib" ];
+      installPhase = ''
+        install -Dm444 _deps/mlx-build/mlx/backend/metal/kernels/mlx.metallib -t "$out"
+      '';
+      dontFixup = true;
+    }
+  );
+  # The library on `kernels`, a folder holding mlx.metallib.
+  library =
+    kernels:
+    stdenv.mkDerivation (
+      common
+      // {
+        pname = "mlx-c";
+        nativeBuildInputs = [
+          cmake
+          ninja
+          # MLX's CMake asks Metal's version through it.
+          zsh
+          xcrun
+          sw_vers
+        ];
+        # In place of compiling the kernels, the compiled ones are copied in: MLX finds
+        # mlx.metallib beside libmlx.
+        preConfigure = ''
+          ${copyMlx}
+          cat > "$NIX_BUILD_TOP/mlx/mlx/backend/metal/kernels/CMakeLists.txt" <<'EOF'
+          add_custom_command(
+            OUTPUT ''${MLX_METAL_PATH}/mlx.metallib
+            COMMAND ''${CMAKE_COMMAND} -E copy ${kernels}/mlx.metallib ''${MLX_METAL_PATH}/mlx.metallib)
+          add_custom_target(mlx-metallib DEPENDS ''${MLX_METAL_PATH}/mlx.metallib)
+          add_dependencies(mlx mlx-metallib)
+          include(GNUInstallDirs)
+          install(FILES ''${MLX_METAL_PATH}/mlx.metallib DESTINATION ''${CMAKE_INSTALL_LIBDIR} COMPONENT metallib)
+          EOF
+        '';
+        passthru = {
+          inherit
+            mlx
+            metal-cpp
+            metallib
+            appleMetallib
+            ;
+          withAppleKernels = library appleMetallib;
+        };
+        meta = {
+          description = "MLX with its C interface (libmlxc), built from source with Metal";
+          homepage = "https://github.com/ml-explore/mlx-c";
+          license = lib.licenses.mit;
+          platforms = [ "aarch64-darwin" ];
+        };
+      }
+    );
+in
+library metallib
