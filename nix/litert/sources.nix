@@ -90,7 +90,8 @@ in
   version = "2.4.2-unstable-2026-12-17";
   commit = "727e05e58ba3779d6c7b35c6a2058ecf5cb903d7";
   litert =
-    src "litert" "https://github.com/google-ai-edge/LiteRT/archive/727e05e58ba3779d6c7b35c6a2058ecf5cb903d7.tar.gz"
+    src "litert"
+      "https://github.com/google-ai-edge/LiteRT/archive/727e05e58ba3779d6c7b35c6a2058ecf5cb903d7.tar.gz"
       "sha256-heIcSdNm+AhWh2NMoLp8obRhYNlIgFv0eG+kCG8o2Pc=";
   "abseil-cpp" =
     src "abseil-cpp" "https://github.com/abseil/abseil-cpp/archive/refs/tags/20260526.0.tar.gz"
@@ -202,6 +203,15 @@ in
       name = "libLiteRtMetalAccelerator.dylib";
       url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/727e05e58ba3779d6c7b35c6a2058ecf5cb903d7/litert/prebuilt/ios_sim_arm64/libLiteRtMetalAccelerator.dylib";
       sha256 = "aaada78776569d797159ed05075cc11af7a69cfda2a17fc8755ed8791d41e823";
+    };
+  };
+  # And for Android (arm64), for libLiteRt built with the NDK (./default.nix, `android`):
+  # Google's OpenCL and OpenGL accelerator of the same commit.
+  androidAccelerators = {
+    arm64-v8a = fetchurl {
+      name = "libLiteRtClGlAccelerator.so";
+      url = "https://media.githubusercontent.com/media/google-ai-edge/LiteRT/727e05e58ba3779d6c7b35c6a2058ecf5cb903d7/litert/prebuilt/android_arm64/libLiteRtClGlAccelerator.so";
+      sha256 = "dbdba227277b51a3f7d714992de0f6ff94b4071a9a293d1b633e04cf1da9ef2e";
     };
   };
   tensorflow_headers = runCommand "litert-dep-tensorflow-headers-${tensorflowRef}" { } (

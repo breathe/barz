@@ -11,6 +11,7 @@
 {
   lib,
   stdenv,
+  stdenvNoCC,
   callPackage,
   cmake,
   ninja,
@@ -162,6 +163,69 @@ let
       )}
     } > "$out/cmake-args"
   '';
+
+  # libLiteRt for Android (arm64), with Google's OpenCL and OpenGL accelerator beside it:
+  # the same source, patches and dependencies, compiled by the NDK's own compiler through
+  # its CMake toolchain file. `ndk` is the NDK's root (nixpkgs' androidenv, the flake's
+  # `androidNdk`); `api` is the oldest Android it runs on.
+  android =
+    {
+      ndk,
+      abi ? "arm64-v8a",
+      api ? 28,
+    }:
+    stdenvNoCC.mkDerivation {
+      pname = "litert-android-${abi}";
+      inherit (sources) version;
+      src = sources.litert;
+      postPatch = barzPatch;
+      nativeBuildInputs = [
+        cmake
+        ninja
+        python3
+      ];
+      dontUseCmakeConfigure = true;
+      configurePhase = ''
+        runHook preConfigure
+        deps="$PWD/_deps_src"
+        mkdir -p "$deps"
+        ${lib.concatMapStrings copyIn allCopied}
+        for name in opengl_headers egl_headers; do
+          cp ${sources.litert}/LICENSE "$deps/$name/''${name}_LICENSE.txt"
+        done
+        cmake -S litert -B _build -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_TOOLCHAIN_FILE=${ndk}/build/cmake/android.toolchain.cmake \
+          -DANDROID_ABI=${abi} \
+          -DANDROID_PLATFORM=android-${toString api} \
+          ${lib.escapeShellArgs commonCmakeFlags} \
+          "-DCMAKE_CXX_FLAGS=-fpermissive -isystem $deps/fp16_headers/include" \
+          ${
+            lib.concatMapStringsSep " " (
+              name: ''"-DFETCHCONTENT_SOURCE_DIR_${lib.toUpper name}=$deps/${name}"''
+            ) fetchContent
+          } \
+          ${lib.concatStringsSep " " (
+            lib.mapAttrsToList (var: name: ''"-D${var}_SOURCE_DIR=$deps/${name}"'') sourceDirs
+          )}
+        runHook postConfigure
+      '';
+      buildPhase = ''
+        runHook preBuild
+        cmake --build _build --target litert_runtime_c_api_shared_lib -j "$NIX_BUILD_CORES"
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        install -Dm755 _build/c/libLiteRt.so -t "$out/lib"
+        ${ndk}/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-unneeded "$out/lib/libLiteRt.so"
+        install -Dm555 ${sources.androidAccelerators.${abi}} "$out/lib/libLiteRtClGlAccelerator.so"
+        install -Dm644 LICENSE -t "$out/share/licenses/litert"
+        runHook postInstall
+      '';
+      # An Android library: nothing of the build host's to patch or strip it with.
+      dontFixup = true;
+    };
 in
 stdenv.mkDerivation (
   {
@@ -169,28 +233,29 @@ stdenv.mkDerivation (
     inherit (sources) version;
     src = sources.litert;
 
-    postPatch = barzPatch
-    + lib.optionalString webgpu ''
-      # The WebGPU accelerator, a target of LiteRT's own CMake tree (./webgpu/CMakeLists.txt).
-      cp -R ${./webgpu} barz_webgpu
-      chmod -R u+w barz_webgpu
-      cat >> litert/CMakeLists.txt <<'EOF'
+    postPatch =
+      barzPatch
+      + lib.optionalString webgpu ''
+        # The WebGPU accelerator, a target of LiteRT's own CMake tree (./webgpu/CMakeLists.txt).
+        cp -R ${./webgpu} barz_webgpu
+        chmod -R u+w barz_webgpu
+        cat >> litert/CMakeLists.txt <<'EOF'
 
-      # barz: LiteRT's WebGPU accelerator (nix/litert/webgpu).
-      add_subdirectory(''${CMAKE_SOURCE_DIR}/../barz_webgpu barz_webgpu)
-      EOF
-      # Given mapped (external) weights, the WebGPU delegate's shared memory manager places
-      # them only through a weights manager, which it creates only when weights are converted
-      # on the GPU; without one it refuses them ("Externalized weights are not supported
-      # without weights manager", shared_memory_manager.cc). The accelerator turns on
-      # constant-tensor sharing for a weight loader but not conversion, which is off unless
-      # GPU options ask for it: here it is on whenever there is a weight loader.
-      substituteInPlace litert/runtime/accelerators/gpu/ml_drift_webgpu_accelerator.cc \
-        --replace-fail \
-          'delegate_options->enable_constant_tensors_sharing = true;' \
-          'delegate_options->enable_constant_tensors_sharing = true;
-            delegate_options->convert_weights_on_gpu = true;'
-    '';
+        # barz: LiteRT's WebGPU accelerator (nix/litert/webgpu).
+        add_subdirectory(''${CMAKE_SOURCE_DIR}/../barz_webgpu barz_webgpu)
+        EOF
+        # Given mapped (external) weights, the WebGPU delegate's shared memory manager places
+        # them only through a weights manager, which it creates only when weights are converted
+        # on the GPU; without one it refuses them ("Externalized weights are not supported
+        # without weights manager", shared_memory_manager.cc). The accelerator turns on
+        # constant-tensor sharing for a weight loader but not conversion, which is off unless
+        # GPU options ask for it: here it is on whenever there is a weight loader.
+        substituteInPlace litert/runtime/accelerators/gpu/ml_drift_webgpu_accelerator.cc \
+          --replace-fail \
+            'delegate_options->enable_constant_tensors_sharing = true;' \
+            'delegate_options->enable_constant_tensors_sharing = true;
+              delegate_options->convert_weights_on_gpu = true;'
+      '';
 
     nativeBuildInputs = [
       cmake
@@ -225,8 +290,7 @@ stdenv.mkDerivation (
       )}
     '';
 
-    cmakeFlags = commonCmakeFlags
-    ++ lib.optionals webgpu [ "-DBARZ_DAWN_DIR=${dawn}" ];
+    cmakeFlags = commonCmakeFlags ++ lib.optionals webgpu [ "-DBARZ_DAWN_DIR=${dawn}" ];
 
     ninjaFlags = [
       "litert_runtime_c_api_shared_lib"
@@ -253,7 +317,13 @@ stdenv.mkDerivation (
     '';
 
     passthru = {
-      inherit sources flatc dawn iosSource;
+      inherit
+        sources
+        flatc
+        dawn
+        iosSource
+        android
+        ;
       # LiteRT's own small test models, for barz's tests: simple_model.tflite adds two
       # float[2] inputs (test vectors in litert/test/testdata/simple_model_test_vectors.h).
       testdata = runCommand "litert-testdata-${sources.version}" { } ''

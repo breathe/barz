@@ -39,6 +39,10 @@
   the camera app unsigned, every test binary for a device); `provable prove ios-tests` runs
   the tests on the iPhone named in `~/.barz/device`, and says "not now" without one. Both
   are host checks: they use the machine's Xcode, outside the sandbox.
+- Android: `provable prove android-build` builds barz for `aarch64-linux-android` (the
+  libraries and every test binary) with the NDK and LiteRT the flake pins; nothing runs,
+  there being no device. By hand: `nix develop .#android -c cargo build --target
+  aarch64-linux-android ...`.
 - Nix only sees files Git tracks: `git add` a new file before building.
 - `x86_64-linux` is checked on `max-framework` (`ssh max-framework`; its login shell is
   fish, so run `bash -s`). Push with `git push max-framework main`: its checkout updates in

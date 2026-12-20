@@ -33,6 +33,64 @@
       system = pkgs: pkgs.stdenv.hostPlatform.system;
 
       litert = pkgs: pkgs.callPackage ./nix/litert { };
+      # The Android NDK, where Google publishes one. It is under the Android SDK's licence,
+      # which nixpkgs asks each user to accept before it builds anything of the SDK: accepted
+      # here (by the repository's owner, 2026-12-19), in a package set of its own that nothing
+      # but the NDK is taken from.
+      androidSystems = [
+        "aarch64-darwin"
+        "x86_64-linux"
+      ];
+      androidNdk =
+        pkgs:
+        let
+          accepted = import nixpkgs {
+            system = system pkgs;
+            config.android_sdk.accept_license = true;
+            # The SDK's parts are unfree, and only they are built from this set.
+            config.allowUnfree = true;
+          };
+          sdk = accepted.androidenv.composeAndroidPackages { includeNDK = true; };
+        in
+        "${sdk.ndk-bundle}/libexec/android-sdk/ndk-bundle";
+      # barz for Android (arm64): LiteRT built with the NDK, and Rust with Android's
+      # standard library.
+      android =
+        pkgs:
+        nixpkgs.lib.optionalAttrs (builtins.elem (system pkgs) androidSystems) {
+          litert-android = (litert pkgs).android {
+            ndk = androidNdk pkgs;
+            api = androidApi;
+          };
+          # A stable toolchain from fenix, pinned by the lock, as iOS's is.
+          rust-android =
+            let
+              toolchain = fenix.packages.${system pkgs};
+            in
+            toolchain.combine [
+              toolchain.stable.cargo
+              toolchain.stable.rustc
+              toolchain.targets.aarch64-linux-android.stable.rust-std
+            ];
+        };
+      # The oldest Android barz is built for: 9 (API 28). Google's accelerator is built for
+      # 7 (API 24), so it is no older than this allows.
+      androidApi = 28;
+      # What builds barz for Android: that Rust, a compiler for build scripts (the host's),
+      # and the NDK's compiler as the linker, and LiteRT for Android to link.
+      androidShell =
+        pkgs:
+        let
+          host = if pkgs.stdenv.hostPlatform.isDarwin then "darwin-x86_64" else "linux-x86_64";
+          tools = "${androidNdk pkgs}/toolchains/llvm/prebuilt/${host}/bin";
+        in
+        pkgs.mkShell {
+          packages = [ (android pkgs).rust-android ];
+          LITERT_LIB_DIR = "${(android pkgs).litert-android}/lib";
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = "${tools}/aarch64-linux-android${toString androidApi}-clang";
+          CC_aarch64_linux_android = "${tools}/aarch64-linux-android${toString androidApi}-clang";
+          AR_aarch64_linux_android = "${tools}/llvm-ar";
+        };
       # The model converters, on the systems Google publishes their native wheels for.
       converterSystems = [
         "aarch64-darwin"
@@ -231,31 +289,40 @@
           gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           # Gemma 4 E2B as Google publishes it for LiteRT-LM, quantization-aware trained, to
           # measure beside barz's own conversion.
-          gemma-4-e2b-it-litertlm-google = pkgs.callPackage ./models/sources/gemma-4-e2b-it-litertlm-google.nix { };
+          gemma-4-e2b-it-litertlm-google =
+            pkgs.callPackage ./models/sources/gemma-4-e2b-it-litertlm-google.nix
+              { };
           # Of Qwen4-35B-A3B as Alibaba publishes it, the files barz reads (not the weights).
           qwen4-35b-a3b-hf = pkgs.callPackage ./models/sources/qwen4-35b-a3b.nix { };
           # Qwen4-35B-A3B as published for LiteRT-LM: the second family, on a laptop.
-          qwen4-35b-a3b-litertlm-google = pkgs.callPackage ./models/sources/qwen4-35b-a3b-litertlm-google.nix { };
+          qwen4-35b-a3b-litertlm-google =
+            pkgs.callPackage ./models/sources/qwen4-35b-a3b-litertlm-google.nix
+              { };
         }
         // converters pkgs
+        // android pkgs
       );
 
-      devShells = forSystems (pkgs: {
-        checks = toolchain pkgs;
-        # The toolchain, plus provable to run the checks and rust-analyzer for editors.
-        default = pkgs.mkShell (
-          shellEnv pkgs
-          // {
-            inputsFrom = [ (toolchain pkgs) ];
-            packages = [
-              provable.packages.${system pkgs}.provable
-              pkgs.rust-analyzer
-              # macOS: /usr/bin/git is an xcrun shim, which the shell's Apple SDK settings break.
-              pkgs.git
-            ];
-          }
-        );
-      });
+      devShells = forSystems (
+        pkgs:
+        nixpkgs.lib.optionalAttrs (android pkgs != { }) { android = androidShell pkgs; }
+        // {
+          checks = toolchain pkgs;
+          # The toolchain, plus provable to run the checks and rust-analyzer for editors.
+          default = pkgs.mkShell (
+            shellEnv pkgs
+            // {
+              inputsFrom = [ (toolchain pkgs) ];
+              packages = [
+                provable.packages.${system pkgs}.provable
+                pkgs.rust-analyzer
+                # macOS: /usr/bin/git is an xcrun shim, which the shell's Apple SDK settings break.
+                pkgs.git
+              ];
+            }
+          );
+        }
+      );
 
       # `fmt`, `clippy`, `compile`, and `tests.<binary>` for each test binary.
       # The GPU tests (every test named `*gpu*`) are a family of their own, `tests-gpu`, the
@@ -283,6 +350,33 @@
             ]
             ++ checks.tests-gpu.command;
           };
+        }
+        # barz for Android (arm64), built: the libraries an app links and every test binary,
+        # with the NDK and LiteRT for Android, all of them Nix's. A commit that breaks the
+        # build does not land. Nothing runs: there is no device to run it on yet.
+        // pkgs.lib.optionalAttrs (android pkgs != { }) {
+          android-build =
+            let
+              vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+              crates = pkgs.runCommand "barz-cargo-sources.toml" { } ''
+                sed 's|directory = "cargo-vendor-dir"|directory = "${vendor}"|' ${vendor}/.cargo/config.toml > $out
+              '';
+            in
+            provable.lib.check {
+              shell = self.devShells.${system pkgs}.android;
+              command = [
+                (pkgs.writeShellScript "barz-android-build" ''
+                  set -euo pipefail
+                  cargo=(--config ${crates} --offline --target aarch64-linux-android)
+                  cargo build --release "''${cargo[@]}" -p barz-ffi -p barz-camera
+                  cargo test --no-run --release "''${cargo[@]}" --workspace
+                '')
+              ];
+              inputs = cargoSrc;
+              cache = [ "CARGO_TARGET_DIR" ];
+              cacheSlot = "android";
+              timeout = 3600;
+            };
         }
         # barz for iOS, on the Mac. Host checks: Xcode's compiler, linker and SDKs are the
         # machine's, and so is the phone.
@@ -377,6 +471,7 @@
             ;
         }
         // converters pkgs
+        // android pkgs
         # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
         # rooted here like the rest, so a collection does not take them between builds.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
@@ -395,6 +490,7 @@
         "tests"
         "tests-gpu"
         "ios-build"
+        "android-build"
       ]);
     };
 }

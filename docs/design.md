@@ -497,6 +497,24 @@ build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a c
   "not now" and fails nothing. The gate does not require it: a commit would otherwise wait
   for a phone.
 
+## Android
+
+Built, not run: there is no device to run it on yet. Unlike iOS, all of it is Nix's.
+
+- **The NDK**: nixpkgs' `androidenv`. It is under the Android SDK's licence, which nixpkgs
+  builds nothing of until accepted; the flake accepts it (`androidNdk`), in a package set
+  nothing but the NDK is taken from.
+- **LiteRT** (`packages.litert-android`, `litert.passthru.android`): the same pinned
+  source, patches and dependencies as the host's, compiled for arm64 and Android 9
+  (API 28) by the NDK's compiler through its CMake toolchain file.
+- **The accelerator**: Google's prebuilt OpenCL and OpenGL one of the same commit
+  (`libLiteRtClGlAccelerator.so`), pinned by hash, beside libLiteRt.
+- **Rust**: fenix's stable toolchain with Android's standard library
+  (`packages.rust-android`), linked by the NDK's compiler (`devShells.android`).
+- **One check**, `android-build`, which the gate requires: the libraries an application
+  links (`barz-ffi`, the camera's core) and every test binary, built for
+  `aarch64-linux-android`. A commit that no longer builds for Android does not land.
+
 ## Applications: the assistant, tools and the C interface
 
 An application of barz is an assistant with tools of the application's own. Nothing of any
@@ -653,7 +671,11 @@ in the log.
   24.7: `docs/upstream/litert-gpu-int8-cache.md`), and until it is fixed run Google's
   bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
-  checked, Android through nixpkgs' `androidenv`. Keep, after the iOS app.
+  checked. Keep, after the iOS app.
+- **Android run, not only built.** Keep, when there is a device: the tests on it as
+  `ios-tests` runs them on the phone (the binaries are built already), then Kotlin over
+  the C interface and an application. Whether libLiteRt built here and Google's
+  accelerator work together on a device is not known until then.
 - **Video through the assistant, the C interface and the camera app.** Keep: the agent
   takes a video for Qwen4 (`Agent::send_with`); nothing above it does yet.
 - **Qwen4's short remainders faster.** Reconsider: what does not fill a batched prefill
@@ -1096,3 +1118,8 @@ Each entry: the decision, why, and what it rests on. Newest last.
   budget is spent, and with "...\n\nThat is enough thinking; now the answer." none of the
   15 run on. A thought the model closes itself gets none. The words are part of the
   thought, shown as such.
+- **Android is built in Nix, with the SDK's licence accepted in the flake.** The owner
+  accepted it (2026-12-19); the flake says so for the one package set the NDK comes from,
+  so no machine needs its own setting or an impure build. LiteRT for Android is a
+  derivation (the NDK is Nix's, where iOS's compiler is the machine's), and
+  `android-build` an ordinary check, not a host check.
