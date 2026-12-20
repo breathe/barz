@@ -1,0 +1,12 @@
+[package]
+name = "barz-mlx"
+description = "MLX's arrays and the operations barz's models use, safe, on macOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+barz-mlx-sys.workspace = true
+
+[lints]
+workspace = true

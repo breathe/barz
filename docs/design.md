@@ -515,8 +515,35 @@ its weights and code.
   makes. Apple's compiled kernels of the same release are kept to measure against
   (`mlx.withAppleKernels`).
 - **`barz-mlx-sys`**: bindgen's declarations of the functions barz calls, committed, as
-  `barz-litert-sys` has LiteRT's. Empty off macOS. Its test multiplies two matrices on the
-  CPU and on the GPU.
+  `barz-litert-sys` has LiteRT's. Empty off macOS.
+- **`barz-mlx`**: arrays and the operations a model needs, safe. MLX is lazy (an operation
+  names a computation; evaluating an array runs it), and its own handler ends the process
+  on a failure: barz's keeps the message for the call that failed.
+- **Gemma 4's text decoder** (`barz_gen::models::gemma4::mlx`): the architecture in Rust,
+  after `mlx-lm`'s and transformers', over the weights Google publishes, as a `CausalLm`
+  like any other. In float32 it is the float reference: over the reference texts' 3,090
+  positions its most likely token is the reference's at every one and the mean KL is 0.0000
+  (`tests/gemma4_mlx.rs`), prefilled or decoded, past the sliding window or not. Rounded
+  by MLX to 4 bits it is about as far from the reference as barz's 4-bit bundle on LiteRT
+  (top-1 0.747 against 0.755, mean KL 0.606 against 0.595), and further in perplexity
+  (1.16 against 1.02): rounded after training, not trained to be.
+- **Its speed**, on the M5's GPU, the machine idle, beside the bundle on LiteRT in the
+  same hour (`examples/gemma4_mlx_bench.rs`, `gemma4_bench.rs`):
+
+  | | LiteRT, 4 and 8 bits | MLX, 4 bits | MLX, 8 bits | MLX, 16-bit floats |
+  |---|---|---|---|---|
+  | loading | 2.9 s | 0.5 s | 0.5 s | 0.4 s |
+  | 21-token prompt, first token | 26 ms | 11 ms | 14 ms | 17 ms |
+  | 948-token prompt, first token | 125 ms | 42 ms | 47 ms | 43 ms |
+  | decoding, tokens a second | 170 | 171 | 127 | 85 |
+  | memory, at its peak | 3.0 GB | 9.3 GB | 11.6 GB | 10.2 GB |
+
+  A prompt is read three times as fast: MLX computes only what is asked for, and a
+  prefill asks for keys and values, which only the first 15 of the 35 layers make.
+  Decoding is level, driven as plainly as can be (the logits read back every token, no
+  operations fused); `mlx-lm` gets 220 from the same kernels. The memory is the loading's:
+  the published floats are read whole and rounded then, where a file of rounded weights
+  would be read as it is (`mlx-lm`: 2.7 GB).
 
 ## Android
 
@@ -693,12 +720,14 @@ in the log.
   bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked. Keep, after the iOS app.
-- **Gemma 4 E2B on MLX, from barz.** Keep, next: a safe wrapper over `barz-mlx-sys` for
-  the operations it needs, its text decoder in Rust (the references: `mlx-lm`'s in Python,
-  transformers'), checked against the float distributions barz has, then barz's own loop
-  and sampler over it and tokens a second beside LiteRT's. `mlx-lm` itself, Python's loop
-  over MLX, gave 220 tokens a second at 4 bits and 153 at 8 against barz on LiteRT's 169 to
-  173 (the decision log): a reason to look, not an answer.
+- **Gemma 4 E2B on MLX: decoding faster, and its memory.** Measure, in this order: the
+  next token chosen on the GPU and one token's evaluation overlapped with building the
+  next (what `mlx-lm` does, which needs more of the seam than `decode` returning logits);
+  the small operations of a layer fused (MLX's compile); the cache grown in steps, not by
+  joining each token; the weights' memory wired. Then weights rounded once, in Nix, and
+  read as they are. Then decide whether MLX stays beside LiteRT: so far it reads a prompt
+  three times as fast and decodes no faster.
+- **MLX: images, and Qwen4.** Wait for that decision.
 - **Android run, not only built.** Keep, when there is a device: the tests on it as
   `ios-tests` runs them on the phone (the binaries are built already), then Kotlin over
   the C interface and an application. Whether libLiteRt built here and Google's
@@ -1160,3 +1189,9 @@ Each entry: the decision, why, and what it rests on. Newest last.
   first compares Xcode's and `metal`'s versions with the recipe's, since Nix cannot hash
   an Xcode. Its output is cached and rooted like any other. barz wraps mlx-c itself and
   does not take the `mlx-rs` crate, whose build script builds an MLX of its own.
+- **Gemma 4 on MLX is written in barz, not measured through `mlx-lm`.** `mlx-lm`'s loop is
+  Python's, so its speed says what MLX's kernels can do and nothing of barz driving them.
+  The decoder is about 500 lines of Rust over a wrapper of some 30 of MLX's functions, and
+  was the float reference on its first run. Its tests are GPU tests (MLX's CPU would take
+  minutes), macOS only; MLX is in barz-gen's default features and compiles to nothing
+  elsewhere.

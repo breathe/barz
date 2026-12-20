@@ -4,6 +4,7 @@ members = [
   "crates/barz-litert-sys",
   "crates/barz-litert",
   "crates/barz-mlx-sys",
+  "crates/barz-mlx",
   "crates/barz-litertlm",
   "crates/barz-infer",
   "crates/barz-gen",
@@ -24,6 +25,7 @@ license = "MIT OR BSD-3-Clause"
 barz-litert-sys = { path = "crates/barz-litert-sys" }
 barz-litert = { path = "crates/barz-litert" }
 barz-mlx-sys = { path = "crates/barz-mlx-sys" }
+barz-mlx = { path = "crates/barz-mlx" }
 barz-litertlm = { path = "crates/barz-litertlm" }
 barz-infer = { path = "crates/barz-infer" }
 barz-gen = { path = "crates/barz-gen" }

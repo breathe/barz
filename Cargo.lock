@@ -66,6 +66,7 @@ version = "0.0.1"
 dependencies = [
  "barz-litert",
  "barz-litertlm",
+ "barz-mlx",
  "barz-testing",
  "fancy-regex",
  "png",
@@ -105,6 +106,13 @@ dependencies = [
  "flatbuffers",
  "memmap2",
  "miniz_oxide 0.9.1",
+]
+
+[[package]]
+name = "barz-mlx"
+version = "0.0.1"
+dependencies = [
+ "barz-mlx-sys",
 ]
 
 [[package]]

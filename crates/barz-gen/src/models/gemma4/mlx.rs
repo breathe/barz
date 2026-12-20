@@ -1,0 +1,596 @@
+//! Gemma 4's text decoder on MLX, written out: MLX has no file of a compiled graph as a
+//! LiteRT-LM bundle is, so the architecture is this code and the model is its weights, the
+//! safetensors Google publishes. It follows `mlx-lm`'s `gemma4_text.py` and transformers'
+//! `Gemma4TextModel`, for the models with per-layer inputs and no experts (E2B, E4B).
+//!
+//! The decoder, for a run of new tokens at positions `P..`:
+//!
+//! - the tokens' embeddings, scaled by the root of the width;
+//! - a second, narrow embedding of each token for every layer (the per-layer inputs), added
+//!   to a projection of the first and normalized;
+//! - the layers. Each: attention, a gated feed-forward, then the layer's per-layer input
+//!   gated in, each with a residual and RMS norms around it, and a learned scalar at the
+//!   end. Every fifth layer attends to everything before (keys of 512, a quarter of them
+//!   rotated by position); the others to the last 512 positions;
+//! - only the first layers compute keys and values (15 of E2B's 35). A later layer reads
+//!   those of the last earlier layer of its own kind, so those are all the cache there is;
+//! - the last position's output, normalized, against the token embeddings again (they are
+//!   tied), and the logits capped softly at 30.
+//!
+//! The cache keeps every position's keys and values, whole: a sliding layer reads the last
+//! 512 of them. So it can be cut back to any position ([`CausalLm::truncate`]).
+
+use crate::causal_lm::{CausalLm, Error, Result};
+use crate::tokenizer::TokenId;
+use barz_mlx::{Array, Device, Mask, Quantized, Stream, dtype};
+use std::path::Path;
+
+/// How the weights are held, which is what the arithmetic is done in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Weights {
+    /// As published: 16-bit floats (bfloat16).
+    Stored,
+    /// Widened to 32-bit floats: what the float reference is computed in.
+    Float32,
+    /// The matrices rounded by MLX to `bits` bits in groups of `group_size`, as `mlx-lm`
+    /// quantizes a model (it uses groups of 64); the rest as published.
+    Quantized { bits: i32, group_size: i32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub device: Device,
+    pub weights: Weights,
+    /// The positions the cache may hold.
+    pub max_positions: usize,
+}
+
+fn runtime(error: barz_mlx::Error) -> Error {
+    Error::Runtime(Box::new(error))
+}
+
+fn invalid(what: impl Into<String>) -> Error {
+    Error::Invalid(what.into())
+}
+
+/// A matrix, `[out, in]`, as floats or quantized: a linear layer without a bias, or an
+/// embedding whose rows are its outputs.
+#[derive(Debug)]
+enum Matrix {
+    /// With its transpose, which a linear layer multiplies by.
+    Dense {
+        rows: Array,
+        transposed: Array,
+    },
+    Quantized(Quantized),
+}
+
+impl Matrix {
+    /// `x` through the linear layer this is the weight of.
+    fn linear(&self, s: &Stream, x: &Array) -> barz_mlx::Result<Array> {
+        match self {
+            Matrix::Dense { transposed, .. } => s.matmul(x, transposed),
+            Matrix::Quantized(q) => s.quantized_linear(x, q),
+        }
+    }
+
+    /// The rows `ids` name: an embedding's lookup.
+    fn rows(&self, s: &Stream, ids: &Array) -> barz_mlx::Result<Array> {
+        match self {
+            Matrix::Dense { rows, .. } => s.take(rows, ids, 0),
+            Matrix::Quantized(q) => s.dequantize(&Quantized {
+                weights: s.take(&q.weights, ids, 0)?,
+                scales: s.take(&q.scales, ids, 0)?,
+                biases: s.take(&q.biases, ids, 0)?,
+                ..*q
+            }),
+        }
+    }
+
+    fn arrays(&self) -> Vec<&Array> {
+        match self {
+            Matrix::Dense { rows, .. } => vec![rows],
+            Matrix::Quantized(q) => vec![&q.weights, &q.scales, &q.biases],
+        }
+    }
+}
+
+/// What a layer that computes keys and values does it with.
+#[derive(Debug)]
+struct KeysAndValues {
+    k: Matrix,
+    v: Matrix,
+    k_norm: Array,
+}
+
+#[derive(Debug)]
+struct Layer {
+    /// Attends to every earlier position, where the others attend to the last `window`.
+    full: bool,
+    head_dim: i32,
+    /// The layer whose keys and values this one reads: itself, if it computes them.
+    source: usize,
+    input_norm: Array,
+    q: Matrix,
+    q_norm: Array,
+    own: Option<KeysAndValues>,
+    o: Matrix,
+    post_attention_norm: Array,
+    pre_feedforward_norm: Array,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+    post_feedforward_norm: Array,
+    per_layer_gate: Matrix,
+    per_layer_projection: Matrix,
+    post_per_layer_norm: Array,
+    scalar: Array,
+}
+
+/// The numbers the decoder multiplies by, each an array in the type the arithmetic is done
+/// in (so that it widens nothing), made once: made where it is used, each would be an
+/// operation of its own on the GPU for every token.
+#[derive(Debug)]
+struct Numbers {
+    /// The root of the width, which scales the embeddings.
+    embedding: Array,
+    /// The root of the per-layer width, which scales the per-layer embeddings.
+    per_layer_embedding: Array,
+    /// One over the root of the width, which scales the embeddings' projection.
+    projection: Array,
+    /// One over the root of two, which scales the sum of the two per-layer inputs.
+    per_layer_sum: Array,
+    /// Where the logits are softly capped.
+    softcap: Array,
+    /// GELU's tanh approximation: 0.044715, the root of 2 over pi, a half, and one.
+    cubic: Array,
+    root: Array,
+    half: Array,
+    one: Array,
+}
+
+/// A layer's keys and values over the positions held, each `[1, 1, positions, head_dim]`.
+type Cached = (Array, Array);
+
+/// Gemma 4's text decoder on MLX, with one sequence's cache.
+#[derive(Debug)]
+pub struct Gemma4Mlx {
+    s: Stream,
+    numbers: Numbers,
+    layers: Vec<Layer>,
+    embedding: Matrix,
+    per_layer_embedding: Matrix,
+    per_layer_model_projection: Matrix,
+    per_layer_projection_norm: Array,
+    norm: Array,
+    /// The periods the full layers' keys and queries are rotated by.
+    full_periods: Array,
+    hidden: i32,
+    per_layer: i32,
+    heads: i32,
+    vocabulary: usize,
+    window: usize,
+    sliding_base: f32,
+    eps: f32,
+    max_positions: usize,
+    /// For each layer that computes them, its keys and values. None while the cache is
+    /// empty.
+    cache: Vec<Option<Cached>>,
+    position: usize,
+    logits: Vec<f32>,
+}
+
+impl Gemma4Mlx {
+    /// The decoder of the model in `dir` (`config.json` and `model.safetensors`, as Google
+    /// publishes them on Hugging Face).
+    pub fn load(dir: &Path, options: Options) -> Result<Self> {
+        let config = std::fs::read(dir.join("config.json")).map_err(|e| invalid(format!("config.json: {e}")))?;
+        let config: serde_json::Value =
+            serde_json::from_slice(&config).map_err(|e| invalid(format!("config.json: {e}")))?;
+        let text = &config["text_config"];
+        let int = |name: &str| {
+            text[name]
+                .as_i64()
+                .ok_or_else(|| invalid(format!("config.json: text_config.{name} is not a number")))
+        };
+        let float = |value: &serde_json::Value, name: &str| {
+            value
+                .as_f64()
+                .ok_or_else(|| invalid(format!("config.json: {name} is not a number")))
+        };
+        if text["enable_moe_block"].as_bool() == Some(true) || text["attention_k_eq_v"].as_bool() == Some(true) {
+            return Err(invalid(
+                "a Gemma 4 with experts or shared keys and values is not written here",
+            ));
+        }
+        let hidden = int("hidden_size")? as i32;
+        let per_layer = int("hidden_size_per_layer_input")? as i32;
+        let layer_count = int("num_hidden_layers")? as usize;
+        let first_shared = layer_count - int("num_kv_shared_layers")? as usize;
+        let full_head_dim = int("global_head_dim")? as i32;
+        let kinds: Vec<bool> = text["layer_types"]
+            .as_array()
+            .ok_or_else(|| invalid("config.json: text_config.layer_types"))?
+            .iter()
+            .map(|kind| kind.as_str() == Some("full_attention"))
+            .collect();
+        if kinds.len() != layer_count || per_layer == 0 || first_shared == 0 {
+            return Err(invalid(
+                "config.json: not a Gemma 4 with per-layer inputs and shared keys",
+            ));
+        }
+        let rope = &text["rope_parameters"];
+        let full_base = float(&rope["full_attention"]["rope_theta"], "the full layers' rope_theta")?;
+        let rotated = (full_head_dim as f64
+            * float(
+                &rope["full_attention"]["partial_rotary_factor"],
+                "partial_rotary_factor",
+            )?) as i32;
+        // The rotated dimensions' periods, then infinite ones: dimensions left as they are.
+        let periods: Vec<f32> = (0..full_head_dim / 2)
+            .map(|pair| {
+                if 2 * pair < rotated {
+                    full_base.powf(2.0 * pair as f64 / full_head_dim as f64) as f32
+                } else {
+                    f32::INFINITY
+                }
+            })
+            .collect();
+
+        let s = Stream::new(options.device);
+        let mut arrays = s.load_safetensors(&dir.join("model.safetensors")).map_err(runtime)?;
+        let float_type = match options.weights {
+            Weights::Float32 => dtype::MLX_FLOAT32,
+            Weights::Stored | Weights::Quantized { .. } => dtype::MLX_BFLOAT16,
+        };
+        let mut vector = |name: &str| -> Result<Array> {
+            let array = arrays
+                .remove(&format!("model.language_model.{name}"))
+                .ok_or_else(|| invalid(format!("model.safetensors has no {name}")))?;
+            s.astype(&array, float_type).map_err(runtime)
+        };
+        let matrix = |rows: Array| -> Result<Matrix> {
+            Ok(match options.weights {
+                Weights::Quantized { bits, group_size } => {
+                    Matrix::Quantized(s.quantize(&rows, group_size, bits).map_err(runtime)?)
+                }
+                _ => Matrix::Dense {
+                    transposed: s.transpose(&rows, &[1, 0]).map_err(runtime)?,
+                    rows,
+                },
+            })
+        };
+        let mut layers = Vec::with_capacity(layer_count);
+        let mut last_of_kind = [0usize; 2];
+        for (index, &full) in kinds.iter().enumerate() {
+            let mut named = |name: &str| vector(&format!("layers.{index}.{name}"));
+            let own = if index < first_shared {
+                last_of_kind[full as usize] = index;
+                Some(KeysAndValues {
+                    k: matrix(named("self_attn.k_proj.weight")?)?,
+                    v: matrix(named("self_attn.v_proj.weight")?)?,
+                    k_norm: named("self_attn.k_norm.weight")?,
+                })
+            } else {
+                None
+            };
+            let q_norm = named("self_attn.q_norm.weight")?;
+            layers.push(Layer {
+                full,
+                head_dim: q_norm.shape()[0],
+                source: last_of_kind[full as usize],
+                input_norm: named("input_layernorm.weight")?,
+                q: matrix(named("self_attn.q_proj.weight")?)?,
+                q_norm,
+                own,
+                o: matrix(named("self_attn.o_proj.weight")?)?,
+                post_attention_norm: named("post_attention_layernorm.weight")?,
+                pre_feedforward_norm: named("pre_feedforward_layernorm.weight")?,
+                gate: matrix(named("mlp.gate_proj.weight")?)?,
+                up: matrix(named("mlp.up_proj.weight")?)?,
+                down: matrix(named("mlp.down_proj.weight")?)?,
+                post_feedforward_norm: named("post_feedforward_layernorm.weight")?,
+                per_layer_gate: matrix(named("per_layer_input_gate.weight")?)?,
+                per_layer_projection: matrix(named("per_layer_projection.weight")?)?,
+                post_per_layer_norm: named("post_per_layer_input_norm.weight")?,
+                scalar: named("layer_scalar")?,
+            });
+        }
+        let number = |value: f32| s.astype(&Array::scalar(value), float_type).map_err(runtime);
+        let numbers = Numbers {
+            embedding: number((hidden as f32).sqrt())?,
+            per_layer_embedding: number((per_layer as f32).sqrt())?,
+            projection: number((hidden as f32).powf(-0.5))?,
+            per_layer_sum: number(2f32.powf(-0.5))?,
+            softcap: number(float(&text["final_logit_softcapping"], "final_logit_softcapping")? as f32)?,
+            cubic: number(0.044715)?,
+            root: number((2.0 / std::f32::consts::PI).sqrt())?,
+            half: number(0.5)?,
+            one: number(1.0)?,
+        };
+        let model = Gemma4Mlx {
+            numbers,
+            embedding: matrix(vector("embed_tokens.weight")?)?,
+            per_layer_embedding: matrix(vector("embed_tokens_per_layer.weight")?)?,
+            per_layer_model_projection: matrix(vector("per_layer_model_projection.weight")?)?,
+            per_layer_projection_norm: vector("per_layer_projection_norm.weight")?,
+            norm: vector("norm.weight")?,
+            full_periods: Array::from_f32(&periods, &[periods.len() as i32]),
+            hidden,
+            per_layer,
+            heads: int("num_attention_heads")? as i32,
+            vocabulary: int("vocab_size")? as usize,
+            window: int("sliding_window")? as usize,
+            sliding_base: float(
+                &rope["sliding_attention"]["rope_theta"],
+                "the sliding layers' rope_theta",
+            )? as f32,
+            eps: float(&text["rms_norm_eps"], "rms_norm_eps")? as f32,
+            max_positions: options.max_positions,
+            cache: (0..first_shared).map(|_| None).collect(),
+            position: 0,
+            logits: Vec::new(),
+            layers,
+            s,
+        };
+        // Read, converted and quantized now, not at the first token.
+        barz_mlx::eval(&model.weights()).map_err(runtime)?;
+        // What they were made from (the published floats of a quantized matrix, the file's
+        // other models) is no longer named by anything; MLX keeps freed memory to use
+        // again, which here would be most of the file.
+        drop(arrays);
+        barz_mlx::clear_cache();
+        Ok(model)
+    }
+
+    /// Every array of the model's weights.
+    fn weights(&self) -> Vec<&Array> {
+        let n = &self.numbers;
+        let mut all = vec![
+            &self.per_layer_projection_norm,
+            &self.norm,
+            &self.full_periods,
+            &n.embedding,
+            &n.per_layer_embedding,
+            &n.projection,
+            &n.per_layer_sum,
+            &n.softcap,
+            &n.cubic,
+            &n.root,
+            &n.half,
+            &n.one,
+        ];
+        for matrix in [
+            &self.embedding,
+            &self.per_layer_embedding,
+            &self.per_layer_model_projection,
+        ] {
+            all.extend(matrix.arrays());
+        }
+        for layer in &self.layers {
+            all.extend([
+                &layer.input_norm,
+                &layer.q_norm,
+                &layer.post_attention_norm,
+                &layer.pre_feedforward_norm,
+                &layer.post_feedforward_norm,
+                &layer.post_per_layer_norm,
+                &layer.scalar,
+            ]);
+            for matrix in [
+                &layer.q,
+                &layer.o,
+                &layer.gate,
+                &layer.up,
+                &layer.down,
+                &layer.per_layer_gate,
+                &layer.per_layer_projection,
+            ] {
+                all.extend(matrix.arrays());
+            }
+            if let Some(own) = &layer.own {
+                all.push(&own.k_norm);
+                all.extend(own.k.arrays());
+                all.extend(own.v.arrays());
+            }
+        }
+        all
+    }
+
+    /// GELU, by its tanh approximation.
+    fn gelu(&self, x: &Array) -> barz_mlx::Result<Array> {
+        let (s, n) = (&self.s, &self.numbers);
+        let cube = s.multiply(&s.multiply(x, x)?, x)?;
+        let inner = s.add(x, &s.multiply(&n.cubic, &cube)?)?;
+        let tanh = s.tanh(&s.multiply(&n.root, &inner)?)?;
+        s.multiply(&s.multiply(&n.half, x)?, &s.add(&n.one, &tanh)?)
+    }
+
+    /// Appends `tokens` to the cache; the logits after the last of them if `logits`.
+    fn run(&mut self, tokens: &[TokenId], logits: bool) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let (start, count) = (self.position, tokens.len());
+        if start + count > self.max_positions {
+            return Err(Error::ContextFull {
+                needed: start + count,
+                max: self.max_positions,
+            });
+        }
+        if let Some(token) = tokens.iter().find(|&&t| t as usize >= self.vocabulary) {
+            return Err(invalid(format!("token {token} is past the vocabulary")));
+        }
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let (caches, last) = self
+            .forward(&Array::from_i32(&ids, &[1, count as i32]), start, logits)
+            .map_err(runtime)?;
+        if let Some(last) = last {
+            self.logits = self.s.to_f32(&last).map_err(runtime)?;
+        } else {
+            // A prefill has nothing to read: its keys and values are what must be computed.
+            let all: Vec<&Array> = caches.iter().flat_map(|(k, v)| [k, v]).collect();
+            barz_mlx::eval(&all).map_err(runtime)?;
+        }
+        self.cache = caches.into_iter().map(Some).collect();
+        self.position = start + count;
+        Ok(())
+    }
+
+    /// The decoder over `ids` (`[1, count]`) at positions `start..`: every caching layer's
+    /// keys and values with these appended, and the last position's logits if asked.
+    fn forward(&self, ids: &Array, start: usize, logits: bool) -> barz_mlx::Result<(Vec<Cached>, Option<Array>)> {
+        let s = &self.s;
+        let count = ids.shape()[1];
+        let total = start as i32 + count;
+        let layer_count = self.layers.len() as i32;
+
+        let mut h = s.multiply(&self.embedding.rows(s, ids)?, &self.numbers.embedding)?;
+        // The per-layer inputs: each token's own, and a projection of its embedding.
+        let split = [1, count, layer_count, self.per_layer];
+        let own = s.multiply(
+            &self.per_layer_embedding.rows(s, ids)?,
+            &self.numbers.per_layer_embedding,
+        )?;
+        let projected = s.multiply(
+            &self.per_layer_model_projection.linear(s, &h)?,
+            &self.numbers.projection,
+        )?;
+        let projected = s.rms_norm(
+            &s.reshape(&projected, &split)?,
+            Some(&self.per_layer_projection_norm),
+            self.eps,
+        )?;
+        let per_layer = s.multiply(
+            &s.add(&projected, &s.reshape(&own, &split)?)?,
+            &self.numbers.per_layer_sum,
+        )?;
+
+        // What a sliding layer may read once there is more than a window: the last window
+        // of positions for one new token, and for several a mask of each one's own window.
+        let window = self.window as i32;
+        let windowed = if total > window && count > 1 {
+            let query = s.expand_dims(&s.arange(start as i32, total)?, 1)?;
+            let key = s.expand_dims(&s.arange(0, total)?, 0)?;
+            let past = s.expand_dims(&s.arange(window, total + window)?, 0)?;
+            Some(s.logical_and(&s.greater_equal(&query, &key)?, &s.less(&query, &past)?)?)
+        } else {
+            None
+        };
+
+        let mut caches: Vec<Cached> = Vec::with_capacity(self.cache.len());
+        for (index, layer) in self.layers.iter().enumerate() {
+            let heads =
+                |x: &Array, heads: i32| -> barz_mlx::Result<Array> { s.reshape(x, &[1, count, heads, layer.head_dim]) };
+            let by_head = |x: &Array| s.transpose(x, &[0, 2, 1, 3]);
+            let rotate = |x: &Array| {
+                if layer.full {
+                    s.rope(x, layer.head_dim, None, start as i32, Some(&self.full_periods))
+                } else {
+                    s.rope(x, layer.head_dim, Some(self.sliding_base), start as i32, None)
+                }
+            };
+
+            let x = s.rms_norm(&h, Some(&layer.input_norm), self.eps)?;
+            let q = heads(&layer.q.linear(s, &x)?, self.heads)?;
+            let q = rotate(&by_head(&s.rms_norm(&q, Some(&layer.q_norm), self.eps)?)?)?;
+            if let Some(own) = &layer.own {
+                let k = heads(&own.k.linear(s, &x)?, 1)?;
+                let k = rotate(&by_head(&s.rms_norm(&k, Some(&own.k_norm), self.eps)?)?)?;
+                let v = by_head(&s.rms_norm(&heads(&own.v.linear(s, &x)?, 1)?, None, self.eps)?)?;
+                caches.push(match &self.cache[index] {
+                    Some((keys, values)) => (s.concatenate(&[keys, &k], 2)?, s.concatenate(&[values, &v], 2)?),
+                    None => (k, v),
+                });
+            }
+            let (keys, values) = &caches[layer.source];
+            let attended = if !layer.full && total > window && count == 1 {
+                let last = |x: &Array| s.slice(x, &[0, 0, total - window, 0], &[1, 1, total, layer.head_dim]);
+                s.attention(&q, &last(keys)?, &last(values)?, 1.0, Mask::All)?
+            } else {
+                let mask = match &windowed {
+                    Some(mask) if !layer.full => Mask::Array(mask),
+                    _ if count > 1 => Mask::Causal,
+                    _ => Mask::All,
+                };
+                s.attention(&q, keys, values, 1.0, mask)?
+            };
+            let attended = layer.o.linear(s, &s.reshape(&by_head(&attended)?, &[1, count, -1])?)?;
+            h = s.add(&h, &s.rms_norm(&attended, Some(&layer.post_attention_norm), self.eps)?)?;
+
+            let x = s.rms_norm(&h, Some(&layer.pre_feedforward_norm), self.eps)?;
+            let gated = s.multiply(&self.gelu(&layer.gate.linear(s, &x)?)?, &layer.up.linear(s, &x)?)?;
+            let fed = layer.down.linear(s, &gated)?;
+            h = s.add(&h, &s.rms_norm(&fed, Some(&layer.post_feedforward_norm), self.eps)?)?;
+
+            let input = s.reshape(
+                &s.slice(
+                    &per_layer,
+                    &[0, 0, index as i32, 0],
+                    &[1, count, index as i32 + 1, self.per_layer],
+                )?,
+                &[1, count, self.per_layer],
+            )?;
+            let gate = s.multiply(&self.gelu(&layer.per_layer_gate.linear(s, &h)?)?, &input)?;
+            let gate = layer.per_layer_projection.linear(s, &gate)?;
+            h = s.add(&h, &s.rms_norm(&gate, Some(&layer.post_per_layer_norm), self.eps)?)?;
+            h = s.multiply(&h, &layer.scalar)?;
+        }
+
+        let last = if logits {
+            let last = s.slice(&h, &[0, count - 1, 0], &[1, count, self.hidden])?;
+            let out = self
+                .embedding
+                .linear(s, &s.rms_norm(&last, Some(&self.norm), self.eps)?)?;
+            let cap = &self.numbers.softcap;
+            Some(s.multiply(&s.tanh(&s.divide(&out, cap)?)?, cap)?)
+        } else {
+            None
+        };
+        Ok((caches, last))
+    }
+}
+
+impl CausalLm for Gemma4Mlx {
+    fn max_positions(&self) -> usize {
+        self.max_positions
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.vocabulary
+    }
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    fn truncate(&mut self, position: usize) -> Result<()> {
+        if position > self.position {
+            return Err(invalid(format!(
+                "truncating to {position}, past the position {}",
+                self.position
+            )));
+        }
+        for cache in &mut self.cache {
+            *cache = match cache.take() {
+                Some((keys, values)) if position > 0 => {
+                    let width = keys.shape()[3];
+                    let cut = |x: &Array| self.s.slice(x, &[0, 0, 0, 0], &[1, 1, position as i32, width]);
+                    Some((cut(&keys).map_err(runtime)?, cut(&values).map_err(runtime)?))
+                }
+                _ => None,
+            };
+        }
+        self.position = position;
+        Ok(())
+    }
+
+    fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
+        self.run(tokens, false)
+    }
+
+    fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
+        self.run(&[token], true)?;
+        Ok(&self.logits)
+    }
+}
