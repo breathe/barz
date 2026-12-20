@@ -3,7 +3,8 @@
 Settled choices, each with why and what it rests on, dated; and what was tried and dropped,
 with the measurement that dropped it. Grouped by subject, oldest first within each. Read
 the subject's entries before designing in it. [design.md](design.md) is the target;
-[status.md](status.md) is where the code falls short of it. An entry is added, not
+[how_it_works.md](how_it_works.md) is how the code does it; [status.md](status.md) is where
+the code falls short of it. An entry is added, not
 rewritten; one that a later one supersedes says so. A measured result ends with the commit and the machine it was measured at and the command that reproduces it ("Measured at `<commit>` on <machine>: `<command>`"), or says the command is unknown.
 
 ## Foundations
@@ -45,7 +46,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `CausalLm` assumed any cache could be cut to any position, which a state of fixed size
   cannot. Rather than save every state at every position, the driver refuses and the
   session runs the sequence again from its start; a conversation whose rendering only grows
-  never asks. LiteRT-LM does the same and offers saved contexts for the rest (status.md).
+  never asks. LiteRT-LM does the same and offers saved contexts for the rest (Open
+  questions: prefix snapshots).
 - **2026-12-18 — LiteRT moved to its commit of 2026-12-17 for Qwen4 on the GPU.** The Metal
   accelerator of 2026-12-02 refused Qwen4's decoder (its blockwise int4 layers); the next
   commit where Google refreshed the accelerators takes it. The pins that moved with it:
@@ -224,7 +226,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   found: LiteRT-LM pads a remainder into its shortest prefill, its padded rows at position
   0, where barz runs it one position at a time; run LiteRT-LM's way barz's total is -203.95,
   nearest to its -204.08, and 0.21 a token apart. barz keeps its own way, which no padded
-  row can touch (status.md, for the speed). `examples/bundle_agree.rs` measures barz's
+  row can touch (Open questions, for the speed). `examples/bundle_agree.rs` measures barz's
   side.
   Measured at `3ec09f6` on the M5 Mac: `cargo run --release -p barz-gen --features litert --example bundle_agree -- BUNDLE TEXT [THREADS]`; LiteRT-LM's side, `run_text_scoring` of its nightly of 2026-12-17, its invocation unknown.
 - **2026-12-18 — Qwen4's chat format is its bundle's template, not its Hugging Face
@@ -675,7 +677,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 
 ## Open questions
 
-Undecided; each becomes a design change and a status entry once decided, or is dropped.
+Undecided; each becomes a design change (and a status entry while unbuilt) once decided, or
+is dropped. None is a gap in status.md until then.
 
 - **MLX: which tensors are worth more bits than 4.** Measure, against each source's
   reference.

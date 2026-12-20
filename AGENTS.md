@@ -1,11 +1,17 @@
 # Agent instructions
 
-- `docs/design.md` is the target: the shape barz is meant to have, written so that work can
-  move toward it without being told each step. It does not say what is built. A change to
-  what barz should do changes the design first, deliberately.
-- `docs/status.md` says where the code falls short of the design, and nothing else. It stays
-  small and is meant to shrink: whoever closes a gap removes its entry in the same commit,
-  and whoever finds or opens one adds it.
+- `docs/design.md` is the target: the shape barz is meant to have, short, written so that
+  work can move toward it without being told each step. It does not say what is built. A
+  change to what barz should do changes the design first, deliberately.
+- `docs/how_it_works.md` explains how barz works as implemented, following the data and
+  control flow; update it in the same commit as a change to the mechanisms it describes.
+  Keep the intended architecture in design.md, the reasons in decisions.md, the gaps in
+  status.md; link between them rather than repeat.
+- `docs/status.md` says where the code falls short of the design, and nothing else, only
+  for behaviour design.md states (an undecided idea is an open question in decisions.md).
+  It stays small and is meant to shrink: whoever closes a gap removes its entry in the
+  same commit, and whoever finds or opens one adds it. An entry is removed only once
+  design.md states the behaviour it named, so closing a gap never deletes its specification.
 - `docs/decisions.md` holds the settled choices, each with its reason, dated, and what was
   tried and dropped; read a subject's entries before designing in it. A decision and the
   measurement behind it go there, and a measurement names the commit, the machine and the

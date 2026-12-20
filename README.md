@@ -5,7 +5,7 @@ conversation, tools and retrieval for language and vision-language models. LiteR
 first backend; MLX and others follow. Built with Nix and gated by
 [provable](https://github.com/breathe/provable), model conversions included.
 
-Early: [docs/design.md](docs/design.md) is what barz is meant to be, [docs/status.md](docs/status.md) where it falls short, and [docs/decisions.md](docs/decisions.md) why it is as it is.
+Early: [docs/design.md](docs/design.md) is what barz is meant to be, [docs/how_it_works.md](docs/how_it_works.md) how it works now, [docs/status.md](docs/status.md) where it falls short, and [docs/decisions.md](docs/decisions.md) why it is as it is.
 
 ```bash
 nix develop

@@ -1,16 +1,14 @@
 # barz: status
 
 [design.md](design.md) is the target. This page lists only the gaps between it and the
-code, grouped by the design's sections. Remove an item in the commit that closes it, and add
-one in the commit that opens or finds it; this file is meant to shrink to nothing. The
-reasons and measurements behind an item are in [decisions.md](decisions.md).
+code, grouped by the design's sections, and only for behaviour design.md states: an
+undecided idea is an open question in [decisions.md](decisions.md), not a gap. Remove an
+item in the commit that closes it, once design.md states what it named, and add one in the
+commit that opens or finds it; this file is meant to shrink to nothing. The reasons and
+measurements behind an item are in decisions.md; how the code works today is
+[how_it_works.md](how_it_works.md).
 
-## Backends and generation
-
-- **Forced runs of a grammar are decoded one token at a time**, not fed through prefill.
-  (Whether to is an open question in decisions.md.)
-
-## LiteRT and bundles
+## Principles
 
 - **Google's Gemma 4 bundle on the GPU: its prefilled cache is not its decoded one.** The
   GPU delegate's int8 cache quantizes the same keys and values differently in its batched
@@ -18,51 +16,40 @@ reasons and measurements behind an item are in [decisions.md](decisions.md).
   (`docs/upstream/litert-gpu-int8-cache.md`), not filed; barz's own bundle stays the
   default until it is fixed.
 
-## MLX
+## Models and backends
 
 - **Gemma 4's images on MLX.** The decoder takes text only; the vision models are LiteRT's.
 - **Qwen4 on MLX.**
-- **The assistant opens only LiteRT-LM bundles.** MLX is reached through `CausalLm` and
-  the generation API, not the assistant's configuration or the C interface.
 
-## Correctness
+## Conversation, tools and media
 
-- **No long-context reference.** The reference texts stop at 982 tokens, and Gemma 4 E2B
-  takes 131,072. Wanted: an agent conversation of a dozen turns and more, with tool calls
-  and results, at 16k and 32k tokens in the model's chat template, by transformers in
-  float32 in chunks; measured by depth (0–1k, 1–4k, 4–16k, 16–32k), and at every tool call
-  whether the model starts it and makes it.
-- **Qwen4 has no float reference**; it is measured against LiteRT-LM's own runs.
-
-## Conversation and the agent
-
-- **Retrieval (RAG), with ephemeral parts**, is not begun: retrieved context as a
-  transcript part marked ephemeral and rendered last, next to the message it serves, so
-  dropping it next turn rebuilds only the tail of the cache.
-- **History does not yet replace old images with a placeholder or summarise dropped
-  turns** (by the model), though images cost the most context and memory on a device.
+- **History does not replace old images with a placeholder or summarise dropped turns**:
+  only whole turns go, the oldest first.
+- **Retrieval is not begun.**
+- **Video only through the agent** (`Agent::send_with`): not the assistant's configuration,
+  the C interface, or the camera app.
 
 ## Applications and the C interface
 
-- **Video only through the agent** (`Agent::send_with`): not the assistant's configuration,
-  the C interface, or the camera app.
-- **No Kotlin or Python over the C interface**, which Android and scripts need, and no Swift
-  wrapper of `barz.h` itself (Swift wraps only the camera's calls; one for tools written in
-  Swift has no user yet).
-- **The camera app**: the camera and the screen are checked only by hand (the self-test runs
-  without a person; the keyboard does not show while a UI test types); no photo sharper than
-  the video frame; memory not measured in the app; a thing that itself moves is not
-  followed.
+- **The assistant opens only LiteRT-LM bundles.** MLX is reached through `CausalLm` and the
+  generation API, not the assistant's configuration or the C interface.
+- **No Kotlin or Python over the C interface**, and no Swift wrapper of `barz.h` itself
+  (Swift wraps only the camera's calls; one for tools written in Swift has no user yet).
+- **The camera app**: the photo is one of the video frames, not sharper; a thing that itself
+  moves is not followed; memory is not measured in the app; the camera and the screen are
+  checked only by hand (the self-test runs without a person; the keyboard does not show
+  while a UI test types).
 
-## Local features and box tracking
+## Local features and tracking
 
 - **LiftFeat's matching is one thread in f64**, the larger part of a GPU frame on the
   iPhone; several threads or f32 wanted.
 
-## Model conversion
+## Correctness
 
-- **No channel** offers LiteRT, barz and the converted models to other repositories (wanted
-  when one needs them).
+- **No long-context reference.** The reference texts stop at 982 tokens, and Gemma 4 E2B
+  takes 131,072; the long agent conversation design.md describes is not built.
+- **Qwen4 has no float reference**; it is measured against LiteRT-LM's own runs.
 
 ## Platforms
 
@@ -74,7 +61,9 @@ reasons and measurements behind an item are in [decisions.md](decisions.md).
   then Kotlin over the C interface and an application. Whether libLiteRt built here and
   Google's accelerator work together on a device is not known until then.
 
-## Build
+## Reproducibility and distribution
 
 - **x86_64-linux's passes are not shared with the gate** (through the binary cache), and
   aarch64-linux is not checked.
+- **No channel** offers LiteRT, barz and the converted models to other repositories (wanted
+  when one needs them).

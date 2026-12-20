@@ -4,713 +4,187 @@ barz (ben agent runtime z) is a small Rust runtime for on-device generative mode
 
 This document is the **target design**: the shape barz is meant to have, written so that
 work can move toward it without being told each step. It changes deliberately, when what
-barz should be changes. Where the code falls short of it is [status.md](status.md); the
-settled choices, the measurements behind them and what was tried and dropped are
-[decisions.md](decisions.md). What is built, and when, is in the code and the Git history.
+barz should be changes. How the code does it today is [how_it_works.md](how_it_works.md);
+where it falls short of this page is [status.md](status.md); the settled choices, the
+measurements behind them and what was tried and dropped are [decisions.md](decisions.md).
 
-## Goals
+## Purpose
 
 - One Rust core. Platform APIs on macOS, iOS, Android and Linux are thin bindings over it.
 - Two levels of API: pure inference (any model, tensors in and out), and generation
   (conversation, tools, retrieval) on top of it.
 - Backends behind one trait: LiteRT and MLX, maybe ONNX, plus Hugging Face transformers as
   the reference.
-- Models: Gemma 4 with text and images, and Qwen4.
+- Models: Gemma 4 with text and images, and Qwen4, with images and video.
 - Everything built with Nix, and checked, built and gated by
   [provable](https://github.com/breathe/provable), model conversion included.
 
 Non-goals: training, serving many users from one process, and parity with general
 frameworks. barz stays the smallest layer that runs the models it supports well.
 
+## Principles
+
+- **Read what a model ships; decide nothing it already decided.** A tokenizer's rules, a
+  bundle's cache type and length, stop tokens, sampler defaults and the context come from
+  the model's files. What barz does not implement it refuses at load, in words, rather than
+  guess.
+- **Reproduce the reference, do not approximate it.** Where a family's behaviour is
+  specified by another implementation (transformers' image processing, a chat template, a
+  tokenizer), barz reproduces it exactly and checks it against that implementation.
+- **One loop, one history.** Generation, cache reuse and history are written once, above
+  the backends; a backend or a family supplies only what differs.
+- **A cache holds exactly the inputs it was given**, and is the same whichever way it was
+  filled: a prefill and the same tokens decoded one at a time leave the same cache, exactly
+  where the arithmetic is the same computation and within measured bounds where it is not.
+- **Measured, not believed.** Speed and accuracy claims rest on measurements that name how
+  to reproduce them (decisions.md); bounds in tests come from measurement.
+- **Nothing of any one application in barz's libraries.**
+
 ## Layers
 
-```
-barz-litert-sys / barz-litert   LiteRT's C API, then safe wrappers
-barz-litertlm   LiteRT-LM bundles: header, sections, models with mapped weights
-barz-mlx-sys / barz-mlx         MLX's C API (mlx-c), then safe arrays and operations
-barz-infer      pure inference: Runtime (loads) and LoadedModel (inspects, runs on owned
-                tensors)
-barz-gen        tokenizer, chat rendering, image preprocessing, sampler, constrained
-                decoding, CausalLm and Session, one module per model family, the
-                transformers backend and lockstep comparison
-barz-agent      transcript, history policy, tools, the agent loop; the assistant an
-                application opens, and its events
-barz-track      boxes followed between images by a local feature model's matches, and
-                the model itself run on images
-barz-ffi        the C interface: an assistant, an application's tools, the tracker
-apps/           applications: each one's own logic as a crate (apps/camera/core) and its
-                platform code (apps/ios)
-barz-cli        development harness
-barz-testing    test helpers (dev only): GPU proof, memory, test data paths
-```
+From the bottom: the runtimes' C interfaces and their safe wrappers (`barz-litert`,
+`barz-mlx`), LiteRT-LM bundles (`barz-litertlm`), pure inference (`barz-infer`), generation
+(`barz-gen`), the agent and the assistant (`barz-agent`), tracking (`barz-track`), the C
+interface (`barz-ffi`), and applications (`apps/`), each its own logic as a crate and its
+platform code. Each layer depends only on those below it. Models that are not language
+models use `barz-infer` alone. how_it_works.md has the full map.
 
-Each layer depends only on those above it. Models that are not language models use
-`barz-infer` alone.
+Ownership needs no lifetimes: one value can own a whole chain of runtime objects, as the
+`'static` objects of the Swift and Kotlin bindings must.
 
-Ownership in `barz-litert`: the environment is the one shared object, a reference-counted
-handle each model and buffer holds; a compiled model owns its model. No lifetimes tie them,
-so one value can own the whole chain, as the `'static` objects of the Swift and Kotlin
-bindings must. The counts change when objects are made, never per run.
+## Inference and generation
 
-`barz-infer` copies tensors in and out of the runtime's buffers on each run, reusing the
-buffers. Generation does not go through it: the `CausalLm` seam keeps state such as the KV
-cache in the runtime's own buffers.
+**Pure inference** loads a model and runs it on owned tensors, for any model.
 
-## Backends and generation
+**Generation** drives a `CausalLm`: a causal language model on a runtime, with one
+sequence's KV cache, which can be appended to, cut back where the model allows it (or saved
+and put back whole where it does not), and asked for the next token's logits or to choose
+the next token itself. Inputs are tokens or embedding rows (images, video).
 
-There are two kinds of backend:
+**A `Session`** keeps a `CausalLm`'s cache in step with the inputs it should hold: given the
+whole sequence wanted, it keeps the shared prefix, rewinds or reruns the rest, and runs what
+follows. Generation, with a seeded sampler and a constraint, is the same loop for every
+runtime and model. Choosing a token where the logits are (on the GPU) is allowed, and must
+choose the token the logits choose.
 
-| The model is a file | The model is code over tensor ops |
-|---|---|
-| LiteRT, ONNX, CoreML | PyTorch, MLX |
+What differs between models lives in three places: how to run a model on a runtime (a
+`CausalLm` per runtime and family), what the model means on any runtime (a family module:
+chat format, stop tokens, where images go, tool-call syntax and grammar, boxes), and values
+shipped with the model (read from its files). The loop lives once, in `Session`.
 
-For the second kind, a family's architecture is written in Rust over the runtime's
-operations.
+## Models and backends
 
-Generation drives `barz_gen::causal_lm::CausalLm`: a causal language model on a runtime,
-with one sequence's KV cache. Causal means each position depends only on those before it,
-which is what lets a cache be appended to, cut back, and asked for the next token's logits.
+- **LiteRT runs LiteRT-LM bundles**, barz's own conversions and Google's published ones
+  alike, each self-contained with its own tokenizer, on the CPU and every platform's GPU.
+  A bundle's weights are mapped, never copied, and only what runs is mapped.
+- **MLX runs a family's architecture written in Rust** over MLX's operations, from the
+  weights published or converted, on a Mac's GPU. MLX stays beside LiteRT, and runs every
+  family LiteRT does: Gemma 4 with its images, and Qwen4.
+- **Each runtime is built from pinned source**, its bindings generated and committed, with
+  what only the machine has (Xcode's Metal compiler, the iOS SDK) used only by the version
+  the recipe names.
+- **Weights trained to be rounded are kept as trained**: a quantization-aware trained
+  model's grid is written exactly in the runtime's format, not rounded again.
 
-```rust
-pub trait CausalLm {
-    fn max_positions(&self) -> usize;
-    fn vocab_size(&self) -> usize;
-    fn position(&self) -> usize;                       // positions the cache holds
-    fn truncate(&mut self, position: usize) -> Result<()>;
-    fn rewindable(&self) -> bool;                      // whether it can be cut back at all
-    fn prefill(&mut self, tokens: &[TokenId]) -> Result<()>; // appends; no logits
-    fn decode(&mut self, token: TokenId) -> Result<&[f32]>;  // appends; next token's logits
-    fn decode_choosing(&mut self, token: TokenId, choice: &Choice) -> Result<TokenId>;
-}
-```
+## Conversation, tools and media
 
-Its shape comes from both kinds. A LiteRT-LM bundle's prefill returns no logits, and its
-cache is indexed by absolute position and hidden past the current one by a mask, so
-truncating is setting the position back. transformers' cache is cropped. RoPE positions are
-absolute, so a cache can be cut back but never shifted. Inputs are tokens or embedding rows
-(`causal_lm::Input`; `prefill_inputs`, `decode_input`), for images. A cache that cannot be
-cut back says so (`rewindable`), and is saved and put back whole (`CausalLm::save`,
-`restore`).
+- **The transcript is the source of truth**: messages of parts (text, image or video, tool
+  call, tool result), serializable, independent of any backend. A renderer per family turns
+  a window of it into inputs, deterministically; chat templates are rendered in Rust,
+  string-exact against the model's own.
+- **History is kept once, with no strategies to choose.** The window always keeps the system
+  prompt, the tools and the turn in progress; the oldest turns go first, with hysteresis so
+  the turns after are incremental again. Old images, which cost the most context and memory
+  on a device, are replaced by a placeholder before whole turns are dropped, and dropped
+  turns are summarised by the model into the window.
+- **Retrieval (RAG), with ephemeral parts**: retrieved context is a transcript part marked
+  ephemeral and rendered last, next to the message it serves, so dropping it next turn
+  rebuilds only the tail of the cache.
+- **Tools**: the model calls a tool when it chooses; from the call's opening token a grammar
+  holds it to an offered tool and that tool's JSON Schema, and what a grammar cannot
+  constrain fully is refused when it is built, not half-constrained. Tools reach an
+  application through one mechanism, in Rust and in C. A tool may ask the model a side
+  question, and the conversation's cache is kept for it.
+- **Thinking**, where a family has it, is on or off and may be bounded; a bounded thought is
+  followed by an answer. It streams apart from the answer.
+- **Media**: images for every family that has vision models, video for Qwen4; what the
+  agent takes, the assistant's configuration and the C interface take too.
+- **Everything an assistant does is an event**, one JSON line each, with a versioned shape;
+  the caller draws from them and the session's record holds exactly what it was told.
 
-`decode_choosing` decodes a token and chooses the next with a `Choice`: the sampler's
-settings, one uniform number from barz's own seeded generator, and the grammar's allowed
-set. The default reads the logits and chooses as `Choice::of` does; a backend may choose
-where the logits are, and must choose the same token.
-
-`barz_gen::session::Session` keeps a `CausalLm`'s cache in step with the inputs it should
-hold: given the whole sequence wanted, it keeps the shared prefix (`context::plan`),
-truncates the rest (or, for a cache that cannot be cut back, runs the sequence again from
-its start), prefills all new inputs but the last and decodes the last for its logits.
-Generation (`Session::generate_with`, a seeded `Sampler`, a `Constraint`) is the same loop
-for every runtime and model, each token after the first through `decode_choosing`.
-`Session::aside` runs a sequence apart, the cache saved before and put back after.
-
-`causal_lm::Stages` is a `CausalLm` that shows named values it computed on the way to the
-logits, for the token last decoded, so two implementations can be compared stage by stage.
-A model's stages list only what it can show.
-
-### What differs between models, and where it lives
-
-| What | Where | For example |
-|---|---|---|
-| How to run the model on a runtime | a `CausalLm` per runtime and family | Gemma 4 on LiteRT: embedders, per-layer embeddings, mask, chunked prefill |
-| What the model means, on any runtime | a family module (`barz_gen::models::gemma4`) | chat format, stop tokens, where images go, tool-call syntax and grammar, boxes |
-| Values shipped with the model | read from its files | stop tokens, sampler defaults, context length, vocabulary |
-| The loop | `Session`, once | prefill, decode, sample, stop, cache in step |
-
-Chat templates ship as Jinja; barz runs no Jinja engine. Each family renders its format in
-Rust (`gemma4::render`, `qwen4::render`), checked string-exact against the model's own
-template (`nix/testdata/gemma4-chat.nix`, `nix/testdata/qwen4-chat.nix`). What it reproduces of Python it does deliberately (`models::py`: `str.strip`'s
-whitespace, `dictsort`'s order, `str()` of floats).
-
-## Tokenizer
-
-`barz_gen::tokenizer`, in Rust, reads the formats models ship. Each file records its own
-rules (algorithm, normalization, whitespace, byte fallback, special tokens); the tokenizer
-takes them from the file and refuses at load any it does not implement, so nothing in the
-code or the environment decides how text is encoded.
-
-- **SentencePiece BPE** (`.model`): merges whatever adjacent pair forms the highest-scoring
-  piece, falls back to bytes after merging. Checked token for token against Google's
-  SentencePiece (`nix/testdata/spm.nix`).
-- **Hugging Face `tokenizer.json` BPE**: merges listed pairs by rank, falls back to bytes
-  before merging. Checked token for token against Hugging Face's tokenizers on Gemma 4's
-  own tokenizer (`nix/testdata/gemma4-tokenizer.nix`).
-- **Byte-level BPE**, GPT-2's kind (Qwen4's): a `Split` on a regular expression
-  (`fancy-regex`, for its look-ahead), `ByteLevel`, and whole pieces taken unmerged
-  (`ignore_merges`). Checked against Hugging Face's tokenizers on every test input
-  (`nix/testdata/qwen4-tokenizer.nix`).
-
-`Tokenizer::from_bundle` takes a bundle's tokenizer: its `tokenizer.json` if it has one,
-else its SentencePiece model, which then reads control pieces written in the text (`<bos>`)
-as those pieces, as Hugging Face reads its special tokens, so a rendered chat encodes alike
-either way.
-
-## LiteRT and bundles
-
-LiteRT is built from source with CMake (`nix/litert/`), every dependency its build would
-download pinned in `nix/litert/sources.nix`, at a commit where Google rebuilt its prebuilt
-accelerators. barz's bindings (`barz-litert-sys`) are generated by bindgen from that build
-and committed, with C enums as plain constants so a value a later LiteRT adds cannot be
-undefined behavior.
-
-GPU accelerators are separate libraries LiteRT loads at run time, from a directory it is
-given. `Environment::new()` gives it the directory of the libLiteRt the process loaded
-(`dladdr`), so an app's `Frameworks` works as the flake's layout does;
-`Environment::with_runtime_library_dir` names another. On macOS and iOS the accelerator is
-Google's prebuilt Metal one; on Android Google's prebuilt OpenCL and OpenGL one; on Linux
-LiteRT's WebGPU accelerator over Dawn and Vulkan, built from source (`nix/litert/webgpu`:
-`bazel_sources.py` reads the target's sources from LiteRT's and ML Drift's Bazel files, and
-CMake compiles them against the runtime's own libraries). An accelerator calls into the
-runtime's weight loader as a C++ object, so it must come from the same source as the
-runtime.
-
-A LiteRT-LM bundle (`.litertlm`) holds a header, metadata, a tokenizer and several TFLite
-models, each model's large weights in sections of their own, named as external buffer
-groups, so a weight two models share (Gemma 4's token embedding table, read by the embedder
-and by the decoder's output projection) is stored once. `barz-litertlm` reads the header
-(with readers `flatc` generates from LiteRT-LM's pinned schema), then reads small sections
-when asked and maps model sections when they are compiled:
-
-- each model's graph is a private, copy-on-write map of its section, because LiteRT
-  rewrites sizes in a graph in place when a magic number is replaced (the KV cache's
-  length, below), and only the pages written are copied;
-- its weights are handed to LiteRT's weight loader as groups of the same file, mapped, not
-  copied. LiteRT offers that only in C++ and as internal, so barz compiles one C function
-  into libLiteRt from the runtime's own source (`nix/litert/barz_external_weights.cc`), used
-  by `CompiledModel::with_options`;
-- no part of the file stays mapped by the bundle itself, so a process's address space holds
-  only what runs (iOS caps it).
-
-Bundles differ, and barz reads what a bundle holds rather than assuming one converter's
-layout: the KV cache's element type, the cache length's placeholder, the tokenizer's format,
-states, a window of tokens, and tensors bound by name, not by position. barz runs its own
-conversions and Google's published bundles alike, each with its own tokenizer, so a bundle
-stays one self-contained file.
-
-### The driver
-
-`barz_gen::bundle::BundleLm` is the text models of a LiteRT-LM bundle as a `CausalLm`: one
-driver for every family, since LiteRT-LM lays every bundle out alike (it has one executor
-for all). It runs the embedder and the per-layer embedder for each input (a table lookup
-each, on the CPU), then the decoder's `prefill_N` (the shortest that takes the rest, padded
-rows fully masked) or `decode` (which returns logits). Told of Gemma 4:
-
-- **The cache.** One set of buffers (`kv_cache_k_L`, `kv_cache_v_L`, for the 15 of E2B's 35
-  layers that keep one) is every signature's input and output at once
-  (`CompiledModel::run_aliased`, `unsafe`: no lock may be alive). The buffers are zeroed by
-  their element type (f32, or int8 where the bundle quantizes the cache), so a masked slot
-  holds no NaN.
-- **The context length.** The exported cache length is a prime placeholder, read from the
-  decoder's decode mask before compiling (`exported_cache_length`; 32771 in barz's
-  conversion, 32003 in Google's bundle), replaced by the length asked for through LiteRT's
-  magic numbers, and checked on the compiled mask.
-- **Images.** Embedding rows get `<pad>`'s per-layer embedding; the mask is causal as for
-  text.
-- **On the GPU** the decoder compiles with LiteRT-LM's options for Gemma 4: the cache and
-  `param_tensor` are external tensors, bound as outputs only, which the kernels write at the
-  slots `param_tensor` names; weights are converted on the GPU, the only way the delegate
-  takes mapped weights; precision is fp32. The embedders stay on the CPU. The delegate's
-  compiled programs may be kept in a folder the application names (`gpu_cache`).
-- **On the CPU** the defaults are one thread, XNNPACK's consistent arithmetic, and prefill
-  signatures of at most 128 rows; an XNNPACK weight cache file (`CpuOptions`) is
-  recommended. `CpuOptions::num_threads` asks for more threads. decisions.md has why for
-  each.
-
-### Gemma 4's images
-
-Gemma 4's image input is specified by what transformers does, and barz reproduces it:
-
-- **Resize** (`image_processing_gemma4.py`): with `max_patches = budget * 9` and
-  `factor = sqrt(max_patches * 256 / (h * w))`, each side is `floor(side * factor / 48) *
-  48`; a side of 0 becomes 48 and the other `min(floor(long / short) * 48, budget * 48)`.
-  The resampler is torchvision's antialiased bicubic on uint8: PIL's algorithm (a = -0.5,
-  support twice the scale when shrinking, weights normalised per output pixel) in fixed
-  point, width first, then height, each pass rounding to uint8.
-- **Rescale**: `f32(byte) * f32(1/255)`, which is not `byte / 255` in the last bit.
-- **Patches**: row-major, each 16 x 16 pixels row-major with RGB interleaved, padded with zero
-  rows to `budget * 9`; **positions** `(x, y)` per patch, `(-1, -1)` for padding.
-- **Pooling**: patch (x, y) goes to soft token `x / 3 + (pw / 3) * (y / 3)`, the mean of 9
-  patches times `sqrt(768)`; valid soft tokens are a prefix of the budget, padding dropped
-  before the projection.
-- **Prompt**: `<|image|>` is replaced with `<|image>`, a row per valid soft token, `<image|>`.
-  Image rows take the projected features unscaled; `<|image>` and `<image|>` are ordinary
-  tokens. Per-layer embeddings at image rows are `<pad>`'s.
-- **Mask and positions**: causal over image tokens too, RoPE positions running on through
-  the image.
-
-`models::gemma4::image` does the size policy, resize, patches and positions in Rust, from
-decoded RGB8 (decoding JPEG or PNG is the caller's). `litert::vision::Gemma4Vision` runs the
-bundle's encoder at any exported budget (70, 140, 280 soft tokens), on the CPU or the GPU in
-fp32, then the adapter and the end-of-image embedding. `gemma4::expand_images` writes the
-image's rows into the prompt.
-
-### Qwen4
-
-Qwen4-35B-A3B runs from the bundle published for LiteRT-LM, on a laptop (it is too large for
-a phone, where Gemma 4 is the model). The same driver takes it, by what its bundle shows:
-
-- **States.** Of its 40 layers, 30 keep no keys and values but a state of fixed size
-  (`kv_cache_c`, `kv_cache_r`), which each run writes whole; the 10 that attend keep int8
-  keys and values, and two indexes of them that are states too (`idx_ring`, `idx_block`). A
-  state has two buffers, exchanged after each run; on the GPU one buffer each, bound as an
-  output alone and updated in place (`states_in_place`), as LiteRT-LM binds them. On either, the cache cannot be cut back, and is saved and put back the same. Such a
-  cache cannot be cut back: `CausalLm::rewindable` says so, and `Session` runs the sequence
-  again where it would have cut. A batched prefill takes only whole runs of rows (a state
-  takes every row a run has, padding too), and the rest go one at a time; barz never pads
-  a prefill of Qwen4.
-- **The layers' operations** (`gated_delta_update`, `gdn_tril_inv`) are custom ones LiteRT
-  keeps out of its library: barz's LiteRT builds them in and registers them through a second
-  C entry point (`nix/litert/barz_custom_ops.cc`).
-- **A window of tokens.** Its per-layer embedder reads a token with the two before it.
-- **The context length** hangs on the length of an index of the cache by blocks, a prime
-  the cache is four times: the context asked for is a multiple of 4.
-- **Its chat format** (`models::qwen4`) is the bundle's own template, LiteRT-LM's for this
-  model: ChatML turns; a system turn of the model's own first, saying the reasoning effort
-  (`chat::Effort`: `low`, `high`, `xhigh`) and, with tools, how to call them; thinking in
-  `<think>…</think>`, opened by the prompt and dropped from every past turn; a call as
-  `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`, a
-  value text whatever it stands for, so it is read back by its declared type. The agent
-  keeps each turn as the tokens the model wrote (`Message::written`) and `qwen4::prompt`
-  puts them back as they are (the template writes a past turn without its thinking and trimmed, which is not what the model wrote), so a conversation's prompt only grows and a tool agent's
-  turns each run only what is new. `render` is checked string-exact against the template run
-  by Jinja, and against what LiteRT-LM itself rendered for four conversations
-  (`nix/testdata/qwen4-chat.nix`).
-- **Its tool grammar** (`models::qwen4::ToolGrammar`): a parameter's value is text between
-  its tags, so a string is anything up to its closing tag and anything else is JSON, as
-  Python writes it; parameters come in the order the tool declares them; no mark of the
-  model's own (its turn's end, its thinking's) is allowed inside a call.
-- **Its thinking is bounded if asked** (`Qwen4::thinking_tokens`, the assistant's
-  `thinking` given as a number): the prompt opens the thought, and past the budget
-  `</think>` is the one token it may write (`constraint::Bounded`), in every round, with
-  tools or without. A turn is kept as its tokens, the forced one among them.
-- **As an agent** (`barz_agent::qwen4::Qwen4`): it calls a tool with arguments of the
-  declared types and answers from the result, thinking on or off.
-- **Its images** are specified by what LiteRT-LM does with this bundle, the only
-  implementation it has (`models::qwen4::image`, `models::qwen4::vision`):
-  - the size is Gemma 4's rule with other numbers: scaled to the most pixels the image's
-    tokens allow, each side rounded down to a multiple of 32, growing as well as
-    shrinking. A token is a 32 x 32 square (2 x 2 of the model's patches), at most 576 of
-    them (a square image of 768 pixels a side); the assistant's `image_tokens` is the
-    most an image takes, any number up to that;
-  - the resize is barz's own, the antialiased bicubic the model's Hugging Face processor
-    uses; LiteRT-LM uses stb's Catmull-Rom in linear light. Pixels are scaled to -1..1;
-  - the encoder has one signature, which takes the squares (the image's first, then zeros
-    at position (-1, -1)) twice over, as the two frames its patches span in time, and
-    returns a row a square; the adapter maps the image's rows to the decoder's width;
-  - in the prompt the rows stand where `<|image_pad|>` was, between `<|vision_start|>` and
-    `<|vision_end|>`, which stay tokens; the per-layer embedder, reading a window of
-    tokens, is asked for each row as the position of no token (-1), and sees -1 there
-    from the tokens after;
-  - asked to locate a thing it answers with boxes in its family's form, a JSON list of
-    `{"bbox_2d": [left, top, right, bottom], "label"}` in thousandths
-    (`models::qwen4::detection`), which is what `Ask::detect` asks it for.
-- **Its videos** (`models::qwen4::video`, `Agent::send_with` with a `Media::Video`) are
-  LiteRT-LM's too, which follows the family's Hugging Face processor: a video is frames
-  and the time of each (two a second if nothing says); frames go to the encoder two at a
-  time, as the two frames its patches span, an odd last one with itself; a video's 768
-  tokens are shared among its pairs, so more frames are smaller frames, all one size; and
-  each pair is written `<1.5 seconds><|vision_start|>`, its rows, `<|vision_end|>`, the
-  time the mean of its frames'. Gemma 4 refuses a video.
-
-## MLX
-
-A second runtime beside LiteRT, on Macs: a model's architecture written in Rust over MLX's
-operations, its weights read from safetensors. MLX has no file of a compiled graph as
-LiteRT has; a model is its weights and code.
-
-- **MLX and its C interface** (`packages.mlx`, `nix/mlx`): mlx-c and the MLX it names,
-  built from source in Nix with the GPU. The Metal kernels (`mlx.metallib`), which only
-  Xcode's `metal` compiles, are a derivation of their own, built outside Nix's sandbox by
-  the machine's Xcode and only by the one the recipe names (by its build and its `metal`'s
-  version); another is refused, saying which is wanted. So kernels can be changed or added.
-  The library is built inside the sandbox: what else its build asks `metal` (its language
-  version; the order of a kernel's headers) `nix/mlx/xcrun.sh` answers without Xcode, and
-  the kernel sources it makes are byte for byte those Xcode makes. Apple's compiled kernels
-  of the same release are kept to measure against (`mlx.withAppleKernels`).
-- **`barz-mlx-sys`**: bindgen's declarations of the functions barz calls
-  (`scripts/functions.txt`), committed, as `barz-litert-sys` has LiteRT's. Empty off macOS.
-- **`barz-mlx`**: arrays and the operations a model needs, safe. MLX is lazy (an operation
-  names a computation; evaluating an array runs it), and its own handler ends the process
-  on a failure: barz's keeps the message for the call that failed. Runs of small
-  operations can be compiled into one kernel (`barz_mlx::Function`).
-- **Gemma 4's text decoder** (`barz_gen::models::gemma4::mlx`, barz-gen's `mlx` feature,
-  macOS only): the architecture in Rust, after `mlx-lm`'s `gemma4_text.py` and
-  transformers' `Gemma4TextModel`, as a `CausalLm` like any other. It reads the weights as
-  Google publishes them or as `mlx-lm` converts them, held as stored, widened to float32
-  (the float reference's arithmetic), or quantized at load.
-  - The cache: each caching layer's keys and values in one buffer, grown 256 positions at
-    a time, a token's written into it in place; what is past the position is room, so
-    truncating moves the position.
-  - The logits after a quantized embedding are computed in 32-bit floats.
-  - `decode_choosing` chooses on the GPU, in MLX's operations (the top k by partition,
-    sorted, softmax, running sum, the draw placed in it; a grammar's few allowed tokens
-    gathered, its banned ones set to minus infinity), and before reading the token back
-    starts the decoder on it, since it is nearly always the token decoded next. The choice
-    is started on the GPU by itself, before the decoder ahead is. Only one integer comes
-    back a token.
-
-## Correctness: the reference and the oracle
-
-A model's outputs are measured against the model's own, as transformers computes it on the
-weights it was made from in float32. Everything above `CausalLm` is the same barz code for
-every backend, so a difference in that comparison can only come from the forward pass.
-
-**The stored references** (`nix/testdata/gemma4-reference.nix`, `hf_reference.py`):
-transformers, teacher-forced over fixed texts (`crates/barz-gen/testdata/gemma4-reference-texts.json`:
-chat, prose, Rust, French, Japanese, arithmetic, and a text past the 512-token sliding
-window), writes per position the next token's log-probability, the top 64 and the
-log-sum-exp, and records the weights, texts and versions it was computed from. There is one
-for each float source the tests measure from: the published weights
-(`BARZ_GEMMA4_REFERENCE_TESTDATA`) and the quantization-aware trained ones
-(`BARZ_GEMMA4_QAT_REFERENCE_TESTDATA`). A conversion is judged against the weights it was
-made from; models are compared with each other by their perplexity on the texts. The test
-(`tests/reference/mod.rs`) decodes every token of every text through barz, prefills the
-long text but for its last 64 and decodes those, and prefills each text to four cuts through
-it (past the sliding window too) and decodes the token at each, and measures:
-
-- **top-1**: whether barz's likeliest token is the reference's;
-- **KL**(reference ‖ barz) over the reference's top 64 plus a bucket for the rest;
-- **the perplexity ratio**, `exp(mean NLL barz − mean NLL reference)` over the text's own
-  next tokens: 1 for a faithful copy, above it for a worse one; well below it means
-  another model, not a closer copy;
-- **the absolute perplexities**, barz's and the reference's, for comparing models.
-- **prefilled against decoded**: at each cut, top-1 agreement and KL over the whole
-  vocabulary between the model's distribution after a prefill and its own after decoding
-  the same tokens one at a time, so a prefilled cache that is not the decoded one shows by
-  itself, apart from how far either is from the reference. A session reuses a cache
-  whichever way it was filled, so the two must agree: exactly, where the arithmetic is the
-  same computation.
-
-Bounds are set from measurement and shown by planted faults to catch real breakage. A measurement recorded in decisions.md names the commit and the command that reproduce it.
-Computed once and cached, so every `provable prove` affords it. The image reference
-(`nix/testdata/gemma4-vision-reference.nix`) does the same for preprocessing (byte-exact),
-the vision models (cosine) and image prompts (top-1, KL), and asserts each rule of the image
-specification above, so a transformers that does otherwise fails the build.
-
-**The live backend** (`barz_gen::transformers::Transformers`): a `CausalLm` that is
-transformers itself, in float32 on the CPU, in a worker process driven over a pipe (protocol
-versioned; token ids and logits little-endian). It does what a stored reference cannot: any
-prompt on demand, lockstep with another backend through `Session` (`barz_gen::lockstep`:
-both top tokens, whole-vocabulary KL, each one's NLL), and stage-by-stage comparison
-(`lockstep_stages`: embeddings, and each caching layer's keys and values for the token).
-Its cache is a config-less `DynamicCache`, which keeps every position and so can be cut back
-anywhere. It runs only in development and checks.
-
-**A model with no float reference** (Qwen4, whose original weights are more than the
-checking machines hold) is measured against LiteRT-LM's own runs of its bundle.
-
-**Seams above the trait** are shared code, so each is checked against Hugging Face's own
-component:
-
-| Seam | Compared with | Tolerance |
-|---|---|---|
-| tokenizer | Hugging Face tokenizers, `AutoTokenizer` | ids exact |
-| chat template | `apply_chat_template` | string exact |
-| image preprocessing | the processor | bytes exact |
-| forward pass | the stored reference; the live backend in lockstep | KL, top-1, perplexity |
-
-Limits: both forms are transformers' reading of the model; top-64 KL ignores the tail
-(hence the NLL); teacher forcing checks one step at a time. Free-running generations are not
-compared, since they part at the first differing token and hide where it came from.
-
-GPU tests prove they ran on the GPU: `barz_testing::on_gpu_hardware` captures the delegate's
-log and requires a hardware adapter, and the `tests-gpu` checks are given the machine's GPU
-(`gpu = true`) with `BARZ_GPU_REQUIRED` set.
-
-## Conversation and the agent
-
-History is kept once, in `barz-agent`, with no strategies to choose.
-
-1. **The transcript is the source of truth**: messages of parts (text, image or video, tool
-   call, tool result), serializable, independent of any backend.
-2. **A renderer per family** turns a window of the transcript into inputs, deterministically.
-3. **The history policy** keeps the window under the context: always the system prompt, the
-   tools and the turn in progress; the oldest turns go first; with hysteresis, trimming to
-   about 65% of the context so the turns after are incremental again.
-4. **The KV rule**: the cache holds exactly the inputs it was given. Each turn renders and
-   plans: keep the longest common prefix, rewind the rest, prefill what follows. An ordinary
-   turn keeps everything; a tool result is an append.
-5. **Tools**: the model writes freely until it emits the token that opens a call
-   (`<|tool_call>` for Gemma 4), so calling is its choice; from there a grammar (a family's
-   `ToolGrammar`, a `constraint::Constraint`) allows only an offered tool's name, then its
-   arguments as the JSON Schema of its parameters says: required keys present and optional
-   ones at the model's choice, in the renderer's order; enums, strings, numbers, booleans,
-   nested objects, arrays (within `minItems` and `maxItems`) and `null` where allowed; then
-   the close. What it cannot constrain fully (`anyOf`, several types, objects without
-   `properties`, arrays without `items`) is refused when the grammar is built, not
-   half-constrained. A family's `parse_response` reads a call back. The grammar stays on
-   whenever tools are offered.
-
-   A family writes its syntax as a graph, and one engine walks it (`grammar::CallGrammar`):
-   as a set of positions, text matched by character, so the model writes the call in its
-   own tokens (`}]` as one where it would). The graph's steps are literal text, special
-   tokens, text up to a token (Gemma 4's strings, between its quote tokens), text up to a
-   closing text (Qwen4's, which run to `</parameter>`), a JSON string, and a number. The
-   tokenizer's index the grammar matches against (`grammar::TokenTexts`) is made once and
-   shared. What is allowed next is a few tokens, which the sampler chooses among alone
-   (`SamplerState::sample_among`), never masking the whole vocabulary; or, inside free
-   text, every token but the few that would close it wrongly (`Allowed::AllBut`). After a
-   call Gemma 4 waits for its result; Qwen4 may write another, held to the syntax too.
-6. **Thinking**, where a family has it, is on or off (`Agent::thinking`, off by default)
-   and may be bounded: `constraint::Bounded` (`Gemma4::thinking_tokens`, `Qwen4::thinking_tokens`) closes a thought after a budget of tokens, with
-   tools or without (`Format::grammar` says what a turn is held to). A thought it cuts
-   ends with words written for the model (`Bounded::last_words`; Gemma 4's
-   `gemma4::LAST_WORDS`: "That is enough thinking; now the answer."), so that what follows
-   is an answer. Thinking streams apart from the answer.
-7. **Events** stream out of every turn: `TextDelta`, `ToolCall`, `ToolResult`,
-   `ContextRebuilt { reason, kept, prefilled }`, `TurnEnd { usage }`.
-
-`barz_agent::Agent` owns a `Session`, the transcript and the tools; `send(text, images,
-on_event)` (and `send_with`, for `Media`) runs a user's turn to its end, running each call
-and going again until the model answers. A family's part is a `Format` (render, stop
-tokens, grammar, streamed text, reading a turn back, its form for boxes if it has one);
-`barz_agent::gemma4::Gemma4` encodes each image once. Tools are synchronous closures.
-
-Gemma 4's thinking: the prompt after a tool's result opens the thought channel itself when
-thinking is on, and the format reads what follows as thought; `parse_response` drops a
-trailing `<eos>` and reads a thought the model did not close as thought to its end.
-
-## Applications: the assistant, tools and the C interface
+## Applications and the C interface
 
 An application of barz is an assistant with tools of the application's own. Nothing of any
 one application is in barz's libraries.
 
-**The assistant** (`barz_agent::assistant::Assistant`) is a bundle's model as a
-`barz_agent::Agent`, opened from a JSON configuration, telling everything it does as events.
-Its family is the one whose marks the bundle's tokenizer has (`Family::of`): Gemma 4, with
-its vision models, or Qwen4, with its own if its bundle has them; the `session` event says
-which, and nothing in the configuration does. What a family lacks is refused in words. It
-has no tools of its own. The configuration names, among the rest, `threads`, `thinking`,
-`effort`, `image_tokens` and `gpu_cache`.
+- **The assistant** is a model opened from a JSON configuration, on either runtime: its
+  family is read from the model, and what a family lacks is refused in words. It has no
+  tools of its own.
+- **The C interface** (`barz.h`) is the boundary and nothing else: one thread at a time, no
+  panic crosses it, and every call returns when its work is done. Bindings over it hold no
+  logic: Swift, Kotlin and Python wrap it.
+- **The tracker** is an object of its own, needing no assistant: a reference image, and
+  where boxes drawn on it are in later frames.
+- **The camera app** is barz's first application, on a phone: take a photo, ask the model
+  about it, have it box what it finds, and have it follow the boxes in live video. Its logic
+  is Rust, so its platform code only draws. The photo is sharper than the video frames it
+  follows boxes through; a thing that itself moves is followed, not only a scene the camera
+  moves through; the app's memory is measured in the app; its camera and screen are checked
+  without a person.
 
-**Tools have two doors to one mechanism.** In Rust, `Agent::tool_asking(declaration, run)`.
-In C, `barz_register_tool(barz, declaration, callback, context)`: the callback is handed the
-arguments and a call (`BarzCall`), valid only while it runs, through which it gives its
-result (`barz_call_result`) and may ask the model on the side (`barz_call_ask`,
-`barz_call_detect`). No caller in C ever holds the session, and the answer's bytes are the
-call's to keep. A declaration is an OpenAI-style function; the grammar holds the model's
-calls to its schema whichever door it came through.
-
-**Side questions** (`barz_agent::Ask`): a tool may ask the model something apart from the
-conversation, a conversation of that one message (no system prompt, tools or thinking,
-greedy), answered before the tool returns, about an image of the tool's own or the
-conversation's newest (`Ask::last_image`). The question takes the session's cache while it
-lasts; the conversation's is saved before and put back after (`CausalLm::save`), so the
-round after the tool runs only what is new.
-
-**Boxes are the family's** (`barz_gen::models::gemma4::detection`, beside its chat and
-tool-call formats): the question "Detect {what}. Answer with a JSON list of box_2d and
-label.", and reading Gemma 4's trained answer, a JSON list of `{"box_2d": [top, left,
-bottom, right], "label"}` in thousandths, into boxes in fractions of the image. A `Format`
-says whether its family has such a form (`detection_question`, `detected`), and a tool
-reaches it as `Ask::detect`. Another family brings its own, or has none.
-
-**Events are the interface** (`barz_agent::record`): every thing an assistant does is one
-JSON object a line, with its order (`seq`) and time (`ms`): the session, each model's
-loading, each round's prompt, first token and `round` (what it reused, read and wrote, and
-the time reading and writing, from which its two speeds follow), the thinking and the answer
-a piece at a time, tool calls and results, context rebuilds, and the turn's end. An
-application tells events of its own through the same `Events`. The same lines go to the
-caller, which draws from them, and to a file when one is named: the session's record,
-holding exactly what the caller was told. The shape has a version (`schema`, 1), named by
-each session's first event.
-
-**The tracker is an object of its own** (`barz_track::liftfeat::ImageTracker`, the `litert`
-feature; in C `barz_tracker_open`, `_reference`, `_follow`, `_stop`, `_close`): LiftFeat on
-LiteRT, a reference image, and where boxes drawn on it are in later frames, in fractions of
-the image. A tall frame is turned over its diagonal into LiftFeat's wide one, so an upright
-phone frame fills it. It needs no assistant.
-
-**The C interface** (`crates/barz-ffi/include/barz.h`, a static library) is the boundary and
-nothing else: `barz_open` (a JSON configuration, a callback and its context), `barz_system`,
-`barz_register_tool` and the calls of a `BarzCall`, `barz_send` (text, with or without a new
-photo as RGB bytes), `barz_set_thinking`, `barz_close`, the tracker's calls, and
-`barz_last_error` for the calls that tell no event. One thread at a time; each call returns
-when its work is done, having told its events and run its tools from the calling thread; no
-panic crosses it; pixel sizes are checked, and a null callback drops the events. Bindings
-over it hold no logic: Swift, Kotlin and Python wrap it.
-
-### The camera app
-
-Take a photo, ask the model about it, have it box what it finds, and have it follow the
-boxes in live video: barz's first application, on an iPhone.
-
-**Its logic** (`apps/camera/core`, the crate `barz-camera`) is in Rust, so a binding holds
-none, and it is the app's own crate, not a library's: an assistant with a system prompt and
-two tools registered through the Rust door, as any application's would be.
-- `detect_objects(what)` has the model find the thing (`Ask::detect`), keeps the boxes it
-  gives, and tells the model what it found;
-- `track_objects(what)` follows the named things with the tracker into later frames, first
-  detecting, by the same routine into the same state, any it names that are not yet
-  detected, so a request to track is one call whether or not the thing was found.
-
-What is detected has one writer, `detect`; following chooses among it and takes nothing
-away, so a thing detected stays detected whatever is followed. The boxes drawn are the
-followed things when some are chosen, and otherwise all that is detected ("it" and "those"
-name what is drawn, "everything" all that is detected).
-
-The system prompt names one tool for each kind of request. Thinking is off unless asked for.
-The crate tells four events of its own (`detect`, `boxes`, `tracking`, `track_frame`) and has
-its own C calls (`include/barz_camera.h`: `barz_camera_open`, `_send`, `_track_frame`,
-`_stop_tracking`, `_set_thinking`, `_close`); its static library, the one the app links,
-holds barz's C interface too. `examples/requests.rs` runs a list of requests through it and
-prints what each did.
-
-**The app** (`apps/ios/BarzCamera`, SwiftUI made into an Xcode project by XcodeGen, built,
-installed and run by `scripts/ios/app.sh`): `Assistant.swift` wraps the calls, `Model.swift`
-turns events into what the screen shows, `Camera.swift` gives upright 480 by 640 frames, and
-the photo is one of them, so what is followed is what was photographed. Its App ID is its
-own, `org.barz.camera`, with the two kernel capabilities; the models are copied once into
-its Documents folder, where each session's record is kept too. `app.sh selftest` runs a
-session on an image file through the same Swift class, without camera or screen, and prints
-every event: how the app is checked from a terminal. `app.sh screens` checks the screen itself: a UI test
-(`UITests/ScreenTests.swift`) takes a photo with the shutter, types and sends each request
-given, and keeps a picture of the screen at each step for someone to look at; it asserts
-only that each step could be taken. With `BARZ_PHOTO` an image file stands in for the
-camera's frames (the app's `--photo`), so the pictures are of a known scene wherever the
-phone points.
-
-## Local features and box tracking
+## Local features and tracking
 
 For keeping a box on a thing while the camera moves: the captured image is the reference,
-and each later frame is matched against it.
+and each later frame is matched against it, by a local feature model run on the GPU and
+matching that is exactly the reference implementation's (every tie fixed). Matching keeps
+up with the camera's frames on the phone: a small part of a frame, not the larger.
 
-LiftFeat (arXiv 2505.03422) is converted to LiteRT at a fixed size, 480 x 640
-(`models/converters/liftfeat/`): `float32[1, 3, 480, 640]` in 0..1 to a 64-value
-descriptor per 8 x 8 pixels and a keypoint probability per pixel. Another size is another
-conversion. Its one rewrite (a window unfold as a pixel unshuffle) is asserted equal to the
-published network in PyTorch. It runs on the GPU in full precision.
+## Correctness
 
-`barz-track` is what comes after the network, with no dependencies:
+A model's outputs are measured against the model's own, as transformers computes it in
+float32 on the weights it was made from. Everything above `CausalLm` is the same barz code
+for every backend, so a difference there can only come from the forward pass.
 
-- `keypoints`: the heatmap's local maxima over 5 x 5 above 0.1, the strongest 1024, ties in
-  row order;
-- `describe`: the grid read bilinearly at each keypoint, unit length;
-- `matches`: mutual nearest neighbours above 0.8;
-- `Tracker::follow`: each box drawn on the reference is placed in another image by the
-  similarity (scale, turn, shift) most matches inside it agree on, fitted to two matches at a
-  time from a fixed generator 200 times, then refitted to all within 6 pixels; with fewer
-  than 6 agreeing, by the whole image's transform; else not at all.
+- **A reference for each float source**: a conversion is judged against the weights it was
+  made from; models are compared with each other by their perplexity on the texts. Where a
+  model's original weights are more than the checking machines hold (Qwen4), its
+  publisher's runtime stands in until a float reference can be had.
+- **The measures**: top-1 agreement; KL over the reference's top tokens; the perplexity
+  ratio (1 for a faithful copy, above it worse, well below it another model); the absolute
+  perplexities; and a prefilled cache against the decoded one, at cuts through every text.
+- **Depth**: the references reach the context a conversation uses. An agent conversation of
+  a dozen turns and more, with tool calls and results, at 16k and 32k tokens in the model's
+  chat template, computed by transformers in float32 in chunks, is measured by depth (0–1k,
+  1–4k, 4–16k, 16–32k), and at every tool call whether the model starts it and makes it.
+- **Every seam above the trait** is checked against Hugging Face's own component:
+  tokenizer ids exact, chat templates string-exact, image preprocessing byte-exact.
+- **Bounds are set from measurement and shown by planted faults to catch real breakage.** A
+  measurement recorded in decisions.md names the commit and the command that reproduce it.
+- **GPU tests prove they ran on the GPU**, and tests run on the devices barz targets.
 
-The arithmetic is double precision and every tie is fixed, so results are the reference's
-(`track.py`), not close to them. A thing that itself moves is not followed, only a scene the
-camera moves through, and a box placed by the whole image's transform suits a flat or
-distant scene.
-
-## Model conversion
-
-Converting a model is a pure function of the checkpoint, the converter and the recipe, so
-it is a Nix derivation, and converted models come from the binary cache like any other
-build.
-
-```
-models/
-  sources/      checkpoints and published bundles, pinned by hash
-  converters/   the converters, packaged (litert-torch, …)
-  conversions/  model × recipe
-```
-
-- Every input a converter would otherwise decide for itself is stated: for Gemma 4,
-  litert-torch fetches LiteRT-LM metadata from a moving branch, so the recipe pins it and
-  passes it, and states the task (text and images) rather than letting the exporter infer it.
-- Conversions are deterministic; the one random value (the bundle's uuid) is replaced with
-  one derived from the bundle's bytes, so `nix build --rebuild` reproduces it byte for byte.
-- Each converted model is checked for accuracy against the reference of its source.
-- A gated checkpoint's token is a named provable credential, never a value in the flake.
-
-barz renders Gemma 4's release chat template, not the bundle's prompt template, which comes
-from the pinned LiteRT-LM metadata and differs (images as `\n\n<|image|>\n\n`, tool results,
-thinking).
-
-`packages.litert-torch` packages Google's PyTorch to LiteRT converter as a Python
-environment: nixpkgs' torch, jax and transformers, and Google's packages nixpkgs lacks as
-PyPI wheels pinned by sha256.
-
-**For MLX** (`models/conversions/gemma-4-e2b-it-mlx.nix`): `mlx-lm` converts a source in a
-build with no network, the matrices rounded to 4 bits in groups of a given size (MLX's
-affine quantization: each group a scale and a bias), the rest as published; the vision and
-audio models left out. Weights trained to be rounded are not rounded again: Google's
-quantization-aware trained Gemma 4 (`models/sources/gemma-4-e2b-it-qat.nix`, its 16-bit
-floats) holds at most 16 values in each group of 32, on a grid of steps of the group's
-largest magnitude over 8 or over 7, which MLX's 4 bits hold exactly.
-`models/conversions/qat_exact.py` (`gemma-4-e2b-it-qat-mlx.nix`, `packages.gemma-4-e2b-it-qat-mlx-4bit`) writes each matrix of
-`mlx-lm`'s conversion again from them, the step as the scale and the lowest level as the
-bias, checks it by dequantizing (`exact.json`), and fails if a group is off the grid.
+Free-running generations are not compared, since they part at the first differing token and
+hide where it came from.
 
 ## Platforms
 
-### iOS
+- **macOS and Linux**: the libraries, the tests and the GPU on each (Metal; Vulkan through
+  WebGPU).
+- **iOS**: barz built for a device and the simulator as XCFrameworks an Xcode project links,
+  its tests run on a phone and in the simulator, the phone's test data kept to what the
+  tests read, and applications packaged for the App Store (LiteRT's libraries as
+  frameworks). What Nix can pin it pins; the machine's Xcode builds only what needs it, and
+  a new Xcode is noticed as a change.
+- **Android**: all of it Nix's; the libraries and tests built for a device and run on one,
+  Kotlin over the C interface, and an application.
 
-What Nix can pin, it pins; Xcode's compiler and the iOS SDK, which only the machine has,
-build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a check.
+## Reproducibility and distribution
 
-- **LiteRT**: the same pinned source, patches and dependencies, prepared by Nix
-  (`litert.passthru.iosSource`), built with Xcode's compiler for `iphoneos` or
-  `iphonesimulator` by `nix/litert/build-ios.sh`. One iOS-only patch: no
-  `-framework OpenGL`. It is built once for each source the flake pins and kept under
-  `~/.cache/barz/ios`.
-- **The Metal accelerators**: Google's iOS prebuilts of the same commit, pinned by hash.
-- **Rust**: fenix's stable toolchain with iOS's standard libraries (`packages.rust-ios`),
-  linked by `scripts/ios/xcode-clang`.
-- **XCFrameworks** (`build.sh xcframeworks`), each for a device and the simulator: `Barz`
-  (`barz-ffi`'s static library with `barz.h`), `BarzCameraCore` (the camera's, which holds
-  that interface too), and `LiteRt` and `LiteRtMetalAccelerator` (the dynamic libraries).
-  The two of barz's carry a module map, so Swift says `import BarzCameraCore` and needs no
-  bridging header; Xcode links them and embeds and signs LiteRT's.
-- **The test host**: a test binary is made an app by its entry. `scripts/ios/test-host.m`,
-  linked into each test binary as its entry point (`-e`, through the target's
-  `rustflags`), starts an application that has taken up scenes and, once it has launched,
-  runs the binary's own `main` (the test harness) on a thread and exits with its status.
-  So iOS's launch watchdog, which kills an app that has not finished launching in 20
-  seconds, is satisfied, and a binary's tests run in one launch however long they take.
-- **Test data**: test-data variables accept `~/`, the app's container on a device
-  (`barz_testing::data_path`). `scripts/ios/device-tests.sh` copies each folder to the phone
-  once, under its store path's name, so a changed one is a new copy and never a stale one.
-- **Running**: `scripts/ios/run-on-device.sh` wraps a test binary as the test app, signs it
-  with the team in `~/.barz/team` and the App ID `org.barz.tests`'s own profile and kernel
-  entitlements (increased memory limit, extended virtual addressing;
-  `scripts/ios/provision.sh` registers them), installs it and launches it;
-  `device-tests.sh` does that for every test binary of the workspace on the phone named in
-  `~/.barz/device`, one test at a time.
-
-**Two checks**, both host checks (they take Xcode and the phone from the machine):
-- `ios-build`, which the gate requires: the XCFrameworks, the camera app built from them
-  with `xcodebuild` (unsigned, so it needs no team), and every test binary built for a
-  device. A commit that no longer builds for iOS, in Rust or in Swift, does not land.
-- `ios-tests`, run when named (`provable prove ios-tests`): the tests on the phone. It
-  holds the machine's `iphone` lock, and without a phone attached and unlocked it says
-  "not now" and fails nothing. The gate does not require it: a commit would otherwise wait
-  for a phone.
-
-### Android
-
-All of it is Nix's, unlike iOS.
-
-- **The NDK**: nixpkgs' `androidenv`. It is under the Android SDK's licence, which nixpkgs
-  builds nothing of until accepted; the flake accepts it (`androidNdk`), in a package set
-  nothing but the NDK is taken from.
-- **LiteRT** (`packages.litert-android`, `litert.passthru.android`): the same pinned
-  source, patches and dependencies as the host's, compiled for arm64 and Android 9
-  (API 28) by the NDK's compiler through its CMake toolchain file.
-- **The accelerator**: Google's prebuilt OpenCL and OpenGL one of the same commit
-  (`libLiteRtClGlAccelerator.so`), pinned by hash, beside libLiteRt.
-- **Rust**: fenix's stable toolchain with Android's standard library
-  (`packages.rust-android`), linked by the NDK's compiler (`devShells.android`).
-- **Checks**: `android-build`, which the gate requires: the libraries an application
-  links (`barz-ffi`, the camera's core) and every test binary, built for
-  `aarch64-linux-android`. A commit that no longer builds for Android does not land. The
-  tests run on a device as `ios-tests` runs them on a phone.
-
-## Build
-
-- **The flake**: the Rust toolchain for `aarch64-darwin`, `x86_64-linux` and
-  `aarch64-linux`; provable's `fmt`, `clippy`, `compile`, `tests` and `tests-gpu` checks,
-  and the platforms' (`ios-build`, `android-build`, `ios-tests`). `main` is gated on
-  `aarch64-darwin`'s passes; `x86_64-linux` is checked on max-framework.
-- **`provable.builds`**: LiteRT, MLX, the model sources, the conversions and the platforms'
-  inputs, built once per change, pushed to the private binary cache (models uncompressed),
-  and rooted by provable's lock. Every garbage-collection root is provable's.
-- **Test data** made with the converters lives only in the checks' shell (`testEnv`); the
-  development shell stays light.
-- **Tests** run by hand with nextest, as the checks run them: one process a test.
+- Converting a model is a pure function of the checkpoint, the converter and the recipe: a
+  Nix derivation, deterministic, every input a converter would decide for itself stated.
+  Converted models come from the binary cache like any other build, never compressed.
+- A gated checkpoint's token is a named provable credential, never a value in the flake.
+- `main` is gated by provable on the Mac's passes; `x86_64-linux` and `aarch64-linux` are
+  checked too, their passes shared with the gate through the binary cache.
+- Every garbage-collection root is provable's.
+- LiteRT, barz and the converted models are offered to other repositories through a channel,
+  when one needs them.
