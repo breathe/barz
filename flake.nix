@@ -194,6 +194,10 @@
           };
           BARZ_TRANSFORMERS_PYTHON = "${(converters pkgs).litert-torch}/bin/python3";
           BARZ_GEMMA4_HF = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          # Gemma 4 E2B rounded to 4 bits for MLX, read by the tests of barz on MLX.
+          BARZ_GEMMA4_MLX = self.packages.${system pkgs}.gemma-4-e2b-it-mlx-4bit;
         };
 
       # What the checks run with: the toolchain, and all the test data. provable is not in
@@ -266,6 +270,7 @@
           "RUSTFLAGS"
           "BARZ_TRANSFORMERS_PYTHON"
           "BARZ_GEMMA4_HF"
+          "BARZ_GEMMA4_MLX"
           # 29 GB, and a model no phone runs.
           "BARZ_QWEN4_BUNDLE"
         ];
@@ -278,6 +283,10 @@
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           mlx = mlx pkgs;
+          # Gemma 4 E2B's text model rounded to 4 bits as MLX holds it, for barz on MLX.
+          gemma-4-e2b-it-mlx-4bit = pkgs.callPackage ./models/conversions/gemma-4-e2b-it-mlx.nix {
+            gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+          };
           # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
           # (scripts/ios). A stable toolchain from fenix, pinned by the lock.
           rust-ios =
@@ -459,6 +468,7 @@
           "gemma-4-e2b-it-hf"
           "gemma-4-e2b-it-litertlm"
           "gemma-4-e2b-it-litertlm-google"
+          "gemma-4-e2b-it-mlx-4bit"
           "qwen4-35b-a3b-litertlm-google"
           "liftfeat-litert"
         ];
@@ -484,7 +494,7 @@
         # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
         # rooted here like the rest, so a collection does not take them between builds.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-          inherit (self.packages.${system pkgs}) rust-ios mlx;
+          inherit (self.packages.${system pkgs}) rust-ios mlx gemma-4-e2b-it-mlx-4bit;
           litert-ios-source = (litert pkgs).iosSource;
           litert-ios-accelerator = (litert pkgs).sources.iosAccelerators.iphoneos;
           litert-ios-simulator-accelerator = (litert pkgs).sources.iosAccelerators.iphonesimulator;

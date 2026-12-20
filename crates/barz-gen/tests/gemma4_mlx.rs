@@ -15,12 +15,13 @@ use barz_gen::tokenizer::Tokenizer;
 use barz_mlx::Device;
 use reference::{Measures, absent, measure, reference};
 
-fn measured(weights: Weights) -> Option<Vec<(String, usize, Measures)>> {
-    if absent("BARZ_GEMMA4_HF") || absent("BARZ_GEMMA4_REFERENCE_TESTDATA") {
+/// The model in the folder `model` names, measured against the reference.
+fn measured(model: &str, weights: Weights) -> Option<Vec<(String, usize, Measures)>> {
+    if absent(model) || absent("BARZ_GEMMA4_REFERENCE_TESTDATA") {
         return None;
     }
     let texts = reference(&barz_testing::data_path("BARZ_GEMMA4_REFERENCE_TESTDATA"));
-    let dir = barz_testing::data_path("BARZ_GEMMA4_HF");
+    let dir = barz_testing::data_path(model);
     let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
     let mut lm = Gemma4Mlx::load(
         &dir,
@@ -36,36 +37,27 @@ fn measured(weights: Weights) -> Option<Vec<(String, usize, Measures)>> {
 
 #[test]
 fn next_token_distributions_in_float32_on_the_gpu_are_the_references() {
-    let Some(rows) = measured(Weights::Float32) else { return };
+    let Some(rows) = measured("BARZ_GEMMA4_HF", Weights::Float32) else {
+        return;
+    };
     for (name, _, m) in &rows {
         assert!(m.top1() >= 0.98, "{name}: top-1 agreement {:.3}", m.top1());
         assert!(m.mean_kl() <= 0.01, "{name}: mean KL {:.4}", m.mean_kl());
     }
 }
 
-// Measured on the Mac (Apple M5), MLX 0.32.4, the matrices rounded by MLX to 4 bits in
-// groups of 64 from the published 16-bit floats, as `mlx-lm` quantizes:
-//
-//   text                         tokens  top-1  KL mean   KL max  ppl ratio
-//   chat                            347  0.760   0.5423    6.092     0.8274
-//   prose                           333  0.630   0.7466    7.251     1.1290
-//   rust                            434  0.896   0.3164   11.933     0.8757
-//   french                          328  0.758   0.7571   14.904     1.5548
-//   japanese                        225  0.723   0.6286    8.544     1.1720
-//   arithmetic                      441  0.873   0.2786    8.993     1.0685
-//   long                            982  0.661   0.8004   10.838     1.4185
-//   long (prefilled, last 64)       982  0.609   0.9026    9.397     1.8327
-//   all decoded                    3090  0.747   0.6061   14.904     1.1644
+// Measured on the Mac (Apple M5), MLX 0.32.4, the model `mlx-lm` converts
+// (models/conversions/gemma-4-e2b-it-mlx.nix: the matrices rounded by MLX to 4 bits in
+// groups of 64 from the published 16-bit floats), over all 3,090 decoded positions: top-1
+// 0.746, mean KL 0.599, perplexity ratio 1.155; per text, top-1 from 0.63 (prose) to 0.90
+// (rust).
 //
 // As far from the reference as barz's own 4-bit bundle on LiteRT is in top-1 and KL
 // (0.755 and 0.595 there), and further in perplexity (1.015 there): rounding after
 // training, where the bundle's weights were trained to be rounded.
 #[test]
 fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
-    let Some(rows) = measured(Weights::Quantized {
-        bits: 4,
-        group_size: 64,
-    }) else {
+    let Some(rows) = measured("BARZ_GEMMA4_MLX", Weights::Stored) else {
         return;
     };
     let (_, _, all) = rows.last().unwrap();
@@ -80,10 +72,10 @@ fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
 #[test]
 fn tokens_chosen_on_the_gpu_are_those_of_the_largest_logits() {
     use barz_gen::causal_lm::CausalLm;
-    if absent("BARZ_GEMMA4_HF") {
+    if absent("BARZ_GEMMA4_MLX") {
         return;
     }
-    let dir = barz_testing::data_path("BARZ_GEMMA4_HF");
+    let dir = barz_testing::data_path("BARZ_GEMMA4_MLX");
     let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
     let mut lm = Gemma4Mlx::load(
         &dir,

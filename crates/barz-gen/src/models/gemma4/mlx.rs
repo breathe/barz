@@ -23,12 +23,14 @@
 use crate::causal_lm::{CausalLm, Error, Result};
 use crate::tokenizer::TokenId;
 use barz_mlx::{Array, Device, Function, Mask, Quantized, Stream, dtype};
+use std::cell::RefCell;
 use std::path::Path;
 
 /// How the weights are held, which is what the arithmetic is done in.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Weights {
-    /// As published: 16-bit floats (bfloat16).
+    /// As the files hold them: 16-bit floats (bfloat16) as published, or the matrices
+    /// `mlx-lm` rounded when it converted the model.
     Stored,
     /// Widened to 32-bit floats: what the float reference is computed in.
     Float32,
@@ -217,8 +219,9 @@ pub struct Gemma4Mlx {
 }
 
 impl Gemma4Mlx {
-    /// The decoder of the model in `dir` (`config.json` and `model.safetensors`, as Google
-    /// publishes them on Hugging Face).
+    /// The decoder of the model in `dir` (`config.json` and `model.safetensors`): as Google
+    /// publishes it on Hugging Face, or as `mlx-lm` converts that, its matrices rounded
+    /// already, which is then how they are held ([`Weights::Stored`]).
     pub fn load(dir: &Path, options: Options) -> Result<Self> {
         let config = std::fs::read(dir.join("config.json")).map_err(|e| invalid(format!("config.json: {e}")))?;
         let config: serde_json::Value =
@@ -274,18 +277,47 @@ impl Gemma4Mlx {
             .collect();
 
         let s = Stream::new(options.device);
-        let mut arrays = s.load_safetensors(&dir.join("model.safetensors")).map_err(runtime)?;
+        // A model `mlx-lm` converted says how it rounded its matrices, and names its arrays
+        // its own way; one as published says nothing.
+        let stored = &config["quantization"];
+        let stored = match (stored["bits"].as_i64(), stored["group_size"].as_i64()) {
+            (Some(bits), Some(group_size)) => Some((bits as i32, group_size as i32)),
+            _ => None,
+        };
+        if stored.is_some() && options.weights != Weights::Stored {
+            return Err(invalid(
+                "the model's matrices are rounded already: they are taken as stored",
+            ));
+        }
+        let prefix = if stored.is_some() {
+            "language_model.model."
+        } else {
+            "model.language_model."
+        };
+        let arrays = RefCell::new(s.load_safetensors(&dir.join("model.safetensors")).map_err(runtime)?);
         let float_type = match options.weights {
             Weights::Float32 => dtype::MLX_FLOAT32,
             Weights::Stored | Weights::Quantized { .. } => dtype::MLX_BFLOAT16,
         };
-        let mut vector = |name: &str| -> Result<Array> {
-            let array = arrays
-                .remove(&format!("model.language_model.{name}"))
-                .ok_or_else(|| invalid(format!("model.safetensors has no {name}")))?;
-            s.astype(&array, float_type).map_err(runtime)
+        let take = |name: &str| -> Result<Array> {
+            arrays
+                .borrow_mut()
+                .remove(&format!("{prefix}{name}"))
+                .ok_or_else(|| invalid(format!("model.safetensors has no {prefix}{name}")))
         };
-        let matrix = |rows: Array| -> Result<Matrix> {
+        let vector = |name: &str| -> Result<Array> { s.astype(&take(name)?, float_type).map_err(runtime) };
+        // The matrix `name`.weight.
+        let matrix = |name: &str| -> Result<Matrix> {
+            if let Some((bits, group_size)) = stored {
+                return Ok(Matrix::Quantized(Quantized {
+                    weights: take(&format!("{name}.weight"))?,
+                    scales: take(&format!("{name}.scales"))?,
+                    biases: take(&format!("{name}.biases"))?,
+                    group_size,
+                    bits,
+                }));
+            }
+            let rows = vector(&format!("{name}.weight"))?;
             Ok(match options.weights {
                 Weights::Quantized { bits, group_size } => {
                     Matrix::Quantized(s.quantize(&rows, group_size, bits).map_err(runtime)?)
@@ -299,12 +331,13 @@ impl Gemma4Mlx {
         let mut layers = Vec::with_capacity(layer_count);
         let mut last_of_kind = [0usize; 2];
         for (index, &full) in kinds.iter().enumerate() {
-            let mut named = |name: &str| vector(&format!("layers.{index}.{name}"));
+            let named = |name: &str| vector(&format!("layers.{index}.{name}"));
+            let matrix = |name: &str| matrix(&format!("layers.{index}.{name}"));
             let own = if index < first_shared {
                 last_of_kind[full as usize] = index;
                 Some(KeysAndValues {
-                    k: matrix(named("self_attn.k_proj.weight")?)?,
-                    v: matrix(named("self_attn.v_proj.weight")?)?,
+                    k: matrix("self_attn.k_proj")?,
+                    v: matrix("self_attn.v_proj")?,
                     k_norm: named("self_attn.k_norm.weight")?,
                 })
             } else {
@@ -316,18 +349,18 @@ impl Gemma4Mlx {
                 head_dim: q_norm.shape()[0],
                 source: last_of_kind[full as usize],
                 input_norm: named("input_layernorm.weight")?,
-                q: matrix(named("self_attn.q_proj.weight")?)?,
+                q: matrix("self_attn.q_proj")?,
                 q_norm,
                 own,
-                o: matrix(named("self_attn.o_proj.weight")?)?,
+                o: matrix("self_attn.o_proj")?,
                 post_attention_norm: named("post_attention_layernorm.weight")?,
                 pre_feedforward_norm: named("pre_feedforward_layernorm.weight")?,
-                gate: matrix(named("mlp.gate_proj.weight")?)?,
-                up: matrix(named("mlp.up_proj.weight")?)?,
-                down: matrix(named("mlp.down_proj.weight")?)?,
+                gate: matrix("mlp.gate_proj")?,
+                up: matrix("mlp.up_proj")?,
+                down: matrix("mlp.down_proj")?,
                 post_feedforward_norm: named("post_feedforward_layernorm.weight")?,
-                per_layer_gate: matrix(named("per_layer_input_gate.weight")?)?,
-                per_layer_projection: matrix(named("per_layer_projection.weight")?)?,
+                per_layer_gate: matrix("per_layer_input_gate")?,
+                per_layer_projection: matrix("per_layer_projection")?,
                 post_per_layer_norm: named("post_per_layer_input_norm.weight")?,
                 scalar: named("layer_scalar")?,
             });
@@ -347,9 +380,9 @@ impl Gemma4Mlx {
         let model = Gemma4Mlx {
             numbers,
             fused,
-            embedding: matrix(vector("embed_tokens.weight")?)?,
-            per_layer_embedding: matrix(vector("embed_tokens_per_layer.weight")?)?,
-            per_layer_model_projection: matrix(vector("per_layer_model_projection.weight")?)?,
+            embedding: matrix("embed_tokens")?,
+            per_layer_embedding: matrix("embed_tokens_per_layer")?,
+            per_layer_model_projection: matrix("per_layer_model_projection")?,
             per_layer_projection_norm: vector("per_layer_projection_norm.weight")?,
             norm: vector("norm.weight")?,
             full_periods: Array::from_f32(&periods, &[periods.len() as i32]),
@@ -602,9 +635,14 @@ impl Gemma4Mlx {
 
         let last = if logits {
             let last = s.slice(&h, &[0, count - 1, 0], &[1, count, self.hidden])?;
-            let out = self
-                .embedding
-                .linear(s, &s.rms_norm(&last, Some(&self.norm), self.eps)?)?;
+            let mut normed = s.rms_norm(&last, Some(&self.norm), self.eps)?;
+            // Against a rounded embedding, in 32-bit floats from here: 16-bit logits of this
+            // size are an eighth apart, and the likeliest tokens tie. (Against one of 16-bit
+            // floats that would widen the whole embedding for every token.)
+            if matches!(self.embedding, Matrix::Quantized(_)) {
+                normed = s.astype(&normed, dtype::MLX_FLOAT32)?;
+            }
+            let out = self.embedding.linear(s, &normed)?;
             Some(one(self.fused.capped.call(&[&out])?)?)
         } else {
             None
