@@ -15,7 +15,7 @@ mod reference;
 use barz_gen::models::gemma4::mlx::{Gemma4Mlx, Options, Weights};
 use barz_gen::tokenizer::Tokenizer;
 use barz_mlx::Device;
-use reference::{Measures, absent, measure, reference};
+use reference::{Measured, absent, assert_paths, measure, reference};
 
 /// A reference, and the weights it was computed on, whose tokenizer made its tokens.
 struct Against {
@@ -36,7 +36,7 @@ const TRAINED: Against = Against {
 };
 
 /// The model in the folder `model` names, measured against a reference, over its tokens.
-fn measured(model: &str, weights: Weights, against: Against) -> Option<Vec<(String, usize, Measures)>> {
+fn measured(model: &str, weights: Weights, against: Against) -> Option<Measured> {
     if absent(model) || absent(against.weights) || absent(against.reference) {
         return None;
     }
@@ -56,24 +56,34 @@ fn measured(model: &str, weights: Weights, against: Against) -> Option<Vec<(Stri
 }
 
 /// Every text's measures those of the same computation.
-fn coincide(rows: &[(String, usize, Measures)]) {
-    for (name, _, m) in rows {
+fn coincide(measured: &Measured) {
+    for (name, _, m) in &measured.rows {
         assert!(m.top1() >= 0.98, "{name}: top-1 agreement {:.3}", m.top1());
         assert!(m.mean_kl() <= 0.01, "{name}: mean KL {:.4}", m.mean_kl());
     }
+    // Measured on the M5: mean KL 0.000003, largest 0.00003, every top token the same.
+    assert_paths(&measured.paths, 1.0, 1e-4, 1e-3);
+}
+
+/// A prefilled cache as near the decoded one as MLX's kernels in 16-bit floats make it:
+/// a batch of rows and one row are not the same kernels (quantized matrices, attention).
+/// Measured on the M5, at the cuts: every top token the same; mean KL 0.0032, largest 0.031
+/// with the published weights rounded, 0.0005 and 0.0022 with the trained ones.
+fn near_in_16_bits(measured: &Measured) {
+    assert_paths(&measured.paths, 0.96, 0.01, 0.1);
 }
 
 #[test]
 fn next_token_distributions_in_float32_on_the_gpu_are_the_references() {
-    if let Some(rows) = measured("BARZ_GEMMA4_HF", Weights::Float32, PUBLISHED) {
-        coincide(&rows);
+    if let Some(measured) = measured("BARZ_GEMMA4_HF", Weights::Float32, PUBLISHED) {
+        coincide(&measured);
     }
 }
 
 #[test]
 fn next_token_distributions_of_the_trained_weights_in_float32_on_the_gpu_are_their_references() {
-    if let Some(rows) = measured("BARZ_GEMMA4_QAT_HF", Weights::Float32, TRAINED) {
-        coincide(&rows);
+    if let Some(measured) = measured("BARZ_GEMMA4_QAT_HF", Weights::Float32, TRAINED) {
+        coincide(&measured);
     }
 }
 
@@ -88,10 +98,11 @@ fn next_token_distributions_of_the_trained_weights_in_float32_on_the_gpu_are_the
 // training, where the bundle's weights were trained to be rounded.
 #[test]
 fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
-    let Some(rows) = measured("BARZ_GEMMA4_MLX", Weights::Stored, PUBLISHED) else {
+    let Some(measured) = measured("BARZ_GEMMA4_MLX", Weights::Stored, PUBLISHED) else {
         return;
     };
-    let (_, _, all) = rows.last().unwrap();
+    near_in_16_bits(&measured);
+    let (_, _, all) = measured.rows.last().unwrap();
     assert!(all.top1() >= 0.72, "top-1 agreement {:.3}", all.top1());
     assert!(all.mean_kl() <= 0.67, "mean KL {:.4}", all.mean_kl());
     assert!(all.ppl_ratio() <= 1.3, "perplexity ratio {:.4}", all.ppl_ratio());
@@ -103,10 +114,11 @@ fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
 // not the rounding: in float32 the trained weights are their reference.
 #[test]
 fn next_token_distributions_at_4_bits_trained_for_them_on_the_gpu_are_their_references() {
-    let Some(rows) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored, TRAINED) else {
+    let Some(measured) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored, TRAINED) else {
         return;
     };
-    let (_, _, all) = rows.last().unwrap();
+    near_in_16_bits(&measured);
+    let (_, _, all) = measured.rows.last().unwrap();
     assert!(all.top1() >= 0.97, "top-1 agreement {:.3}", all.top1());
     assert!(all.mean_kl() <= 0.005, "mean KL {:.4}", all.mean_kl());
     assert!(
@@ -124,10 +136,11 @@ fn next_token_distributions_at_4_bits_trained_for_them_on_the_gpu_are_their_refe
 // 57 to 82.)
 #[test]
 fn next_token_distributions_at_4_bits_trained_for_them_on_the_gpu_are_near_the_published_references() {
-    let Some(rows) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored, PUBLISHED) else {
+    let Some(measured) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored, PUBLISHED) else {
         return;
     };
-    let (_, _, all) = rows.last().unwrap();
+    near_in_16_bits(&measured);
+    let (_, _, all) = measured.rows.last().unwrap();
     assert!(all.top1() >= 0.83, "top-1 agreement {:.3}", all.top1());
     assert!(all.mean_kl() <= 0.25, "mean KL {:.4}", all.mean_kl());
     assert!(all.ppl_ratio() <= 0.40, "perplexity ratio {:.4}", all.ppl_ratio());

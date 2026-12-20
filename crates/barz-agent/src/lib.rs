@@ -11,7 +11,7 @@
 //!
 //! When the conversation no longer fits the context, the oldest turns go, never the system
 //! prompt or the tools, down to about 65% of the context, so the turns after are
-//! incremental again; the rebuild is an event (docs/design.md, "Conversation").
+//! incremental again; the rebuild is an event (docs/design.md, "Conversation and the agent").
 
 #[cfg(feature = "litert")]
 pub mod assistant;

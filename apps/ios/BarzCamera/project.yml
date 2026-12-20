@@ -27,7 +27,7 @@ targets:
     entitlements:
       path: Generated/BarzCamera.entitlements
       properties:
-        # A model this size needs both on a phone (docs/design.md, iOS).
+        # A model this size needs both on a phone (docs/decisions.md, iOS).
         com.apple.developer.kernel.extended-virtual-addressing: true
         com.apple.developer.kernel.increased-memory-limit: true
     settings:

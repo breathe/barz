@@ -13,7 +13,9 @@
 //! - the perplexity ratio: exp(barz's mean NLL of the actual next tokens - the reference's).
 //!
 //! Then the long text again, prefilled but for its last tokens, which are decoded: the same
-//! measures over those positions, through the 1024-row prefill.
+//! measures over those positions, through the 1024-row prefill. And each text prefilled to
+//! four cuts through it, the token at each decoded: measured against the reference, and
+//! against barz's own decoded distribution there, which it must be (`reference::Paths`).
 //!
 //! The data is the checks' shell's only (flake.nix, `testEnv`); a plain `cargo test` skips
 //! this. Not on aarch64-linux, which has no converter. `--nocapture` prints the table.
@@ -25,7 +27,7 @@ use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
-use reference::{Measures, Text, absent, measure, reference};
+use reference::{Measured, Text, absent, assert_paths, measure, reference};
 
 // Measured on the Mac (Apple M5, LiteRT's CPU through XNNPACK), the bundle of
 // models/conversions/gemma-4-e2b-it.nix against transformers 5.22.1, torch 2.15.0:
@@ -95,9 +97,13 @@ fn options(device: Device) -> Options {
     }
 }
 
-/// Asserts the bounds: each text's, then those of all decoded positions (the last row).
-fn assert_within(rows: &[(String, usize, Measures)]) {
-    let (all, texts) = rows.split_last().unwrap();
+/// Asserts the bounds: each text's, then those of all decoded positions (the last row), then
+/// that a prefilled cache is the decoded one: the float32 cache, and on the CPU XNNPACK's
+/// consistent arithmetic, make them the same computation, and a session's reuse of a cache
+/// rests on it. Measured on the M5, CPU and GPU: no difference at all.
+fn assert_within(measured: &Measured) {
+    assert_paths(&measured.paths, 1.0, 1e-6, 1e-5);
+    let (all, texts) = measured.rows.split_last().unwrap();
     for (name, _, m) in texts {
         assert!(
             m.top1() >= MIN_TOP1,

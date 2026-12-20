@@ -1,7 +1,7 @@
 //! Generation over a causal language model: the tokenizer (pure Rust), the causal LM seam, sampling, and the
 //! session that keeps a causal LM's cache in step with the tokens it should hold. Chat
 //! templates, image preprocessing, grammar-constrained decoding and the model families come
-//! next (docs/design.md, "Generation").
+//! next (docs/design.md, "Backends and generation").
 
 #[cfg(feature = "litert")]
 pub mod bundle;

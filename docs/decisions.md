@@ -492,6 +492,21 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   where the published model's is 25.3 (tuned for chat, it finds plain prose hard, at 57 to
   82). A perplexity ratio well below 1 says another model, not a closer copy.
   Measured at `2f80165` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`.
+- **2026-12-20 — Prefill and decode are measured apart, at cuts through every text.** Each
+  text is prefilled to four cuts (the long one's last two past the window of 512) and the
+  token there decoded; the distribution is set against the reference and against the same
+  model's after decoding every token one at a time, over the whole vocabulary. The one
+  prefilled tail measured before could not tell a prefilled cache that differs from the
+  decoded one from rounding, and covered one cut of one text. barz's LiteRT bundle, CPU and
+  GPU: no difference at all (its float32 cache, and XNNPACK's consistent arithmetic on the
+  CPU, make them one computation), so its tests demand that. MLX in float32: mean KL
+  0.000003, largest 0.00003. MLX in 16-bit floats, where a batch of rows and one row run
+  other kernels: every top token the same; mean KL 0.0032 and largest 0.031 with the
+  published weights rounded to 4 bits, 0.0005 and 0.0022 with the trained ones.
+  Measured at the commit adding this entry (`git log -S 'measured apart, at cuts' --
+  docs/decisions.md`) on the M5 Mac: `provable run tests.barz-gen.gemma4_reference`,
+  `provable run tests-gpu.barz-gen.gemma4_reference`, `provable run
+  tests-gpu.barz-gen.gemma4_mlx`.
 
 ## MLX
 

@@ -3,7 +3,7 @@
 //! Asked to "detect" a thing, Gemma 4 answers in a form it was trained on: a JSON list of
 //! `{"box_2d": [top, left, bottom, right], "label": …}`, the edges in thousandths of the
 //! image. It places a box far better so than written as a tool call's four arguments (a cup
-//! overlapped 0.90 of its true box against 0.72 at best; docs/design.md, the camera app), so
+//! overlapped 0.90 of its true box against 0.72 at best; docs/decisions.md, Applications), so
 //! this is the family's own form for boxes, beside its chat and tool-call formats.
 
 pub use crate::image::Detected;

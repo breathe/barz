@@ -164,11 +164,71 @@ pub fn logsumexp(logits: &[f32]) -> f64 {
     max + logits.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln()
 }
 
-/// Measures `lm` against the reference: a row per text, the long text's prefilled tail, and
-/// last the row of all decoded positions. Prints the table.
-pub fn measure(lm: &mut dyn CausalLm, texts: &[Text], tokenizer: &Tokenizer) -> Vec<(String, usize, Measures)> {
+/// The cuts through each text where it is prefilled and its next token decoded.
+pub const CUTS: usize = 4;
+
+/// How far a model's distributions after a prefill are from its own after decoding the same
+/// tokens one at a time, at the same positions: the two ways a cache is filled, set against
+/// each other, apart from how far either is from the reference.
+#[derive(Default, Clone)]
+pub struct Paths {
+    pub positions: usize,
+    /// Positions where the two most likely tokens are one.
+    pub top1: usize,
+    /// KL(decoded || prefilled) over the whole vocabulary, in nats.
+    pub kl_sum: f64,
+    pub kl_max: f64,
+}
+
+impl Paths {
+    fn add(&mut self, decoded: &[f32], prefilled: &[f32]) {
+        let argmax = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap();
+        self.top1 += (argmax(decoded) == argmax(prefilled)) as usize;
+        let (ld, lp) = (logsumexp(decoded), logsumexp(prefilled));
+        let kl: f64 = decoded
+            .iter()
+            .zip(prefilled)
+            .map(|(&d, &p)| {
+                let (d, p) = (d as f64 - ld, p as f64 - lp);
+                d.exp() * (d - p)
+            })
+            .sum();
+        let kl = kl.max(0.0);
+        self.kl_sum += kl;
+        self.kl_max = self.kl_max.max(kl);
+        self.positions += 1;
+    }
+
+    pub fn top1(&self) -> f64 {
+        self.top1 as f64 / self.positions as f64
+    }
+
+    pub fn mean_kl(&self) -> f64 {
+        self.kl_sum / self.positions as f64
+    }
+}
+
+/// What [`measure`] found: a row per text, the long text's prefilled tail, the cuts
+/// prefilled, and last the row of all decoded positions; and the cuts against decoding.
+pub struct Measured {
+    pub rows: Vec<(String, usize, Measures)>,
+    pub paths: Paths,
+}
+
+/// Measures `lm` against the reference, and its prefilled distributions against its decoded
+/// ones. Every text decoded one token at a time from its start; the long text prefilled but
+/// for its last `TAIL` tokens, which are decoded; and each text cut at `CUTS` points evenly
+/// through it (the long one's last two past Gemma 4's window of 512), prefilled to the cut and
+/// the token there decoded. Prints the tables.
+pub fn measure(lm: &mut dyn CausalLm, texts: &[Text], tokenizer: &Tokenizer) -> Measured {
+    let cuts = |text: &Text| -> Vec<usize> {
+        let last = text.ids.len() - 1;
+        (1..=CUTS).map(|k| k * last / (CUTS + 1)).collect()
+    };
     let mut rows = Vec::new();
     let mut all = Measures::default();
+    // Per text, its cuts' decoded logits, to set the prefilled ones against.
+    let mut decoded_at: Vec<Vec<Vec<f32>>> = Vec::new();
     for text in texts {
         let ids = tokenizer.encode(&text.text);
         assert!(
@@ -178,12 +238,18 @@ pub fn measure(lm: &mut dyn CausalLm, texts: &[Text], tokenizer: &Tokenizer) -> 
             text.name,
             ids.iter().zip(&text.ids).position(|(a, b)| a != b)
         );
+        let at = cuts(text);
+        let mut kept = Vec::new();
         lm.truncate(0).unwrap();
         let mut m = Measures::default();
         for p in 0..text.ids.len() - 1 {
             let logits = lm.decode(text.ids[p]).unwrap();
             m.add(text, p, logits);
+            if at.contains(&p) {
+                kept.push(logits.to_vec());
+            }
         }
+        decoded_at.push(kept);
         all += &m;
         rows.push((text.name.clone(), text.ids.len(), m));
     }
@@ -199,6 +265,25 @@ pub fn measure(lm: &mut dyn CausalLm, texts: &[Text], tokenizer: &Tokenizer) -> 
         m.add(long, p, logits);
     }
     rows.push((format!("{} (prefilled, last {TAIL})", long.name), long.ids.len(), m));
+
+    // Each text prefilled to each cut, the token there decoded.
+    let mut cut = Measures::default();
+    let mut paths = Paths::default();
+    let mut path_rows = Vec::new();
+    for (text, decoded) in texts.iter().zip(&decoded_at) {
+        let mut own = Paths::default();
+        for (&p, decoded) in cuts(text).iter().zip(decoded) {
+            lm.truncate(0).unwrap();
+            lm.prefill(&text.ids[..p]).unwrap();
+            let logits = lm.decode(text.ids[p]).unwrap();
+            cut.add(text, p, logits);
+            own.add(decoded, logits);
+            paths.add(decoded, logits);
+        }
+        path_rows.push((text.name.clone(), cuts(text), own));
+    }
+    let cut_positions = texts.len() * CUTS;
+    rows.push((format!("prefilled at {CUTS} cuts a text"), cut_positions, cut));
     let total = texts.iter().map(|t| t.ids.len()).sum();
     rows.push(("all decoded".to_string(), total, all));
 
@@ -220,5 +305,40 @@ pub fn measure(lm: &mut dyn CausalLm, texts: &[Text], tokenizer: &Tokenizer) -> 
             m.ppl().1
         );
     }
-    rows
+    eprintln!("\nprefilled against decoded, at the cuts (KL over the whole vocabulary)");
+    eprintln!(
+        "{:<12} {:<22} {:>6} {:>10} {:>10}",
+        "text", "cuts", "top-1", "KL mean", "KL max"
+    );
+    for (name, at, p) in path_rows.iter().chain([&("all".to_string(), vec![], paths.clone())]) {
+        eprintln!(
+            "{:<12} {:<22} {:>6.3} {:>10.6} {:>10.6}",
+            name,
+            format!("{at:?}"),
+            p.top1(),
+            p.mean_kl(),
+            p.kl_max
+        );
+    }
+    Measured { rows, paths }
+}
+
+/// Asserts that prefilling and decoding agree as closely as `top1`, `mean_kl` and `max_kl`
+/// say, at the cuts.
+pub fn assert_paths(paths: &Paths, top1: f64, mean_kl: f64, max_kl: f64) {
+    assert!(
+        paths.top1() >= top1,
+        "prefilled against decoded: top-1 {:.3} < {top1}",
+        paths.top1()
+    );
+    assert!(
+        paths.mean_kl() <= mean_kl,
+        "prefilled against decoded: mean KL {:.6} > {mean_kl}",
+        paths.mean_kl()
+    );
+    assert!(
+        paths.kl_max <= max_kl,
+        "prefilled against decoded: largest KL {:.6} > {max_kl}",
+        paths.kl_max
+    );
 }

@@ -365,8 +365,9 @@ for each float source the tests measure from: the published weights
 (`BARZ_GEMMA4_REFERENCE_TESTDATA`) and the quantization-aware trained ones
 (`BARZ_GEMMA4_QAT_REFERENCE_TESTDATA`). A conversion is judged against the weights it was
 made from; models are compared with each other by their perplexity on the texts. The test
-(`tests/reference/mod.rs`) decodes every token through barz, and prefills a text to a point
-and decodes on from there, and measures:
+(`tests/reference/mod.rs`) decodes every token of every text through barz, prefills the
+long text but for its last 64 and decodes those, and prefills each text to four cuts through
+it (past the sliding window too) and decodes the token at each, and measures:
 
 - **top-1**: whether barz's likeliest token is the reference's;
 - **KL**(reference ‖ barz) over the reference's top 64 plus a bucket for the rest;
@@ -374,6 +375,12 @@ and decodes on from there, and measures:
   next tokens: 1 for a faithful copy, above it for a worse one; well below it means
   another model, not a closer copy;
 - **the absolute perplexities**, barz's and the reference's, for comparing models.
+- **prefilled against decoded**: at each cut, top-1 agreement and KL over the whole
+  vocabulary between the model's distribution after a prefill and its own after decoding
+  the same tokens one at a time, so a prefilled cache that is not the decoded one shows by
+  itself, apart from how far either is from the reference. A session reuses a cache
+  whichever way it was filled, so the two must agree: exactly, where the arithmetic is the
+  same computation.
 
 Bounds are set from measurement and shown by planted faults to catch real breakage. A measurement recorded in decisions.md names the commit and the command that reproduce it.
 Computed once and cached, so every `provable prove` affords it. The image reference

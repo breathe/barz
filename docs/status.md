@@ -27,10 +27,6 @@ reasons and measurements behind an item are in [decisions.md](decisions.md).
 
 ## Correctness
 
-- **Prefill against decode, measured apart.** The reference measure prefills only the long
-  text, once, 64 tokens from its end; it should cut at points through every text, past the
-  window too, and set each cut's next-token distribution against the reference and against
-  the same model's decoded distribution there.
 - **No long-context reference.** The reference texts stop at 982 tokens, and Gemma 4 E2B
   takes 131,072. Wanted: an agent conversation of a dozen turns and more, with tool calls
   and results, at 16k and 32k tokens in the model's chat template, by transformers in

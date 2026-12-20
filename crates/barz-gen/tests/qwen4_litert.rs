@@ -157,7 +157,7 @@ fn answers_and_runs_again((lm, tokenizer): (BundleLm, Tokenizer)) {
     // logits are not close: each way gives the same bits every time, but the two part by
     // 3 to 5 of a largest logit of 26 (examples/bundle_agree.rs). That is this model's
     // arithmetic and not how it is driven: changing only the CPU's kernels moves its scores
-    // further than either way is from LiteRT-LM's own (docs/design.md, the decision log).
+    // further than either way is from LiteRT-LM's own (docs/decisions.md, Qwen4).
     // The bound here is that it gets no worse.
     let mut lm = session.into_lm();
     lm.truncate(0).unwrap();

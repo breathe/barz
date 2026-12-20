@@ -106,7 +106,7 @@ impl LiftFeat {
         let runtime = LiteRt::new().map_err(|e| e.to_string())?;
         let model = if on_gpu {
             // In full precision: in half, LiteRT's default on the GPU, the heatmap is far
-            // enough from PyTorch's to move a box (docs/design.md, Local features).
+            // enough from PyTorch's to move a box (docs/decisions.md, Tracking).
             runtime.load_with(
                 path,
                 &CompileOptions {
