@@ -1,0 +1,17 @@
+# The MLX C functions barz calls; scripts/bindgen.sh generates exactly these.
+mlx_array_data_float32
+mlx_array_dtype
+mlx_array_eval
+mlx_array_free
+mlx_array_item_float32
+mlx_array_ndim
+mlx_array_new
+mlx_array_new_data
+mlx_array_shape
+mlx_array_size
+mlx_default_cpu_stream_new
+mlx_default_gpu_stream_new
+mlx_matmul
+mlx_set_error_handler
+mlx_stream_free
+mlx_sum

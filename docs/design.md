@@ -497,6 +497,24 @@ build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a c
   "not now" and fails nothing. The gate does not require it: a commit would otherwise wait
   for a phone.
 
+## MLX
+
+A second runtime under barz, being tried on a Mac: is barz on MLX, with a model's
+architecture written in Rust over MLX's operations, enough faster than barz on LiteRT to
+be worth keeping beside it? MLX has no file of a compiled graph as LiteRT has; a model is
+its weights and code.
+
+- **MLX and its C interface** (`packages.mlx`, `nix/mlx`): mlx-c and the MLX it names,
+  built from source in Nix with the GPU. One file is not built here: the Metal kernels
+  (`mlx.metallib`), which only Xcode's `metal` compiles, are Apple's of the same release,
+  from its `mlx-metal` wheel for macOS 26.2 and later, pinned by hash. What else the build
+  asks `metal` (its language version; the order of a kernel's headers) `nix/mlx/xcrun.sh`
+  answers without Xcode, and the 53 kernel sources it makes are byte for byte those Xcode
+  27.3 makes.
+- **`barz-mlx-sys`**: bindgen's declarations of the functions barz calls, committed, as
+  `barz-litert-sys` has LiteRT's. Empty off macOS. Its test multiplies two matrices on the
+  CPU and on the GPU.
+
 ## Android
 
 Built, not run: there is no device to run it on yet. Unlike iOS, all of it is Nix's.
@@ -672,6 +690,12 @@ in the log.
   bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked. Keep, after the iOS app.
+- **Gemma 4 E2B on MLX, from barz.** Keep, next: a safe wrapper over `barz-mlx-sys` for
+  the operations it needs, its text decoder in Rust (the references: `mlx-lm`'s in Python,
+  transformers'), checked against the float distributions barz has, then barz's own loop
+  and sampler over it and tokens a second beside LiteRT's. `mlx-lm` itself, Python's loop
+  over MLX, gave 220 tokens a second at 4 bits and 153 at 8 against barz on LiteRT's 169 to
+  173 (the decision log): a reason to look, not an answer.
 - **Android run, not only built.** Keep, when there is a device: the tests on it as
   `ios-tests` runs them on the phone (the binaries are built already), then Kotlin over
   the C interface and an application. Whether libLiteRt built here and Google's
@@ -1123,3 +1147,12 @@ Each entry: the decision, why, and what it rests on. Newest last.
   so no machine needs its own setting or an impure build. LiteRT for Android is a
   derivation (the NDK is Nix's, where iOS's compiler is the machine's), and
   `android-build` an ordinary check, not a host check.
+- **MLX is built in Nix, all but its compiled shaders.** nixpkgs builds MLX without the
+  GPU, there being no `metal` compiler outside Xcode. Tried first: MLX's own option to
+  compile kernels when first used (`MLX_METAL_JIT`), but a dozen kernels are compiled
+  ahead even then. So the C++ is built here and the shader library is Apple's, pinned, as
+  LiteRT's Metal accelerator is Google's: a derivation like any other, in the development
+  shell and the binary cache, with no step for the machine's Xcode. The other way, the
+  whole of it built by Xcode outside Nix as LiteRT for iOS is, stays open if the kernels
+  ever need changing. barz wraps mlx-c itself and does not take the `mlx-rs` crate, whose
+  build script builds an MLX of its own.

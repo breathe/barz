@@ -91,6 +91,9 @@
           CC_aarch64_linux_android = "${tools}/aarch64-linux-android${toString androidApi}-clang";
           AR_aarch64_linux_android = "${tools}/llvm-ar";
         };
+      # MLX with its C interface, on a Mac: a second runtime under barz, being tried
+      # (nix/mlx, crates/barz-mlx-sys).
+      mlx = pkgs: pkgs.callPackage ./nix/mlx { };
       # The model converters, on the systems Google publishes their native wheels for.
       converterSystems = [
         "aarch64-darwin"
@@ -127,6 +130,10 @@
           BARZ_LITERT_TESTDATA = (litert pkgs).testdata;
           # SentencePiece models and Google's encodings of the tokenizer's test inputs.
           BARZ_SPM_TESTDATA = pkgs.callPackage ./nix/testdata/spm.nix { };
+        }
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          # barz-mlx-sys links against this MLX (its build.rs reads the variable).
+          MLX_LIB_DIR = "${mlx pkgs}/lib";
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # Every binary finds libLiteRt at run time. (macOS: by its absolute install name.)
@@ -255,6 +262,7 @@
         pkgs:
         builtins.removeAttrs (shellEnv pkgs // testEnv pkgs) [
           "LITERT_LIB_DIR"
+          "MLX_LIB_DIR"
           "RUSTFLAGS"
           "BARZ_TRANSFORMERS_PYTHON"
           "BARZ_GEMMA4_HF"
@@ -269,6 +277,7 @@
           litert = litert pkgs;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          mlx = mlx pkgs;
           # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
           # (scripts/ios). A stable toolchain from fenix, pinned by the lock.
           rust-ios =
@@ -475,7 +484,7 @@
         # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
         # rooted here like the rest, so a collection does not take them between builds.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-          inherit (self.packages.${system pkgs}) rust-ios;
+          inherit (self.packages.${system pkgs}) rust-ios mlx;
           litert-ios-source = (litert pkgs).iosSource;
           litert-ios-accelerator = (litert pkgs).sources.iosAccelerators.iphoneos;
           litert-ios-simulator-accelerator = (litert pkgs).sources.iosAccelerators.iphonesimulator;
