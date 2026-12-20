@@ -484,6 +484,32 @@ impl Stream {
         })
     }
 
+    /// `a` with `update` in place of what is from `start` to before `stop` along each axis.
+    /// It takes `a`: when nothing else holds `a` by the time this is computed, MLX writes
+    /// into its buffer rather than copying it.
+    pub fn slice_update(&self, a: Array, update: &Array, start: &[i32], stop: &[i32]) -> Result<Array> {
+        let strides = vec![1; start.len()];
+        made(|result| unsafe {
+            sys::mlx_slice_update(
+                result,
+                a.0,
+                update.0,
+                start.as_ptr(),
+                start.len(),
+                stop.as_ptr(),
+                stop.len(),
+                strides.as_ptr(),
+                strides.len(),
+                self.0,
+            )
+        })
+    }
+
+    /// An array of `shape` and `dtype`, of zeros.
+    pub fn zeros(&self, shape: &[i32], dtype: Dtype) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_zeros(result, shape.as_ptr(), shape.len(), dtype, self.0) })
+    }
+
     /// `arrays` end to end along `axis`.
     pub fn concatenate(&self, arrays: &[&Array], axis: i32) -> Result<Array> {
         let list = List::of(arrays);

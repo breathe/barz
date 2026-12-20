@@ -18,7 +18,9 @@
 //!   tied), and the logits capped softly at 30.
 //!
 //! The cache keeps every position's keys and values, whole: a sliding layer reads the last
-//! 512 of them. So it can be cut back to any position ([`CausalLm::truncate`]).
+//! 512 of them. Each layer's are in one buffer, grown 256 positions at a time, and a token's
+//! are written into it in place. What is past the position is room, so the cache is cut back
+//! to any position ([`CausalLm::truncate`]) by moving the position.
 
 use crate::causal_lm::{CausalLm, Choice, Error, Result};
 use crate::constraint::Allowed;
@@ -188,8 +190,13 @@ fn one(mut outputs: Vec<Array>) -> barz_mlx::Result<Array> {
         .ok_or_else(|| barz_mlx::Error("a compiled function returned nothing".into()))
 }
 
-/// A layer's keys and values over the positions held, each `[1, 1, positions, head_dim]`.
+/// A layer's keys and values, each `[1, 1, room, head_dim]`: the sequence's up to the
+/// position, and past it room, of zeros or of keys no longer read (cut back, or of a token
+/// decoded ahead and not the next).
 type Cached = (Array, Array);
+
+/// The positions a cache's buffers grow by (as `mlx-lm`'s do).
+const STEP: i32 = 256;
 
 /// Gemma 4's text decoder on MLX, with one sequence's cache.
 #[derive(Debug)]
@@ -223,12 +230,12 @@ pub struct Gemma4Mlx {
     ahead: Option<Ahead>,
 }
 
-/// The decoder run over `token` at the next position, started on the GPU and not waited
-/// for: the caches with it appended, and the logits after it.
+/// The decoder run over `token` at the position, started on the GPU and not waited for: the
+/// logits after it. Its keys and values are in the cache already, past the position, where
+/// another token's would be written over them.
 #[derive(Debug)]
 struct Ahead {
     token: TokenId,
-    caches: Vec<Cached>,
     logits: Array,
 }
 
@@ -492,22 +499,24 @@ impl Gemma4Mlx {
         if let Some(token) = tokens.iter().find(|&&t| t as usize >= self.vocabulary) {
             return Err(invalid(format!("token {token} is past the vocabulary")));
         }
-        let (caches, last) = match self.ahead.take() {
-            Some(ahead) if logits && tokens == [ahead.token] => (ahead.caches, Some(ahead.logits)),
+        let last = match self.ahead.take() {
+            Some(ahead) if logits && tokens == [ahead.token] => Some(ahead.logits),
             _ => {
                 let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-                self.forward(&Array::from_i32(&ids, &[1, count as i32]), start, logits)
-                    .map_err(runtime)?
+                let (caches, last) = self
+                    .forward(&Array::from_i32(&ids, &[1, count as i32]), start, logits)
+                    .map_err(runtime)?;
+                self.cache = caches.into_iter().map(Some).collect();
+                last
             }
         };
         if let Some(last) = last {
             self.logits = self.s.to_f32(&last).map_err(runtime)?;
         } else {
             // A prefill has nothing to read: its keys and values are what must be computed.
-            let all: Vec<&Array> = caches.iter().flat_map(|(k, v)| [k, v]).collect();
+            let all: Vec<&Array> = self.cache.iter().flatten().flat_map(|(k, v)| [k, v]).collect();
             barz_mlx::eval(&all).map_err(runtime)?;
         }
-        self.cache = caches.into_iter().map(Some).collect();
         self.position = start + count;
         Ok(())
     }
@@ -582,8 +591,32 @@ impl Gemma4Mlx {
         }
     }
 
+    /// `cached` with `new` (`[1, 1, count, width]`) written at positions `start..`, grown
+    /// first if there is not room. The cache it replaces must be let go before it is
+    /// computed, for MLX to write into that and not copy it.
+    fn written(&self, cached: Option<&Array>, new: &Array, start: i32) -> barz_mlx::Result<Array> {
+        let s = &self.s;
+        let shape = new.shape();
+        let (count, width) = (shape[2], shape[3]);
+        let total = start + count;
+        let room = cached.map_or(0, |c| c.shape()[2]);
+        let cached = if total > room {
+            let grown = ((total + STEP - 1) / STEP * STEP)
+                .min(self.max_positions as i32)
+                .max(total);
+            let zeros = s.zeros(&[1, 1, grown - room, width], new.dtype())?;
+            match cached {
+                Some(cached) => s.concatenate(&[cached, &zeros], 2)?,
+                None => zeros,
+            }
+        } else {
+            cached.expect("there is room").clone()
+        };
+        s.slice_update(cached, new, &[0, 0, start, 0], &[1, 1, total, width])
+    }
+
     /// The decoder over `ids` (`[1, count]`) at positions `start..`: every caching layer's
-    /// keys and values with these appended, and the last position's logits if asked.
+    /// keys and values with these written in, and the last position's logits if asked.
     fn forward(&self, ids: &Array, start: usize, logits: bool) -> barz_mlx::Result<(Vec<Cached>, Option<Array>)> {
         let s = &self.s;
         let count = ids.shape()[1];
@@ -643,23 +676,27 @@ impl Gemma4Mlx {
                 let k = heads(&own.k.linear(s, &x)?, 1)?;
                 let k = rotate(&by_head(&s.rms_norm(&k, Some(&own.k_norm), self.eps)?)?)?;
                 let v = by_head(&s.rms_norm(&heads(&own.v.linear(s, &x)?, 1)?, None, self.eps)?)?;
-                caches.push(match &self.cache[index] {
-                    Some((keys, values)) => (s.concatenate(&[keys, &k], 2)?, s.concatenate(&[values, &v], 2)?),
-                    None => (k, v),
-                });
+                let cached = self.cache[index].as_ref();
+                caches.push((
+                    self.written(cached.map(|(keys, _)| keys), &k, start as i32)?,
+                    self.written(cached.map(|(_, values)| values), &v, start as i32)?,
+                ));
             }
             let (keys, values) = &caches[layer.source];
-            let attended = if !layer.full && total > window && count == 1 {
-                let last = |x: &Array| s.slice(x, &[0, 0, total - window, 0], &[1, 1, total, layer.head_dim]);
-                s.attention(&q, &last(keys)?, &last(values)?, 1.0, Mask::All)?
+            // The positions read: for one token in a sliding layer, the last window of them.
+            let first = if !layer.full && total > window && count == 1 {
+                total - window
             } else {
-                let mask = match &windowed {
-                    Some(mask) if !layer.full => Mask::Array(mask),
-                    _ if count > 1 => Mask::Causal,
-                    _ => Mask::All,
-                };
-                s.attention(&q, keys, values, 1.0, mask)?
+                0
             };
+            let read = |x: &Array| s.slice(x, &[0, 0, first, 0], &[1, 1, total, layer.head_dim]);
+            let mask = match &windowed {
+                _ if first > 0 => Mask::All,
+                Some(mask) if !layer.full => Mask::Array(mask),
+                _ if count > 1 => Mask::Causal,
+                _ => Mask::All,
+            };
+            let attended = s.attention(&q, &read(keys)?, &read(values)?, 1.0, mask)?;
             let attended = layer.o.linear(s, &s.reshape(&by_head(&attended)?, &[1, count, -1])?)?;
             h = s.add(&h, &s.rms_norm(&attended, Some(&layer.post_attention_norm), self.eps)?)?;
 
@@ -724,16 +761,6 @@ impl CausalLm for Gemma4Mlx {
             )));
         }
         self.ahead = None;
-        for cache in &mut self.cache {
-            *cache = match cache.take() {
-                Some((keys, values)) if position > 0 => {
-                    let width = keys.shape()[3];
-                    let cut = |x: &Array| self.s.slice(x, &[0, 0, 0, 0], &[1, 1, position as i32, width]);
-                    Some((cut(&keys).map_err(runtime)?, cut(&values).map_err(runtime)?))
-                }
-                _ => None,
-            };
-        }
         self.position = position;
         Ok(())
     }
@@ -761,44 +788,41 @@ impl CausalLm for Gemma4Mlx {
         if token as usize >= self.vocabulary {
             return Err(invalid(format!("token {token} is past the vocabulary")));
         }
-        let (caches, logits) = match self.ahead.take() {
-            Some(ahead) if ahead.token == token => (ahead.caches, ahead.logits),
+        let logits = match self.ahead.take() {
+            Some(ahead) if ahead.token == token => ahead.logits,
             _ => {
                 let ids = Array::from_i32(&[token as i32], &[1, 1]);
                 let (caches, logits) = self.forward(&ids, start, true).map_err(runtime)?;
-                (caches, logits.expect("asked for"))
+                self.cache = caches.into_iter().map(Some).collect();
+                logits.expect("asked for")
             }
         };
         // As the integers it is read back in, now: an operation made after the decoder
         // ahead is started would wait behind it.
         let next = self.chosen(&logits, choice).map_err(runtime)?;
         let next = self.s.astype(&next, dtype::MLX_UINT32).map_err(runtime)?;
-        self.cache = caches.into_iter().map(Some).collect();
         self.position = start + 1;
         // The choice started by itself, before the decoder ahead is: started with it, it
         // is read back only when a good part of that has been handed to the GPU too.
         let mut started: Vec<&Array> = vec![&next];
         started.extend(self.cache.iter().flatten().flat_map(|(k, v)| [k, v]));
         barz_mlx::async_eval(&started).map_err(runtime)?;
-        // The decoder over the token chosen, while there is room for it.
+        // The decoder over the token chosen, while there is room for it, its keys and values
+        // in the cache from now: past the position, they are read only if it is the next.
         let ahead = if self.position < self.max_positions {
             let ids = self.s.reshape(&next, &[1, 1]).map_err(runtime)?;
             let (caches, logits) = self.forward(&ids, self.position, true).map_err(runtime)?;
-            Some((caches, logits.expect("asked for")))
+            self.cache = caches.into_iter().map(Some).collect();
+            let logits = logits.expect("asked for");
+            let mut started: Vec<&Array> = vec![&logits];
+            started.extend(self.cache.iter().flatten().flat_map(|(k, v)| [k, v]));
+            barz_mlx::async_eval(&started).map_err(runtime)?;
+            Some(logits)
         } else {
             None
         };
-        if let Some((caches, logits)) = &ahead {
-            let mut started: Vec<&Array> = vec![logits];
-            started.extend(caches.iter().flat_map(|(k, v)| [k, v]));
-            barz_mlx::async_eval(&started).map_err(runtime)?;
-        }
         let next = next.item_u32().map_err(runtime)?;
-        self.ahead = ahead.map(|(caches, logits)| Ahead {
-            token: next,
-            caches,
-            logits,
-        });
+        self.ahead = ahead.map(|logits| Ahead { token: next, logits });
         Ok(next)
     }
 }

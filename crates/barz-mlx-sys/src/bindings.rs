@@ -387,6 +387,18 @@ unsafe extern "C" {
         strides_num: usize,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
+    pub fn mlx_slice_update(
+        res: *mut mlx_array,
+        src: mlx_array,
+        update: mlx_array,
+        start: *const ::core::ffi::c_int,
+        start_num: usize,
+        stop: *const ::core::ffi::c_int,
+        stop_num: usize,
+        strides: *const ::core::ffi::c_int,
+        strides_num: usize,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_softmax_axis(
         res: *mut mlx_array,
         a: mlx_array,
@@ -416,6 +428,13 @@ unsafe extern "C" {
         condition: mlx_array,
         x: mlx_array,
         y: mlx_array,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_zeros(
+        res: *mut mlx_array,
+        shape: *const ::core::ffi::c_int,
+        shape_num: usize,
+        dtype: mlx_dtype,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
     pub fn mlx_async_eval(outputs: mlx_vector_array) -> ::core::ffi::c_int;

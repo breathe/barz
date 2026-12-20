@@ -27,6 +27,9 @@ fn arithmetic(device: Device) {
     assert_eq!(s.to_f32(&tail).unwrap(), [2.0, 3.0, 5.0, 6.0]);
     let joined = s.concatenate(&[&tail, &tail], 1).unwrap();
     assert_eq!(joined.shape(), [2, 4]);
+    let zeros = s.zeros(&[2, 3], barz_mlx::dtype::MLX_FLOAT32).unwrap();
+    let written = s.slice_update(zeros, &tail, &[0, 1], &[2, 3]).unwrap();
+    assert_eq!(s.to_f32(&written).unwrap(), [0.0, 2.0, 3.0, 0.0, 5.0, 6.0]);
     // A row of 3s and 4s has a root mean square of 3.5355.
     let normed = s.rms_norm(&Array::from_f32(&[3.0, 4.0], &[1, 2]), None, 0.0).unwrap();
     close(&s.to_f32(&normed).unwrap(), &[0.848_528, 1.131_371], 1e-5);

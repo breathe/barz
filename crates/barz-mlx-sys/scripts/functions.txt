@@ -62,6 +62,7 @@ mlx_reshape
 mlx_set_error_handler
 mlx_set_wired_limit
 mlx_slice
+mlx_slice_update
 mlx_softmax_axis
 mlx_stream_free
 mlx_subtract
@@ -76,3 +77,4 @@ mlx_vector_array_new
 mlx_vector_array_set_data
 mlx_vector_array_size
 mlx_where
+mlx_zeros

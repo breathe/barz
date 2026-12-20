@@ -538,7 +538,7 @@ its weights and code.
   | decoding, tokens a second | 170 | 188 | 142 | 93 |
   | a session's generation, greedy | | 218 | | |
   | the same, sampled (top 64, 0.95) | | 212 | | |
-  | memory, at its peak | 3.0 GB | 4.1 GB | 11.6 GB | 10.2 GB |
+  | memory, at its peak | 3.0 GB | 3.9 GB | 11.6 GB | 10.2 GB |
 
   (LiteRT's loading and memory include its vision models. The 4 bits are the model
   `mlx-lm` converts once, in Nix, `packages.gemma-4-e2b-it-mlx-4bit`, read as it is; the
@@ -744,10 +744,7 @@ in the log.
   bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked. Keep, after the iOS app.
-- **Gemma 4 on MLX: the cache grown in steps.** Keep: it is grown by joining each token's
-  keys to it, which costs a tenth after a 950-token prompt (171 against 188) and leaves
-  MLX holding the freed buffers (2.8 GB loaded, 4.1 after decoding).
-- **Whether MLX stays beside LiteRT.** Decide after those: it reads a prompt three times
+- **Whether MLX stays beside LiteRT.** Decide now: it reads a prompt three times
   as fast and generates 25 to 30% faster, on Macs only, with each model's architecture
   ours to write.
 - **MLX: images, and Qwen4.** Wait for that decision.
@@ -1222,3 +1219,11 @@ Each entry: the decision, why, and what it rests on. Newest last.
   sampled token, 262,144 logits: 5 ms, more than Gemma 4 E2B takes to make them. With the
   `top_k` selected first a sampled generation went from 93 tokens a second to 183 on MLX,
   on any runtime's logits. A sampler without a `top_k` still sorts them all.
+- **Gemma 4's cache on MLX in buffers grown 256 positions at a time, written in place**, as
+  `mlx-lm`'s is, not joined to each token's keys. It was thought to be what made decoding
+  after a 950-token prompt a tenth slower (175 against 188 tokens a second); it was not:
+  the same before and after, measured in turn. Copying the cache a token is some 18 MB,
+  45 µs on the M5, against 5.7 ms a token; the tenth is attention reading more positions
+  (the full layers a thousand, the sliding ones a whole window). Kept for what it does
+  change: 190 MB less after decoding, one cache alive and not two while a token is decoded
+  ahead, and a cut back to a position that only moves the position.
