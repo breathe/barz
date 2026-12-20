@@ -2,6 +2,8 @@
 mlx_add
 mlx_arange
 mlx_argmax_axis
+mlx_argpartition_axis
+mlx_argsort_axis
 mlx_array_data_float32
 mlx_array_dtype
 mlx_array_eval
@@ -25,6 +27,7 @@ mlx_closure_new_func_payload
 mlx_compile
 mlx_concatenate_axis
 mlx_contiguous
+mlx_cumsum
 mlx_default_cpu_stream_new
 mlx_default_gpu_stream_new
 mlx_dequantize
@@ -37,6 +40,7 @@ mlx_fast_scaled_dot_product_attention
 mlx_get_peak_memory
 mlx_greater_equal
 mlx_less
+mlx_less_equal
 mlx_load_safetensors
 mlx_logical_and
 mlx_map_string_to_array_free
@@ -47,7 +51,10 @@ mlx_map_string_to_array_new
 mlx_map_string_to_string_free
 mlx_map_string_to_string_new
 mlx_matmul
+mlx_minimum
 mlx_multiply
+mlx_negative
+mlx_put_along_axis
 mlx_quantize
 mlx_quantized_matmul
 mlx_reset_peak_memory
@@ -55,6 +62,7 @@ mlx_reshape
 mlx_set_error_handler
 mlx_set_wired_limit
 mlx_slice
+mlx_softmax_axis
 mlx_stream_free
 mlx_subtract
 mlx_sum

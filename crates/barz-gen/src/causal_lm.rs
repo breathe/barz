@@ -23,6 +23,8 @@
 //! So getting the logits after a run of tokens is: prefill all but the last, decode the last.
 //! [`crate::session::Session`] does that bookkeeping.
 
+use crate::constraint::Allowed;
+use crate::sampler::{self, Sampler};
 use crate::tokenizer::TokenId;
 use std::fmt;
 use std::sync::Arc;
@@ -93,6 +95,28 @@ impl std::fmt::Debug for Saved {
     }
 }
 
+/// How a token is to be chosen from logits: by `sampler`, with `draw` (a number uniform in
+/// [0, 1), `SamplerState::draw`), from among the tokens `allowed`.
+#[derive(Debug, Clone, Copy)]
+pub struct Choice<'a> {
+    pub sampler: &'a Sampler,
+    pub draw: f64,
+    pub allowed: Allowed<'a>,
+}
+
+impl Choice<'_> {
+    /// The token chosen from `logits`, here, on the CPU: what every runtime's choice is
+    /// measured against.
+    pub fn of(&self, logits: &[f32]) -> TokenId {
+        match self.allowed {
+            Allowed::Any => sampler::choose(self.sampler, logits, self.draw),
+            Allowed::Only([only]) => *only,
+            Allowed::Only(allowed) => sampler::choose_among(self.sampler, logits, self.draw, allowed),
+            Allowed::AllBut(banned) => sampler::choose_without(self.sampler, logits, self.draw, banned),
+        }
+    }
+}
+
 /// One sequence's KV cache on a runtime.
 pub trait CausalLm {
     /// The positions the cache holds at most.
@@ -136,6 +160,14 @@ pub trait CausalLm {
     /// Appends `token` and returns the logits for the token after it, valid until the next
     /// call on this causal LM.
     fn decode(&mut self, token: TokenId) -> Result<&[f32]>;
+
+    /// Appends `token` and returns the token after it, chosen as `choice` says. What
+    /// [`CausalLm::decode`] and [`Choice::of`] its logits give (the default), which a
+    /// runtime may do where the logits are, sparing their way back: then the same token but
+    /// where two are as likely to the last bit, its arithmetic not being this one's.
+    fn decode_choosing(&mut self, token: TokenId, choice: &Choice<'_>) -> Result<TokenId> {
+        Ok(choice.of(self.decode(token)?))
+    }
 
     /// Appends `inputs` to the cache, as [`CausalLm::prefill`] does tokens. A model that takes
     /// only tokens refuses embeddings (the default).

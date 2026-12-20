@@ -66,48 +66,129 @@ fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
     assert!(all.ppl_ratio() <= 1.3, "perplexity ratio {:.4}", all.ppl_ratio());
 }
 
-/// Choosing each token on the GPU, the next one started before it is read, gives the tokens
-/// that decoding one at a time and taking the largest logit does, and leaves the cache where
-/// that does.
+/// A model whose tokens are chosen here, on the CPU, from its logits: every `CausalLm`'s
+/// default, which `Gemma4Mlx` replaces with a choice on the GPU.
+struct ChosenHere(Gemma4Mlx);
+
+impl barz_gen::causal_lm::CausalLm for ChosenHere {
+    fn max_positions(&self) -> usize {
+        self.0.max_positions()
+    }
+    fn vocab_size(&self) -> usize {
+        self.0.vocab_size()
+    }
+    fn position(&self) -> usize {
+        self.0.position()
+    }
+    fn truncate(&mut self, position: usize) -> barz_gen::causal_lm::Result<()> {
+        self.0.truncate(position)
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> barz_gen::causal_lm::Result<()> {
+        self.0.prefill(tokens)
+    }
+    fn decode(&mut self, token: u32) -> barz_gen::causal_lm::Result<&[f32]> {
+        self.0.decode(token)
+    }
+}
+
+/// Allows any token, then all but a few, then only a few, then one alone, in turn: every
+/// kind of choice a grammar asks for.
+struct EachKind {
+    step: usize,
+    few: Vec<u32>,
+}
+
+impl barz_gen::constraint::Constraint for EachKind {
+    fn allowed(&self) -> barz_gen::constraint::Allowed<'_> {
+        use barz_gen::constraint::Allowed;
+        match self.step % 4 {
+            0 => Allowed::Any,
+            1 => Allowed::AllBut(&self.few),
+            2 => Allowed::Only(&self.few),
+            _ => Allowed::Only(&self.few[..1]),
+        }
+    }
+    fn advance(&mut self, _token: u32) {
+        self.step += 1;
+    }
+}
+
+/// A generation whose tokens the model chooses on the GPU is the one whose tokens are
+/// chosen here from its logits: greedily, and sampled with a seed, free and under a grammar's
+/// every kind of mask. And the session goes on from it alike.
 #[test]
-fn tokens_chosen_on_the_gpu_are_those_of_the_largest_logits() {
-    use barz_gen::causal_lm::CausalLm;
+fn a_generation_chosen_on_the_gpu_is_the_one_chosen_from_its_logits() {
+    use barz_gen::causal_lm::Input;
+    use barz_gen::sampler::{Sampler, SamplerState};
+    use barz_gen::session::Session;
     if absent("BARZ_GEMMA4_MLX") {
         return;
     }
     let dir = barz_testing::data_path("BARZ_GEMMA4_MLX");
     let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
-    let mut lm = Gemma4Mlx::load(
-        &dir,
-        Options {
-            device: Device::Gpu,
-            weights: Weights::Stored,
-            max_positions: 256,
-        },
-    )
-    .unwrap();
-    let prompt = tokenizer.encode("The three primary colours are");
-    let (last, before) = prompt.split_last().unwrap();
-    let argmax = |logits: &[f32]| {
-        (0..logits.len())
-            .max_by(|&a, &b| logits[a].total_cmp(&logits[b]))
-            .unwrap() as u32
+    let load = || {
+        Gemma4Mlx::load(
+            &dir,
+            Options {
+                device: Device::Gpu,
+                weights: Weights::Stored,
+                max_positions: 256,
+            },
+        )
+        .unwrap()
     };
-
-    lm.prefill(before).unwrap();
-    let mut one_at_a_time = Vec::new();
-    let mut token = *last;
-    for _ in 0..24 {
-        token = argmax(lm.decode(token).unwrap());
-        one_at_a_time.push(token);
+    let mut on_gpu = Session::new(load()).unwrap();
+    let mut here = Session::new(ChosenHere(load())).unwrap();
+    let prompt = Input::tokens(&tokenizer.encode("The three primary colours are"));
+    let few: Vec<u32> = tokenizer.encode(" red green blue yellow and the");
+    let samplers = [
+        Sampler::Greedy,
+        Sampler::Random {
+            temperature: 1.0,
+            top_k: 64,
+            top_p: 0.95,
+            seed: 7,
+        },
+        Sampler::Random {
+            temperature: 0.7,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 11,
+        },
+    ];
+    for sampler in samplers {
+        for constrained in [false, true] {
+            let run = |session: &mut dyn FnMut(&mut SamplerState, &mut EachKind) -> Vec<u32>| {
+                let mut constraint = EachKind {
+                    // A step that is always "any" when unconstrained.
+                    step: 0,
+                    few: if constrained { few.clone() } else { Vec::new() },
+                };
+                session(&mut SamplerState::new(sampler.clone()), &mut constraint)
+            };
+            let mut generate_gpu = |s: &mut SamplerState, c: &mut EachKind| {
+                if constrained {
+                    on_gpu.generate_with(&prompt, 32, &[], s, c, |_| true).unwrap().0
+                } else {
+                    on_gpu.generate(&prompt, 32, &[], s, |_| true).unwrap().0
+                }
+            };
+            let chosen_on_gpu = run(&mut generate_gpu);
+            let mut generate_here = |s: &mut SamplerState, c: &mut EachKind| {
+                if constrained {
+                    here.generate_with(&prompt, 32, &[], s, c, |_| true).unwrap().0
+                } else {
+                    here.generate(&prompt, 32, &[], s, |_| true).unwrap().0
+                }
+            };
+            let chosen_here = run(&mut generate_here);
+            assert_eq!(
+                chosen_on_gpu,
+                chosen_here,
+                "{sampler:?}, constrained {constrained}: {:?} against {:?}",
+                tokenizer.decode(&chosen_on_gpu),
+                tokenizer.decode(&chosen_here)
+            );
+        }
     }
-    lm.truncate(before.len()).unwrap();
-    let chosen = lm.greedy(*last, 24).unwrap();
-    assert_eq!(chosen, one_at_a_time, "{:?}", tokenizer.decode(&chosen));
-    assert_eq!(lm.position(), before.len() + 24);
-    // And the cache goes on from there as the other did.
-    let after = argmax(lm.decode(*chosen.last().unwrap()).unwrap());
-    lm.truncate(before.len() + 23).unwrap();
-    assert_eq!(argmax(lm.decode(chosen[22]).unwrap()), chosen[23]);
-    assert_eq!(argmax(lm.decode(chosen[23]).unwrap()), after);
 }

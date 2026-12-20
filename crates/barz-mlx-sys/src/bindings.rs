@@ -279,6 +279,19 @@ unsafe extern "C" {
         keepdims: bool,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
+    pub fn mlx_argpartition_axis(
+        res: *mut mlx_array,
+        a: mlx_array,
+        kth: ::core::ffi::c_int,
+        axis: ::core::ffi::c_int,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_argsort_axis(
+        res: *mut mlx_array,
+        a: mlx_array,
+        axis: ::core::ffi::c_int,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_astype(res: *mut mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_concatenate_axis(
         res: *mut mlx_array,
@@ -290,6 +303,14 @@ unsafe extern "C" {
         res: *mut mlx_array,
         a: mlx_array,
         allow_col_major: bool,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_cumsum(
+        res: *mut mlx_array,
+        a: mlx_array,
+        reverse: bool,
+        inclusive: bool,
+        dtype: mlx_optional_dtype,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
     pub fn mlx_dequantize(
@@ -313,9 +334,20 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
     pub fn mlx_greater_equal(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_less(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_less_equal(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_logical_and(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_matmul(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_minimum(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_multiply(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_negative(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_put_along_axis(
+        res: *mut mlx_array,
+        a: mlx_array,
+        indices: mlx_array,
+        values: mlx_array,
+        axis: ::core::ffi::c_int,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_quantize(
         res: *mut mlx_vector_array,
         w: mlx_array,
@@ -353,6 +385,13 @@ unsafe extern "C" {
         stop_num: usize,
         strides: *const ::core::ffi::c_int,
         strides_num: usize,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_softmax_axis(
+        res: *mut mlx_array,
+        a: mlx_array,
+        axis: ::core::ffi::c_int,
+        precise: bool,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
     pub fn mlx_subtract(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;

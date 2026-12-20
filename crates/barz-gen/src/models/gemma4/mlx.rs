@@ -20,7 +20,9 @@
 //! The cache keeps every position's keys and values, whole: a sliding layer reads the last
 //! 512 of them. So it can be cut back to any position ([`CausalLm::truncate`]).
 
-use crate::causal_lm::{CausalLm, Error, Result};
+use crate::causal_lm::{CausalLm, Choice, Error, Result};
+use crate::constraint::Allowed;
+use crate::sampler::Sampler;
 use crate::tokenizer::TokenId;
 use barz_mlx::{Array, Device, Function, Mask, Quantized, Stream, dtype};
 use std::cell::RefCell;
@@ -216,6 +218,18 @@ pub struct Gemma4Mlx {
     cache: Vec<Option<Cached>>,
     position: usize,
     logits: Vec<f32>,
+    /// A token decoded before it was asked for: the one this model chose last
+    /// ([`CausalLm::decode_choosing`]), which is nearly always the one decoded next.
+    ahead: Option<Ahead>,
+}
+
+/// The decoder run over `token` at the next position, started on the GPU and not waited
+/// for: the caches with it appended, and the logits after it.
+#[derive(Debug)]
+struct Ahead {
+    token: TokenId,
+    caches: Vec<Cached>,
+    logits: Array,
 }
 
 impl Gemma4Mlx {
@@ -400,6 +414,7 @@ impl Gemma4Mlx {
             cache: (0..first_shared).map(|_| None).collect(),
             position: 0,
             logits: Vec::new(),
+            ahead: None,
             layers,
             s,
         };
@@ -477,10 +492,14 @@ impl Gemma4Mlx {
         if let Some(token) = tokens.iter().find(|&&t| t as usize >= self.vocabulary) {
             return Err(invalid(format!("token {token} is past the vocabulary")));
         }
-        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        let (caches, last) = self
-            .forward(&Array::from_i32(&ids, &[1, count as i32]), start, logits)
-            .map_err(runtime)?;
+        let (caches, last) = match self.ahead.take() {
+            Some(ahead) if logits && tokens == [ahead.token] => (ahead.caches, Some(ahead.logits)),
+            _ => {
+                let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+                self.forward(&Array::from_i32(&ids, &[1, count as i32]), start, logits)
+                    .map_err(runtime)?
+            }
+        };
         if let Some(last) = last {
             self.logits = self.s.to_f32(&last).map_err(runtime)?;
         } else {
@@ -493,41 +512,74 @@ impl Gemma4Mlx {
         Ok(())
     }
 
-    /// `count` tokens after `first`, each the most likely after those before it, all
-    /// appended to the cache. The same tokens as decoding one at a time and taking the
-    /// largest logit, sooner: each is chosen on the GPU, where reading the logits would
-    /// wait for them and copy a vocabulary of floats, and the next token's computation is
-    /// built from it and started before it is known here.
-    pub fn greedy(&mut self, first: TokenId, count: usize) -> Result<Vec<TokenId>> {
-        if self.position + count > self.max_positions {
-            return Err(Error::ContextFull {
-                needed: self.position + count,
-                max: self.max_positions,
-            });
-        }
-        let mut tokens = Vec::with_capacity(count);
-        let mut pending: Option<Array> = None;
-        let mut ids = Array::from_i32(&[first as i32], &[1, 1]);
-        for _ in 0..count {
-            let (caches, logits) = self.forward(&ids, self.position, true).map_err(runtime)?;
-            let logits = logits.expect("asked for");
-            let next = self.s.argmax(&logits, -1).map_err(runtime)?;
-            let mut started: Vec<&Array> = caches.iter().flat_map(|(k, v)| [k, v]).collect();
-            started.push(&next);
-            barz_mlx::async_eval(&started).map_err(runtime)?;
-            // The token before, which was running while this one was built.
-            if let Some(before) = pending.take() {
-                tokens.push(before.item_u32().map_err(runtime)?);
+    /// The token `choice` chooses from `logits` (`[1, 1, vocabulary]`), as an array not yet
+    /// computed: `Choice::of` in MLX's operations, in 32-bit floats.
+    fn chosen(&self, logits: &Array, choice: &Choice<'_>) -> barz_mlx::Result<Array> {
+        let s = &self.s;
+        let logits = s.astype(&s.reshape(logits, &[-1])?, dtype::MLX_FLOAT32)?;
+        let ids = |tokens: &[TokenId]| {
+            // In id order, so equals resolve to the lowest id.
+            let mut ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+            ids.sort_unstable();
+            Array::from_i32(&ids, &[ids.len() as i32])
+        };
+        match choice.allowed {
+            Allowed::Any => self.picked(&logits, choice),
+            Allowed::Only([only]) => Ok(Array::from_i32(&[*only as i32], &[])),
+            Allowed::Only(allowed) => {
+                let allowed = ids(allowed);
+                let among = self.picked(&s.take(&logits, &allowed, 0)?, choice)?;
+                s.take(&allowed, &among, 0)
             }
-            ids = next.clone();
-            pending = Some(next);
-            self.cache = caches.into_iter().map(Some).collect();
-            self.position += 1;
+            Allowed::AllBut([]) => self.picked(&logits, choice),
+            Allowed::AllBut(banned) => {
+                let never = Array::from_f32(&vec![f32::NEG_INFINITY; banned.len()], &[banned.len() as i32]);
+                self.picked(&s.put(&logits, &ids(banned), &never, 0)?, choice)
+            }
         }
-        if let Some(last) = pending {
-            tokens.push(last.item_u32().map_err(runtime)?);
+    }
+
+    /// The index `choice`'s sampler picks among `logits`, a vector of 32-bit floats.
+    fn picked(&self, logits: &Array, choice: &Choice<'_>) -> barz_mlx::Result<Array> {
+        let s = &self.s;
+        let (temperature, top_k, top_p) = match *choice.sampler {
+            Sampler::Random {
+                temperature,
+                top_k,
+                top_p,
+                ..
+            } if temperature > 0.0 => (temperature, top_k, top_p),
+            _ => return s.argmax(logits, 0),
+        };
+        // The `top_k` largest, if there are more than that, then all of them from the
+        // largest down.
+        let count = logits.shape()[0];
+        let (among, logits) = if top_k > 0 && (top_k as i32) < count {
+            let largest = s.argpartition(&s.negative(logits)?, top_k as i32 - 1, 0)?;
+            let largest = s.slice(&largest, &[0], &[top_k as i32])?;
+            let logits = s.take(logits, &largest, 0)?;
+            (Some(largest), logits)
+        } else {
+            (None, logits.clone())
+        };
+        let order = s.argsort(&s.negative(&logits)?, 0)?;
+        let sorted = s.take(&logits, &order, 0)?;
+        let probabilities = s.softmax(&s.divide(&sorted, &Array::scalar(temperature))?, 0)?;
+        // The fewest whose probability reaches `top_p`: those before which it had not.
+        let reached = s.cumsum(&probabilities)?;
+        let kept = s.less(&s.subtract(&reached, &probabilities)?, &Array::scalar(top_p))?;
+        let zero = Array::scalar(0.0);
+        let mass = s.sum(&s.select(&kept, &probabilities, &zero)?)?;
+        // The first of them the draw, scaled to their probability, falls short of.
+        let target = s.multiply(&Array::scalar(choice.draw as f32), &mass)?;
+        let count_of = |condition: &Array| s.sum(&s.astype(condition, dtype::MLX_INT32)?);
+        let passed = count_of(&s.logical_and(&kept, &s.less_equal(&reached, &target)?)?)?;
+        let last = s.subtract(&count_of(&kept)?, &Array::from_i32(&[1], &[]))?;
+        let position = s.take(&order, &s.minimum(&passed, &last)?, 0)?;
+        match among {
+            Some(among) => s.take(&among, &position, 0),
+            None => Ok(position),
         }
-        Ok(tokens)
     }
 
     /// The decoder over `ids` (`[1, count]`) at positions `start..`: every caching layer's
@@ -671,6 +723,7 @@ impl CausalLm for Gemma4Mlx {
                 self.position
             )));
         }
+        self.ahead = None;
         for cache in &mut self.cache {
             *cache = match cache.take() {
                 Some((keys, values)) if position > 0 => {
@@ -692,5 +745,60 @@ impl CausalLm for Gemma4Mlx {
     fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
         self.run(&[token], true)?;
         Ok(&self.logits)
+    }
+
+    /// The token after `token` chosen on the GPU, and the decoder started on it before it
+    /// is read back: when it is the token decoded next, as in a generation it is, its
+    /// computation has been running since.
+    fn decode_choosing(&mut self, token: TokenId, choice: &Choice<'_>) -> Result<TokenId> {
+        let start = self.position;
+        if start + 1 > self.max_positions {
+            return Err(Error::ContextFull {
+                needed: start + 1,
+                max: self.max_positions,
+            });
+        }
+        if token as usize >= self.vocabulary {
+            return Err(invalid(format!("token {token} is past the vocabulary")));
+        }
+        let (caches, logits) = match self.ahead.take() {
+            Some(ahead) if ahead.token == token => (ahead.caches, ahead.logits),
+            _ => {
+                let ids = Array::from_i32(&[token as i32], &[1, 1]);
+                let (caches, logits) = self.forward(&ids, start, true).map_err(runtime)?;
+                (caches, logits.expect("asked for"))
+            }
+        };
+        // As the integers it is read back in, now: an operation made after the decoder
+        // ahead is started would wait behind it.
+        let next = self.chosen(&logits, choice).map_err(runtime)?;
+        let next = self.s.astype(&next, dtype::MLX_UINT32).map_err(runtime)?;
+        self.cache = caches.into_iter().map(Some).collect();
+        self.position = start + 1;
+        // The choice started by itself, before the decoder ahead is: started with it, it
+        // is read back only when a good part of that has been handed to the GPU too.
+        let mut started: Vec<&Array> = vec![&next];
+        started.extend(self.cache.iter().flatten().flat_map(|(k, v)| [k, v]));
+        barz_mlx::async_eval(&started).map_err(runtime)?;
+        // The decoder over the token chosen, while there is room for it.
+        let ahead = if self.position < self.max_positions {
+            let ids = self.s.reshape(&next, &[1, 1]).map_err(runtime)?;
+            let (caches, logits) = self.forward(&ids, self.position, true).map_err(runtime)?;
+            Some((caches, logits.expect("asked for")))
+        } else {
+            None
+        };
+        if let Some((caches, logits)) = &ahead {
+            let mut started: Vec<&Array> = vec![logits];
+            started.extend(caches.iter().flat_map(|(k, v)| [k, v]));
+            barz_mlx::async_eval(&started).map_err(runtime)?;
+        }
+        let next = next.item_u32().map_err(runtime)?;
+        self.ahead = ahead.map(|(caches, logits)| Ahead {
+            token: next,
+            caches,
+            logits,
+        });
+        Ok(next)
     }
 }

@@ -9,8 +9,10 @@
 //! It loads the decoder with its weights as published (16-bit floats), widened to 32 bits,
 //! or quantized by MLX to 8 or 4 bits in groups of 64 as `mlx-lm` does, then measures: a
 //! short chat prompt's time to first token; a long prompt's (about 1000 tokens) and its
-//! prefill rate; decoding 128 tokens after it; and 300 tokens after a short question.
-//! macOS only.
+//! prefill rate; decoding 128 tokens after it, and 300 after a short question, the logits
+//! read back for each; then that question's 300 tokens generated through a session, greedily
+//! and sampled, free and with tokens banned, each token chosen by the model on the GPU and
+//! chosen here from its logits. macOS only.
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 fn main() {
@@ -130,14 +132,100 @@ fn main() {
         "decode after a question: 300 tokens, {:.1} tokens/s",
         decode(&mut lm, first, 300)
     );
-    let (_, first) = first_token(&mut lm, &question);
-    let start = Instant::now();
-    let chosen = lm.greedy(first, 300).unwrap();
-    println!(
-        "the same 300 chosen on the GPU: {:.1} tokens/s",
-        chosen.len() as f64 / start.elapsed().as_secs_f64()
-    );
     memory("decoding");
+
+    // A generation through a session, as an application runs one: its tokens chosen by the
+    // model on the GPU, and chosen here from its logits (every model's default).
+    use barz_gen::causal_lm::Input;
+    use barz_gen::constraint::{Allowed, Constraint};
+    use barz_gen::sampler::{Sampler, SamplerState};
+    use barz_gen::session::Session;
+    struct ChosenHere(Gemma4Mlx);
+    impl CausalLm for ChosenHere {
+        fn max_positions(&self) -> usize {
+            self.0.max_positions()
+        }
+        fn vocab_size(&self) -> usize {
+            self.0.vocab_size()
+        }
+        fn position(&self) -> usize {
+            self.0.position()
+        }
+        fn truncate(&mut self, position: usize) -> barz_gen::causal_lm::Result<()> {
+            self.0.truncate(position)
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> barz_gen::causal_lm::Result<()> {
+            self.0.prefill(tokens)
+        }
+        fn decode(&mut self, token: u32) -> barz_gen::causal_lm::Result<&[f32]> {
+            self.0.decode(token)
+        }
+    }
+    /// What a grammar says inside free text: any token but a few.
+    struct AllBut(Vec<u32>);
+    impl Constraint for AllBut {
+        fn allowed(&self) -> Allowed<'_> {
+            Allowed::AllBut(&self.0)
+        }
+        fn advance(&mut self, _token: u32) {}
+    }
+    fn rate<M: CausalLm>(session: &mut Session<M>, prompt: &[Input], sampler: &Sampler, banned: Option<&[u32]>) -> f64 {
+        let mut state = SamplerState::new(sampler.clone());
+        let mut tokens = 0;
+        let mut started = None;
+        // From the second token: the first is the prompt's.
+        let mut on_token = |_| {
+            started.get_or_insert_with(Instant::now);
+            tokens += 1;
+            true
+        };
+        match banned {
+            Some(banned) => session
+                .generate_with(
+                    prompt,
+                    300,
+                    &[],
+                    &mut state,
+                    &mut AllBut(banned.to_vec()),
+                    &mut on_token,
+                )
+                .unwrap(),
+            None => session.generate(prompt, 300, &[], &mut state, &mut on_token).unwrap(),
+        };
+        (tokens - 1) as f64 / started.unwrap().elapsed().as_secs_f64()
+    }
+    let prompt = Input::tokens(&question);
+    let sampled = Sampler::Random {
+        temperature: 1.0,
+        top_k: 64,
+        top_p: 0.95,
+        seed: 1,
+    };
+    let banned = [1u32, 2, 105, 106];
+    let mut on_gpu = Session::new(lm).unwrap();
+    let mut rates = Vec::new();
+    for (sampler, banned) in [
+        (&Sampler::Greedy, None),
+        (&sampled, None),
+        (&sampled, Some(&banned[..])),
+    ] {
+        rates.push(rate(&mut on_gpu, &prompt, sampler, banned));
+    }
+    let mut here = Session::new(ChosenHere(on_gpu.into_lm())).unwrap();
+    for (i, (name, sampler, banned)) in [
+        ("greedy", &Sampler::Greedy, None),
+        ("sampled (top 64, 0.95)", &sampled, None),
+        ("sampled, 4 tokens banned", &sampled, Some(&banned[..])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!(
+            "a session's 300 tokens, {name}: chosen on the GPU {:.1} tokens/s, chosen here {:.1}",
+            rates[i],
+            rate(&mut here, &prompt, sampler, banned)
+        );
+    }
 }
 
 #[cfg(not(all(feature = "mlx", target_os = "macos")))]

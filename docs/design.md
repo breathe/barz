@@ -536,23 +536,38 @@ its weights and code.
   | 21-token prompt, first token | 26 ms | 12 ms | 13 ms | 16 ms |
   | 948-token prompt, first token | 125 ms | 37 ms | 40 ms | 41 ms |
   | decoding, tokens a second | 170 | 188 | 142 | 93 |
-  | the same, each token chosen on the GPU | | 219 | 159 | 95 |
+  | a session's generation, greedy | | 218 | | |
+  | the same, sampled (top 64, 0.95) | | 212 | | |
   | memory, at its peak | 3.0 GB | 4.1 GB | 11.6 GB | 10.2 GB |
 
   (LiteRT's loading and memory include its vision models. The 4 bits are the model
   `mlx-lm` converts once, in Nix, `packages.gemma-4-e2b-it-mlx-4bit`, read as it is; the
   other two are the published floats read whole and, for 8 bits, rounded at each load,
-  which is their memory. Rounded at each load the 4 bits peaked at 9.3 GB.) A prompt is
-  read three times as fast: MLX computes only what is asked for, and a prefill asks for
-  keys and values, which only the first 15 of the 35 layers make. Decoding through
-  `CausalLm::decode`, the logits read back for every token, is 10% faster than LiteRT's;
-  with the token chosen on the GPU and the next one's computation started before it is
-  read (`Gemma4Mlx::greedy`), 29% faster, level with `mlx-lm`'s 220 on the same kernels.
+  which is their memory. Rounded at each load the 4 bits peaked at 9.3 GB.)
+
+  A prompt is read three times as fast: MLX computes only what is asked for, and a prefill
+  asks for keys and values, which only the first 15 of the 35 layers make. Decoding with
+  the logits read back for every token (`CausalLm::decode`) is 10% faster than LiteRT's.
   What got it there from 171: the activations' runs of small operations compiled into one
-  kernel each (`barz_mlx::Function`), 171 to 196. Then 8 back: the last step, the logits,
-  is done in 32-bit floats, since in 16 the likeliest tokens tie (logits of this size are
-  an eighth apart) and which one is "the largest" is then the reader's accident. Wiring
-  MLX's memory changed nothing on a machine with memory to spare.
+  kernel each (`barz_mlx::Function`), to 196; then 8 back for the last step, the logits,
+  done in 32-bit floats, since in 16 the likeliest tokens tie (logits of this size are an
+  eighth apart) and which is "the largest" is the reader's accident. Wiring MLX's memory
+  changed nothing on a machine with memory to spare.
+- **Tokens chosen where the logits are** (`CausalLm::decode_choosing`): a session's
+  generation asks the model to decode a token and choose the next, with the sampler's
+  settings, one uniform number from barz's own seeded generator, and the grammar's
+  allowed set. Every model can (the default reads the logits and chooses as before);
+  Gemma 4 on MLX does it on the GPU, in MLX's operations (the top k by partition, sorted,
+  softmax, running sum, the draw placed in it; a grammar's few allowed tokens gathered, its
+  banned ones set to minus infinity), and before reading the token back starts the decoder
+  on it, since it is nearly always the token decoded next. So only one integer comes back
+  a token, and the GPU is not idle while it does: 218 tokens a second greedy and 212
+  sampled, against 182 and 183 with the same model's tokens chosen from its logits, and
+  level with `mlx-lm`'s 220 on the same kernels. The generations are the same tokens,
+  greedy and sampled from a seed, free and under every kind of mask
+  (`tests/gemma4_mlx.rs`). One order matters: the choice is started on the GPU by itself
+  before the decoder ahead is; started together, the token came back only once much of
+  the next decoder had been handed over, and the gain was 196, not 218.
 
 ## Android
 
@@ -729,19 +744,12 @@ in the log.
   bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked. Keep, after the iOS app.
-- **Sampling where the logits are.** Keep, next: the token chosen on the GPU reaches no
-  caller yet, since sampling and grammars read logits (`CausalLm::decode`). A second form
-  of the seam, "decode this token and sample the next with these settings and this mask",
-  which MLX does on the GPU (temperature, top-k and top-p as array operations; one
-  uniform number a token from barz's own generator, so one seed drives both runtimes; a
-  grammar's mask computed on the CPU from the token before and applied there) and LiteRT
-  as it does now. Measure what each part saves.
 - **Gemma 4 on MLX: the cache grown in steps.** Keep: it is grown by joining each token's
   keys to it, which costs a tenth after a 950-token prompt (171 against 188) and leaves
   MLX holding the freed buffers (2.8 GB loaded, 4.1 after decoding).
 - **Whether MLX stays beside LiteRT.** Decide after those: it reads a prompt three times
-  as fast and decodes 10 to 30% faster, on Macs only, with each model's architecture ours
-  to write.
+  as fast and generates 25 to 30% faster, on Macs only, with each model's architecture
+  ours to write.
 - **MLX: images, and Qwen4.** Wait for that decision.
 - **Android run, not only built.** Keep, when there is a device: the tests on it as
   `ios-tests` runs them on the phone (the binaries are built already), then Kotlin over
@@ -1210,3 +1218,7 @@ Each entry: the decision, why, and what it rests on. Newest last.
   was the float reference on its first run. Its tests are GPU tests (MLX's CPU would take
   minutes), macOS only; MLX is in barz-gen's default features and compiles to nothing
   elsewhere.
+- **The sampler picks its top k before sorting.** It sorted the whole vocabulary for every
+  sampled token, 262,144 logits: 5 ms, more than Gemma 4 E2B takes to make them. With the
+  `top_k` selected first a sampled generation went from 93 tokens a second to 183 on MLX,
+  on any runtime's logits. A sampler without a `top_k` still sorts them all.

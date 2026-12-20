@@ -3,7 +3,7 @@
 //! that sequence, rewinds the rest, and runs only what is new ([`crate::context::plan`]).
 //! Generation is then the same loop for every runtime and every model.
 
-use crate::causal_lm::{CausalLm, Error, Input, Result};
+use crate::causal_lm::{CausalLm, Choice, Error, Input, Result};
 use crate::constraint::{Allowed, Constraint, Unconstrained};
 use crate::context::{Plan, plan};
 use crate::sampler::SamplerState;
@@ -143,37 +143,68 @@ impl<M: CausalLm> Session<M> {
         constraint: &mut dyn Constraint,
         mut on_token: impl FnMut(TokenId) -> bool,
     ) -> Result<(Vec<TokenId>, Stop)> {
-        let mut logits = self.feed(prompt)?.to_vec();
+        // The first token is chosen from the logits the prompt's last input gave; each one
+        // after it by the model as it decodes the one before (`decode_choosing`), which may
+        // be where the logits are. The last token generated is decoded for its logits, as
+        // a feed would have it: the cache holds every token generated, and a later turn
+        // continues from here.
+        let settings = sampler.sampler().clone();
+        let logits = self.feed(prompt)?;
         let mut out = Vec::new();
+        if max_tokens == 0 {
+            return Ok((out, Stop::Length));
+        }
+        let allowed = constraint.allowed();
+        let mut token = Choice {
+            sampler: &settings,
+            draw: drawn(sampler, allowed),
+            allowed,
+        }
+        .of(logits);
         loop {
-            if out.len() == max_tokens {
-                return Ok((out, Stop::Length));
-            }
-            let token = match constraint.allowed() {
-                Allowed::Any => sampler.sample(&logits),
-                Allowed::Only([only]) => *only,
-                Allowed::Only(allowed) => sampler.sample_among(&logits, allowed),
-                Allowed::AllBut(banned) => sampler.sample_without(&logits, banned),
-            };
             constraint.advance(token);
             out.push(token);
             let keep_going = on_token(token);
-            // The cache holds every token generated, so a later turn continues from here.
             if self.inputs.len() + 1 > self.lm.max_positions() {
                 return Err(Error::ContextFull {
                     needed: self.inputs.len() + 1,
                     max: self.lm.max_positions(),
                 });
             }
-            logits = self.lm.decode(token)?.to_vec();
+            let stop = if stop.contains(&token) {
+                Some(Stop::Token(token))
+            } else if !keep_going {
+                Some(Stop::Callback)
+            } else if out.len() == max_tokens {
+                Some(Stop::Length)
+            } else {
+                None
+            };
+            if let Some(stop) = stop {
+                let logits = self.lm.decode(token)?.to_vec();
+                self.inputs.push(Input::Token(token));
+                self.logits = Some(logits);
+                return Ok((out, stop));
+            }
+            let allowed = constraint.allowed();
+            let choice = Choice {
+                sampler: &settings,
+                draw: drawn(sampler, allowed),
+                allowed,
+            };
+            self.logits = None;
+            let next = self.lm.decode_choosing(token, &choice)?;
             self.inputs.push(Input::Token(token));
-            self.logits = Some(logits.clone());
-            if stop.contains(&token) {
-                return Ok((out, Stop::Token(token)));
-            }
-            if !keep_going {
-                return Ok((out, Stop::Callback));
-            }
+            token = next;
         }
+    }
+}
+
+/// The draw for a choice among `allowed`: none is taken for a lone allowed token, which is
+/// not sampled.
+fn drawn(sampler: &mut SamplerState, allowed: Allowed<'_>) -> f64 {
+    match allowed {
+        Allowed::Only([_]) => 0.0,
+        _ => sampler.draw(),
     }
 }

@@ -379,6 +379,7 @@ impl Stream {
 
     unary! {
         tanh => mlx_tanh;
+        negative => mlx_negative;
     }
 
     binary! {
@@ -390,6 +391,9 @@ impl Stream {
         matmul => mlx_matmul;
         greater_equal => mlx_greater_equal;
         less => mlx_less;
+        less_equal => mlx_less_equal;
+        /// The smaller of the two, element by element.
+        minimum => mlx_minimum;
         logical_and => mlx_logical_and;
     }
 
@@ -415,6 +419,36 @@ impl Stream {
     /// Along `axis`, the index of the largest element; the axis is dropped.
     pub fn argmax(&self, a: &Array, axis: i32) -> Result<Array> {
         made(|result| unsafe { sys::mlx_argmax_axis(result, a.0, axis, false, self.0) })
+    }
+
+    /// Along `axis`, the indices that would sort it, smallest first.
+    pub fn argsort(&self, a: &Array, axis: i32) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_argsort_axis(result, a.0, axis, self.0) })
+    }
+
+    /// Along `axis`, indices that put the `kth` smallest element (from 0) at `kth`, every
+    /// smaller one before it and every larger one after, in no order.
+    pub fn argpartition(&self, a: &Array, kth: i32, axis: i32) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_argpartition_axis(result, a.0, kth, axis, self.0) })
+    }
+
+    /// Along `axis`, the exponentials over their sum.
+    pub fn softmax(&self, a: &Array, axis: i32) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_softmax_axis(result, a.0, axis, true, self.0) })
+    }
+
+    /// The running sum of the elements in order, each with those before it.
+    pub fn cumsum(&self, a: &Array) -> Result<Array> {
+        let same = sys::mlx_optional_dtype {
+            value: dtype::MLX_FLOAT32,
+            has_value: false,
+        };
+        made(|result| unsafe { sys::mlx_cumsum(result, a.0, false, true, same, self.0) })
+    }
+
+    /// `a` with `values` at `indices` along `axis`.
+    pub fn put(&self, a: &Array, indices: &Array, values: &Array, axis: i32) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_put_along_axis(result, a.0, indices.0, values.0, axis, self.0) })
     }
 
     /// The same elements in `shape`; one dimension may be -1, to be worked out.

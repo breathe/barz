@@ -37,80 +37,118 @@ impl SamplerState {
         }
     }
 
+    /// The number the next choice is drawn with, uniform in [0, 1): one for each token a
+    /// `Random` sampler with a temperature chooses, none (0) for a choice that is the
+    /// highest logit. Whoever chooses the token, here or where the logits are
+    /// ([`crate::causal_lm::CausalLm::decode_choosing`]), a seed's draws are the same.
+    pub fn draw(&mut self) -> f64 {
+        match self.sampler {
+            Sampler::Random { temperature, .. } if temperature > 0.0 => self.rng.next_f64(),
+            _ => 0.0,
+        }
+    }
+
+    pub fn sampler(&self) -> &Sampler {
+        &self.sampler
+    }
+
     /// The next token among `allowed` (not empty): what [`SamplerState::sample`] chooses from
     /// `logits` with every other token masked out, the same draw for the same state, without
     /// masking the whole vocabulary (a grammar allows a few tokens of 262,144).
     pub fn sample_among(&mut self, logits: &[f32], allowed: &[TokenId]) -> TokenId {
-        // In id order, so equals still resolve to the lowest id.
-        let mut allowed = allowed.to_vec();
-        allowed.sort_unstable();
-        let subset: Vec<f32> = allowed
-            .iter()
-            .map(|&t| logits.get(t as usize).copied().unwrap_or(f32::NEG_INFINITY))
-            .collect();
-        allowed[self.sample(&subset) as usize]
+        let draw = self.draw();
+        choose_among(&self.sampler, logits, draw, allowed)
     }
 
     /// The next token not among `banned`: what [`SamplerState::sample`] chooses from
     /// `logits` with those masked out.
     pub fn sample_without(&mut self, logits: &[f32], banned: &[TokenId]) -> TokenId {
-        if banned.is_empty() {
-            return self.sample(logits);
-        }
-        let mut masked = logits.to_vec();
-        for &token in banned {
-            if let Some(logit) = masked.get_mut(token as usize) {
-                *logit = f32::NEG_INFINITY;
-            }
-        }
-        self.sample(&masked)
+        let draw = self.draw();
+        choose_without(&self.sampler, logits, draw, banned)
     }
 
     /// The next token. `logits` must not be empty.
     pub fn sample(&mut self, logits: &[f32]) -> TokenId {
-        match self.sampler {
-            Sampler::Greedy => argmax(logits),
-            Sampler::Random {
-                temperature,
-                top_k,
-                top_p,
-                ..
-            } => {
-                if temperature <= 0.0 {
-                    return argmax(logits);
-                }
-                // Candidates by logit, highest first (lowest id among equals).
-                let mut order: Vec<usize> = (0..logits.len()).collect();
-                order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
-                if top_k > 0 {
-                    order.truncate(top_k);
-                }
-                let top = logits[order[0]];
-                let mut probs: Vec<f64> = order
-                    .iter()
-                    .map(|&i| (((logits[i] - top) / temperature) as f64).exp())
-                    .collect();
-                let total: f64 = probs.iter().sum();
-                probs.iter_mut().for_each(|p| *p /= total);
-                let mut kept = 0;
-                let mut mass = 0.0;
-                for p in &probs {
-                    kept += 1;
-                    mass += p;
-                    if mass >= f64::from(top_p) {
-                        break;
-                    }
-                }
-                let draw = self.rng.next_f64() * mass;
-                let mut acc = 0.0;
-                for (i, p) in probs[..kept].iter().enumerate() {
-                    acc += p;
-                    if draw < acc {
-                        return order[i] as TokenId;
-                    }
-                }
-                order[kept - 1] as TokenId
+        let draw = self.draw();
+        choose(&self.sampler, logits, draw)
+    }
+}
+
+/// [`choose`] among `allowed` (not empty) only.
+pub fn choose_among(sampler: &Sampler, logits: &[f32], draw: f64, allowed: &[TokenId]) -> TokenId {
+    // In id order, so equals still resolve to the lowest id.
+    let mut allowed = allowed.to_vec();
+    allowed.sort_unstable();
+    let subset: Vec<f32> = allowed
+        .iter()
+        .map(|&t| logits.get(t as usize).copied().unwrap_or(f32::NEG_INFINITY))
+        .collect();
+    allowed[choose(sampler, &subset, draw) as usize]
+}
+
+/// [`choose`] with `banned` masked out.
+pub fn choose_without(sampler: &Sampler, logits: &[f32], draw: f64, banned: &[TokenId]) -> TokenId {
+    if banned.is_empty() {
+        return choose(sampler, logits, draw);
+    }
+    let mut masked = logits.to_vec();
+    for &token in banned {
+        if let Some(logit) = masked.get_mut(token as usize) {
+            *logit = f32::NEG_INFINITY;
+        }
+    }
+    choose(sampler, &masked, draw)
+}
+
+/// The token `sampler` chooses from `logits` (not empty) with `draw`, a number uniform in
+/// [0, 1) ([`SamplerState::draw`]).
+pub fn choose(sampler: &Sampler, logits: &[f32], draw: f64) -> TokenId {
+    match *sampler {
+        Sampler::Greedy => argmax(logits),
+        Sampler::Random {
+            temperature,
+            top_k,
+            top_p,
+            ..
+        } => {
+            if temperature <= 0.0 {
+                return argmax(logits);
             }
+            // Candidates by logit, highest first (lowest id among equals): the `top_k` of
+            // them picked out before they are sorted, which sorting a whole vocabulary for
+            // every token would take longer than the model does.
+            let highest_first = |&a: &usize, &b: &usize| logits[b].total_cmp(&logits[a]).then(a.cmp(&b));
+            let mut order: Vec<usize> = (0..logits.len()).collect();
+            if top_k > 0 && top_k < order.len() {
+                order.select_nth_unstable_by(top_k - 1, highest_first);
+                order.truncate(top_k);
+            }
+            order.sort_unstable_by(highest_first);
+            let top = logits[order[0]];
+            let mut probs: Vec<f64> = order
+                .iter()
+                .map(|&i| (((logits[i] - top) / temperature) as f64).exp())
+                .collect();
+            let total: f64 = probs.iter().sum();
+            probs.iter_mut().for_each(|p| *p /= total);
+            let mut kept = 0;
+            let mut mass = 0.0;
+            for p in &probs {
+                kept += 1;
+                mass += p;
+                if mass >= f64::from(top_p) {
+                    break;
+                }
+            }
+            let draw = draw * mass;
+            let mut acc = 0.0;
+            for (i, p) in probs[..kept].iter().enumerate() {
+                acc += p;
+                if draw < acc {
+                    return order[i] as TokenId;
+                }
+            }
+            order[kept - 1] as TokenId
         }
     }
 }
