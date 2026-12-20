@@ -15,14 +15,17 @@ use barz_gen::tokenizer::Tokenizer;
 use barz_mlx::Device;
 use reference::{Measures, absent, measure, reference};
 
-/// The model in the folder `model` names, measured against the reference.
+/// The model in the folder `model` names, measured against the reference. Over the
+/// reference's tokens, as the published model's tokenizer makes them: the quantization-aware
+/// trained model's has a few merges more.
 fn measured(model: &str, weights: Weights) -> Option<Vec<(String, usize, Measures)>> {
-    if absent(model) || absent("BARZ_GEMMA4_REFERENCE_TESTDATA") {
+    if absent(model) || absent("BARZ_GEMMA4_HF") || absent("BARZ_GEMMA4_REFERENCE_TESTDATA") {
         return None;
     }
     let texts = reference(&barz_testing::data_path("BARZ_GEMMA4_REFERENCE_TESTDATA"));
     let dir = barz_testing::data_path(model);
-    let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
+    let published = barz_testing::data_path("BARZ_GEMMA4_HF");
+    let tokenizer = Tokenizer::from_hf_json(&std::fs::read(published.join("tokenizer.json")).unwrap()).unwrap();
     let mut lm = Gemma4Mlx::load(
         &dir,
         Options {
@@ -64,6 +67,24 @@ fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
     assert!(all.top1() >= 0.72, "top-1 agreement {:.3}", all.top1());
     assert!(all.mean_kl() <= 0.67, "mean KL {:.4}", all.mean_kl());
     assert!(all.ppl_ratio() <= 1.3, "perplexity ratio {:.4}", all.ppl_ratio());
+}
+
+// The same from Google's quantization-aware trained weights
+// (models/sources/gemma-4-e2b-it-qat.nix), rounded by `mlx-lm` to 4 bits in the groups of 32
+// they were trained for, against the same reference (the published model's): top-1 0.824,
+// mean KL 0.280, perplexity ratio 0.346. The trained weights themselves, in float32, are
+// 0.854 and 0.224 from it: most of what is left is that they are another model, not the
+// rounding. (And a better one at these texts, as the perplexity says: the reference, tuned
+// for chat, finds plain prose hard, at 57 to 82.)
+#[test]
+fn next_token_distributions_at_4_bits_trained_for_them_on_the_gpu_are_near_the_references() {
+    let Some(rows) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored) else {
+        return;
+    };
+    let (_, _, all) = rows.last().unwrap();
+    assert!(all.top1() >= 0.80, "top-1 agreement {:.3}", all.top1());
+    assert!(all.mean_kl() <= 0.32, "mean KL {:.4}", all.mean_kl());
+    assert!(all.ppl_ratio() <= 0.40, "perplexity ratio {:.4}", all.ppl_ratio());
 }
 
 /// A model whose tokens are chosen here, on the CPU, from its logits: every `CausalLm`'s

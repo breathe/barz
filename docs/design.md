@@ -544,6 +544,23 @@ its weights and code.
   `mlx-lm` converts once, in Nix, `packages.gemma-4-e2b-it-mlx-4bit`, read as it is; the
   other two are the published floats read whole and, for 8 bits, rounded at each load,
   which is their memory. Rounded at each load the 4 bits peaked at 9.3 GB.)
+- **Google's quantization-aware trained weights** (`models/sources/gemma-4-e2b-it-qat.nix`,
+  the 16-bit floats Google publishes as `gemma-4-E2B-it-qat-q4_0-unquantized`), rounded by
+  `mlx-lm` to 4 bits in the groups of 32 they were trained for
+  (`packages.gemma-4-e2b-it-qat-mlx-4bit`, 2.9 GB): against the same float reference, the
+  published model's, top-1 0.824 and mean KL 0.280, where the published weights rounded
+  are 0.746 and 0.599, and barz's bundle on LiteRT 0.755 and 0.595. The trained weights in
+  float32 are 0.854 and 0.224 from the reference, so rounding them costs a tenth of what
+  rounding the published ones does, and most of what is left is that they are another
+  model. (Its perplexity ratio, 0.35, says the same: the reference, tuned for chat, finds
+  plain prose hard, at 57 to 82, and this model less so.) Groups of 32 are half a bit a
+  weight more than groups of 64: decoding about 9% slower, 330 MB more.
+
+  And nothing need be lost: each group of 32 holds at most 16 values, on a grid of
+  steps of its largest magnitude over 8 or over 7, which MLX's 4 bits hold exactly (the
+  step as the scale, the lowest level as the bias). `mlx-lm`'s rounding takes the scale
+  from the group's range instead, and misses the grid wherever the group does not reach
+  both ends of it, three groups in five, by a quarter of a step on average.
 
   A prompt is read three times as fast: MLX computes only what is asked for, and a prefill
   asks for keys and values, which only the first 15 of the 35 layers make. Decoding with
@@ -744,10 +761,12 @@ in the log.
   bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked. Keep, after the iOS app.
-- **Whether MLX stays beside LiteRT.** Decide now: it reads a prompt three times
-  as fast and generates 25 to 30% faster, on Macs only, with each model's architecture
-  ours to write.
-- **MLX: images, and Qwen4.** Wait for that decision.
+- **MLX: the trained weights converted exactly.** Next: each group's grid read from the
+  quantization-aware trained weights and written as MLX's scale and bias, checked to give
+  back every weight, so the model at 4 bits is the trained one in float32 (top-1 0.854,
+  KL 0.224, against 0.824 and 0.280 through `mlx-lm`). Then, measured, which tensors are
+  worth more bits than 4.
+- **MLX: images, and Qwen4.** Keep, after that.
 - **Android run, not only built.** Keep, when there is a device: the tests on it as
   `ios-tests` runs them on the phone (the binaries are built already), then Kotlin over
   the C interface and an application. Whether libLiteRt built here and Google's
@@ -1227,3 +1246,7 @@ Each entry: the decision, why, and what it rests on. Newest last.
   (the full layers a thousand, the sliding ones a whole window). Kept for what it does
   change: 190 MB less after decoding, one cache alive and not two while a token is decoded
   ahead, and a cut back to a position that only moves the position.
+- **MLX stays beside LiteRT.** It reads a prompt three times as fast, generates 25 to 30%
+  faster and loads in a tenth of a second, on Macs only, each model's architecture ours to
+  write. Then the weights: Google's quantization-aware trained ones, not the published
+  ones rounded after training.

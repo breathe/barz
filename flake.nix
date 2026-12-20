@@ -198,6 +198,8 @@
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           # Gemma 4 E2B rounded to 4 bits for MLX, read by the tests of barz on MLX.
           BARZ_GEMMA4_MLX = self.packages.${system pkgs}.gemma-4-e2b-it-mlx-4bit;
+          # The same from the quantization-aware trained weights.
+          BARZ_GEMMA4_MLX_QAT = self.packages.${system pkgs}.gemma-4-e2b-it-qat-mlx-4bit;
         };
 
       # What the checks run with: the toolchain, and all the test data. provable is not in
@@ -271,6 +273,7 @@
           "BARZ_TRANSFORMERS_PYTHON"
           "BARZ_GEMMA4_HF"
           "BARZ_GEMMA4_MLX"
+          "BARZ_GEMMA4_MLX_QAT"
           # 29 GB, and a model no phone runs.
           "BARZ_QWEN4_BUNDLE"
         ];
@@ -285,7 +288,15 @@
           mlx = mlx pkgs;
           # Gemma 4 E2B's text model rounded to 4 bits as MLX holds it, for barz on MLX.
           gemma-4-e2b-it-mlx-4bit = pkgs.callPackage ./models/conversions/gemma-4-e2b-it-mlx.nix {
-            gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+            name = "gemma-4-e2b-it-mlx-4bit";
+            source = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+          };
+          # The same from Google's quantization-aware trained weights, in the groups of 32
+          # they were trained for.
+          gemma-4-e2b-it-qat-mlx-4bit = pkgs.callPackage ./models/conversions/gemma-4-e2b-it-mlx.nix {
+            name = "gemma-4-e2b-it-qat-mlx-4bit";
+            source = pkgs.callPackage ./models/sources/gemma-4-e2b-it-qat.nix { };
+            groupSize = 32;
           };
           # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
           # (scripts/ios). A stable toolchain from fenix, pinned by the lock.
@@ -305,6 +316,8 @@
           flatc = (litert pkgs).flatc;
           # Gemma 4 E2B as Google publishes it, every file pinned (models/sources/).
           gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+          # The same, quantization-aware trained for 4 bits, its weights in 16-bit floats.
+          gemma-4-e2b-it-qat-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it-qat.nix { };
           # Gemma 4 E2B as Google publishes it for LiteRT-LM, quantization-aware trained, to
           # measure beside barz's own conversion.
           gemma-4-e2b-it-litertlm-google =
@@ -469,6 +482,8 @@
           "gemma-4-e2b-it-litertlm"
           "gemma-4-e2b-it-litertlm-google"
           "gemma-4-e2b-it-mlx-4bit"
+          "gemma-4-e2b-it-qat-hf"
+          "gemma-4-e2b-it-qat-mlx-4bit"
           "qwen4-35b-a3b-litertlm-google"
           "liftfeat-litert"
         ];
@@ -485,6 +500,7 @@
           inherit (self.packages.${system pkgs})
             litert
             gemma-4-e2b-it-hf
+            gemma-4-e2b-it-qat-hf
             gemma-4-e2b-it-litertlm-google
             qwen4-35b-a3b-litertlm-google
             ;
@@ -494,7 +510,12 @@
         # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
         # rooted here like the rest, so a collection does not take them between builds.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-          inherit (self.packages.${system pkgs}) rust-ios mlx gemma-4-e2b-it-mlx-4bit;
+          inherit (self.packages.${system pkgs})
+            rust-ios
+            mlx
+            gemma-4-e2b-it-mlx-4bit
+            gemma-4-e2b-it-qat-mlx-4bit
+            ;
           litert-ios-source = (litert pkgs).iosSource;
           litert-ios-accelerator = (litert pkgs).sources.iosAccelerators.iphoneos;
           litert-ios-simulator-accelerator = (litert pkgs).sources.iosAccelerators.iphonesimulator;
