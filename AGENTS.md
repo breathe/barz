@@ -1,6 +1,16 @@
 # Agent instructions
 
-- Read [docs/design.md](docs/design.md) first: it says what is built and what is designed.
+- `docs/design.md` is the target: the shape barz is meant to have, written so that work can
+  move toward it without being told each step. It does not say what is built. A change to
+  what barz should do changes the design first, deliberately.
+- `docs/status.md` says where the code falls short of the design, and nothing else. It stays
+  small and is meant to shrink: whoever closes a gap removes its entry in the same commit,
+  and whoever finds or opens one adds it.
+- `docs/decisions.md` holds the settled choices, each with its reason, dated, and what was
+  tried and dropped; read a subject's entries before designing in it. A decision and the
+  measurement behind it go there, and a measurement names the commit, the machine and the
+  command that reproduce it ("Measured at `<commit>` on <machine>: `<command>`"). Open
+  questions are listed at its end until they are decided.
 - Every command runs in the flake's development shell, as the flake has it then. In Claude
   Code the `SessionStart` hook in `.claude/settings.json` writes the line that loads it
   (`provable shell-env --deferred`) before each Bash command, so run `cargo`, `provable` and
