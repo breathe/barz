@@ -1,8 +1,10 @@
-//! Gemma 4 E2B on MLX, the decoder barz writes out (`models::gemma4::mlx`) over the weights
-//! Google publishes, measured against transformers on the same weights in float32
-//! (nix/testdata/gemma4-reference.nix), as `gemma4_reference.rs` measures the LiteRT bundle.
-//! The same computation in the same precision, so here the distributions should all but
-//! coincide: what is left is the order of the arithmetic.
+//! Gemma 4 E2B on MLX, the decoder barz writes out (`models::gemma4::mlx`), measured against
+//! transformers in float32 (nix/testdata/gemma4-reference.nix), as `gemma4_reference.rs`
+//! measures the LiteRT bundle. Two references: on the weights Google publishes, and on its
+//! quantization-aware trained ones; a model is measured against the weights it was made
+//! from, and the trained ones also against the published ones, as every other conversion
+//! is. On the same weights in float32 the distributions should all but coincide: what is
+//! left is the order of the arithmetic.
 //!
 //! macOS only, on the GPU (MLX's CPU would take minutes). The data is the checks' shell's
 //! only; a plain `cargo test` skips this. `--nocapture` prints the tables.
@@ -15,19 +17,34 @@ use barz_gen::tokenizer::Tokenizer;
 use barz_mlx::Device;
 use reference::{Measures, absent, measure, reference};
 
-/// The model in the folder `model` names, measured against the reference. Over the
-/// reference's tokens, as the published model's tokenizer makes them: the quantization-aware
-/// trained model's has a few merges more.
-fn measured(model: &str, weights: Weights) -> Option<Vec<(String, usize, Measures)>> {
-    if absent(model) || absent("BARZ_GEMMA4_HF") || absent("BARZ_GEMMA4_REFERENCE_TESTDATA") {
+/// A reference, and the weights it was computed on, whose tokenizer made its tokens.
+struct Against {
+    reference: &'static str,
+    weights: &'static str,
+}
+
+/// On the weights as Google publishes them.
+const PUBLISHED: Against = Against {
+    reference: "BARZ_GEMMA4_REFERENCE_TESTDATA",
+    weights: "BARZ_GEMMA4_HF",
+};
+
+/// On the quantization-aware trained weights.
+const TRAINED: Against = Against {
+    reference: "BARZ_GEMMA4_QAT_REFERENCE_TESTDATA",
+    weights: "BARZ_GEMMA4_QAT_HF",
+};
+
+/// The model in the folder `model` names, measured against a reference, over its tokens.
+fn measured(model: &str, weights: Weights, against: Against) -> Option<Vec<(String, usize, Measures)>> {
+    if absent(model) || absent(against.weights) || absent(against.reference) {
         return None;
     }
-    let texts = reference(&barz_testing::data_path("BARZ_GEMMA4_REFERENCE_TESTDATA"));
-    let dir = barz_testing::data_path(model);
-    let published = barz_testing::data_path("BARZ_GEMMA4_HF");
-    let tokenizer = Tokenizer::from_hf_json(&std::fs::read(published.join("tokenizer.json")).unwrap()).unwrap();
+    let texts = reference(&barz_testing::data_path(against.reference));
+    let source = barz_testing::data_path(against.weights);
+    let tokenizer = Tokenizer::from_hf_json(&std::fs::read(source.join("tokenizer.json")).unwrap()).unwrap();
     let mut lm = Gemma4Mlx::load(
-        &dir,
+        &barz_testing::data_path(model),
         Options {
             device: Device::Gpu,
             weights,
@@ -38,14 +55,25 @@ fn measured(model: &str, weights: Weights) -> Option<Vec<(String, usize, Measure
     Some(measure(&mut lm, &texts, &tokenizer))
 }
 
-#[test]
-fn next_token_distributions_in_float32_on_the_gpu_are_the_references() {
-    let Some(rows) = measured("BARZ_GEMMA4_HF", Weights::Float32) else {
-        return;
-    };
-    for (name, _, m) in &rows {
+/// Every text's measures those of the same computation.
+fn coincide(rows: &[(String, usize, Measures)]) {
+    for (name, _, m) in rows {
         assert!(m.top1() >= 0.98, "{name}: top-1 agreement {:.3}", m.top1());
         assert!(m.mean_kl() <= 0.01, "{name}: mean KL {:.4}", m.mean_kl());
+    }
+}
+
+#[test]
+fn next_token_distributions_in_float32_on_the_gpu_are_the_references() {
+    if let Some(rows) = measured("BARZ_GEMMA4_HF", Weights::Float32, PUBLISHED) {
+        coincide(&rows);
+    }
+}
+
+#[test]
+fn next_token_distributions_of_the_trained_weights_in_float32_on_the_gpu_are_their_references() {
+    if let Some(rows) = measured("BARZ_GEMMA4_QAT_HF", Weights::Float32, TRAINED) {
+        coincide(&rows);
     }
 }
 
@@ -60,7 +88,7 @@ fn next_token_distributions_in_float32_on_the_gpu_are_the_references() {
 // training, where the bundle's weights were trained to be rounded.
 #[test]
 fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
-    let Some(rows) = measured("BARZ_GEMMA4_MLX", Weights::Stored) else {
+    let Some(rows) = measured("BARZ_GEMMA4_MLX", Weights::Stored, PUBLISHED) else {
         return;
     };
     let (_, _, all) = rows.last().unwrap();
@@ -69,21 +97,39 @@ fn next_token_distributions_at_4_bits_on_the_gpu_are_near_the_references() {
     assert!(all.ppl_ratio() <= 1.3, "perplexity ratio {:.4}", all.ppl_ratio());
 }
 
-// The same from Google's quantization-aware trained weights
-// (models/sources/gemma-4-e2b-it-qat.nix), rounded by `mlx-lm` to 4 bits in the groups of 32
-// they were trained for, against the same reference (the published model's): top-1 0.824,
-// mean KL 0.280, perplexity ratio 0.346. The trained weights themselves, in float32, are
-// 0.854 and 0.224 from it: most of what is left is that they are another model, not the
-// rounding. (And a better one at these texts, as the perplexity says: the reference, tuned
-// for chat, finds plain prose hard, at 57 to 82.)
+// Google's quantization-aware trained weights as MLX's 4 bits, exactly
+// (models/conversions/gemma-4-e2b-it-qat-mlx.nix), against their own reference: top-1 0.986,
+// mean KL 0.0007, perplexity ratio 1.0007. What is left is the arithmetic in 16-bit floats,
+// not the rounding: in float32 the trained weights are their reference.
 #[test]
-fn next_token_distributions_at_4_bits_trained_for_them_on_the_gpu_are_near_the_references() {
-    let Some(rows) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored) else {
+fn next_token_distributions_at_4_bits_trained_for_them_on_the_gpu_are_their_references() {
+    let Some(rows) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored, TRAINED) else {
         return;
     };
     let (_, _, all) = rows.last().unwrap();
-    assert!(all.top1() >= 0.80, "top-1 agreement {:.3}", all.top1());
-    assert!(all.mean_kl() <= 0.32, "mean KL {:.4}", all.mean_kl());
+    assert!(all.top1() >= 0.97, "top-1 agreement {:.3}", all.top1());
+    assert!(all.mean_kl() <= 0.005, "mean KL {:.4}", all.mean_kl());
+    assert!(
+        (all.ppl_ratio() - 1.0).abs() <= 0.02,
+        "perplexity ratio {:.4}",
+        all.ppl_ratio()
+    );
+}
+
+// The same against the published model's reference, as every other conversion is measured:
+// top-1 0.853, mean KL 0.225, perplexity ratio 0.335, where the trained weights in float32
+// are 0.854, 0.224 and 0.335, and `mlx-lm`'s rounding of them was 0.824, 0.280 and 0.346.
+// What is left is that they are another model, not the rounding. (And a better one at these
+// texts, as the perplexity says: the reference, tuned for chat, finds plain prose hard, at
+// 57 to 82.)
+#[test]
+fn next_token_distributions_at_4_bits_trained_for_them_on_the_gpu_are_near_the_published_references() {
+    let Some(rows) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored, PUBLISHED) else {
+        return;
+    };
+    let (_, _, all) = rows.last().unwrap();
+    assert!(all.top1() >= 0.83, "top-1 agreement {:.3}", all.top1());
+    assert!(all.mean_kl() <= 0.25, "mean KL {:.4}", all.mean_kl());
     assert!(all.ppl_ratio() <= 0.40, "perplexity ratio {:.4}", all.ppl_ratio());
 }
 

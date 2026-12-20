@@ -198,8 +198,16 @@
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           # Gemma 4 E2B rounded to 4 bits for MLX, read by the tests of barz on MLX.
           BARZ_GEMMA4_MLX = self.packages.${system pkgs}.gemma-4-e2b-it-mlx-4bit;
-          # The same from the quantization-aware trained weights.
+          # The same from the quantization-aware trained weights, exactly.
           BARZ_GEMMA4_MLX_QAT = self.packages.${system pkgs}.gemma-4-e2b-it-qat-mlx-4bit;
+          # Those weights as Google publishes them, and transformers' distributions on them
+          # in float32 over the reference texts: the reference a conversion of them is
+          # measured against, as the published model's is for its own.
+          BARZ_GEMMA4_QAT_HF = pkgs.callPackage ./models/sources/gemma-4-e2b-it-qat.nix { };
+          BARZ_GEMMA4_QAT_REFERENCE_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-reference.nix {
+            inherit (converters pkgs) litert-torch;
+            gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it-qat.nix { };
+          };
         };
 
       # What the checks run with: the toolchain, and all the test data. provable is not in
@@ -274,6 +282,8 @@
           "BARZ_GEMMA4_HF"
           "BARZ_GEMMA4_MLX"
           "BARZ_GEMMA4_MLX_QAT"
+          "BARZ_GEMMA4_QAT_HF"
+          "BARZ_GEMMA4_QAT_REFERENCE_TESTDATA"
           # 29 GB, and a model no phone runs.
           "BARZ_QWEN4_BUNDLE"
         ];
@@ -291,13 +301,21 @@
             name = "gemma-4-e2b-it-mlx-4bit";
             source = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
-          # The same from Google's quantization-aware trained weights, in the groups of 32
-          # they were trained for.
-          gemma-4-e2b-it-qat-mlx-4bit = pkgs.callPackage ./models/conversions/gemma-4-e2b-it-mlx.nix {
-            name = "gemma-4-e2b-it-qat-mlx-4bit";
-            source = pkgs.callPackage ./models/sources/gemma-4-e2b-it-qat.nix { };
-            groupSize = 32;
-          };
+          # Google's quantization-aware trained weights as MLX's 4 bits, nothing lost: what
+          # `mlx-lm` makes of them in the groups of 32 they were trained for, every matrix
+          # written again exactly from them.
+          gemma-4-e2b-it-qat-mlx-4bit =
+            let
+              source = pkgs.callPackage ./models/sources/gemma-4-e2b-it-qat.nix { };
+            in
+            pkgs.callPackage ./models/conversions/gemma-4-e2b-it-qat-mlx.nix {
+              inherit source;
+              rounded = pkgs.callPackage ./models/conversions/gemma-4-e2b-it-mlx.nix {
+                name = "gemma-4-e2b-it-qat-mlx-4bit-rounded";
+                inherit source;
+                groupSize = 32;
+              };
+            };
           # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
           # (scripts/ios). A stable toolchain from fenix, pinned by the lock.
           rust-ios =

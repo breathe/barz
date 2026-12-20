@@ -148,6 +148,12 @@ impl Measures {
         self.kl_sum / self.positions as f64
     }
 
+    /// The perplexity of the text's own next tokens: this model's, and the reference's.
+    pub fn ppl(&self) -> (f64, f64) {
+        let per = |nll: f64| (nll / self.positions as f64).exp();
+        (per(self.nll_barz), per(self.nll_ref))
+    }
+
     pub fn ppl_ratio(&self) -> f64 {
         ((self.nll_barz - self.nll_ref) / self.positions as f64).exp()
     }
@@ -197,19 +203,21 @@ pub fn measure(lm: &mut dyn CausalLm, texts: &[Text], tokenizer: &Tokenizer) -> 
     rows.push(("all decoded".to_string(), total, all));
 
     eprintln!(
-        "{:<28} {:>6} {:>6} {:>8} {:>8} {:>6} {:>9}",
-        "text", "tokens", "top-1", "KL mean", "KL max", "at", "ppl ratio"
+        "{:<28} {:>6} {:>6} {:>8} {:>8} {:>6} {:>9} {:>8} {:>8}",
+        "text", "tokens", "top-1", "KL mean", "KL max", "at", "ppl ratio", "ppl", "ref ppl"
     );
     for (name, tokens, m) in &rows {
         eprintln!(
-            "{:<28} {:>6} {:>6.3} {:>8.4} {:>8.3} {:>6} {:>9.4}",
+            "{:<28} {:>6} {:>6.3} {:>8.4} {:>8.3} {:>6} {:>9.4} {:>8.2} {:>8.2}",
             name,
             tokens,
             m.top1(),
             m.mean_kl(),
             m.kl_max,
             m.kl_max_at,
-            m.ppl_ratio()
+            m.ppl_ratio(),
+            m.ppl().0,
+            m.ppl().1
         );
     }
     rows

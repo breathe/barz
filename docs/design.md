@@ -545,22 +545,26 @@ its weights and code.
   other two are the published floats read whole and, for 8 bits, rounded at each load,
   which is their memory. Rounded at each load the 4 bits peaked at 9.3 GB.)
 - **Google's quantization-aware trained weights** (`models/sources/gemma-4-e2b-it-qat.nix`,
-  the 16-bit floats Google publishes as `gemma-4-E2B-it-qat-q4_0-unquantized`), rounded by
-  `mlx-lm` to 4 bits in the groups of 32 they were trained for
-  (`packages.gemma-4-e2b-it-qat-mlx-4bit`, 2.9 GB): against the same float reference, the
-  published model's, top-1 0.824 and mean KL 0.280, where the published weights rounded
-  are 0.746 and 0.599, and barz's bundle on LiteRT 0.755 and 0.595. The trained weights in
-  float32 are 0.854 and 0.224 from the reference, so rounding them costs a tenth of what
-  rounding the published ones does, and most of what is left is that they are another
-  model. (Its perplexity ratio, 0.35, says the same: the reference, tuned for chat, finds
-  plain prose hard, at 57 to 82, and this model less so.) Groups of 32 are half a bit a
-  weight more than groups of 64: decoding about 9% slower, 330 MB more.
+  the 16-bit floats Google publishes as `gemma-4-E2B-it-qat-q4_0-unquantized`), as MLX's 4
+  bits with nothing lost (`packages.gemma-4-e2b-it-qat-mlx-4bit`, 2.9 GB). Each group of 32
+  of them holds at most 16 values, on a grid of steps of its largest magnitude over 8 or
+  over 7: all 145 million groups are. MLX's 4 bits hold such a grid exactly, the step as
+  the scale and the lowest level as the bias, and `models/conversions/qat_exact.py` writes
+  every matrix so, from what `mlx-lm` converts, and checks it by dequantizing.
+  (`mlx-lm`'s rounding takes the scale from the group's range, and misses the grid
+  wherever the group does not reach both ends of it: three groups in five, by a quarter
+  of a step on average.)
 
-  And nothing need be lost: each group of 32 holds at most 16 values, on a grid of
-  steps of its largest magnitude over 8 or over 7, which MLX's 4 bits hold exactly (the
-  step as the scale, the lowest level as the bias). `mlx-lm`'s rounding takes the scale
-  from the group's range instead, and misses the grid wherever the group does not reach
-  both ends of it, three groups in five, by a quarter of a step on average.
+  Measured against their own reference (transformers on them in float32,
+  `BARZ_GEMMA4_QAT_REFERENCE_TESTDATA`): top-1 0.986, mean KL 0.0007, perplexity ratio
+  1.001, the arithmetic's 16 bits and no more; our decoder in float32 is the reference.
+  Against the published model's, as every other conversion is measured: top-1 0.853 and
+  mean KL 0.225, where the published weights rounded to 4 bits are 0.746 and 0.599, and
+  barz's bundle on LiteRT 0.755 and 0.595; through `mlx-lm`'s rounding the trained ones
+  were 0.824 and 0.280. What is left there is that they are another model. And on these
+  texts a better one: a perplexity of 8.5 where the published model's is 25.3 (tuned for
+  chat, it finds plain prose hard, at 57 to 82). Groups of 32 are half a bit a weight more
+  than groups of 64: decoding about 9% slower, 330 MB more.
 
   A prompt is read three times as fast: MLX computes only what is asked for, and a prefill
   asks for keys and values, which only the first 15 of the 35 layers make. Decoding with
@@ -761,11 +765,17 @@ in the log.
   bundle on the GPU only knowing a prefilled cache is not the decoded one.
 - **x86_64-linux passes shared with the gate** (through the binary cache), aarch64-linux
   checked. Keep, after the iOS app.
-- **MLX: the trained weights converted exactly.** Next: each group's grid read from the
-  quantization-aware trained weights and written as MLX's scale and bias, checked to give
-  back every weight, so the model at 4 bits is the trained one in float32 (top-1 0.854,
-  KL 0.224, against 0.824 and 0.280 through `mlx-lm`). Then, measured, which tensors are
-  worth more bits than 4.
+- **Prefill against decode, measured apart.** Next: the reference measures cut at points
+  through every text, past the window too, each prefilled to the cut and its next token
+  decoded, against the reference and against the same model's decoded distributions
+  there, so a difference between a prefilled cache and a decoded one shows by itself, not
+  inside the rounding's.
+- **A long conversation's reference.** Then: an agent conversation of a dozen turns and
+  more, tool calls and results, 16k and 32k tokens in the model's chat template, by
+  transformers in float32 in chunks; measured by depth (0-1k, 1-4k, 4-16k, 16-32k), and at
+  every tool call whether the model starts it and makes it. The references now stop at
+  982 tokens, and Gemma 4 E2B takes 131,072.
+- **MLX: which tensors are worth more bits than 4.** Measure, after those.
 - **MLX: images, and Qwen4.** Keep, after that.
 - **Android run, not only built.** Keep, when there is a device: the tests on it as
   `ios-tests` runs them on the phone (the binaries are built already), then Kotlin over
@@ -1250,3 +1260,11 @@ Each entry: the decision, why, and what it rests on. Newest last.
   faster and loads in a tenth of a second, on Macs only, each model's architecture ours to
   write. Then the weights: Google's quantization-aware trained ones, not the published
   ones rounded after training.
+- **The trained weights written exactly, not rounded again.** The quantization-aware
+  trained weights are already on a 4-bit grid in each group of 32; rounding them as
+  `mlx-lm` does, by each group's range, moved three groups in five off it, and cost a
+  mean KL of 0.056 against the published reference (0.280 against 0.224). Read off the
+  grid and written as MLX's scale and bias, the model at 4 bits is the trained model, KL
+  0.0007 from it. A reference for each source the tests measure from: a conversion is
+  judged against the weights it was made from, and models against each other by their
+  perplexity on the texts.
