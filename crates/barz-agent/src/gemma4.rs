@@ -1,13 +1,13 @@
 //! Gemma 4 as an agent's [`Format`]: its chat format, its images (preprocessed and encoded
-//! by the bundle's vision models, once per image), its tool grammar, and reading its turns.
+//! by its vision models on whichever runtime, once per image), its tool grammar, and reading its turns.
 
 use crate::{Error, Format, Image, LabelledBox, Media, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::{Bounded, Constraint, Unconstrained};
 use barz_gen::grammar::TokenTexts;
-use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
-use barz_gen::models::gemma4::{self, ToolGrammar, detection, image};
+use barz_gen::models::gemma4::image::{self, Vision};
+use barz_gen::models::gemma4::{self, ToolGrammar, detection};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -19,7 +19,7 @@ const STOP: [TokenId; 3] = [1, 106, 50];
 /// Gemma 4's part of an agent.
 pub struct Gemma4 {
     tokenizer: Tokenizer,
-    vision: Option<Gemma4Vision>,
+    vision: Option<Box<dyn Vision>>,
     /// The soft-token budget images are encoded at.
     budget: usize,
     /// Images encoded, by their pixels' address and size: an image is encoded once for as
@@ -56,9 +56,9 @@ impl std::fmt::Debug for Gemma4 {
 }
 
 impl Gemma4 {
-    /// Gemma 4 with `tokenizer` (the bundle's), and `vision` to take images (at `budget` soft
-    /// tokens each, one the bundle exports) or none to refuse them.
-    pub fn new(tokenizer: Tokenizer, vision: Option<Gemma4Vision>, budget: usize) -> Self {
+    /// Gemma 4 with `tokenizer` (the model's), and `vision` to take images (at `budget` soft
+    /// tokens each, one of theirs) or none to refuse them.
+    pub fn new(tokenizer: Tokenizer, vision: Option<Box<dyn Vision>>, budget: usize) -> Self {
         let tool_call = tokenizer.piece_to_id("<|tool_call>");
         Gemma4 {
             tokenizer,
@@ -123,10 +123,7 @@ impl Gemma4 {
             self.budget,
         )
         .map_err(|e| Error::Format(e.to_string()))?;
-        let encoded = vision
-            .encode(self.budget, &patches.patches, &patches.positions)
-            .map_err(|e| Error::Format(e.to_string()))?;
-        let rows: Vec<Arc<[f32]>> = encoded.valid_embeddings().map(Arc::from).collect();
+        let rows = vision.embed(&patches).map_err(|e| Error::Format(e.to_string()))?;
         self.encoded.insert(key, rows.clone());
         Ok(rows)
     }

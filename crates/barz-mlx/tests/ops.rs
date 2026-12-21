@@ -92,13 +92,12 @@ fn what_mlx_refuses_is_an_error() {
     );
 }
 
-#[test]
-fn a_compiled_function_computes_what_its_body_does_on_the_gpu() {
-    let s = Stream::new(Device::Gpu);
+fn a_compiled_function(device: Device) {
+    let s = Stream::new(device);
     let three = Array::scalar(3.0);
     // a times 3, plus b: for any shape, after being traced for one.
-    let function = Function::compile(move |inputs| {
-        let s = Stream::new(Device::Gpu);
+    let function = Function::compile(device, move |inputs| {
+        let s = Stream::new(device);
         Ok(vec![s.add(&s.multiply(&inputs[0], &three)?, &inputs[1])?])
     })
     .unwrap();
@@ -108,4 +107,15 @@ fn a_compiled_function_computes_what_its_body_does_on_the_gpu() {
         let out = function.call(&[&a, &b]).unwrap();
         assert_eq!(s.to_f32(&out[0]).unwrap(), vec![7.0; size]);
     }
+}
+
+#[test]
+fn a_compiled_function_computes_what_its_body_does_on_the_gpu() {
+    a_compiled_function(Device::Gpu);
+}
+
+/// Without a C++ compiler, which MLX would run to compile it.
+#[test]
+fn a_compiled_function_computes_what_its_body_does_on_the_cpu() {
+    a_compiled_function(Device::Cpu);
 }

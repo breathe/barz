@@ -14,10 +14,12 @@
 pub use crate::bundle::VisionOptions;
 use crate::bundle::{invalid, runtime};
 use crate::causal_lm::Result;
+use crate::models::gemma4::image::{Patches, Vision};
 use barz_litert::{
     Accelerators, Bool, CompileOptions, CompiledModel, CpuOptions, Environment, GpuOptions, TensorBuffer,
 };
 use barz_litertlm::Bundle;
+use std::sync::Arc;
 
 const ENCODER: &str = "tf_lite_vision_encoder";
 const ADAPTER: &str = "tf_lite_vision_adapter";
@@ -223,5 +225,16 @@ impl Gemma4Vision {
                 .map(|m| m.get())
                 .collect(),
         })
+    }
+}
+
+impl Vision for Gemma4Vision {
+    fn budgets(&self) -> Vec<usize> {
+        self.budgets()
+    }
+
+    fn embed(&mut self, image: &Patches) -> Result<Vec<Arc<[f32]>>> {
+        let encoded = self.encode(image.budget, &image.patches, &image.positions)?;
+        Ok(encoded.valid_embeddings().map(Arc::from).collect())
     }
 }

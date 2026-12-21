@@ -296,6 +296,11 @@
               "barz-gen.gemma4_vision_reference" = [
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+              ]
+              ++ mac [
+                "BARZ_GEMMA4_HF"
+                "BARZ_GEMMA4_MLX"
+                "BARZ_GEMMA4_MLX_QAT"
               ];
               "barz-gen.qwen4" = [ "BARZ_QWEN4_TOKENIZER_TESTDATA" ];
               "barz-gen.qwen4_chat" = [ "BARZ_QWEN4_CHAT_TESTDATA" ];

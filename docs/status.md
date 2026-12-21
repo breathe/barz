@@ -18,7 +18,6 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Models and backends
 
-- **Gemma 4's images on MLX.** The decoder takes text only; the vision models are LiteRT's.
 - **Qwen4 on MLX.**
 
 ## Conversation, tools and media

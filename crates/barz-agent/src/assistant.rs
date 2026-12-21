@@ -1,8 +1,8 @@
 //! An assistant: a model as an [`Agent`], opened from a configuration, that tells everything
 //! it does as events ([`crate::record`]). The model is a LiteRT-LM bundle, a file, which
 //! LiteRT runs; or a folder of a model as Hugging Face holds it, its weights in safetensors,
-//! which MLX runs, on macOS. Its family is what its tokenizer shows it to be ([`Family`]):
-//! Gemma 4 or Qwen4, with vision models where that runtime has them.
+//! which MLX runs, on a Mac's GPU. Its family is what its tokenizer shows it to be ([`Family`]):
+//! Gemma 4 or Qwen4, with its vision models if it has them.
 //!
 //! It is what an application opens, whatever it is written in: in Rust it registers its
 //! tools on [`Assistant::agent`] and tells events of its own through [`Assistant::events`];
@@ -17,6 +17,7 @@ use barz_gen::bundle::VisionOptions;
 use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::CausalLm;
 use barz_gen::chat::Effort;
+use barz_gen::models::gemma4::image::Vision;
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
 use barz_gen::models::qwen4::vision::{self as qwen4_vision, Qwen4Vision};
 use barz_gen::tokenizer::Tokenizer;
@@ -40,7 +41,7 @@ pub struct Config {
     pub threads: Option<u32>,
     /// The context length.
     pub max_positions: usize,
-    /// The soft tokens a photo is given: one of the bundle's budgets.
+    /// The soft tokens a photo is given: one of the model's budgets.
     pub image_tokens: usize,
     /// The most tokens one round of an answer may take.
     pub max_tokens: usize,
@@ -227,6 +228,10 @@ impl Source {
                 return Err(format!("{setting} is LiteRT's, and this model runs on MLX"));
             }
         }
+        // MLX's CPU has no kernels of its own for 16-bit floats: minutes an answer.
+        if config.device == Device::Cpu || !config.vision_on_gpu {
+            return Err("MLX runs a model on the GPU alone; on the CPU, LiteRT runs its bundle".into());
+        }
         let path = model.join("tokenizer.json");
         let bytes = std::fs::read(&path).map_err(|e| at(&path, e.to_string()))?;
         let tokenizer = Tokenizer::from_hf_json(&bytes).map_err(|e| at(&path, e.to_string()))?;
@@ -239,6 +244,18 @@ impl Source {
             Source::Folder => "mlx",
         }
     }
+}
+
+/// `vision`, if it takes a photo of as many tokens as `config` gives one.
+fn takes(config: &Config, vision: impl Vision + 'static) -> Result<Box<dyn Vision>, String> {
+    let budgets = vision.budgets();
+    if !budgets.contains(&config.image_tokens) {
+        return Err(format!(
+            "a photo of {} tokens; the model takes {budgets:?}",
+            config.image_tokens
+        ));
+    }
+    Ok(Box::new(vision))
 }
 
 /// The name of a device, as events tell it.
@@ -311,23 +328,32 @@ impl Assistant {
         Ok(agent)
     }
 
-    /// The model in the folder `config` names, on MLX. Gemma 4, its text alone.
+    /// The model in the folder `config` names, on MLX: Gemma 4, with its vision models if they
+    /// are there.
     #[cfg(all(feature = "mlx", target_os = "macos"))]
     fn on_mlx(config: &Config, events: &Events, tokenizer: Tokenizer, family: Family) -> Result<Loaded, String> {
+        use barz_gen::models::gemma4::mlx::vision::{self, Gemma4MlxVision};
         use barz_gen::models::gemma4::mlx::{self, Gemma4Mlx, Weights};
         if family != Family::Gemma4 {
             return Err(format!("barz does not run {} on MLX", family.name()));
         }
-        let gpu = config.device == Device::Gpu;
-        let lm = events.loading("decoder", device(gpu), || {
+        let at = |e: barz_gen::causal_lm::Error| format!("{}: {e}", config.model.display());
+        let lm = events.loading("decoder", device(true), || {
             let options = mlx::Options {
-                device: if gpu { mlx::Device::Gpu } else { mlx::Device::Cpu },
+                device: mlx::Device::Gpu,
                 weights: Weights::Stored,
                 max_positions: config.max_positions,
             };
-            Gemma4Mlx::load(&config.model, options).map_err(|e| format!("{}: {e}", config.model.display()))
+            Gemma4Mlx::load(&config.model, options).map_err(at)
         })?;
-        let format = Gemma4::new(tokenizer, None, config.image_tokens).thinking_tokens(config.thinking_tokens);
+        let mut vision: Option<Box<dyn Vision>> = None;
+        if vision::present(&config.model).map_err(at)? {
+            let loaded = events.loading("vision", device(true), || {
+                Gemma4MlxVision::load(&config.model, mlx::Device::Gpu, Weights::Stored).map_err(at)
+            })?;
+            vision = Some(takes(config, loaded)?);
+        }
+        let format = Gemma4::new(tokenizer, vision, config.image_tokens).thinking_tokens(config.thinking_tokens);
         Ok((Box::new(lm), Box::new(format)))
     }
 
@@ -380,13 +406,7 @@ impl Assistant {
                     };
                     Gemma4Vision::load(bundle, options).map_err(|e| e.to_string())
                 })?;
-                if !vision.budgets().contains(&config.image_tokens) {
-                    return Err(format!(
-                        "a photo of {} tokens; the bundle takes {:?}",
-                        config.image_tokens,
-                        vision.budgets()
-                    ));
-                }
+                let vision = takes(config, vision)?;
                 Box::new(
                     Gemma4::new(tokenizer, Some(vision), config.image_tokens).thinking_tokens(config.thinking_tokens),
                 )

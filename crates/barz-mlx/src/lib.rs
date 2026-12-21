@@ -287,11 +287,17 @@ unsafe extern "C" fn drop_body(body: *mut c_void) {
 }
 
 impl Function {
-    /// `body`, compiled. It is run when first called, to be traced, and then not again.
-    pub fn compile(body: impl Fn(&[Array]) -> Result<Vec<Array>> + 'static) -> Result<Function> {
+    /// `body`, its operations compiled into one for `device`, which is where they run. It is
+    /// run when first called, to be traced, and then not again. On the CPU it is left as it
+    /// is, run at every call: MLX compiles there by running the machine's C++ compiler, which
+    /// an application's user has none of.
+    pub fn compile(device: Device, body: impl Fn(&[Array]) -> Result<Vec<Array>> + 'static) -> Result<Function> {
         handle_errors();
         let body: *mut Body = Box::into_raw(Box::new(Box::new(body)));
         let plain = unsafe { sys::mlx_closure_new_func_payload(Some(call_body), body.cast(), Some(drop_body)) };
+        if device == Device::Cpu {
+            return Ok(Function(plain));
+        }
         let mut compiled = Function(unsafe { sys::mlx_closure_new() });
         let status = unsafe { sys::mlx_compile(&mut compiled.0, plain, true) };
         unsafe { sys::mlx_closure_free(plain) };
@@ -394,6 +400,8 @@ impl Stream {
         less_equal => mlx_less_equal;
         /// The smaller of the two, element by element.
         minimum => mlx_minimum;
+        /// The larger of the two, element by element.
+        maximum => mlx_maximum;
         logical_and => mlx_logical_and;
     }
 

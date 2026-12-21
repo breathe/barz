@@ -87,8 +87,9 @@ thinking).
 
 `mlx-lm` converts a source in a build with no network
 (`models/conversions/gemma-4-e2b-it-mlx.nix`), the matrices rounded to 4 bits in groups of a
-given size (MLX's affine quantization: each group a scale and a bias), the rest as published;
-the vision and audio models left out.
+given size (MLX's affine quantization: each group a scale and a bias), the rest as published.
+It leaves out the vision models and their settings, which `with_vision.py` puts back as the
+source has them, in 16-bit floats; the audio models stay out.
 
 Weights trained to be rounded are not rounded again. Google's quantization-aware trained
 Gemma 4 (`models/sources/gemma-4-e2b-it-qat.nix`, its 16-bit floats) holds at most 16 values
@@ -208,9 +209,12 @@ for all).
 `barz_gen::models::gemma4::mlx` (barz-gen's `mlx` feature, macOS only) is Gemma 4's text
 decoder, the architecture in Rust, after `mlx-lm`'s `gemma4_text.py` and transformers'
 `Gemma4TextModel`, as a `CausalLm` like any other, its weights read from safetensors. MLX
-has no file of a compiled graph as LiteRT has; a model is its weights and code. It reads the weights as Google publishes them
-or as `mlx-lm` converts them (the exact conversion included), held as stored, widened to
-float32 (the float reference's arithmetic), or quantized at load.
+has no file of a compiled graph as LiteRT has; a model is its weights and code. It reads the
+weights as Google publishes them or as `mlx-lm` converts them (the exact conversion
+included), held as stored, widened to float32 (the float reference's arithmetic), or
+quantized at load. An image's rows go in where tokens would, unscaled, with `<pad>` standing
+for each in the per-layer embedding. Its vision models are written out the same way
+(`mlx::vision::Gemma4MlxVision`, after transformers' `Gemma4VisionModel`).
 
 ### The assistant, opened
 
@@ -218,13 +222,14 @@ float32 (the float reference's arithmetic), or quantized at load.
 `barz_agent::Agent`, opened from a JSON configuration, telling everything it does as events.
 The configuration's `model` is a path, and what is there says the runtime: a file is a
 LiteRT-LM bundle, for LiteRT; a folder is a model as Hugging Face holds it (`config.json`,
-`tokenizer.json`, `model.safetensors`, published or converted by `mlx-lm`), for MLX, on
-macOS. Above that the two are one: the agent holds its model as a `Box<dyn CausalLm>`.
+`tokenizer.json`, `model.safetensors`, published or converted by `mlx-lm`), for MLX, on a
+Mac's GPU. Above that the two are one: the agent holds its model as a `Box<dyn CausalLm>`.
 Its family is the one whose marks the model's tokenizer has (`Family::of`): Gemma 4 or
-Qwen4, with vision models if its bundle has them (on MLX, Gemma 4's text alone). The
+Qwen4 (on MLX, Gemma 4 alone), with its vision models if they are there. The
 `session` event says the family and the runtime, and nothing in the configuration does.
 What a family or a runtime lacks is refused in words, a setting that only LiteRT has
-(`threads`, `gpu_cache`, `xnnpack_weight_cache`) given with a folder among them. It has no
+(`threads`, `gpu_cache`, `xnnpack_weight_cache`, a `device` of `cpu`) given with a folder
+among them. It has no
 tools of its own. The configuration names, among the rest, `device`, `thinking`, `effort`
 and `image_tokens`.
 
@@ -311,9 +316,12 @@ Gemma 4's image input is specified by what transformers does, and barz reproduce
   the image.
 
 `models::gemma4::image` does the size policy, resize, patches and positions in Rust, from
-decoded RGB8 (decoding JPEG or PNG is the caller's). `litert::vision::Gemma4Vision` runs the
+decoded RGB8 (decoding JPEG or PNG is the caller's). What runs them is an `image::Vision`,
+one a runtime: `litert::vision::Gemma4Vision` runs the
 bundle's encoder at any exported budget (70, 140, 280 soft tokens), on the CPU or the GPU in
-fp32, then the adapter and the end-of-image embedding. `gemma4::expand_images` writes the
+fp32, then the adapter and the end-of-image embedding; `mlx::vision::Gemma4MlxVision` runs
+only the image's own patches, which is the same computation with no padding to mask, at any
+of the family's budgets. `gemma4::expand_images` writes the
 image's rows into the prompt. `barz_agent::gemma4::Gemma4` encodes each image once.
 
 ### Qwen4's images

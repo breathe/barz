@@ -10,6 +10,8 @@
 //! this. Not on aarch64-linux, which has no converter.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 
+use barz_gen::causal_lm::CausalLm;
+use barz_gen::models::gemma4::image::{Patches, Vision};
 use barz_testing::absent;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -341,17 +343,21 @@ fn reference_is_well_formed() {
 
 /// How close barz's image embeddings came to transformers' over every case: per case the mean
 /// of its rows' cosine similarities, each row's, and how many rows are below 0.9.
-#[cfg(feature = "litert")]
 struct Closeness {
     worst_mean: f64,
     worst_row: f64,
     most_rows_below_0_9: usize,
 }
 
-/// barz's vision models from the bundle (`Gemma4Vision`) on `accelerators`, against
-/// transformers' vision tower and projection: each image at each budget, from the processor's
-/// own pixels and positions, so only the models are compared. Asserts the valid soft tokens'
-/// count of each case and the end-of-image embedding (cosine ≥ 0.9999); prints each case.
+/// Between 1, the same direction, and -1.
+fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
+    dot / (norm(a) * norm(b))
+}
+
+/// The bundle's vision models (`Gemma4Vision`) on `accelerators` compared ([`compare`]), and
+/// its end-of-image embedding asserted (cosine ≥ 0.9999).
 #[cfg(feature = "litert")]
 fn compare_vision_models(accelerators: barz_litert::Accelerators) -> Closeness {
     use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
@@ -367,11 +373,17 @@ fn compare_vision_models(accelerators: barz_litert::Accelerators) -> Closeness {
     } else {
         barz_testing::on_gpu_hardware(|| Gemma4Vision::load(&bundle, options).unwrap())
     };
-    let cosine = |a: &[f32], b: &[f32]| {
-        let dot: f64 = a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum();
-        let norm = |v: &[f32]| v.iter().map(|x| (*x as f64).powi(2)).sum::<f64>().sqrt();
-        dot / (norm(a) * norm(b))
-    };
+    let closeness = compare(&mut vision, &data);
+    let eoi = cosine(vision.end_of_image(), &data.eoi_embedding);
+    eprintln!("end of image: cosine {eoi:.6}");
+    assert!(eoi >= 0.9999, "the end-of-image embedding: cosine {eoi}");
+    closeness
+}
+
+/// Vision models against transformers' vision tower and projection: each image at each budget,
+/// from the processor's own pixels and positions, so only the models are compared. Asserts
+/// the soft tokens' count of each case; prints each.
+fn compare(vision: &mut dyn Vision, data: &Data) -> Closeness {
     let mut closeness = Closeness {
         worst_mean: 1.0,
         worst_row: 1.0,
@@ -381,16 +393,24 @@ fn compare_vision_models(accelerators: barz_litert::Accelerators) -> Closeness {
         if !vision.budgets().contains(&p.max_soft_tokens) {
             continue;
         }
-        let positions: Vec<i32> = p.positions.iter().flatten().copied().collect();
-        let image = vision.encode(p.max_soft_tokens, &p.pixel_values(), &positions).unwrap();
-        let valid = image.valid.iter().filter(|v| **v).count();
+        let embedded = vision
+            .embed(&Patches {
+                budget: p.max_soft_tokens,
+                width: p.width,
+                height: p.height,
+                patches: p.pixel_values(),
+                positions: p.positions.iter().flatten().copied().collect(),
+                soft_tokens: p.num_soft_tokens,
+            })
+            .unwrap();
+        let valid = embedded.len();
         assert_eq!(
             valid, p.num_soft_tokens,
             "{} at {}: valid soft tokens",
             p.image, p.max_soft_tokens
         );
-        let rows: Vec<f64> = image
-            .valid_embeddings()
+        let rows: Vec<f64> = embedded
+            .iter()
             .zip(p.embeddings.as_chunks::<EMBEDDING_WIDTH>().0)
             .map(|(a, b)| cosine(a, b))
             .collect();
@@ -398,16 +418,13 @@ fn compare_vision_models(accelerators: barz_litert::Accelerators) -> Closeness {
         let worst = rows.iter().copied().fold(1.0f64, f64::min);
         let below = rows.iter().filter(|c| **c < 0.9).count();
         eprintln!(
-            "{:>6} at {:>3}: {valid:>3} soft tokens, row cosine mean {mean:.4}, worst {worst:.4}, below 0.9 {below}",
+            "{:>6} at {:>3}: {valid:>3} soft tokens, row cosine mean {mean:.6}, worst {worst:.6}, below 0.9 {below}",
             p.image, p.max_soft_tokens
         );
         closeness.worst_mean = closeness.worst_mean.min(mean);
         closeness.worst_row = closeness.worst_row.min(worst);
         closeness.most_rows_below_0_9 = closeness.most_rows_below_0_9.max(below);
     }
-    let eoi = cosine(vision.end_of_image(), &data.eoi_embedding);
-    eprintln!("end of image: cosine {eoi:.6}");
-    assert!(eoi >= 0.9999, "the end-of-image embedding: cosine {eoi}");
     closeness
 }
 
@@ -567,7 +584,6 @@ fn image_prompts_match_the_processor() {
 /// Teacher-forced measures over a run of positions, as the text reference's (gemma4_reference.rs):
 /// top-1 agreement, KL(reference || barz) over the reference's top tokens plus one bucket for
 /// the rest, and barz's mean NLL of the actual next tokens against the reference's.
-#[cfg(feature = "litert")]
 #[derive(Default)]
 struct Measures {
     positions: usize,
@@ -577,7 +593,6 @@ struct Measures {
     nll_ref: f64,
 }
 
-#[cfg(feature = "litert")]
 impl Measures {
     fn add(&mut self, r: &Reference, p: usize, logits: &[f32]) {
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -615,21 +630,11 @@ impl Measures {
     }
 }
 
-/// barz's whole image path against transformers: each reference image prompt from its PNG,
-/// preprocessed, encoded by the bundle's vision models, expanded and prefilled, then the
-/// reference's answer decoded token by token, measured at every answer position. Returns the
-/// measures over every answer position.
+/// The bundle's models over the image prompts ([`measure_image_prompts`]).
 #[cfg(feature = "litert")]
-fn measure_image_prompts(device: barz_gen::bundle::Device) -> Measures {
+fn measure_bundle(device: barz_gen::bundle::Device) -> Measures {
     use barz_gen::bundle::{BundleLm, Device, Options};
-    use barz_gen::causal_lm::{CausalLm, Input};
-    use barz_gen::chat::{Content, Conversation, Message, Part, Role};
     use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, VisionOptions};
-    use barz_gen::models::gemma4::{self, image};
-    use std::sync::Arc;
-    let data = load(&barz_testing::data_path(VAR));
-    let cases: Value =
-        serde_json::from_slice(&std::fs::read(barz_testing::data_path(VAR).join("cases.json")).unwrap()).unwrap();
     let bundle =
         barz_litertlm::Bundle::open(barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
     let tokenizer = barz_gen::tokenizer::Tokenizer::from_bundle(&bundle).unwrap();
@@ -659,6 +664,25 @@ fn measure_image_prompts(device: barz_gen::bundle::Device) -> Measures {
             )
         })
     };
+    measure_image_prompts(&mut vision, &mut lm, &tokenizer, MAX_IMAGE_PROMPT_KL)
+}
+
+/// barz's whole image path against transformers: each reference image prompt from its PNG,
+/// preprocessed, encoded by `vision`, expanded and prefilled, then the reference's answer
+/// decoded token by token, measured at every answer position; no prompt's mean KL over
+/// `most_kl`. Returns the measures over every answer position.
+fn measure_image_prompts(
+    vision: &mut dyn Vision,
+    lm: &mut dyn CausalLm,
+    tokenizer: &barz_gen::tokenizer::Tokenizer,
+    most_kl: f64,
+) -> Measures {
+    use barz_gen::causal_lm::Input;
+    use barz_gen::chat::{Content, Conversation, Message, Part, Role};
+    use barz_gen::models::gemma4::{self, image};
+    let data = load(&barz_testing::data_path(VAR));
+    let cases: Value =
+        serde_json::from_slice(&std::fs::read(barz_testing::data_path(VAR).join("cases.json")).unwrap()).unwrap();
     let mut all = Measures::default();
     for r in &data.references {
         let test_image = data.images.iter().find(|i| i.name == r.image).unwrap();
@@ -672,10 +696,7 @@ fn measure_image_prompts(device: barz_gen::bundle::Device) -> Measures {
             r.max_soft_tokens,
         )
         .unwrap();
-        let encoded = vision
-            .encode(r.max_soft_tokens, &patches.patches, &patches.positions)
-            .unwrap();
-        let rows: Vec<Arc<[f32]>> = encoded.valid_embeddings().map(Arc::from).collect();
+        let rows = vision.embed(&patches).unwrap();
         let mut message = Message::text(Role::User, "");
         let question = cases["questions"][&r.image].as_str().unwrap();
         message.content = Content::Parts(vec![Part::Image, Part::Text(question.into())]);
@@ -717,7 +738,7 @@ fn measure_image_prompts(device: barz_gen::bundle::Device) -> Measures {
             m.ppl_ratio()
         );
         assert!(
-            m.mean_kl() <= MAX_IMAGE_PROMPT_KL,
+            m.mean_kl() <= most_kl,
             "{} at {}: mean KL {:.4}",
             r.image,
             r.max_soft_tokens,
@@ -745,7 +766,7 @@ fn image_prompts_on_the_cpu_match_the_reference() {
     if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") {
         return;
     }
-    assert_image_measures(&measure_image_prompts(barz_gen::bundle::Device::Cpu));
+    assert_image_measures(&measure_bundle(barz_gen::bundle::Device::Cpu));
 }
 
 #[cfg(feature = "litert")]
@@ -754,7 +775,7 @@ fn image_prompts_on_the_gpu_match_the_reference() {
     if absent(VAR) || absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
         return;
     }
-    assert_image_measures(&measure_image_prompts(barz_gen::bundle::Device::Gpu));
+    assert_image_measures(&measure_bundle(barz_gen::bundle::Device::Gpu));
 }
 
 // Measured on the M5 over the reference's 206 answer positions (its own greedy answers, so
@@ -763,16 +784,12 @@ fn image_prompts_on_the_gpu_match_the_reference() {
 // zeroed, top-1 0.636 and mean KL 1.72; scaled by sqrt(1536) as text embeddings are, 0.612
 // and 1.63; no prompt's mean KL then below 0.92.
 /// The least top-1 agreement over every answer position.
-#[cfg(feature = "litert")]
 const MIN_IMAGE_TOP1: f64 = 0.75;
 /// The largest mean KL(reference || barz) over every answer position, in nats.
-#[cfg(feature = "litert")]
 const MAX_IMAGE_KL: f64 = 0.55;
 /// The largest mean KL of any one image prompt.
-#[cfg(feature = "litert")]
 const MAX_IMAGE_PROMPT_KL: f64 = 0.8;
 
-#[cfg(feature = "litert")]
 fn assert_image_measures(m: &Measures) {
     assert!(m.top1() >= MIN_IMAGE_TOP1, "top-1 agreement {:.3}", m.top1());
     assert!(m.mean_kl() <= MAX_IMAGE_KL, "mean KL {:.4}", m.mean_kl());
@@ -837,4 +854,77 @@ fn describes_an_image_through_a_session() {
     eprintln!("answer: {answer:?}");
     let lower = answer.to_lowercase();
     assert!(lower.contains("coffee") || lower.contains("cup"), "answered {answer:?}");
+}
+
+/// Gemma 4 on MLX over the same images and image prompts, its vision models and its decoder.
+#[cfg(all(feature = "mlx", target_os = "macos"))]
+mod mlx {
+    use super::*;
+    use barz_gen::models::gemma4::mlx::vision::{self, Gemma4MlxVision};
+    use barz_gen::models::gemma4::mlx::{Device, Gemma4Mlx, Options, Weights};
+    use barz_gen::tokenizer::Tokenizer;
+
+    /// The model in the folder `var` names: its vision models' closeness to the reference,
+    /// and the measures of its answers.
+    fn measured(var: &str, weights: Weights, most_kl: f64) -> Option<(Closeness, Measures)> {
+        if absent(VAR) || absent(var) {
+            return None;
+        }
+        let dir = barz_testing::data_path(var);
+        assert!(vision::present(&dir).unwrap(), "{var} has no vision models");
+        let mut vision = Gemma4MlxVision::load(&dir, Device::Gpu, weights).unwrap();
+        let closeness = compare(&mut vision, &load(&barz_testing::data_path(VAR)));
+        let options = Options {
+            device: Device::Gpu,
+            weights,
+            max_positions: 1024,
+        };
+        let mut lm = Gemma4Mlx::load(&dir, options).unwrap();
+        let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
+        let measures = measure_image_prompts(&mut vision, &mut lm, &tokenizer, most_kl);
+        Some((closeness, measures))
+    }
+
+    // Measured on the M5: every case's mean row cosine at least 0.99996, a row's at least
+    // 0.997; every answer's top token the reference's, no prompt's mean KL over 0.0002.
+    #[test]
+    fn images_in_float32_on_the_gpu_are_the_references() {
+        let Some((c, m)) = measured("BARZ_GEMMA4_HF", Weights::Float32, 0.01) else {
+            return;
+        };
+        assert!(c.worst_mean >= 0.9999, "a case's mean row cosine {:.6}", c.worst_mean);
+        assert!(c.worst_row >= 0.99, "a row's cosine {:.6}", c.worst_row);
+        assert!(m.top1() >= 0.98, "top-1 agreement {:.3}", m.top1());
+    }
+
+    /// The architecture as written is the reference's: what the GPU's rows are off by is its
+    /// kernels'. Measured on the M5: every row's cosine 1.0000000.
+    #[test]
+    fn vision_models_in_float32_on_the_cpu_are_the_references() {
+        if absent(VAR) || absent("BARZ_GEMMA4_HF") {
+            return;
+        }
+        let dir = barz_testing::data_path("BARZ_GEMMA4_HF");
+        let mut vision = Gemma4MlxVision::load(&dir, Device::Cpu, Weights::Float32).unwrap();
+        let c = compare(&mut vision, &load(&barz_testing::data_path(VAR)));
+        assert!(c.worst_row >= 0.999999, "a row's cosine {:.7}", c.worst_row);
+    }
+
+    #[test]
+    fn images_at_4_bits_on_the_gpu_are_near_the_references() {
+        let Some((c, m)) = measured("BARZ_GEMMA4_MLX", Weights::Stored, MAX_IMAGE_PROMPT_KL) else {
+            return;
+        };
+        assert!(c.worst_row >= 0.95, "a row's cosine {:.4}", c.worst_row);
+        assert_image_measures(&m);
+    }
+
+    #[test]
+    fn images_at_4_bits_trained_for_them_on_the_gpu_are_near_the_references() {
+        let Some((c, m)) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored, MAX_IMAGE_PROMPT_KL) else {
+            return;
+        };
+        assert!(c.worst_row >= 0.95, "a row's cosine {:.4}", c.worst_row);
+        assert_image_measures(&m);
+    }
 }

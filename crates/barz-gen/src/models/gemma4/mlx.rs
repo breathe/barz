@@ -1,4 +1,4 @@
-//! Gemma 4's text decoder on MLX, written out: MLX has no file of a compiled graph as a
+//! Gemma 4 on MLX: its text decoder here, its vision models in [`vision`]. Both are written out: MLX has no file of a compiled graph as a
 //! LiteRT-LM bundle is, so the architecture is this code and the model is its weights, the
 //! safetensors Google publishes. It follows `mlx-lm`'s `gemma4_text.py` and transformers'
 //! `Gemma4TextModel`, for the models with per-layer inputs and no experts (E2B, E4B).
@@ -22,7 +22,9 @@
 //! are written into it in place. What is past the position is room, so the cache is cut back
 //! to any position ([`CausalLm::truncate`]) by moving the position.
 
-use crate::causal_lm::{CausalLm, Choice, Error, Result, Saved};
+pub mod vision;
+
+use crate::causal_lm::{CausalLm, Choice, Error, Input, Result, Saved};
 use crate::constraint::Allowed;
 use crate::sampler::Sampler;
 use crate::tokenizer::TokenId;
@@ -58,6 +60,12 @@ fn runtime(error: barz_mlx::Error) -> Error {
 
 fn invalid(what: impl Into<String>) -> Error {
     Error::Invalid(what.into())
+}
+
+/// `config.json` of the model in `dir`.
+fn config(dir: &Path) -> Result<serde_json::Value> {
+    let bytes = std::fs::read(dir.join("config.json")).map_err(|e| invalid(format!("config.json: {e}")))?;
+    serde_json::from_slice(&bytes).map_err(|e| invalid(format!("config.json: {e}")))
 }
 
 /// A matrix, `[out, in]`, as floats or quantized: a linear layer without a bias, or an
@@ -160,25 +168,32 @@ struct Fused {
     capped: Function,
 }
 
+/// GELU (by its tanh approximation) of the first input, times the second, in one kernel;
+/// `number` makes a constant in the type of its inputs.
+fn gated(device: Device, number: impl Fn(f32) -> Result<Array>) -> Result<Function> {
+    let (cubic, root) = (number(0.044715)?, number((2.0 / std::f32::consts::PI).sqrt())?);
+    let (half, one) = (number(0.5)?, number(1.0)?);
+    Function::compile(device, move |inputs| {
+        let s = Stream::new(device);
+        let x = &inputs[0];
+        let cube = s.multiply(&s.multiply(x, x)?, x)?;
+        let inner = s.add(x, &s.multiply(&cubic, &cube)?)?;
+        let tanh = s.tanh(&s.multiply(&root, &inner)?)?;
+        let gelu = s.multiply(&s.multiply(&half, x)?, &s.add(&one, &tanh)?)?;
+        Ok(vec![s.multiply(&gelu, &inputs[1])?])
+    })
+    .map_err(runtime)
+}
+
 impl Fused {
     fn new(device: Device, number: impl Fn(f32) -> Result<Array>, softcap: f32) -> Result<Fused> {
-        let (cubic, root) = (number(0.044715)?, number((2.0 / std::f32::consts::PI).sqrt())?);
-        let (half, one, cap) = (number(0.5)?, number(1.0)?, number(softcap)?);
-        let gated = Function::compile(move |inputs| {
-            let s = Stream::new(device);
-            let x = &inputs[0];
-            let cube = s.multiply(&s.multiply(x, x)?, x)?;
-            let inner = s.add(x, &s.multiply(&cubic, &cube)?)?;
-            let tanh = s.tanh(&s.multiply(&root, &inner)?)?;
-            let gelu = s.multiply(&s.multiply(&half, x)?, &s.add(&one, &tanh)?)?;
-            Ok(vec![s.multiply(&gelu, &inputs[1])?])
-        });
-        let capped = Function::compile(move |inputs| {
+        let cap = number(softcap)?;
+        let capped = Function::compile(device, move |inputs| {
             let s = Stream::new(device);
             Ok(vec![s.multiply(&s.tanh(&s.divide(&inputs[0], &cap)?)?, &cap)?])
         });
         Ok(Fused {
-            gated: gated.map_err(runtime)?,
+            gated: gated(device, number)?,
             capped: capped.map_err(runtime)?,
         })
     }
@@ -239,6 +254,18 @@ pub struct Gemma4Mlx {
     ahead: Option<Ahead>,
 }
 
+/// `<pad>`.
+const PAD: i32 = 0;
+
+/// Inputs as the decoder reads them.
+struct Read {
+    /// The tokens, `[1, count]`.
+    ids: Array,
+    /// Where an embedding was given in a token's place (1, else 0: `[1, count, 1]`), and those
+    /// embeddings (`[1, count, hidden]`), if any was.
+    given: Option<(Array, Array)>,
+}
+
 /// The decoder run over `token` at the position, started on the GPU and not waited for: the
 /// logits after it. Its keys and values are in the cache already, past the position, where
 /// another token's would be written over them.
@@ -253,9 +280,7 @@ impl Gemma4Mlx {
     /// publishes it on Hugging Face, or as `mlx-lm` converts that, its matrices rounded
     /// already, which is then how they are held ([`Weights::Stored`]).
     pub fn load(dir: &Path, options: Options) -> Result<Self> {
-        let config = std::fs::read(dir.join("config.json")).map_err(|e| invalid(format!("config.json: {e}")))?;
-        let config: serde_json::Value =
-            serde_json::from_slice(&config).map_err(|e| invalid(format!("config.json: {e}")))?;
+        let config = config(dir)?;
         let text = &config["text_config"];
         let int = |name: &str| {
             text[name]
@@ -493,28 +518,59 @@ impl Gemma4Mlx {
         all
     }
 
-    /// Appends `tokens` to the cache; the logits after the last of them if `logits`.
-    fn run(&mut self, tokens: &[TokenId], logits: bool) -> Result<()> {
-        if tokens.is_empty() {
+    /// `inputs` as the decoder reads them. At an embedding stands `<pad>` as the token, as
+    /// transformers has it: the narrow per-layer embedding there is `<pad>`'s.
+    fn read(&self, inputs: &[Input]) -> Result<Read> {
+        let count = inputs.len() as i32;
+        let ids: Vec<i32> = inputs.iter().map(|i| i.token().map_or(PAD, |t| t as i32)).collect();
+        if let Some(token) = ids.iter().find(|&&t| t as usize >= self.vocabulary) {
+            return Err(invalid(format!("token {token} is past the vocabulary")));
+        }
+        let mut given = None;
+        if inputs.iter().any(|i| i.token().is_none()) {
+            let width = self.hidden as usize;
+            let mut rows = vec![0.0; inputs.len() * width];
+            let mut there = vec![0; inputs.len()];
+            for ((input, row), there) in inputs.iter().zip(rows.chunks_exact_mut(width)).zip(&mut there) {
+                if let Input::Embedding(embedding) = input {
+                    if embedding.len() != width {
+                        return Err(invalid(format!(
+                            "an embedding of {} numbers; the model's are {width}",
+                            embedding.len()
+                        )));
+                    }
+                    row.copy_from_slice(embedding);
+                    *there = 1;
+                }
+            }
+            given = Some((
+                Array::from_i32(&there, &[1, count, 1]),
+                Array::from_f32(&rows, &[1, count, self.hidden]),
+            ));
+        }
+        Ok(Read {
+            ids: Array::from_i32(&ids, &[1, count]),
+            given,
+        })
+    }
+
+    /// Appends `inputs` to the cache; the logits after the last of them if `logits`.
+    fn run(&mut self, inputs: &[Input], logits: bool) -> Result<()> {
+        if inputs.is_empty() {
             return Ok(());
         }
-        let (start, count) = (self.position, tokens.len());
+        let (start, count) = (self.position, inputs.len());
         if start + count > self.max_positions {
             return Err(Error::ContextFull {
                 needed: start + count,
                 max: self.max_positions,
             });
         }
-        if let Some(token) = tokens.iter().find(|&&t| t as usize >= self.vocabulary) {
-            return Err(invalid(format!("token {token} is past the vocabulary")));
-        }
+        let read = self.read(inputs)?;
         let last = match self.ahead.take() {
-            Some(ahead) if logits && tokens == [ahead.token] => Some(ahead.logits),
+            Some(ahead) if logits && *inputs == [Input::Token(ahead.token)] => Some(ahead.logits),
             _ => {
-                let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-                let (caches, last) = self
-                    .forward(&Array::from_i32(&ids, &[1, count as i32]), start, logits)
-                    .map_err(runtime)?;
+                let (caches, last) = self.forward(&read, start, logits).map_err(runtime)?;
                 self.cache = caches.into_iter().map(Some).collect();
                 last
             }
@@ -624,15 +680,24 @@ impl Gemma4Mlx {
         s.slice_update(cached, new, &[0, 0, start, 0], &[1, 1, total, width])
     }
 
-    /// The decoder over `ids` (`[1, count]`) at positions `start..`: every caching layer's
-    /// keys and values with these written in, and the last position's logits if asked.
-    fn forward(&self, ids: &Array, start: usize, logits: bool) -> barz_mlx::Result<(Vec<Cached>, Option<Array>)> {
+    /// The decoder over `read` at positions `start..`: every caching layer's keys and values
+    /// with these written in, and the last position's logits if asked.
+    fn forward(&self, read: &Read, start: usize, logits: bool) -> barz_mlx::Result<(Vec<Cached>, Option<Array>)> {
         let s = &self.s;
+        let ids = &read.ids;
         let count = ids.shape()[1];
         let total = start as i32 + count;
         let layer_count = self.layers.len() as i32;
 
         let mut h = s.multiply(&self.embedding.rows(s, ids)?, &self.numbers.embedding)?;
+        if let Some((there, rows)) = &read.given {
+            // As they are: only a token's embedding is scaled.
+            h = s.select(
+                &s.astype(there, dtype::MLX_BOOL)?,
+                &s.astype(rows, self.numbers.embedding.dtype())?,
+                &h,
+            )?;
+        }
         // The per-layer inputs: each token's own, and a projection of its embedding.
         let split = [1, count, layer_count, self.per_layer];
         let own = s.multiply(
@@ -794,11 +859,19 @@ impl CausalLm for Gemma4Mlx {
     }
 
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
-        self.run(tokens, false)
+        self.run(&Input::tokens(tokens), false)
     }
 
     fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
-        self.run(&[token], true)?;
+        self.decode_input(&Input::Token(token))
+    }
+
+    fn prefill_inputs(&mut self, inputs: &[Input]) -> Result<()> {
+        self.run(inputs, false)
+    }
+
+    fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
+        self.run(std::slice::from_ref(input), true)?;
         Ok(&self.logits)
     }
 
@@ -819,8 +892,8 @@ impl CausalLm for Gemma4Mlx {
         let logits = match self.ahead.take() {
             Some(ahead) if ahead.token == token => ahead.logits,
             _ => {
-                let ids = Array::from_i32(&[token as i32], &[1, 1]);
-                let (caches, logits) = self.forward(&ids, start, true).map_err(runtime)?;
+                let read = self.read(&[Input::Token(token)])?;
+                let (caches, logits) = self.forward(&read, start, true).map_err(runtime)?;
                 self.cache = caches.into_iter().map(Some).collect();
                 logits.expect("asked for")
             }
@@ -838,8 +911,11 @@ impl CausalLm for Gemma4Mlx {
         // The decoder over the token chosen, while there is room for it, its keys and values
         // in the cache from now: past the position, they are read only if it is the next.
         let ahead = if self.position < self.max_positions {
-            let ids = self.s.reshape(&next, &[1, 1]).map_err(runtime)?;
-            let (caches, logits) = self.forward(&ids, self.position, true).map_err(runtime)?;
+            let read = Read {
+                ids: self.s.reshape(&next, &[1, 1]).map_err(runtime)?,
+                given: None,
+            };
+            let (caches, logits) = self.forward(&read, self.position, true).map_err(runtime)?;
             self.cache = caches.into_iter().map(Some).collect();
             let logits = logits.expect("asked for");
             let mut started: Vec<&Array> = vec![&logits];

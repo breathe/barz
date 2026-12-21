@@ -67,7 +67,7 @@ fn built(device: Device, max_positions: usize, thinking_tokens: Option<usize>) -
     };
     Agent::new(
         lm,
-        Gemma4::new(tokenizer, Some(vision), 280).thinking_tokens(thinking_tokens),
+        Gemma4::new(tokenizer, Some(Box::new(vision)), 280).thinking_tokens(thinking_tokens),
         options,
     )
     .unwrap()

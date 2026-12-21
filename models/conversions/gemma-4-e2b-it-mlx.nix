@@ -1,8 +1,8 @@
-# Gemma 4 E2B's text model as MLX holds a quantized model, converted by `mlx-lm` in a build
+# Gemma 4 E2B as MLX holds a quantized model, its text model converted by `mlx-lm` in a build
 # with no network: the matrices of `source`'s weights rounded to `bits` bits in groups of
 # `groupSize`, each group with a scale and a bias (MLX's affine quantization), the rest as
-# published; the vision and audio models left out. What barz's decoder on MLX reads as it
-# is (crates/barz-gen, models::gemma4::mlx), where the published floats would be read whole
+# published; the vision models, which `mlx-lm` leaves out, put back as published
+# (`with_vision.py`); no audio models. What barz on MLX reads as it is (crates/barz-gen, models::gemma4::mlx), where the published floats would be read whole
 # and rounded at every load.
 #
 # `source` is Google's published model (`mlx-lm`'s default groups of 64), or its
@@ -23,6 +23,7 @@ runCommand name
   }
   ''
     export HOME="$TMPDIR" HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
-    python -m mlx_lm convert --hf-path ${source} --mlx-path "$out" \
+    python -m mlx_lm convert --hf-path ${source} --mlx-path "$TMPDIR/text" \
       -q --q-bits ${toString bits} --q-group-size ${toString groupSize}
+    python -I ${./with_vision.py} ${source} "$TMPDIR/text" "$out"
   ''

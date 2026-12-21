@@ -51,6 +51,7 @@ mlx_map_string_to_array_new
 mlx_map_string_to_string_free
 mlx_map_string_to_string_new
 mlx_matmul
+mlx_maximum
 mlx_minimum
 mlx_multiply
 mlx_negative

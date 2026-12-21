@@ -618,6 +618,21 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   25 to 30% faster and loads in a tenth of a second, on Macs only, each model's architecture
   ours to write. Then the weights: Google's quantization-aware trained ones, not the
   published ones rounded after training.
+- **2026-12-21 — Gemma 4's vision models on MLX, written out as the decoder is**, and kept
+  in the published 16-bit floats in the converted models, not rounded: they are 340 MB
+  beside 2.9 GB, and nothing trained them for 4 bits. Against transformers on the test
+  images: in float32 on MLX's CPU every row the reference's (cosine 1.000000), so the
+  architecture is; on the GPU the rows are up to 0.003 off in cosine, its kernels'
+  arithmetic, and every one of 206 answer positions still has the reference's top token
+  (mean KL 0.0000). With the text at 4 bits, as published: top-1 0.811, mean KL 0.307; the
+  trained weights 0.825 and 0.189 (another model than the reference's, as for text);
+  barz's bundle on LiteRT's GPU 0.816 and 0.371.
+  Measured at the commit that adds this entry, on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_vision_reference`, and `tests.barz-gen.gemma4_vision_reference` for the CPU.
+- **2026-12-21 — barz runs a model on MLX on the GPU alone.** MLX's CPU has no fast kernels
+  for 16-bit floats: Gemma 4 at 4 bits had not finished one short answer in five minutes.
+  It also compiles fused operations by running the machine's C++ compiler, which an
+  application's user has none of; `barz_mlx::Function` leaves them apart there, for the
+  tests that use the CPU. On a CPU, LiteRT runs the bundle.
 
 ## Quantization and conversion
 

@@ -19,6 +19,7 @@
 //! No mean or standard deviation: the vision encoder scales its inputs itself.
 
 pub use crate::image::{Rgb8, resize};
+use std::sync::Arc;
 
 /// Pixels on a side of a patch.
 pub const PATCH: usize = 16;
@@ -42,6 +43,16 @@ pub struct Patches {
     pub positions: Vec<i32>,
     /// The soft tokens the image takes: its patches over 9.
     pub soft_tokens: usize,
+}
+
+/// Gemma 4's vision models on a runtime: an image's patches to the embeddings the decoder
+/// takes in its place.
+pub trait Vision: std::fmt::Debug {
+    /// The soft-token budgets it takes images at, smallest first.
+    fn budgets(&self) -> Vec<usize>;
+
+    /// The embeddings of `image`'s own soft tokens, in order, each of the decoder's width.
+    fn embed(&mut self, image: &Patches) -> crate::causal_lm::Result<Vec<Arc<[f32]>>>;
 }
 
 /// What preprocessing refuses.
