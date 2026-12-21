@@ -153,9 +153,11 @@ for every backend, so a difference there can only come from the forward pass.
   ratio (1 for a faithful copy, above it worse, well below it another model); the absolute
   perplexities; and a prefilled cache against the decoded one, at cuts through every text.
 - **Depth**: the references reach the context a conversation uses. An agent conversation of
-  a dozen turns and more, with tool calls and results, at 16k and 32k tokens in the model's
-  chat template, computed by transformers in float32 in chunks, is measured by depth (0–1k,
-  1–4k, 4–16k, 16–32k), and at every tool call whether the model starts it and makes it.
+  a dozen turns and more, with tool calls and results, tens of thousands of tokens long in
+  the model's chat template, computed by transformers in float32 in chunks, is run as an
+  agent runs it (its inputs prefilled, what the model writes decoded) and measured by depth
+  (0–1k, 1–4k, 4–16k, 16k on), and at every tool call whether the model opens it and makes
+  it as the reference does.
 - **Every seam above the trait** is checked against Hugging Face's own component:
   tokenizer ids exact, chat templates string-exact, image preprocessing byte-exact.
 - **Bounds are set from measurement and shown by planted faults to catch real breakage.** A

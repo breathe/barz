@@ -700,6 +700,22 @@ cuts through it (past the sliding window too) and decodes the token at each, and
   the same tokens one at a time (`reference::Paths`), so a prefilled cache that is not the
   decoded one shows by itself, apart from how far either is from the reference.
 
+**At depth**, a long agent conversation (`crates/barz-gen/testdata/gemma4-long-conversation.json`,
+assembled by `nix/testdata/gemma4_long_conversation.py` from barz's own documents and
+sources at one commit: fifteen turns, 14 tool calls, 25,917 tokens). Its reference
+(`nix/testdata/gemma4-long-reference.nix`, `hf_long_reference.py`) renders it with the
+model's own template and runs transformers in chunks of 1,024 through its own cache, after
+checking on the first 2,048 tokens that chunked and whole agree, and records where the model
+writes: each span from a model turn's start, or from the end of the tool results it called
+for, to the token that ends it (`<|tool_response>` or `<turn|>`). `tests/gemma4_long.rs`
+checks barz renders the conversation as the template does, then runs it as an agent runs it
+(`reference::measure_conversation`): what the user and the tools supply prefilled, the
+model's spans decoded token by token, the cache growing through it all; each position the
+model writes is measured against the reference by depth (`reference::BANDS`: 0-1k, 1-4k,
+4-16k, 16k on), and at each tool call, whether barz's likeliest token opens it where the
+reference's does and is the reference's at every token of the call. Every band is bounded,
+not only the whole, so a model that falls apart deep is caught.
+
 The image reference (`nix/testdata/gemma4-vision-reference.nix`) does the same for
 preprocessing (byte-exact), the vision models (cosine) and image prompts (top-1, KL), and
 asserts each rule of the image specification above, so a transformers that does otherwise
@@ -771,9 +787,12 @@ test host above; on Android they are built for a device.
   binary, its shell or what it reads from the tree changes. That last is only the
   workspace's `Cargo.toml` and `.config/nextest.toml` (`data` in the flake): the tests take
   their data from the store, by the `BARZ_*` variables of the checks' shell, so a change to
-  any test data changes that shell and runs every test again. The checks build without
-  incremental compilation (`CARGO_INCREMENTAL=0`), so the same sources give the same binary
-  and a binary changes only when its code does, or when lines of code it links move.
+  any test data changes that shell and runs every test again. provable's `lib.cargo` builds
+  the checks' binaries from their source and shell alone: without incremental compilation,
+  without debug info, and with the build folder's paths mapped to fixed ones
+  (`/provable/source`, `/provable/target`), so the same sources give the same binary in any
+  checkout, and a binary changes only when its code does, or when lines of code it links
+  move (a panic names its file and line).
 - **On the GPU in a check**, Metal compiles every shader each run: a confined check cannot
   write Metal's cache of compiled shaders, which is the user's, outside its scratch. For
   Qwen4-35B-A3B that is some 280 s of each GPU test's 290.

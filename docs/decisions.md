@@ -510,6 +510,24 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `provable run tests-gpu.barz-gen.gemma4_reference`, `provable run
   tests-gpu.barz-gen.gemma4_mlx`.
 
+- **2026-12-20 — A reference at depth: a long agent conversation, run as an agent runs it.**
+  The reference texts stopped at 982 tokens, and a model was said to fall apart further in;
+  no test could tell. Fifteen turns with 14 tool calls whose results are barz's own documents
+  and sources, 25,917 tokens; transformers in float32 in chunks of 1,024 through its own
+  cache (chunked against whole over the first 2,048 tokens: 4.7e-4 at most, in
+  log-probability; 201 s on the M5's CPU). Measured over the 1,413 positions the model
+  writes, by depth, and at each call. Nothing falls apart: top-1 by depth (0-1k, 1-4k,
+  4-16k, 16-26k) on MLX in float32 1.000, 1.000, 1.000, 0.998, every call the reference's;
+  the trained weights at 4 bits 0.895, 0.925, 0.885, 0.893 (mean KL at most 0.157), 13 calls
+  opened and 9 made token for token as the reference makes them; the published weights at
+  4 bits on MLX 0.895, 0.821, 0.832, 0.839 (0.532), 11 and 6; barz's bundle on LiteRT's CPU
+  0.842, 0.811, 0.827, 0.833 (0.549), 12 and 6, and on its GPU 0.895, 0.792, 0.827, 0.826
+  (0.575), 12 and 7. A call missed is missed at any depth, from the first turn on, not after
+  the fifth. Run on LiteRT's CPU, the conversation takes 353 s.
+  Measured at the commit adding this entry (`git log -S 'run as an agent runs it' --
+  docs/decisions.md`) on the M5 Mac: `provable run tests.barz-gen.gemma4_long` and
+  `provable run tests-gpu.barz-gen.gemma4_long`.
+
 ## MLX
 
 - **2026-12-19 — MLX on the M5, for Gemma 4 E2B: faster at 4 bits, slower at 8.** `mlx_lm`
@@ -706,6 +724,10 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 
 Undecided; each becomes a design change (and a status entry while unbuilt) once decided, or
 is dropped. None is a gap in status.md until then.
+
+- **References deeper still.** The long conversation reaches 25,917 tokens of the 131,072
+  Gemma 4 E2B takes. Whether to measure at 64k and 128k, and what that costs (the reference
+  on the CPU, the cache on a phone), is open.
 
 - **MLX: which tensors are worth more bits than 4.** Measure, against each source's
   reference.

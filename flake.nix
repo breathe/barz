@@ -170,6 +170,12 @@
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
+          # The same over a long agent conversation, some 26,000 tokens of tool calls and
+          # results: what barz is measured against at depth.
+          BARZ_GEMMA4_LONG_REFERENCE_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-long-reference.nix {
+            inherit (converters pkgs) litert-torch;
+            gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
+          };
           # Gemma 4's image input by transformers: test images, the processor's outputs and
           # prompts, the vision tower's outputs, and distributions over image prompts.
           BARZ_GEMMA4_VISION_REFERENCE_TESTDATA =
@@ -219,11 +225,6 @@
           shellEnv pkgs
           // testEnv pkgs
           // {
-            # No incremental compilation: with it a build is not reproducible (the same
-            # sources gave the Qwen4 tests another binary, and a reworded doc comment did
-            # too), and every test whose binary changes runs again. The development shell
-            # keeps it, for speed.
-            CARGO_INCREMENTAL = "0";
             packages = [
               pkgs.cargo
               pkgs.rustc

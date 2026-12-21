@@ -47,8 +47,6 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Correctness
 
-- **No long-context reference.** The reference texts stop at 982 tokens, and Gemma 4 E2B
-  takes 131,072; the long agent conversation design.md describes is not built.
 - **Qwen4 has no float reference**; it is measured against LiteRT-LM's own runs.
 
 ## Platforms

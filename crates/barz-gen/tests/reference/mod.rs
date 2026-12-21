@@ -30,6 +30,9 @@ pub struct Text {
     pub target_logprob: Vec<f64>,
     /// Per position, `top_k` (id, log-probability), most likely first.
     pub top: Vec<Vec<(u32, f32)>>,
+    /// Where the model writes, in a conversation: each span's first and last token, inclusive.
+    /// None for the plain texts.
+    pub spans: Vec<[usize; 2]>,
 }
 
 pub fn reference(dir: &Path) -> Vec<Text> {
@@ -76,6 +79,15 @@ pub fn reference(dir: &Path) -> Vec<Text> {
             Text {
                 text: source["text"].as_str().unwrap().to_string(),
                 target_logprob: floats(&t["target_logprob"]),
+                spans: t["spans"]
+                    .as_array()
+                    .map(|spans| {
+                        spans
+                            .iter()
+                            .map(|s| [s[0].as_u64().unwrap() as usize, s[1].as_u64().unwrap() as usize])
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 name,
                 ids,
                 top,
@@ -341,4 +353,114 @@ pub fn assert_paths(paths: &Paths, top1: f64, mean_kl: f64, max_kl: f64) {
         "prefilled against decoded: largest KL {:.6} > {max_kl}",
         paths.kl_max
     );
+}
+
+/// The depths a conversation's positions are measured in, as [from, to).
+pub const BANDS: [(usize, usize); 4] = [(0, 1024), (1024, 4096), (4096, 16384), (16384, 32768)];
+
+/// A tool call the model makes in a conversation, as barz made it against the reference.
+pub struct Call {
+    /// Where the call's first token is.
+    pub at: usize,
+    /// Whether barz's likeliest token there is the reference's, which opens the call.
+    pub starts: bool,
+    /// Whether barz's likeliest token is the reference's at every position of the call, to the
+    /// token after which the tools answer: the same call, written the same way.
+    pub same: bool,
+}
+
+/// What [`measure_conversation`] found: each band's measures, over the positions where the
+/// model writes, and each tool call.
+pub struct Conversed {
+    pub bands: Vec<((usize, usize), Measures)>,
+    pub all: Measures,
+    pub calls: Vec<Call>,
+}
+
+/// Measures `lm` over a conversation as an agent runs it: what the user and the tools supply
+/// prefilled, what the model writes decoded one token at a time, its cache growing through the
+/// whole conversation. Each position that predicts a token the model writes is measured
+/// against the reference, by its depth; and at each span that opens a tool call
+/// (`<|tool_call>`), whether barz opens it too and writes the same call. Prints the tables.
+pub fn measure_conversation(lm: &mut dyn CausalLm, text: &Text, tokenizer: &Tokenizer) -> Conversed {
+    let ids = tokenizer.encode(&text.text);
+    assert!(
+        ids == text.ids,
+        "{}: barz's tokenizer and transformers' disagree on the conversation (first difference at token {:?})",
+        text.name,
+        ids.iter().zip(&text.ids).position(|(a, b)| a != b)
+    );
+    assert!(!text.spans.is_empty(), "{}: no spans of the model's", text.name);
+    let open = tokenizer.piece_to_id("<|tool_call>").expect("<|tool_call>");
+    let handed = tokenizer.piece_to_id("<|tool_response>").expect("<|tool_response>");
+    let argmax = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
+    let mut bands: Vec<((usize, usize), Measures)> = BANDS.iter().map(|&b| (b, Measures::default())).collect();
+    let mut all = Measures::default();
+    let mut calls = Vec::new();
+    lm.truncate(0).unwrap();
+    let mut held = 0;
+    for &[first, last] in &text.spans {
+        // What comes before the span, but its last token, whose logits predict the span's first.
+        if first - 1 > held {
+            lm.prefill(&text.ids[held..first - 1]).unwrap();
+        }
+        let is_call = text.ids[first] == open;
+        let (mut starts, mut same) = (false, true);
+        for p in first - 1..last {
+            let logits = lm.decode(text.ids[p]).unwrap();
+            let mut m = Measures::default();
+            m.add(text, p, logits);
+            all += &m;
+            if let Some((_, band)) = bands.iter_mut().find(|((from, to), _)| (*from..*to).contains(&p)) {
+                *band += &m;
+            }
+            if is_call {
+                let agrees = argmax(logits) == text.top[p][0].0;
+                if p == first - 1 {
+                    starts = agrees;
+                }
+                // The call, to the token that hands over to the tools.
+                if text.ids[p] != handed {
+                    same &= agrees;
+                }
+            }
+        }
+        if is_call {
+            calls.push(Call {
+                at: first,
+                starts,
+                same,
+            });
+        }
+        held = last;
+    }
+
+    eprintln!(
+        "{:<16} {:>9} {:>6} {:>8} {:>8} {:>6} {:>9}",
+        "depth", "positions", "top-1", "KL mean", "KL max", "at", "ppl ratio"
+    );
+    let rows = bands
+        .iter()
+        .map(|((from, to), m)| (format!("{from}-{to}"), m))
+        .chain([("all".to_string(), &all)]);
+    for (name, m) in rows {
+        if m.positions == 0 {
+            continue;
+        }
+        eprintln!(
+            "{:<16} {:>9} {:>6.3} {:>8.4} {:>8.3} {:>6} {:>9.4}",
+            name,
+            m.positions,
+            m.top1(),
+            m.mean_kl(),
+            m.kl_max,
+            m.kl_max_at,
+            m.ppl_ratio()
+        );
+    }
+    eprintln!("\ntool calls: at, opened as the reference does, the same call");
+    for c in &calls {
+        eprintln!("  {:>6} {:>6} {:>6}", c.at, c.starts, c.same);
+    }
+    Conversed { bands, all, calls }
 }
