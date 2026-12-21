@@ -54,7 +54,7 @@ enum Files {
 
     static func config(record: URL) -> [String: Any] {
         var config: [String: Any] = [
-            "bundle": bundle.path,
+            "model": bundle.path,
             "device": "gpu",
             "events": record.path,
         ]

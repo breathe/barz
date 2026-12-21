@@ -22,11 +22,12 @@
 //! are written into it in place. What is past the position is room, so the cache is cut back
 //! to any position ([`CausalLm::truncate`]) by moving the position.
 
-use crate::causal_lm::{CausalLm, Choice, Error, Result};
+use crate::causal_lm::{CausalLm, Choice, Error, Result, Saved};
 use crate::constraint::Allowed;
 use crate::sampler::Sampler;
 use crate::tokenizer::TokenId;
-use barz_mlx::{Array, Device, Function, Mask, Quantized, Stream, dtype};
+pub use barz_mlx::Device;
+use barz_mlx::{Array, Function, Mask, Quantized, Stream, dtype};
 use std::cell::RefCell;
 use std::path::Path;
 
@@ -194,6 +195,14 @@ fn one(mut outputs: Vec<Array>) -> barz_mlx::Result<Array> {
 /// position, and past it room, of zeros or of keys no longer read (cut back, or of a token
 /// decoded ahead and not the next).
 type Cached = (Array, Array);
+
+/// A cache kept by [`CausalLm::save`]: the buffers themselves, not copies. MLX writes into a
+/// buffer in place only while nothing else holds it, so what is decoded after goes into a
+/// buffer of its own, and this one stays as it was.
+struct SavedCache {
+    cache: Vec<Option<Cached>>,
+    position: usize,
+}
 
 /// The positions a cache's buffers grow by (as `mlx-lm`'s do).
 const STEP: i32 = 256;
@@ -762,6 +771,25 @@ impl CausalLm for Gemma4Mlx {
         }
         self.ahead = None;
         self.position = position;
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<Option<Saved>> {
+        Ok(Some(Saved(Box::new(SavedCache {
+            cache: self.cache.clone(),
+            position: self.position,
+        }))))
+    }
+
+    fn restore(&mut self, saved: &Saved) -> Result<()> {
+        let saved = saved
+            .0
+            .downcast_ref::<SavedCache>()
+            .filter(|s| s.cache.len() == self.cache.len())
+            .ok_or_else(|| invalid("a saved cache that is not this model's"))?;
+        self.cache = saved.cache.clone();
+        self.position = saved.position;
+        self.ahead = None;
         Ok(())
     }
 

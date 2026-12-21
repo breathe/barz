@@ -109,7 +109,7 @@ fn a_tool_of_the_applications(device: &str) {
     let bundle = barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm");
     // On the GPU, with a folder for the delegate's compiled programs: it is filled.
     let gpu_cache = std::env::temp_dir().join(format!("barz-ffi-gpu-cache-{}", std::process::id()));
-    let mut settings = json!({"bundle": bundle, "device": device});
+    let mut settings = json!({"model": bundle, "device": device});
     if device == "gpu" {
         settings["gpu_cache"] = json!(gpu_cache);
     }
@@ -236,13 +236,13 @@ fn a_tool_of_the_applications_on_the_gpu() {
     barz_testing::on_gpu_hardware(|| a_tool_of_the_applications("gpu"));
 }
 
-/// The application's tool for the second family's test: the weather, from a table.
+/// Another tool of the application's: the weather, from a table.
 extern "C" fn get_weather(context: *mut c_void, call: *mut BarzCall, arguments: *const c_char, len: usize) {
     let told = unsafe { &mut *(context as *mut Told) };
     let arguments: Value = serde_json::from_str(&unsafe { lent(arguments, len) }).unwrap();
     let city = arguments["city"].as_str().unwrap_or_default().to_string();
     told.arguments.push(arguments);
-    // Detection is Gemma 4's: asked of another family it fails, and says so.
+    // Boxes are of things in a photo: with none in the conversation it fails, and says so.
     let mut len = 0;
     let thing = CString::new("the cup").unwrap();
     assert!(unsafe { barz_call_detect(call, thing.as_ptr(), &raw mut len) }.is_null());
@@ -251,30 +251,26 @@ extern "C" fn get_weather(context: *mut c_void, call: *mut BarzCall, arguments: 
     assert!(unsafe { barz_call_result(call, result.as_ptr().cast(), result.len()) });
 }
 
-/// The same interface opens another family: Qwen4, from the bundle published for it, which
-/// the configuration names and nothing else says. Its tool is declared and called the same.
-#[test]
-fn a_tool_of_the_applications_on_qwen4() {
-    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
-        return;
-    }
-    let bundle = barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm");
-    // Eight threads: on one, the default, a model this size writes a token in seconds.
-    let config = CString::new(
-        json!({"bundle": bundle, "device": "cpu", "threads": 8, "max_positions": 2048, "max_tokens": 300}).to_string(),
-    )
-    .unwrap();
+/// A conversation with the weather tool, on the model `config` names, whose family and
+/// runtime nothing else says: the tool is declared and called the same on each. Its models
+/// are `loads`; a photo then goes to it the same way, if it has the models for one.
+fn the_weather_and_a_photo(config: &Value, family: &str, runtime: &str, loads: &[&str]) {
+    let config = CString::new(config.to_string()).unwrap();
     let mut told = Told::default();
     let context = (&raw mut told).cast::<c_void>();
     let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
     assert!(!barz.is_null(), "{:?}", told.lines);
-    assert_eq!(told.named("session")[0]["family"], "qwen4");
+    let session = &told.named("session")[0];
+    assert_eq!(
+        (&session["family"], &session["runtime"]),
+        (&json!(family), &json!(runtime))
+    );
     let loaded: Vec<String> = told
         .named("loaded")
         .iter()
         .map(|e| e["model"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(loaded, ["decoder", "vision"]);
+    assert_eq!(loaded, loads);
 
     let system = CString::new("You are terse. Use the tool for any weather question.").unwrap();
     assert!(unsafe { barz_system(barz, system.as_ptr()) });
@@ -305,11 +301,21 @@ fn a_tool_of_the_applications_on_qwen4() {
     assert!(answer.contains("-4") || answer.contains("−4"), "{answer:?}");
     assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
 
-    // A photo goes to it the same way.
     let before = told.named("text").len();
     let (width, height, rgb) = coffee();
     let text = CString::new("Now leave the weather. What is in this photo? One sentence.").unwrap();
-    assert!(unsafe { barz_send(barz, text.as_ptr(), rgb.as_ptr(), width, height) });
+    let sent = unsafe { barz_send(barz, text.as_ptr(), rgb.as_ptr(), width, height) };
+    if !loads.contains(&"vision") {
+        assert!(!sent);
+        let error = told.named("error").pop().unwrap();
+        assert!(
+            error["message"].as_str().unwrap().contains("no vision models"),
+            "{error}"
+        );
+        unsafe { barz_close(barz) };
+        return;
+    }
+    assert!(sent);
     let answer: String = told.named("text")[before..]
         .iter()
         .map(|e| e["delta"].as_str().unwrap().to_string())
@@ -320,15 +326,40 @@ fn a_tool_of_the_applications_on_qwen4() {
     unsafe { barz_close(barz) };
 }
 
+/// Another family: Qwen4, from the bundle published for it.
+#[test]
+fn a_tool_of_the_applications_on_qwen4() {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
+        return;
+    }
+    let model = barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm");
+    // Eight threads: on one, the default, a model this size writes a token in seconds.
+    let config = json!({"model": model, "device": "cpu", "threads": 8, "max_positions": 2048, "max_tokens": 300});
+    the_weather_and_a_photo(&config, "qwen4", "litert", &["decoder", "vision"]);
+}
+
+/// Another runtime: Gemma 4 on MLX, the model a folder.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_tool_of_the_applications_on_mlx_on_the_gpu() {
+    if absent("BARZ_GEMMA4_MLX_QAT") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
+        return;
+    }
+    let config = json!({"model": barz_testing::data_path("BARZ_GEMMA4_MLX_QAT"), "max_positions": 2048});
+    the_weather_and_a_photo(&config, "gemma4", "mlx", &["decoder"]);
+}
+
 #[test]
 fn a_bad_configuration_opens_nothing_and_says_why() {
     let mut told = Told::default();
     let context = (&raw mut told).cast::<c_void>();
     for (config, why) in [
-        (r#"{"bundle": "/nowhere/model.litertlm"}"#, "/nowhere/model.litertlm"),
-        (r#"{"bundel": "x"}"#, "no setting"),
+        (r#"{"model": "/nowhere/model.litertlm"}"#, "/nowhere/model.litertlm"),
+        (r#"{"modle": "x"}"#, "no setting"),
+        // A folder is MLX's: with a setting that is LiteRT's on macOS, and at all elsewhere.
+        (r#"{"model": "/", "threads": 2}"#, "MLX"),
         // The camera's settings are the camera's (apps/camera/core), not every assistant's.
-        (r#"{"bundle": "x", "tracker": "t"}"#, "no setting \"tracker\""),
+        (r#"{"model": "x", "tracker": "t"}"#, "no setting \"tracker\""),
         ("not json", "the configuration"),
     ] {
         told.lines.clear();

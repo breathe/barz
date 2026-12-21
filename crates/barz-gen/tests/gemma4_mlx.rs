@@ -272,3 +272,61 @@ fn a_generation_chosen_on_the_gpu_is_the_one_chosen_from_its_logits() {
         }
     }
 }
+
+/// A question on the side leaves the conversation's cache as it was, to the bit: what is
+/// decoded after it is what would have been without it.
+#[test]
+fn a_question_on_the_side_leaves_the_cache_as_it_was_on_the_gpu() {
+    use barz_gen::causal_lm::{CausalLm, Input};
+    use barz_gen::sampler::{Sampler, SamplerState};
+    use barz_gen::session::Session;
+    if absent("BARZ_GEMMA4_MLX") {
+        return;
+    }
+    let dir = barz_testing::data_path("BARZ_GEMMA4_MLX");
+    let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
+    let options = Options {
+        device: Device::Gpu,
+        weights: Weights::Stored,
+        max_positions: 1024,
+    };
+    let mut session = Session::new(Gemma4Mlx::load(&dir, options).unwrap()).unwrap();
+    let text = |text: &str| Input::tokens(&tokenizer.encode(text));
+    let generate = |session: &mut Session<Gemma4Mlx>, prompt: &[Input], tokens| {
+        let mut greedy = SamplerState::new(Sampler::Greedy);
+        session.generate(prompt, tokens, &[], &mut greedy, |_| true).unwrap().0
+    };
+    // Generated, not only fed: the decoder has then run ahead into the cache.
+    let mut conversation = text("The three primary colours are");
+    let written = generate(&mut session, &conversation, 24);
+    conversation.extend(Input::tokens(&written));
+    // Enough of a question to grow the cache's buffers, and to write over all it holds.
+    let question = text(&"The capital of France is a city on a river. ".repeat(30));
+    assert!(question.len() > 256);
+
+    let mut runs = Vec::new();
+    for aside in [false, true] {
+        session.feed(&conversation).unwrap();
+        if aside {
+            let answer = session.aside(|session| Ok(generate(session, &question, 8))).unwrap();
+            assert_eq!(answer.len(), 8);
+        }
+        let mut on = conversation.clone();
+        on.extend(text(", and mixing"));
+        let logits = session.feed(&on).unwrap().to_vec();
+        assert_eq!(
+            session.last_plan().unwrap().keep,
+            conversation.len(),
+            "nothing run again"
+        );
+        runs.push((logits, generate(&mut session, &on, 24)));
+    }
+    assert!(
+        runs[0] == runs[1],
+        "the conversation went on otherwise after the question"
+    );
+
+    // Another model's cache is refused.
+    let mut lm = Gemma4Mlx::load(&dir, options).unwrap();
+    assert!(lm.restore(&barz_gen::causal_lm::Saved(Box::new(1))).is_err());
+}

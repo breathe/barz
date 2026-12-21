@@ -214,13 +214,19 @@ float32 (the float reference's arithmetic), or quantized at load.
 
 ### The assistant, opened
 
-**The assistant** (`barz_agent::assistant::Assistant`) is a bundle's model as a
+**The assistant** (`barz_agent::assistant::Assistant`) is a model as a
 `barz_agent::Agent`, opened from a JSON configuration, telling everything it does as events.
-Its family is the one whose marks the bundle's tokenizer has (`Family::of`): Gemma 4, with
-its vision models, or Qwen4, with its own if its bundle has them; the `session` event says
-which, and nothing in the configuration does. What a family lacks is refused in words. It
-has no tools of its own. The configuration names, among the rest, `threads`, `thinking`,
-`effort`, `image_tokens` and `gpu_cache`.
+The configuration's `model` is a path, and what is there says the runtime: a file is a
+LiteRT-LM bundle, for LiteRT; a folder is a model as Hugging Face holds it (`config.json`,
+`tokenizer.json`, `model.safetensors`, published or converted by `mlx-lm`), for MLX, on
+macOS. Above that the two are one: the agent holds its model as a `Box<dyn CausalLm>`.
+Its family is the one whose marks the model's tokenizer has (`Family::of`): Gemma 4 or
+Qwen4, with vision models if its bundle has them (on MLX, Gemma 4's text alone). The
+`session` event says the family and the runtime, and nothing in the configuration does.
+What a family or a runtime lacks is refused in words, a setting that only LiteRT has
+(`threads`, `gpu_cache`, `xnnpack_weight_cache`) given with a folder among them. It has no
+tools of its own. The configuration names, among the rest, `device`, `thinking`, `effort`
+and `image_tokens`.
 
 ## From a conversation to model inputs
 
@@ -417,7 +423,9 @@ Gemma 4's decoder on MLX builds each token's computation lazily and evaluates it
 
 - **The cache**: each caching layer's keys and values in one buffer, grown 256 positions at
   a time, a token's written into it in place; what is past the position is room, so
-  truncating moves the position.
+  truncating moves the position. Saving it (`CausalLm::save`) keeps the buffers themselves:
+  MLX writes in place only into a buffer nothing else holds, so what is decoded after goes
+  into a copy, made then, and the saved one stays as it was.
 - The logits after a quantized embedding are computed in 32-bit floats.
 - **Decoding ahead**: `decode_choosing` chooses on the GPU and, before reading the token
   back, starts the decoder on it, since it is nearly always the token decoded next. The
@@ -527,7 +535,7 @@ the time reading and writing, from which its two speeds follow), the thinking an
 a piece at a time, tool calls and results, context rebuilds, and the turn's end. An
 application tells events of its own through the same `Events`. The same lines go to the
 caller, which draws from them, and to a file when one is named: the session's record,
-holding exactly what the caller was told. The shape has a version (`schema`, 1), named by
+holding exactly what the caller was told. The shape has a version (`schema`, 2), named by
 each session's first event.
 
 ### The next turn

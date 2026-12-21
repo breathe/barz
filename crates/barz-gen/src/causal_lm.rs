@@ -185,6 +185,67 @@ pub trait CausalLm {
     }
 }
 
+/// A causal LM owned through a pointer, whichever runtime's it is. Every method is passed on,
+/// those with a default too: one left out would act as its default, in silence.
+impl<M: CausalLm + ?Sized> CausalLm for Box<M> {
+    fn max_positions(&self) -> usize {
+        (**self).max_positions()
+    }
+
+    fn vocab_size(&self) -> usize {
+        (**self).vocab_size()
+    }
+
+    fn position(&self) -> usize {
+        (**self).position()
+    }
+
+    fn truncate(&mut self, position: usize) -> Result<()> {
+        (**self).truncate(position)
+    }
+
+    fn rewindable(&self) -> bool {
+        (**self).rewindable()
+    }
+
+    fn save(&mut self) -> Result<Option<Saved>> {
+        (**self).save()
+    }
+
+    fn restore(&mut self, saved: &Saved) -> Result<()> {
+        (**self).restore(saved)
+    }
+
+    fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
+        (**self).prefill(tokens)
+    }
+
+    fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
+        (**self).decode(token)
+    }
+
+    fn decode_choosing(&mut self, token: TokenId, choice: &Choice<'_>) -> Result<TokenId> {
+        (**self).decode_choosing(token, choice)
+    }
+
+    fn prefill_inputs(&mut self, inputs: &[Input]) -> Result<()> {
+        (**self).prefill_inputs(inputs)
+    }
+
+    fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
+        (**self).decode_input(input)
+    }
+}
+
+impl fmt::Debug for dyn CausalLm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CausalLm")
+            .field("position", &self.position())
+            .field("max_positions", &self.max_positions())
+            .finish()
+    }
+}
+
 /// A causal LM that shows what it computed on the way to the logits: named stages, each the
 /// values it holds for the token last decoded. Two implementations of one model name the
 /// stages they share alike, so where their logits differ the stages say from where

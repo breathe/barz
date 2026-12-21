@@ -461,6 +461,14 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   spoon?" in words and did not try to track the bicycle. A session of it is a check
   (`a_session_on_qwen4_on_the_gpu`). On a laptop only: the bundle is 29 GB.
   Measured at `f1d5e8a` on the M5 Mac: `cargo run --release -p barz-camera --example requests` on Qwen4's bundle; the session's check `provable run tests-gpu.barz-camera.session`.
+- **2026-12-21 — An assistant's runtime is read from what its model is, not configured**: a
+  file is a bundle, for LiteRT; a folder of safetensors is for MLX. So the setting `bundle`
+  became `model` (and the `session` event's field with it, which also says the `runtime`:
+  the events' version 2), since a folder is no bundle, and there is no second setting that
+  could disagree with the first. The settings only LiteRT has are refused with a folder, not
+  ignored. MLX's cache is saved for a question on the side by holding its buffers, which
+  costs nothing until the next token is written; without it the conversation would be read
+  again after each such question, the two sharing only their first token.
 
 ## Tracking
 

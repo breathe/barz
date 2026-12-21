@@ -65,7 +65,7 @@ fn session(device: &str) {
     let _ = std::fs::remove_file(&record);
     let config = CString::new(
         json!({
-            "bundle": bundle,
+            "model": bundle,
             "tracker": tracker,
             "device": device,
             "events": record,
@@ -78,7 +78,7 @@ fn session(device: &str) {
     let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
     assert!(!barz.is_null(), "{:?}", told.lines);
     assert_eq!(told.events()[0]["event"], "session");
-    assert_eq!(told.events()[0]["schema"], 1);
+    assert_eq!(told.events()[0]["schema"], 2);
     let loaded: Vec<String> = told
         .named("loaded", 0)
         .iter()
@@ -308,7 +308,7 @@ fn a_bad_configuration_opens_nothing_and_says_why() {
     let mut told = Told::default();
     let context = (&raw mut told).cast::<c_void>();
     for (config, why) in [
-        (r#"{"bundle": "/nowhere/model.litertlm"}"#, "/nowhere/model.litertlm"),
+        (r#"{"model": "/nowhere/model.litertlm"}"#, "/nowhere/model.litertlm"),
         (r#"{"bundel": "x"}"#, "no setting"),
         ("not json", "the configuration"),
     ] {
@@ -359,7 +359,7 @@ fn a_session_on_qwen4_on_the_gpu() {
     }
     let config = barz_camera::Config::from_json(
         &json!({
-            "bundle": barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm"),
+            "model": barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm"),
             "tracker": barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA").join("liftfeat_480x640.tflite"),
             "device": "gpu",
             "max_positions": 2048,

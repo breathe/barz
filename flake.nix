@@ -256,7 +256,8 @@
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
                 "BARZ_LIFTFEAT_TESTDATA"
                 "BARZ_QWEN4_BUNDLE"
-              ];
+              ]
+              ++ mac [ "BARZ_GEMMA4_MLX_QAT" ];
               "barz-gen.gemma4" = [ "BARZ_GEMMA4_TOKENIZER_TESTDATA" ];
               "barz-gen.gemma4_agent" = [
                 "BARZ_GEMMA4_BUNDLE"

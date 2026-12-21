@@ -6,10 +6,12 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["litert"]
-# Gemma 4 on LiteRT as an agent's format (barz_agent::gemma4), and the assistant opened
-# from a bundle (barz_agent::assistant).
+default = ["litert", "mlx"]
+# The families as an agent's formats (barz_agent::gemma4, ::qwen4), and the assistant
+# (barz_agent::assistant), opened from a bundle.
 litert = ["barz-gen/litert", "dep:barz-litert", "dep:barz-litertlm"]
+# The assistant opens models for MLX too, on macOS.
+mlx = ["barz-gen/mlx"]
 
 [dependencies]
 barz-gen.workspace = true

@@ -476,16 +476,16 @@ mod tests {
     #[test]
     fn the_cameras_settings_are_taken_out_of_the_assistants() {
         let config =
-            Config::from_json(r#"{"bundle": "/b/model.litertlm", "device": "cpu", "tracker_device": "gpu"}"#).unwrap();
-        assert_eq!(config.assistant.bundle, PathBuf::from("/b/model.litertlm"));
+            Config::from_json(r#"{"model": "/b/model.litertlm", "device": "cpu", "tracker_device": "gpu"}"#).unwrap();
+        assert_eq!(config.assistant.model, PathBuf::from("/b/model.litertlm"));
         assert!(config.tracker.is_none() && config.tracker_on_gpu);
-        let config = Config::from_json(r#"{"bundle": "b", "device": "cpu", "tracker": "/t.tflite"}"#).unwrap();
+        let config = Config::from_json(r#"{"model": "b", "device": "cpu", "tracker": "/t.tflite"}"#).unwrap();
         assert_eq!(config.tracker, Some(PathBuf::from("/t.tflite")));
         assert!(!config.tracker_on_gpu, "the tracker follows the decoder's device");
         for (bad, why) in [
-            (r#"{"bundle": "b", "tracker_device": "npu"}"#, "\"gpu\" or \"cpu\""),
-            (r#"{"bundle": "b", "trakcer": "t"}"#, "no setting \"trakcer\""),
-            (r#"{"tracker": "t"}"#, "no bundle"),
+            (r#"{"model": "b", "tracker_device": "npu"}"#, "\"gpu\" or \"cpu\""),
+            (r#"{"model": "b", "trakcer": "t"}"#, "no setting \"trakcer\""),
+            (r#"{"tracker": "t"}"#, "no model"),
         ] {
             let error = Config::from_json(bad).unwrap_err();
             assert!(error.contains(why), "{bad}: {error}");

@@ -51,7 +51,7 @@ fn main() {
     let path = |var: &str| std::path::PathBuf::from(std::env::var(var).unwrap_or_else(|_| panic!("{var}")));
     let config = Config::from_json(
         &json!({
-            "bundle": path("BARZ_GEMMA4_BUNDLE").join("model.litertlm"),
+            "model": path("BARZ_GEMMA4_BUNDLE").join("model.litertlm"),
             "tracker": path("BARZ_LIFTFEAT_TESTDATA").join("liftfeat_480x640.tflite"),
             "device": std::env::var("BARZ_DEVICE").unwrap_or_else(|_| "gpu".into()),
             "thinking": match thinking.as_str() {
