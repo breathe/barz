@@ -302,8 +302,10 @@ impl Table {
         let bytes = &file[at..at + self.width * 2];
         out.extend(
             bytes
-                .chunks_exact(2)
-                .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)),
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f32::from_bits((u16::from_le_bytes(*b) as u32) << 16)),
         );
     }
 }
@@ -311,8 +313,11 @@ impl Table {
 /// A safetensors file's tensors, mapped: by name, the type, shape and the bytes' place.
 struct Mapped {
     file: std::sync::Arc<memmap2::Mmap>,
-    tensors: BTreeMap<String, (String, Vec<usize>, usize, usize)>,
+    tensors: BTreeMap<String, Place>,
 }
+
+/// A tensor in a safetensors file: its type, its shape and where its bytes start and end.
+type Place = (String, Vec<usize>, usize, usize);
 
 fn mapped(path: &Path) -> Result<Mapped> {
     let failed = |e: &dyn std::fmt::Display| invalid(format!("{}: {e}", path.display()));
@@ -618,7 +623,7 @@ impl Qwen4Mlx {
                 },
             })
         };
-        let host = |name: &str| -> Result<(std::sync::Arc<memmap2::Mmap>, (String, Vec<usize>, usize, usize))> {
+        let host = |name: &str| -> Result<(std::sync::Arc<memmap2::Mmap>, Place)> {
             maps.get(&format!("{prefix}{name}"))
                 .cloned()
                 .ok_or_else(|| invalid(format!("the weights have no {prefix}{name}")))
@@ -629,8 +634,10 @@ impl Qwen4Mlx {
                 return Err(invalid(format!("{prefix}{name} is {kind}, not I64")));
             }
             Ok(file[start..end]
-                .chunks_exact(8)
-                .map(|b| i64::from_le_bytes(b.try_into().expect("8 bytes")))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| i64::from_le_bytes(*b))
                 .collect())
         };
 

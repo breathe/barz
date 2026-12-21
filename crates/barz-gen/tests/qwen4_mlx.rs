@@ -55,8 +55,10 @@ fn reference_layers(dir: &Path) -> (String, usize, Vec<Vec<f32>>) {
     );
     let bytes = std::fs::read(dir.join(layers["file"].as_str().unwrap())).unwrap();
     let floats: Vec<f32> = bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     assert_eq!(floats.len(), tokens * count * width);
     let per_layer = floats.chunks_exact(tokens * width).map(<[f32]>::to_vec).collect();
