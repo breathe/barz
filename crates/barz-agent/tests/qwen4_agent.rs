@@ -17,19 +17,12 @@ use barz_gen::models::qwen4::vision::Qwen4Vision;
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
+use barz_testing::absent;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
-
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
 
 fn agent(device: Device) -> Agent<BundleLm, Qwen4> {
     seeing(device, None)

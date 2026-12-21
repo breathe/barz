@@ -9,14 +9,7 @@
 use barz_gen::models::gemma4::litert::vision::{Gemma4Vision, PATCH_FLOATS, PATCHES_PER_TOKEN, VisionOptions};
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
-
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
+use barz_testing::absent;
 
 fn load(accelerators: Accelerators) -> Gemma4Vision {
     let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");

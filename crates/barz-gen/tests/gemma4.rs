@@ -6,19 +6,9 @@
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 
 use barz_gen::tokenizer::Tokenizer;
+use barz_testing::absent;
 use std::path::PathBuf;
 use std::sync::LazyLock;
-
-/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
-/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable prove` always runs it.
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
 
 fn testdata() -> PathBuf {
     barz_testing::data_path("BARZ_GEMMA4_TOKENIZER_TESTDATA")

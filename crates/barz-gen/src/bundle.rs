@@ -161,9 +161,9 @@ impl Options {
     /// are kept under a name of the bundle (its path, size and time of change) and of these
     /// GPU options, so other options or another bundle compile their own. Set it after the
     /// GPU options. The folder is the caller's to choose and to clear; a new LiteRT should
-    /// start with an empty one. (Metal's own cache of compiled shaders is another matter: where
-    /// a process cannot write it, as in a confined check, every shader is compiled again, some
-    /// 280 s of a Qwen4 load, and kept programs do not spare that.)
+    /// start with an empty one. (Metal's own cache of compiled shaders is another matter: a
+    /// process that cannot write it compiles every shader again at each load, some 280 s for
+    /// Qwen4, and kept programs do not spare that.)
     pub fn keep_gpu_programs(&mut self, folder: &std::path::Path, bundle: &Bundle) -> std::io::Result<()> {
         std::fs::create_dir_all(folder)?;
         let path = bundle.path().canonicalize()?;

@@ -16,18 +16,9 @@ use barz_gen::models::qwen4::image::{SIDE, preprocess};
 use barz_gen::models::qwen4::vision::{Qwen4Vision, present};
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
+use barz_testing::absent;
 use std::path::Path;
 use std::sync::Arc;
-
-fn absent() -> bool {
-    let absent = ["BARZ_QWEN4_BUNDLE", "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"]
-        .iter()
-        .any(|var| std::env::var_os(var).is_none());
-    if absent {
-        eprintln!("skipped: the bundle and the images are only in the checks' shell (`provable run <check>`)");
-    }
-    absent
-}
 
 fn load(accelerators: Accelerators) -> Qwen4Vision {
     let dir = barz_testing::data_path("BARZ_QWEN4_BUNDLE");
@@ -88,7 +79,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 
 #[test]
 fn an_image_is_a_row_for_each_square_and_the_same_again() {
-    if absent() {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
         return;
     }
     let mut vision = load(Accelerators::CPU);
@@ -114,7 +105,7 @@ fn an_image_is_a_row_for_each_square_and_the_same_again() {
 
 #[test]
 fn the_gpu_gives_the_rows_the_cpu_does() {
-    if absent() || !barz_testing::gpu_present() {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") || !barz_testing::gpu_present() {
         return;
     }
     let cpu = coffee(&mut load(Accelerators::CPU), 280);

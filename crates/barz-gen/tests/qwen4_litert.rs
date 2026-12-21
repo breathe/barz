@@ -20,14 +20,7 @@ use barz_gen::session::{Session, Stop};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
-
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
+use barz_testing::absent;
 
 fn load(device: Device) -> (BundleLm, Tokenizer) {
     let dir = barz_testing::data_path("BARZ_QWEN4_BUNDLE");

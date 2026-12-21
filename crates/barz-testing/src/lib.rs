@@ -13,6 +13,31 @@ pub fn gpu_required() -> bool {
     std::env::var_os("BARZ_GPU_REQUIRED").is_some()
 }
 
+/// Whether the check running this test promises its data (the checks' shell, flake.nix).
+pub fn data_required() -> bool {
+    std::env::var_os("BARZ_DATA_REQUIRED").is_some()
+}
+
+/// Whether the test data the variable `var` names is absent, for a test to skip without it.
+/// The development shell has none of it, to stay light, and an iPhone is given only what fits
+/// it: there the test skips, as this prints. The checks' shell promises all of it
+/// ([`data_required`]), and there an absent one is a failure that names it: a test that
+/// returned early would pass, having tested nothing.
+pub fn absent(var: &str) -> bool {
+    absent_where(var, std::env::var_os(var).is_none(), data_required())
+}
+
+fn absent_where(var: &str, absent: bool, required: bool) -> bool {
+    if absent {
+        assert!(
+            !required,
+            "BARZ_DATA_REQUIRED: this check promises its test data, but {var} is not set"
+        );
+        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
+    }
+    absent
+}
+
 /// Whether this machine offers a GPU device to this process: Metal on macOS (always); on
 /// Linux a render node, since without one Vulkan offers only llvmpipe. Where the check
 /// promises the GPU, none is a failure; elsewhere the caller skips, as this prints.
@@ -195,4 +220,22 @@ pub fn data_path(var: &str) -> std::path::PathBuf {
 /// then live in a mapped file instead of in the app's memory.
 pub fn xnnpack_weight_cache() -> Option<std::path::PathBuf> {
     std::env::var_os("BARZ_XNNPACK_WEIGHT_CACHE").map(|_| data_path("BARZ_XNNPACK_WEIGHT_CACHE"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absent_where;
+
+    #[test]
+    fn absent_data_skips_where_it_is_not_promised() {
+        assert!(absent_where("BARZ_X", true, false));
+        assert!(!absent_where("BARZ_X", false, false));
+        assert!(!absent_where("BARZ_X", false, true));
+    }
+
+    #[test]
+    #[should_panic(expected = "BARZ_X is not set")]
+    fn absent_data_fails_where_it_is_promised() {
+        absent_where("BARZ_X", true, true);
+    }
 }

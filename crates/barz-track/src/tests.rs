@@ -154,16 +154,8 @@ fn a_box_follows_what_most_of_its_matches_agree_on() {
 /// development shell does not, to stay light. A plain `cargo test` there skips, saying so;
 /// `provable prove` always runs it.
 fn reference() -> Option<PathBuf> {
-    match std::env::var_os("BARZ_LIFTFEAT_TESTDATA") {
-        // A leading `~/` is the app's container on an iOS device.
-        Some(_) => Some(barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA")),
-        None => {
-            eprintln!(
-                "skipped: BARZ_LIFTFEAT_TESTDATA is set only in the checks' shell (`provable run <check>` runs this there)"
-            );
-            None
-        }
-    }
+    // A leading `~/` is the app's container on an iOS device.
+    (!barz_testing::absent("BARZ_LIFTFEAT_TESTDATA")).then(|| barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA"))
 }
 
 fn floats(path: &Path) -> Vec<f32> {

@@ -15,17 +15,7 @@ use barz_gen::session::{Session, Stop};
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
-
-/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
-/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable prove` always runs it.
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
+use barz_testing::absent;
 
 /// Gemma 4's stop tokens: `<eos>`, `<turn|>`, and `<|tool_response>` (a call awaiting its result).
 const STOP: [u32; 3] = [1, 106, 50];

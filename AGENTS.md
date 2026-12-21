@@ -23,7 +23,8 @@
   the rest directly. Elsewhere: `provable shell -- <command>`.
 - The development shell stays light: test data made with the model converters (and converted
   models such as the Gemma 4 bundle) is only in the checks' shell (`flake.nix`, `testEnv`).
-  A plain `cargo test` skips the tests that read it, printing why; `provable prove` runs them,
+  A plain `cargo test` skips the tests that read it, printing why (`barz_testing::absent`; in
+  the checks' shell a missing one fails); `provable prove` runs them,
   and `provable run <check>` runs one by hand in the checks' shell.
 - Run tests by hand with `cargo nextest run` (or `provable run <check>`), not `cargo test`:
   nextest gives each test its own process, as the checks do, so one test's memory, GPU state

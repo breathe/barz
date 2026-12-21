@@ -793,6 +793,10 @@ test host above; on Android they are built for a device.
   (`/provable/source`, `/provable/target`), so the same sources give the same binary in any
   checkout, and a binary changes only when its code does, or when lines of code it links
   move (a panic names its file and line).
-- **On the GPU in a check**, Metal compiles every shader each run: a confined check cannot
-  write Metal's cache of compiled shaders, which is the user's, outside its scratch. For
-  Qwen4-35B-A3B that is some 280 s of each GPU test's 290.
+- **Data a check lacks fails its tests.** The checks' shell sets `BARZ_DATA_REQUIRED`, and
+  with it a test that finds a `BARZ_*` data variable unset fails and names it
+  (`barz_testing::absent`), since one that returned early would pass having tested nothing.
+  The development shell and the iPhone do not set it: there the test skips, saying why.
+- **On the GPU in a check**, on macOS, provable gives the check a private folder for Metal's
+  compiled shaders and keeps it between runs, so they are compiled when they change and not
+  on every load.

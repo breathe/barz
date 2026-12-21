@@ -9,17 +9,7 @@
 
 use barz_litert::{Accelerators, CompiledModel, Environment, Error as LiteRtError};
 use barz_litertlm::{Bundle, SectionType};
-
-/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
-/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable prove` always runs it.
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
+use barz_testing::absent;
 
 fn bundle() -> Bundle {
     let dir = barz_testing::data_path("BARZ_GEMMA4_BUNDLE");

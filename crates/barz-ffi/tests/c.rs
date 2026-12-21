@@ -11,17 +11,10 @@ use barz_ffi::{
     barz_register_tool, barz_send, barz_system, barz_tracker_close, barz_tracker_follow, barz_tracker_open,
     barz_tracker_reference, barz_tracker_stop,
 };
+use barz_testing::absent;
 use serde_json::{Value, json};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
-
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
 
 /// What the callbacks were told.
 #[derive(Default)]

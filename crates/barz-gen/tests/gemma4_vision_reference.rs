@@ -10,19 +10,9 @@
 //! this. Not on aarch64-linux, which has no converter.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 
+use barz_testing::absent;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
-/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable prove` always runs it.
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
 
 const VAR: &str = "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA";
 const PATCH: usize = 16;

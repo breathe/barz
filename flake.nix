@@ -225,6 +225,10 @@
           shellEnv pkgs
           // testEnv pkgs
           // {
+            # All the test data is here: a test that finds one of its variables unset fails and
+            # does not skip (barz_testing::absent), so a check cannot pass having tested
+            # nothing.
+            BARZ_DATA_REQUIRED = "1";
             packages = [
               pkgs.cargo
               pkgs.rustc

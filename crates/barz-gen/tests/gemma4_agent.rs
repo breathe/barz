@@ -23,17 +23,10 @@ use barz_gen::session::Session;
 use barz_gen::tokenizer::Tokenizer;
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
+use barz_testing::absent;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
-
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
 
 /// Where a turn stops: `<eos>`, `<turn|>`, and `<|tool_response>` (a call awaiting its result).
 const STOP: [u32; 3] = [1, 106, 50];

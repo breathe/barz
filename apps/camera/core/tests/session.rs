@@ -10,17 +10,10 @@ use barz_camera::ffi::{
     barz_camera_close as barz_close, barz_camera_open as barz_open, barz_camera_send as barz_send,
     barz_camera_stop_tracking as barz_stop_tracking, barz_camera_track_frame as barz_track_frame,
 };
+use barz_testing::absent;
 use serde_json::{Value, json};
 use std::ffi::{CString, c_char, c_void};
 use std::path::Path;
-
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
 
 /// What the callback was told.
 #[derive(Default)]

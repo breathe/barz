@@ -7,18 +7,8 @@
 mod chat_cases;
 
 use barz_gen::models::gemma4;
+use barz_testing::absent;
 use serde_json::Value;
-
-/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
-/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable prove` always runs it.
-fn absent(var: &str) -> bool {
-    let absent = std::env::var_os(var).is_none();
-    if absent {
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
-    }
-    absent
-}
 
 fn testdata() -> std::path::PathBuf {
     barz_testing::data_path("BARZ_GEMMA4_CHAT_TESTDATA")

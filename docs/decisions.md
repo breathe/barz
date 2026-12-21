@@ -710,6 +710,25 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   tests-gpu.barz-agent.qwen4_agent` with SELECT_TESTS naming
   `calls_a_tool_and_answers_from_its_result_over_two_turns_on_the_gpu`, against `cargo
   nextest run -p barz-agent --test qwen4_agent` the same.
+- **2026-12-20 — The Qwen4 GPU tests are fast again, with a Metal cache of the check's own**,
+  which provable now gives a GPU check on macOS (its c7f17b8). The seven tests: 2,975 s
+  before, 241 s with the cache new and empty (in a whole gate, other checks perhaps beside
+  it), 140.5 s with it filled and nothing else changed. This closes what the entry above
+  asked for; a test split to suit the cache was considered and is not needed.
+  Measured at `79da470` on the M5 Mac: `provable prove --recheck
+  tests-gpu.barz-agent.qwen4_agent` (filled); the 241 s and the 2,975 s are the gates of
+  `79da470` and `fc59a59`.
+- **2026-12-20 — A test whose data is missing fails in a check, and skips elsewhere.** Nineteen
+  test files each had their own helper that returned early when a data variable was unset, so
+  a check that lost one would have passed having tested nothing. There is one helper
+  (`barz_testing::absent`), strict where `BARZ_DATA_REQUIRED` is set, which the checks' shell
+  does for every test alike, whatever a test's own data is declared to be. With
+  `BARZ_QWEN4_TOKENIZER_TESTDATA` taken out of that shell, the 7 tests of
+  `tests.barz-gen.qwen4` fail and name it; in the development shell, without it, the same 7
+  "pass" in 15 ms.
+  Measured at the commit adding this entry (`git log -S 'fails in a check, and skips
+  elsewhere' -- docs/decisions.md`) on the M5 Mac: that variable's lines taken out of
+  `flake.nix`, then `provable prove tests.barz-gen.qwen4`.
 
 ## Generation and sampling
 

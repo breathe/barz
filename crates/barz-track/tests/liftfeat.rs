@@ -10,25 +10,13 @@
 use barz_infer::litert::LiteRt;
 use barz_infer::{Device, Runtime, Tensor};
 use barz_litert::{Accelerators, CompileOptions, GpuOptions, GpuPrecision};
+use barz_testing::absent;
 use barz_track::{By, Features, Rect, Settings, Tracker};
 use std::path::PathBuf;
 
 const HEIGHT: usize = 480;
 const WIDTH: usize = 640;
 const CHANNELS: usize = 64;
-
-/// Whether this test's data is absent: the checks' shell sets it (flake.nix, `testEnv`), the
-/// development shell does not, to stay light. A plain `cargo test` there skips the test, saying
-/// so; `provable prove` always runs it.
-fn absent() -> bool {
-    let absent = std::env::var_os("BARZ_LIFTFEAT_TESTDATA").is_none();
-    if absent {
-        eprintln!(
-            "skipped: BARZ_LIFTFEAT_TESTDATA is set only in the checks' shell (`provable run <check>` runs this there)"
-        );
-    }
-    absent
-}
 
 fn testdata() -> PathBuf {
     // A leading `~/` is the app's own container on an iOS device.
@@ -160,7 +148,7 @@ fn measure(device: Device) -> Measured {
 /// where the reference put it, by the same matches.
 #[test]
 fn liftfeat_follows_boxes_as_pytorch_does_on_the_cpu() {
-    if absent() {
+    if absent("BARZ_LIFTFEAT_TESTDATA") {
         return;
     }
     let measured = measure(Device::Cpu);
@@ -178,7 +166,7 @@ fn liftfeat_follows_boxes_as_pytorch_does_on_the_cpu() {
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
 #[test]
 fn liftfeat_follows_boxes_as_pytorch_does_on_the_gpu() {
-    if absent() {
+    if absent("BARZ_LIFTFEAT_TESTDATA") {
         return;
     }
     if !barz_testing::gpu_present() {
