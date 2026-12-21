@@ -301,6 +301,26 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   what no one frame says. The agent's messages show `Media`, an image or a video; Gemma 4
   refuses a video.
   Measured at `ff66fa2` on the M5 Mac; command unknown.
+- **2026-12-21 — Qwen4 has a float reference after all, and runs on MLX from the published
+  weights.** The 114 GB of weights are pinned file by file (`models/sources/qwen4-35b-a3b.nix`),
+  fetched once into the binary cache, uncompressed, for the Mac alone. barz on MLX
+  (`models::qwen4::mlx`) writes the text decoder out as for Gemma 4, in the published 16-bit
+  floats (70 GB on the GPU): no 4-bit conversion of barz's own yet. Two choices in it:
+  - The per-layer n-gram table (41 GB) is mapped from its files and its 16 rows a token read
+    on the CPU, not put on the GPU, which would hold 111 GB.
+  - Transformers' indexer selects every earlier position up to 2,048, so the decoder holds
+    2,048 and has no indexer; beyond it is not written.
+
+  Against transformers in float32, with MLX's float32 true (MLX, 2026-12-21): every layer's
+  four streams within 3.3e-6 of the reference's (cosine 1.00000000); over 3,074 tokens of
+  the seven texts top-1 0.998, mean KL 0.0003, perplexity ratio 1.0000; prefilled against
+  decoded at four cuts a text, top-1 1.000, KL at most 0.0003. In its stored 16-bit floats
+  on the M5: loaded in 5.9 s, 609 tokens a second of prefill (962 tokens), 45 a second
+  decoded, 66 GiB at its peak.
+  Measured at the commit adding this entry (`git log -S 'has a float reference after all'
+  -- docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_mlx`, and
+  `cargo run --release -p barz-gen --features mlx --example qwen4_mlx_bench -- $(nix build
+  --no-link --print-out-paths .#qwen4-35b-a3b-hf) stored`.
 
 ## Tools and the grammar
 
@@ -535,6 +555,18 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Measured at the commit adding this entry (`git log -S 'run as an agent runs it' --
   docs/decisions.md`) on the M5 Mac: `provable run tests.barz-gen.gemma4_long` and
   `provable run tests-gpu.barz-gen.gemma4_long`.
+- **2026-12-21 — A model too large for float32 whole is referenced one decoder layer at a
+  time.** Qwen4 in float32 is 227 GB. `nix/testdata/hf_qwen4_reference.py` runs
+  transformers' own modules (5.27.1) a layer at a time over every text: each layer is made
+  on the meta device, given its weights widened from the files, run, and freed. Of the
+  n-gram table, only the rows the texts look up are read. The script first checks that the
+  checkpoint's hashing constants are what transformers computes. It keeps the distributions,
+  as for Gemma 4, and the streams after every layer for 16 tokens. It takes 101 s. The
+  model's perplexity per text: chat 5.48, prose 5.83, rust 1.53, french 2.90, japanese 6.72,
+  arithmetic 1.81, long 4.02.
+  Measured at the commit adding this entry (`git log -S 'one decoder layer at a time' --
+  docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_mlx`, which
+  builds it as `BARZ_QWEN4_REFERENCE_TESTDATA` (`nix/testdata/qwen4-reference.nix`).
 
 ## MLX
 
@@ -633,6 +665,19 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   It also compiles fused operations by running the machine's C++ compiler, which an
   application's user has none of; `barz_mlx::Function` leaves them apart there, for the
   tests that use the CPU. On a CPU, LiteRT runs the bundle.
+- **2026-12-21 — In float32 on the GPU, the tests turn off MLX's TF32.** MLX 0.32.4 on the
+  M5 multiplies float32 matrices of more than one row on its matrix units in TF32 unless
+  `MLX_ENABLE_TF32=0`: an error of about 1e-4 of the sum of the terms' magnitudes, against
+  2e-8 for one row, which is true float32. Gemma 4's tests pass with it. In Qwen4 it made a
+  prefill depart from decoding the same tokens, from layer 1's linear attention on, and the
+  delta-rule layers carried it to some 10% by layer 24: prefilled against decoded, top-1
+  0.929, KL up to 0.043. With TF32 off, every layer is within 3.3e-6 of transformers'
+  (against 8.7e-4) and the two agree (KL at most 0.0003). `Weights::Float32` is for
+  measuring, so the Qwen4 tests set the variable before MLX starts. barz does not set it
+  itself: it is MLX's process-wide setting, and the 16-bit weights do not use it.
+  Measured at the commit adding this entry on the M5 Mac: `provable run
+  tests-gpu.barz-gen.qwen4_mlx`, and with `MLX_ENABLE_TF32` left alone (by editing the test)
+  for the figures before.
 
 ## Quantization and conversion
 

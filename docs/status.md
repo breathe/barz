@@ -18,7 +18,10 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Models and backends
 
-- **Qwen4 on MLX.**
+- **Qwen4 on MLX is its text decoder alone, from the published weights**: up to 2,048
+  positions (the full layers' indexer, which selects what they attend to past that, is not
+  written); in 16-bit floats, 70 GB on the GPU, with no conversion to 4 bits of barz's own;
+  no images or video; the assistant does not open it, nor decode ahead on it.
 
 ## Conversation, tools and media
 
@@ -44,7 +47,8 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Correctness
 
-- **Qwen4 has no float reference**; it is measured against LiteRT-LM's own runs.
+- **Qwen4's bundle on LiteRT is not measured against its float reference**, only against
+  LiteRT-LM's own runs; and Qwen4 has no reference at depth.
 
 ## Platforms
 

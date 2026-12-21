@@ -218,6 +218,14 @@
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it-qat.nix { };
           };
+          # Qwen4-35B-A3B as Alibaba publishes it (114 GB), read by barz on MLX, and
+          # transformers' distributions on it in float32 over the reference texts, with the
+          # residual streams after each layer for the first text's first tokens.
+          BARZ_QWEN4_HF = self.packages.${system pkgs}.qwen4-35b-a3b-hf;
+          BARZ_QWEN4_REFERENCE_TESTDATA = pkgs.callPackage ./nix/testdata/qwen4-reference.nix {
+            qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
+            qwen4-35b-a3b-hf = self.packages.${system pkgs}.qwen4-35b-a3b-hf;
+          };
         };
 
       # The test data each test binary reads, by the binary's name in `tests.<name>`: all its
@@ -304,6 +312,10 @@
               ];
               "barz-gen.qwen4" = [ "BARZ_QWEN4_TOKENIZER_TESTDATA" ];
               "barz-gen.qwen4_chat" = [ "BARZ_QWEN4_CHAT_TESTDATA" ];
+              "barz-gen.qwen4_mlx" = mac [
+                "BARZ_QWEN4_HF"
+                "BARZ_QWEN4_REFERENCE_TESTDATA"
+              ];
               "barz-gen.qwen4_litert" = [
                 "BARZ_QWEN4_BUNDLE"
                 "BARZ_QWEN4_TOKENIZER_TESTDATA"
@@ -457,7 +469,7 @@
           gemma-4-e2b-it-litertlm-google =
             pkgs.callPackage ./models/sources/gemma-4-e2b-it-litertlm-google.nix
               { };
-          # Of Qwen4-35B-A3B as Alibaba publishes it, the files barz reads (not the weights).
+          # Qwen4-35B-A3B as Alibaba publishes it: its weights (114 GB), tokenizer and settings.
           qwen4-35b-a3b-hf = pkgs.callPackage ./models/sources/qwen4-35b-a3b.nix { };
           # Qwen4-35B-A3B as published for LiteRT-LM: the second family, on a laptop.
           qwen4-35b-a3b-litertlm-google =
@@ -632,6 +644,7 @@
           "gemma-4-e2b-it-mlx-4bit"
           "gemma-4-e2b-it-qat-hf"
           "gemma-4-e2b-it-qat-mlx-4bit"
+          "qwen4-35b-a3b-hf"
           "qwen4-35b-a3b-litertlm-google"
           "liftfeat-litert"
         ];
@@ -640,8 +653,8 @@
       # Built once per change, pushed to the binary cache and read back; at a clean commit
       # provable's lock holds their outputs as the store's garbage-collection roots. Every root
       # barz keeps is provable's: these, the shells it loads, and the outputs of passes. The
-      # Gemma 4 sources (10 GB of weights) and the bundle are here so that neither is
-      # collected and fetched or converted again.
+      # Gemma 4 sources (10 GB of weights), Qwen4's (114 GB) and the bundle are here so that
+      # none is collected and fetched or converted again.
       provable.builds = forSystems (
         pkgs:
         {
@@ -656,13 +669,15 @@
         // converters pkgs
         // android pkgs
         # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
-        # rooted here like the rest, so a collection does not take them between builds.
+        # rooted here like the rest, so a collection does not take them between builds. Qwen4's
+        # original weights too, which only barz on MLX reads.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           inherit (self.packages.${system pkgs})
             rust-ios
             mlx
             gemma-4-e2b-it-mlx-4bit
             gemma-4-e2b-it-qat-mlx-4bit
+            qwen4-35b-a3b-hf
             ;
           litert-ios-source = (litert pkgs).iosSource;
           litert-ios-accelerator = (litert pkgs).sources.iosAccelerators.iphoneos;

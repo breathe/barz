@@ -147,8 +147,8 @@ for every backend, so a difference there can only come from the forward pass.
 
 - **A reference for each float source**: a conversion is judged against the weights it was
   made from; models are compared with each other by their perplexity on the texts. Where a
-  model's original weights are more than the checking machines hold (Qwen4), its
-  publisher's runtime stands in until a float reference can be had.
+  model in float32 is more than a machine holds (Qwen4's 227 GB), transformers runs it one
+  decoder layer at a time, each layer's weights widened and freed in turn.
 - **The measures**: top-1 agreement; KL over the reference's top tokens; the perplexity
   ratio (1 for a faithful copy, above it worse, well below it another model); the absolute
   perplexities; and a prefilled cache against the decoded one, at cuts through every text.

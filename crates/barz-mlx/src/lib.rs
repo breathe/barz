@@ -149,6 +149,11 @@ impl Array {
         Array(unsafe { sys::mlx_array_new_float32(value) })
     }
 
+    /// One 32-bit integer.
+    pub fn scalar_i32(value: i32) -> Array {
+        Array(unsafe { sys::mlx_array_new_int(value) })
+    }
+
     pub fn shape(&self) -> Vec<i32> {
         let dims = unsafe { sys::mlx_array_ndim(self.0) };
         if dims == 0 {
@@ -341,6 +346,123 @@ pub struct Quantized {
     pub bits: i32,
 }
 
+/// A kernel of barz's own for the GPU, in Metal's language: the body of a function MLX
+/// writes the signature of, from the names of its inputs and outputs and from what the body
+/// uses of what Metal gives a thread (`thread_position_in_grid`, say). Compiled when first
+/// applied, for each set of template arguments.
+pub struct Kernel(sys::mlx_fast_metal_kernel);
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        unsafe { sys::mlx_fast_metal_kernel_free(self.0) };
+    }
+}
+
+impl fmt::Debug for Kernel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Kernel")
+    }
+}
+
+/// A template argument of a [`Kernel`]: a type or an integer.
+#[derive(Debug, Clone, Copy)]
+pub enum Template {
+    Type(Dtype),
+    Int(i32),
+}
+
+/// mlx-c's list of strings.
+struct Strings(sys::mlx_vector_string);
+
+impl Strings {
+    fn of(names: &[&str]) -> Result<Strings> {
+        let list = Strings(unsafe { sys::mlx_vector_string_new() });
+        for name in names {
+            let name = CString::new(*name).map_err(|_| Error(format!("{name:?}: a name with a NUL")))?;
+            unsafe { sys::mlx_vector_string_append_value(list.0, name.as_ptr()) };
+        }
+        Ok(list)
+    }
+}
+
+impl Drop for Strings {
+    fn drop(&mut self) {
+        unsafe { sys::mlx_vector_string_free(self.0) };
+    }
+}
+
+/// How a [`Kernel`] is applied: mlx-c's configuration of it.
+struct KernelConfig(sys::mlx_fast_metal_kernel_config);
+
+impl Drop for KernelConfig {
+    fn drop(&mut self) {
+        unsafe { sys::mlx_fast_metal_kernel_config_free(self.0) };
+    }
+}
+
+impl Kernel {
+    /// The kernel `name` of `source`, which reads `inputs` and writes `outputs` (the names
+    /// it uses for them), the inputs made contiguous rows first.
+    pub fn new(name: &str, inputs: &[&str], outputs: &[&str], source: &str) -> Result<Kernel> {
+        handle_errors();
+        let c = |text: &str| CString::new(text).map_err(|_| Error(format!("{name}: text with a NUL")));
+        let (name, source, header) = (c(name)?, c(source)?, c("")?);
+        let (inputs, outputs) = (Strings::of(inputs)?, Strings::of(outputs)?);
+        let kernel = unsafe {
+            sys::mlx_fast_metal_kernel_new(
+                name.as_ptr(),
+                inputs.0,
+                outputs.0,
+                source.as_ptr(),
+                header.as_ptr(),
+                true,
+                false,
+            )
+        };
+        if kernel.ctx.is_null() {
+            return Err(Error(format!("{}: no kernel", name.to_string_lossy())));
+        }
+        Ok(Kernel(kernel))
+    }
+
+    /// The kernel run on `inputs` by threads in a grid of `grid` threads, in groups of
+    /// `group`: its outputs, each of the shape and type given.
+    pub fn apply(
+        &self,
+        stream: &Stream,
+        inputs: &[&Array],
+        templates: &[(&str, Template)],
+        grid: [i32; 3],
+        group: [i32; 3],
+        outputs: &[(&[i32], Dtype)],
+    ) -> Result<Vec<Array>> {
+        handle_errors();
+        let config = KernelConfig(unsafe { sys::mlx_fast_metal_kernel_config_new() });
+        for (shape, dtype) in outputs {
+            check(unsafe {
+                sys::mlx_fast_metal_kernel_config_add_output_arg(config.0, shape.as_ptr(), shape.len(), *dtype)
+            })?;
+        }
+        check(unsafe { sys::mlx_fast_metal_kernel_config_set_grid(config.0, grid[0], grid[1], grid[2]) })?;
+        check(unsafe { sys::mlx_fast_metal_kernel_config_set_thread_group(config.0, group[0], group[1], group[2]) })?;
+        for (name, value) in templates {
+            let name = CString::new(*name).map_err(|_| Error(format!("{name:?}: a name with a NUL")))?;
+            check(match value {
+                Template::Type(dtype) => unsafe {
+                    sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(config.0, name.as_ptr(), *dtype)
+                },
+                Template::Int(value) => unsafe {
+                    sys::mlx_fast_metal_kernel_config_add_template_arg_int(config.0, name.as_ptr(), *value)
+                },
+            })?;
+        }
+        let inputs = List::of(inputs);
+        let mut results = List(unsafe { sys::mlx_vector_array_new() });
+        check(unsafe { sys::mlx_fast_metal_kernel_apply(&mut results.0, self.0, inputs.0, config.0, stream.0) })?;
+        results.arrays()
+    }
+}
+
 /// A device's default stream of work: what every operation is given.
 pub struct Stream(sys::mlx_stream);
 
@@ -386,6 +508,18 @@ impl Stream {
     unary! {
         tanh => mlx_tanh;
         negative => mlx_negative;
+        exp => mlx_exp;
+        /// The natural logarithm of one more than the element.
+        log1p => mlx_log1p;
+        /// One over one more than the exponential of minus the element.
+        sigmoid => mlx_sigmoid;
+        sqrt => mlx_sqrt;
+        /// One over the root.
+        rsqrt => mlx_rsqrt;
+        square => mlx_square;
+        abs => mlx_abs;
+        /// -1, 0 or 1, as the element is below, at or above 0.
+        sign => mlx_sign;
     }
 
     binary! {
@@ -422,6 +556,21 @@ impl Stream {
     /// The sum of every element.
     pub fn sum(&self, a: &Array) -> Result<Array> {
         made(|result| unsafe { sys::mlx_sum(result, a.0, false, self.0) })
+    }
+
+    /// The sum along `axis`, which is dropped, or kept as 1 if `keep`.
+    pub fn sum_axis(&self, a: &Array, axis: i32, keep: bool) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_sum_axis(result, a.0, axis, keep, self.0) })
+    }
+
+    /// The mean along `axis`, which is dropped, or kept as 1 if `keep`.
+    pub fn mean_axis(&self, a: &Array, axis: i32, keep: bool) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_mean_axis(result, a.0, axis, keep, self.0) })
+    }
+
+    /// `a` repeated along the axes of size 1, and new ones in front, to `shape`.
+    pub fn broadcast_to(&self, a: &Array, shape: &[i32]) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_broadcast_to(result, a.0, shape.as_ptr(), shape.len(), self.0) })
     }
 
     /// Along `axis`, the index of the largest element; the axis is dropped.
@@ -527,6 +676,47 @@ impl Stream {
     /// The slices of `a` along `axis` that `indices` names: an embedding's rows for tokens.
     pub fn take(&self, a: &Array, indices: &Array, axis: i32) -> Result<Array> {
         made(|result| unsafe { sys::mlx_take_axis(result, a.0, indices.0, axis, self.0) })
+    }
+
+    /// Along `axis`, the elements of `a` at `indices`, which has `a`'s shape but along it.
+    pub fn take_along(&self, a: &Array, indices: &Array, axis: i32) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_take_along_axis(result, a.0, indices.0, axis, self.0) })
+    }
+
+    /// Matrix products of `a` by the matrices of `b` that `indices` names, one for each
+    /// index: `b` is `[count, k, n]`, `a` `[..., m, k]` and `indices` of `a`'s leading shape
+    /// broadcast. `sorted` says the indices are in order, which MLX makes use of.
+    pub fn gather_mm(&self, a: &Array, b: &Array, indices: &Array, sorted: bool) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_gather_mm(result, a.0, b.0, NONE, indices.0, sorted, self.0) })
+    }
+
+    /// [`Stream::gather_mm`] by the matrices `quantized` stands for (`[count, n, k]`),
+    /// transposed: each a linear layer whose weight it is.
+    pub fn gather_quantized_linear(
+        &self,
+        x: &Array,
+        quantized: &Quantized,
+        indices: &Array,
+        sorted: bool,
+    ) -> Result<Array> {
+        made(|result| unsafe {
+            sys::mlx_gather_qmm(
+                result,
+                x.0,
+                quantized.weights.0,
+                quantized.scales.0,
+                quantized.biases.0,
+                NONE,
+                indices.0,
+                true,
+                some_int(quantized.group_size),
+                some_int(quantized.bits),
+                c"affine".as_ptr(),
+                NONE,
+                sorted,
+                self.0,
+            )
+        })
     }
 
     /// `x` over the root of the mean of its squares along the last axis, times `weight` if

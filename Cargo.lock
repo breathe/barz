@@ -69,6 +69,7 @@ dependencies = [
  "barz-mlx",
  "barz-testing",
  "fancy-regex",
+ "memmap2",
  "png",
  "serde_json",
 ]

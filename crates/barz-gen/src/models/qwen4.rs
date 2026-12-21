@@ -30,6 +30,8 @@
 pub mod detection;
 pub mod grammar;
 pub mod image;
+#[cfg(all(feature = "mlx", target_os = "macos"))]
+pub mod mlx;
 pub mod video;
 #[cfg(feature = "litert")]
 pub mod vision;

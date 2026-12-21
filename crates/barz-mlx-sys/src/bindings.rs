@@ -8,11 +8,14 @@ pub type mlx_map_string_to_string = mlx_map_string_to_string_;
 pub type mlx_optional_int = mlx_optional_int_;
 pub type mlx_optional_float = mlx_optional_float_;
 pub type mlx_optional_dtype = mlx_optional_dtype_;
+pub type mlx_vector_string = mlx_vector_string_;
 pub type mlx_stream = mlx_stream_;
 pub type mlx_vector_array = mlx_vector_array_;
 pub type mlx_closure = mlx_closure_;
 pub type mlx_error_handler_func =
     ::core::option::Option<unsafe extern "C" fn(msg: *const ::core::ffi::c_char, data: *mut ::core::ffi::c_void)>;
+pub type mlx_fast_metal_kernel_config = mlx_fast_metal_kernel_config_;
+pub type mlx_fast_metal_kernel = mlx_fast_metal_kernel_;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct mlx_array_ {
@@ -64,7 +67,22 @@ pub struct mlx_vector_array_ {
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct mlx_vector_string_ {
+    pub ctx: *mut ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct mlx_closure_ {
+    pub ctx: *mut ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct mlx_fast_metal_kernel_config_ {
+    pub ctx: *mut ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct mlx_fast_metal_kernel_ {
     pub ctx: *mut ::core::ffi::c_void,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
@@ -134,9 +152,28 @@ const _: () = {
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
+    ["Size of mlx_vector_string_"][::core::mem::size_of::<mlx_vector_string_>() - 8usize];
+    ["Alignment of mlx_vector_string_"][::core::mem::align_of::<mlx_vector_string_>() - 8usize];
+    ["Offset of field: mlx_vector_string_::ctx"][::core::mem::offset_of!(mlx_vector_string_, ctx) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
     ["Size of mlx_closure_"][::core::mem::size_of::<mlx_closure_>() - 8usize];
     ["Alignment of mlx_closure_"][::core::mem::align_of::<mlx_closure_>() - 8usize];
     ["Offset of field: mlx_closure_::ctx"][::core::mem::offset_of!(mlx_closure_, ctx) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of mlx_fast_metal_kernel_config_"][::core::mem::size_of::<mlx_fast_metal_kernel_config_>() - 8usize];
+    ["Alignment of mlx_fast_metal_kernel_config_"][::core::mem::align_of::<mlx_fast_metal_kernel_config_>() - 8usize];
+    ["Offset of field: mlx_fast_metal_kernel_config_::ctx"]
+        [::core::mem::offset_of!(mlx_fast_metal_kernel_config_, ctx) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of mlx_fast_metal_kernel_"][::core::mem::size_of::<mlx_fast_metal_kernel_>() - 8usize];
+    ["Alignment of mlx_fast_metal_kernel_"][::core::mem::align_of::<mlx_fast_metal_kernel_>() - 8usize];
+    ["Offset of field: mlx_fast_metal_kernel_::ctx"][::core::mem::offset_of!(mlx_fast_metal_kernel_, ctx) - 0usize];
 };
 pub mod mlx_dtype_ {
     pub type Type = ::core::ffi::c_uint;
@@ -159,6 +196,7 @@ pub use self::mlx_dtype_::Type as mlx_dtype;
 unsafe extern "C" {
     pub fn mlx_array_new() -> mlx_array;
     pub fn mlx_array_free(arr: mlx_array) -> ::core::ffi::c_int;
+    pub fn mlx_array_new_int(val: ::core::ffi::c_int) -> mlx_array;
     pub fn mlx_array_new_float32(val: f32) -> mlx_array;
     pub fn mlx_array_new_data(
         data: *const ::core::ffi::c_void,
@@ -199,6 +237,12 @@ unsafe extern "C" {
     pub fn mlx_vector_array_append_value(vec: mlx_vector_array, val: mlx_array) -> ::core::ffi::c_int;
     pub fn mlx_vector_array_size(vec: mlx_vector_array) -> usize;
     pub fn mlx_vector_array_get(res: *mut mlx_array, vec: mlx_vector_array, idx: usize) -> ::core::ffi::c_int;
+    pub fn mlx_vector_string_new() -> mlx_vector_string;
+    pub fn mlx_vector_string_free(vec: mlx_vector_string) -> ::core::ffi::c_int;
+    pub fn mlx_vector_string_append_value(
+        vec: mlx_vector_string,
+        val: *const ::core::ffi::c_char,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_closure_new() -> mlx_closure;
     pub fn mlx_closure_free(cls: mlx_closure) -> ::core::ffi::c_int;
     pub fn mlx_closure_new_func_payload(
@@ -223,6 +267,53 @@ unsafe extern "C" {
         data: *mut ::core::ffi::c_void,
         dtor: ::core::option::Option<unsafe extern "C" fn(arg1: *mut ::core::ffi::c_void)>,
     );
+    pub fn mlx_fast_metal_kernel_config_new() -> mlx_fast_metal_kernel_config;
+    pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config);
+    pub fn mlx_fast_metal_kernel_config_add_output_arg(
+        cls: mlx_fast_metal_kernel_config,
+        shape: *const ::core::ffi::c_int,
+        size: usize,
+        dtype: mlx_dtype,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_metal_kernel_config_set_grid(
+        cls: mlx_fast_metal_kernel_config,
+        grid1: ::core::ffi::c_int,
+        grid2: ::core::ffi::c_int,
+        grid3: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_metal_kernel_config_set_thread_group(
+        cls: mlx_fast_metal_kernel_config,
+        thread1: ::core::ffi::c_int,
+        thread2: ::core::ffi::c_int,
+        thread3: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(
+        cls: mlx_fast_metal_kernel_config,
+        name: *const ::core::ffi::c_char,
+        dtype: mlx_dtype,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_metal_kernel_config_add_template_arg_int(
+        cls: mlx_fast_metal_kernel_config,
+        name: *const ::core::ffi::c_char,
+        value: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_metal_kernel_new(
+        name: *const ::core::ffi::c_char,
+        input_names: mlx_vector_string,
+        output_names: mlx_vector_string,
+        source: *const ::core::ffi::c_char,
+        header: *const ::core::ffi::c_char,
+        ensure_row_contiguous: bool,
+        atomic_outputs: bool,
+    ) -> mlx_fast_metal_kernel;
+    pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel);
+    pub fn mlx_fast_metal_kernel_apply(
+        outputs: *mut mlx_vector_array,
+        cls: mlx_fast_metal_kernel,
+        inputs: mlx_vector_array,
+        config: mlx_fast_metal_kernel_config,
+        stream: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_fast_rms_norm(
         res: *mut mlx_array,
         x: mlx_array,
@@ -263,6 +354,7 @@ unsafe extern "C" {
     pub fn mlx_get_peak_memory(res: *mut usize) -> ::core::ffi::c_int;
     pub fn mlx_reset_peak_memory() -> ::core::ffi::c_int;
     pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> ::core::ffi::c_int;
+    pub fn mlx_abs(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_add(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_arange(
         res: *mut mlx_array,
@@ -293,6 +385,13 @@ unsafe extern "C" {
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
     pub fn mlx_astype(res: *mut mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_broadcast_to(
+        res: *mut mlx_array,
+        a: mlx_array,
+        shape: *const ::core::ffi::c_int,
+        shape_num: usize,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_concatenate_axis(
         res: *mut mlx_array,
         arrays: mlx_vector_array,
@@ -326,18 +425,52 @@ unsafe extern "C" {
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
     pub fn mlx_divide(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_exp(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_expand_dims(
         res: *mut mlx_array,
         a: mlx_array,
         axis: ::core::ffi::c_int,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
+    pub fn mlx_gather_mm(
+        res: *mut mlx_array,
+        a: mlx_array,
+        b: mlx_array,
+        lhs_indices: mlx_array,
+        rhs_indices: mlx_array,
+        sorted_indices: bool,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_gather_qmm(
+        res: *mut mlx_array,
+        x: mlx_array,
+        w: mlx_array,
+        scales: mlx_array,
+        biases: mlx_array,
+        lhs_indices: mlx_array,
+        rhs_indices: mlx_array,
+        transpose: bool,
+        group_size: mlx_optional_int,
+        bits: mlx_optional_int,
+        mode: *const ::core::ffi::c_char,
+        global_scale: mlx_array,
+        sorted_indices: bool,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_greater_equal(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_less(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_less_equal(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_log1p(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_logical_and(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_matmul(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_maximum(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_mean_axis(
+        res: *mut mlx_array,
+        a: mlx_array,
+        axis: ::core::ffi::c_int,
+        keepdims: bool,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_minimum(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_multiply(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_negative(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
@@ -377,6 +510,9 @@ unsafe extern "C" {
         shape_num: usize,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
+    pub fn mlx_rsqrt(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_sigmoid(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_sign(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_slice(
         res: *mut mlx_array,
         a: mlx_array,
@@ -407,9 +543,25 @@ unsafe extern "C" {
         precise: bool,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
+    pub fn mlx_sqrt(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_square(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_subtract(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_sum_axis(
+        res: *mut mlx_array,
+        a: mlx_array,
+        axis: ::core::ffi::c_int,
+        keepdims: bool,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_sum(res: *mut mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_take_axis(
+        res: *mut mlx_array,
+        a: mlx_array,
+        indices: mlx_array,
+        axis: ::core::ffi::c_int,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_take_along_axis(
         res: *mut mlx_array,
         a: mlx_array,
         indices: mlx_array,

@@ -440,6 +440,37 @@ Gemma 4's decoder on MLX builds each token's computation lazily and evaluates it
   choice is started on the GPU by itself, before the decoder ahead is. Only one integer
   comes back a token.
 
+Qwen4's decoder on MLX (`models::qwen4::mlx`) is transformers' `Qwen4MoeTextModel` written
+out the same way, loaded from the weights as published (33 files, by their index), on the GPU
+only:
+
+- **Four residual streams**: each position carries its embedding four times side by side;
+  each layer mixes them into its input by weights computed from them (after an RMS norm of
+  each), and adds its output back into each by a weight of its own, around the attention
+  and again around the experts. A last mixing, then the output embedding.
+- **The linear layers** (three in four): a causal convolution of 4 over the projected
+  queries, keys and values, then the gated delta rule, a 128 × 128 state a head, run by a
+  Metal kernel of barz's (`DELTA_RULE`, after `mlx-lm`'s) over every position in turn, the
+  state in 32-bit floats; the output RMS-normed by head and gated.
+- **The full layers** (every fourth): attention over every position before, a quarter of
+  each key rotated, the output gated by a sigmoid. What transformers' indexer selects is
+  every position up to 2,048, and the decoder holds no more (`MAX_POSITIONS`).
+- **The experts**: a softmax router picks 8 of 256, their weights renormalized; MLX's
+  `gather_mm` runs only those, beside the shared expert, gated.
+- **The per-layer embedding**, before the second layer: each token with the one and two
+  before it hashed (as transformers' `Qwen4MoeTextNGramEmbedding`) to 16 rows of a table of
+  160 million (41 GB in bfloat16). The table is not put on the GPU: its files are mapped
+  into memory and the rows read on the CPU (`Table`), the hashing done there in integers.
+- **The cache**: the full layers' keys and values, grown a token at a time; each linear
+  layer's last three positions before its convolution and its state; the per-layer
+  embedding's last nine positions and two tokens. The state is overwritten by every token,
+  so the cache is not cut back (`rewindable` is false; `truncate` goes to the start only):
+  saving it keeps its arrays, which nothing writes into after.
+- In `Weights::Float32` the weights stay in bfloat16 and each is widened where it is used,
+  of the experts only the 8 chosen for a token; the model widened whole would be 227 GB.
+  Its tests set `MLX_ENABLE_TF32=0` first: MLX otherwise multiplies float32 matrices of
+  more than one row in TF32 on the M5, and a prefill then departs from decoding.
+
 ### Choosing the token
 
 `decode_choosing` decodes a token and chooses the next with a `Choice`: the sampler's
@@ -752,10 +783,18 @@ runs only in development and checks.
 logits, for the token last decoded, so two implementations can be compared stage by stage.
 A model's stages list only what it can show.
 
-### A model without a float reference
+### A model too large to compute whole
 
-Qwen4, whose original weights are more than the checking machines hold, is measured against
-LiteRT-LM's own runs of its bundle.
+Qwen4's reference (`nix/testdata/qwen4-reference.nix`, `hf_qwen4_reference.py`) is computed
+by transformers 5.27 (`nix/testdata/qwen4-transformers.nix`, the first with Qwen4), on its
+own modules, but one decoder layer at a time: the 114 GB of weights in float32 would be
+227 GB. Each layer is made on no device, given its weights from the files in float32, run
+over every text and freed, the residual streams kept between layers; the per-layer
+embedding's table is read only at the rows the texts hash to. The texts are Gemma 4's, the
+chat one in Qwen4's template (`crates/barz-gen/testdata/qwen4-reference-texts.json`).
+Besides the distributions it keeps the residual streams after every layer for the first 16
+tokens of the chat text, so a port shows the layer where it first departs
+(`tests/qwen4_mlx.rs`). Qwen4's bundle on LiteRT is measured against LiteRT-LM's own runs.
 
 ### The seams above the trait
 

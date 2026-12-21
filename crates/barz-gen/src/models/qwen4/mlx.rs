@@ -1,0 +1,1313 @@
+//! Qwen4 on MLX: its text decoder, written out over MLX's operations as Gemma 4's is
+//! ([`crate::models::gemma4::mlx`]), from the weights Alibaba publishes. It follows
+//! transformers' `Qwen4MoeTextModel` (transformers 5.27), which is what its float reference
+//! is computed by (`nix/testdata/hf_qwen4_reference.py`).
+//!
+//! The decoder, for a run of new tokens at positions `P..`:
+//!
+//! - each token's embedding, repeated into four residual streams side by side (the
+//!   hyper-connections: the decoder carries `4 × 2048` numbers a position, not 2048);
+//! - the layers. Each mixes the streams into one input (weights computed from them, after a
+//!   grouped RMS norm), runs its attention on it, and adds the output back into each stream
+//!   by a weight of its own; then the same around a mixture of experts. Three layers in four
+//!   attend linearly: a gated delta rule, whose state is a matrix a head, after a short
+//!   causal convolution. Every fourth attends to the positions before it (keys of 256, a
+//!   quarter rotated), its output gated;
+//! - before the second layer, a per-layer embedding (PLE): each token's last two and three
+//!   tokens hashed into sixteen rows of a table of 160 million, which gate a value into each
+//!   stream, with a dilated causal convolution over them;
+//! - the streams mixed one last time, and that against the output embedding.
+//!
+//! Each mixture of experts routes a token to 8 of 256 by a softmax, their weights
+//! renormalized, beside an expert every token has, gated.
+//!
+//! The PLE's table (41 GB as published) is not put on the GPU: it is read where the file
+//! lies, mapped into memory, only at the rows the tokens hash to.
+//!
+//! The full layers' attention is transformers' over the positions an indexer selects: of
+//! the positions in groups of 4, the 2048 tokens' groups whose compressed keys score
+//! highest, and the token's own unfinished group. Up to 2048 positions that is every
+//! position before, and that is all this decoder attends to: it holds at most 2048
+//! positions.
+//!
+//! The cache is each full layer's keys and values, each linear layer's state and the last
+//! three positions before its convolution, and the PLE's last positions and tokens. The
+//! linear layers' state is overwritten by every token, so the cache is not cut back
+//! ([`CausalLm::rewindable`]): it is saved whole and put back ([`CausalLm::save`]).
+
+use crate::causal_lm::{CausalLm, Error, Input, Result, Saved};
+use crate::tokenizer::TokenId;
+pub use barz_mlx::Device;
+use barz_mlx::{Array, Dtype, Kernel, Mask, Quantized, Stream, Template, dtype};
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::path::Path;
+
+/// How the weights are held, and what the arithmetic is done in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Weights {
+    /// As published, 16-bit floats (bfloat16), and the arithmetic in them.
+    Stored,
+    /// As published, each widened to 32-bit floats where it is used, and the arithmetic in
+    /// those: what the float reference computes (widened whole, the model would be 227 GB).
+    Float32,
+    /// The matrices rounded by MLX to `bits` bits in groups of `group_size`, the rest as
+    /// published.
+    Quantized { bits: i32, group_size: i32 },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    pub device: Device,
+    pub weights: Weights,
+    /// The positions the cache may hold: at most [`MAX_POSITIONS`].
+    pub max_positions: usize,
+}
+
+/// The positions this decoder holds at most: those over which the full layers' indexer
+/// selects every position, which is the attention this decoder computes.
+pub const MAX_POSITIONS: usize = 2048;
+
+fn runtime(error: barz_mlx::Error) -> Error {
+    Error::Runtime(Box::new(error))
+}
+
+fn invalid(what: impl Into<String>) -> Error {
+    Error::Invalid(what.into())
+}
+
+/// A matrix, `[out, in]`: a linear layer without a bias, or an embedding whose rows are its
+/// outputs.
+#[derive(Debug)]
+enum Matrix {
+    Dense(Array),
+    Quantized(Quantized),
+}
+
+/// Several matrices of one shape, `[count, out, in]`: the experts' layers.
+#[derive(Debug)]
+enum Matrices {
+    Dense(Array),
+    Quantized(Quantized),
+}
+
+/// The type the arithmetic is done in, and whether weights are widened to it where used.
+#[derive(Debug, Clone, Copy)]
+struct Arithmetic {
+    float: Dtype,
+    widen: bool,
+}
+
+impl Arithmetic {
+    /// `weight` in the type of the arithmetic.
+    fn of(&self, s: &Stream, weight: &Array) -> barz_mlx::Result<Array> {
+        if self.widen {
+            s.astype(weight, self.float)
+        } else {
+            Ok(weight.clone())
+        }
+    }
+}
+
+impl Matrix {
+    fn linear(&self, s: &Stream, a: Arithmetic, x: &Array) -> barz_mlx::Result<Array> {
+        match self {
+            Matrix::Dense(rows) => s.matmul(x, &s.transpose(&a.of(s, rows)?, &[1, 0])?),
+            Matrix::Quantized(q) => s.quantized_linear(x, q),
+        }
+    }
+
+    /// The rows `ids` name: an embedding's lookup.
+    fn rows(&self, s: &Stream, a: Arithmetic, ids: &Array) -> barz_mlx::Result<Array> {
+        match self {
+            Matrix::Dense(rows) => a.of(s, &s.take(rows, ids, 0)?),
+            Matrix::Quantized(q) => s.dequantize(&Quantized {
+                weights: s.take(&q.weights, ids, 0)?,
+                scales: s.take(&q.scales, ids, 0)?,
+                biases: s.take(&q.biases, ids, 0)?,
+                ..*q
+            }),
+        }
+    }
+
+    fn arrays(&self) -> Vec<&Array> {
+        match self {
+            Matrix::Dense(rows) => vec![rows],
+            Matrix::Quantized(q) => vec![&q.weights, &q.scales, &q.biases],
+        }
+    }
+}
+
+impl Matrices {
+    /// `x` (`[..., 1, 1, in]`) through the matrices `indices` (`[..., k]`) names, each a
+    /// linear layer: `[..., k, 1, out]`.
+    fn linear(&self, s: &Stream, a: Arithmetic, x: &Array, indices: &Array) -> barz_mlx::Result<Array> {
+        match self {
+            // Widened, the matrices chosen alone when they are fewer than all: all 256 of a
+            // layer are 3 GB in 32-bit floats.
+            Matrices::Dense(all) if a.widen && indices.shape().iter().product::<i32>() < all.shape()[0] => {
+                let shape = indices.shape();
+                let (count, k) = (shape[0], shape[1]);
+                let chosen = a.of(s, &s.take(all, &s.reshape(indices, &[count * k])?, 0)?)?;
+                let [_, out, inner] = <[i32; 3]>::try_from(chosen.shape()).expect("matrices");
+                let chosen = s.reshape(&chosen, &[count, k, out, inner])?;
+                s.matmul(x, &s.transpose(&chosen, &[0, 1, 3, 2])?)
+            }
+            Matrices::Dense(all) => s.gather_mm(x, &s.transpose(&a.of(s, all)?, &[0, 2, 1])?, indices, false),
+            Matrices::Quantized(q) => s.gather_quantized_linear(x, q, indices, false),
+        }
+    }
+
+    fn arrays(&self) -> Vec<&Array> {
+        match self {
+            Matrices::Dense(all) => vec![all],
+            Matrices::Quantized(q) => vec![&q.weights, &q.scales, &q.biases],
+        }
+    }
+}
+
+/// The weights of a mixing of the residual streams into a layer's input (transformers'
+/// `Qwen4MoeTextGatedResidual`).
+#[derive(Debug)]
+struct Mixing {
+    /// One plus the grouped RMS norm's weight, `[streams, hidden]`.
+    norm: Array,
+    down: Matrix,
+    up: Matrix,
+    /// How the output is added back into each stream; none for the last mixing.
+    inject: Option<Matrix>,
+}
+
+/// A layer that attends linearly (transformers' `Qwen4MoeTextGatedDeltaNet`).
+#[derive(Debug)]
+struct Linear {
+    qkv: Matrix,
+    z: Matrix,
+    b: Matrix,
+    a: Matrix,
+    /// The convolution's weights, `[kernel, channels]`.
+    conv: Array,
+    /// `-exp(A_log)`, in 32-bit floats.
+    decay: Array,
+    dt_bias: Array,
+    norm: Array,
+    out: Matrix,
+}
+
+/// A layer that attends to every position before (transformers' `Qwen4MoeTextAttention`,
+/// its indexer selecting all of them).
+#[derive(Debug)]
+struct Full {
+    q: Matrix,
+    q_norm: Array,
+    k: Matrix,
+    k_norm: Array,
+    v: Matrix,
+    o: Matrix,
+}
+
+#[derive(Debug)]
+enum Attention {
+    Linear(Linear),
+    Full(Full),
+}
+
+#[derive(Debug)]
+struct Experts {
+    router: Matrix,
+    /// `[experts, 2 × width, hidden]`: each expert's gate, then its up projection.
+    gate_up: Matrices,
+    down: Matrices,
+    shared_gate: Matrix,
+    shared_up: Matrix,
+    shared_down: Matrix,
+    shared_expert_gate: Matrix,
+}
+
+/// The per-layer embedding (transformers' `Qwen4MoeTextPLELayer`).
+#[derive(Debug)]
+struct Ple {
+    table: Table,
+    key: Matrix,
+    value: Matrix,
+    norm_key: Array,
+    norm_query: Array,
+    norm_conv: Array,
+    /// The convolution's weights, `[kernel, channels]`.
+    conv: Array,
+}
+
+#[derive(Debug)]
+struct Layer {
+    attention: Attention,
+    experts: Experts,
+    ple: Option<Ple>,
+    attention_mixing: Mixing,
+    experts_mixing: Mixing,
+}
+
+/// The PLE's table, read from the files it is in, mapped into memory: a row is read when a
+/// token hashes to it.
+#[derive(Debug)]
+struct Table {
+    /// Its parts in order (the checkpoint's `shard_0`, `shard_1`...), each a file mapped
+    /// and where in it the part's rows start.
+    parts: Vec<(std::sync::Arc<memmap2::Mmap>, usize)>,
+    rows_per_part: usize,
+    width: usize,
+    /// The hashing's constants: a multiplier for each of the last tokens, and each head's
+    /// number of rows and first row.
+    multipliers: Vec<i64>,
+    heads: Vec<(i64, i64)>,
+    heads_per_ngram: usize,
+    eos: i64,
+}
+
+impl Table {
+    /// The rows of `tokens`, each with the two tokens before it (`before`, the last two
+    /// before these, at first end-of-text), as transformers' `Qwen4MoeTextNGramEmbedding`
+    /// hashes them: `[tokens, heads × width]` as 32-bit floats. A token's own run of tokens
+    /// starts after an end-of-text: one before it counts as end-of-text too.
+    fn rows(&self, before: [i64; 2], tokens: &[i64]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(tokens.len() * self.heads.len() * self.width);
+        let [mut second, mut first] = before;
+        for &token in tokens {
+            // The tokens one and two back, end-of-text where the run of tokens breaks.
+            let one = first;
+            let two = if first == self.eos || second == self.eos {
+                self.eos
+            } else {
+                second
+            };
+            let shifted = [token, one, two];
+            for (head, &(size, offset)) in self.heads.iter().enumerate() {
+                let n = head / self.heads_per_ngram + 2;
+                let mut mixed = shifted[0].wrapping_mul(self.multipliers[0]);
+                for (position, &t) in shifted.iter().enumerate().take(n).skip(1) {
+                    mixed ^= t.wrapping_mul(self.multipliers[position]);
+                }
+                let row = (mixed.rem_euclid(size) + offset) as usize;
+                self.row(row, &mut out);
+            }
+            second = first;
+            first = token;
+        }
+        out
+    }
+
+    /// Row `row` appended to `out`, the bfloat16s widened.
+    fn row(&self, row: usize, out: &mut Vec<f32>) {
+        let (file, start) = &self.parts[row / self.rows_per_part];
+        let at = start + (row % self.rows_per_part) * self.width * 2;
+        let bytes = &file[at..at + self.width * 2];
+        out.extend(
+            bytes
+                .chunks_exact(2)
+                .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)),
+        );
+    }
+}
+
+/// A safetensors file's tensors, mapped: by name, the type, shape and the bytes' place.
+struct Mapped {
+    file: std::sync::Arc<memmap2::Mmap>,
+    tensors: BTreeMap<String, (String, Vec<usize>, usize, usize)>,
+}
+
+fn mapped(path: &Path) -> Result<Mapped> {
+    let failed = |e: &dyn std::fmt::Display| invalid(format!("{}: {e}", path.display()));
+    let file = File::open(path).map_err(|e| failed(&e))?;
+    // The file is the store's, which nothing writes.
+    let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| failed(&e))?;
+    let size = map
+        .get(..8)
+        .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")) as usize)
+        .ok_or_else(|| failed(&"too short"))?;
+    let header: serde_json::Value = map
+        .get(8..8 + size)
+        .and_then(|h| serde_json::from_slice(h).ok())
+        .ok_or_else(|| failed(&"no header"))?;
+    let mut tensors = BTreeMap::new();
+    for (name, info) in header.as_object().ok_or_else(|| failed(&"a header not an object"))? {
+        if name == "__metadata__" {
+            continue;
+        }
+        let numbers = |key: &str| -> Option<Vec<usize>> {
+            info[key]
+                .as_array()?
+                .iter()
+                .map(|v| v.as_u64().map(|n| n as usize))
+                .collect()
+        };
+        let (Some(shape), Some(offsets), Some(kind)) =
+            (numbers("shape"), numbers("data_offsets"), info["dtype"].as_str())
+        else {
+            return Err(failed(&format!("{name}: not a tensor's entry")));
+        };
+        tensors.insert(
+            name.clone(),
+            (kind.to_string(), shape, 8 + size + offsets[0], 8 + size + offsets[1]),
+        );
+    }
+    Ok(Mapped {
+        file: std::sync::Arc::new(map),
+        tensors,
+    })
+}
+
+/// The linear layers' recurrence (the gated delta rule), one thread group for each of a
+/// head's rows of 32 values: each of its 32 threads keeps `Dk / 32` of the row's state and
+/// runs every position in turn. After `mlx-lm`'s `gated_delta.py` (MIT, Apple): the state is
+/// `[heads, Dv, Dk]`, and `g` the decay as a factor, not its logarithm.
+const DELTA_RULE: &str = r#"
+    auto head = thread_position_in_grid.z;
+    auto key_head = head / (Hv / Hk);
+    constexpr int per_thread = Dk / 32;
+    auto dk = thread_position_in_threadgroup.x;
+    auto dv = thread_position_in_grid.y;
+    const int steps = T;
+
+    auto q_ = q + key_head * Dk;
+    auto k_ = k + key_head * Dk;
+    auto v_ = v + head * Dv;
+    auto y_ = y + head * Dv;
+    auto in_state = state_in + (head * Dv + dv) * Dk;
+    auto out_state = state_out + (head * Dv + dv) * Dk;
+
+    float state[per_thread];
+    for (int i = 0; i < per_thread; ++i) {
+      state[i] = static_cast<float>(in_state[per_thread * dk + i]);
+    }
+    auto g_ = g;
+    auto beta_ = beta;
+    for (int t = 0; t < steps; ++t) {
+      float decay = static_cast<float>(g_[head]);
+      float remembered = 0.0f;
+      for (int i = 0; i < per_thread; ++i) {
+        auto at = per_thread * dk + i;
+        state[i] = state[i] * decay;
+        remembered += state[i] * static_cast<float>(k_[at]);
+      }
+      remembered = simd_sum(remembered);
+      float delta = (static_cast<float>(v_[dv]) - remembered) * static_cast<float>(beta_[head]);
+      float out = 0.0f;
+      for (int i = 0; i < per_thread; ++i) {
+        auto at = per_thread * dk + i;
+        state[i] = state[i] + static_cast<float>(k_[at]) * delta;
+        out += state[i] * static_cast<float>(q_[at]);
+      }
+      out = simd_sum(out);
+      if (thread_index_in_simdgroup == 0) {
+        y_[dv] = static_cast<InT>(out);
+      }
+      q_ += Hk * Dk;
+      k_ += Hk * Dk;
+      v_ += Hv * Dv;
+      y_ += Hv * Dv;
+      g_ += Hv;
+      beta_ += Hv;
+    }
+    for (int i = 0; i < per_thread; ++i) {
+      out_state[per_thread * dk + i] = state[i];
+    }
+"#;
+
+/// What a layer keeps of the sequence.
+#[derive(Debug, Clone)]
+enum LayerCache {
+    /// The last positions before the convolution, `[1, kernel - 1, channels]`, and the
+    /// recurrence's state, `[1, heads, Dv, Dk]` in 32-bit floats.
+    Linear { conv: Array, state: Array },
+    /// Keys and values, each `[1, heads, positions, head_dim]`.
+    Full { keys: Array, values: Array },
+}
+
+/// The cache: each layer's, and the PLE's last positions before its convolution and last
+/// two tokens.
+#[derive(Debug, Clone)]
+struct Cache {
+    layers: Vec<LayerCache>,
+    ple_conv: Array,
+    tokens: [i64; 2],
+    position: usize,
+}
+
+/// Qwen4's text decoder on MLX, with one sequence's cache.
+#[derive(Debug)]
+pub struct Qwen4Mlx {
+    s: Stream,
+    a: Arithmetic,
+    delta_rule: Kernel,
+    layers: Vec<Layer>,
+    embedding: Matrix,
+    output: Matrix,
+    mixer: Mixing,
+    hidden: i32,
+    streams: i32,
+    heads: i32,
+    kv_heads: i32,
+    head_dim: i32,
+    rotated: i32,
+    rope_base: f32,
+    linear_k_heads: i32,
+    linear_v_heads: i32,
+    linear_k_dim: i32,
+    linear_v_dim: i32,
+    linear_kernel: i32,
+    ple_kernel: i32,
+    ple_dilation: i32,
+    top_k: i32,
+    vocabulary: usize,
+    eps: f32,
+    max_positions: usize,
+    cache: Option<Cache>,
+    position: usize,
+    logits: Vec<f32>,
+}
+
+impl Qwen4Mlx {
+    /// The decoder of the model in `dir`, as Alibaba publishes it on Hugging Face
+    /// (`config.json`, `model.safetensors.index.json` and the files it names). On the GPU
+    /// only: its recurrence is a Metal kernel.
+    pub fn load(dir: &Path, options: Options) -> Result<Self> {
+        if options.device != Device::Gpu {
+            return Err(invalid("Qwen4 on MLX runs on the GPU only"));
+        }
+        if options.max_positions > MAX_POSITIONS {
+            return Err(invalid(format!(
+                "Qwen4 on MLX holds at most {MAX_POSITIONS} positions, not {}",
+                options.max_positions
+            )));
+        }
+        let read = |name: &str| -> Result<serde_json::Value> {
+            let bytes = std::fs::read(dir.join(name)).map_err(|e| invalid(format!("{name}: {e}")))?;
+            serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{name}: {e}")))
+        };
+        let config = read("config.json")?;
+        if config["model_type"].as_str() != Some("qwen4_moe") {
+            return Err(invalid("config.json: not Qwen4 (qwen4_moe)"));
+        }
+        let text = &config["text_config"];
+        let int = |name: &str| {
+            text[name]
+                .as_i64()
+                .ok_or_else(|| invalid(format!("config.json: text_config.{name} is not a number")))
+        };
+        let float = |value: &serde_json::Value, name: &str| {
+            value
+                .as_f64()
+                .ok_or_else(|| invalid(format!("config.json: {name} is not a number")))
+        };
+        let hidden = int("hidden_size")? as i32;
+        let streams = int("hc_count")? as i32;
+        let layer_count = int("num_hidden_layers")? as usize;
+        let full: Vec<bool> = text["layer_types"]
+            .as_array()
+            .ok_or_else(|| invalid("config.json: text_config.layer_types"))?
+            .iter()
+            .map(|kind| kind.as_str() != Some("linear_attention"))
+            .collect();
+        let ple_layers: Vec<usize> = text["ple_layer_ids"]
+            .as_array()
+            .ok_or_else(|| invalid("config.json: text_config.ple_layer_ids"))?
+            .iter()
+            .filter_map(|id| id.as_u64().map(|id| id as usize))
+            .collect();
+        let rope = &text["rope_parameters"];
+        let head_dim = int("head_dim")? as i32;
+        let rotated = (head_dim as f64 * float(&rope["partial_rotary_factor"], "partial_rotary_factor")?) as i32;
+        if full.len() != layer_count
+            || text["norm_topk_prob"].as_bool() == Some(false)
+            || text["output_gate_type"].as_str() != Some("sigmoid")
+            || text["hidden_act"].as_str() != Some("silu")
+            || int("linear_value_head_dim")? != 128
+            || int("linear_key_head_dim")? != 128
+            || ple_layers.len() > 1
+        {
+            return Err(invalid("config.json: not the Qwen4 written here"));
+        }
+        let eos = int("eos_token_id")?;
+
+        let s = Stream::new(options.device);
+        let a = match options.weights {
+            Weights::Float32 => Arithmetic {
+                float: dtype::MLX_FLOAT32,
+                widen: true,
+            },
+            Weights::Stored | Weights::Quantized { .. } => Arithmetic {
+                float: dtype::MLX_BFLOAT16,
+                widen: false,
+            },
+        };
+
+        let index = read("model.safetensors.index.json")?;
+        let weight_map = index["weight_map"]
+            .as_object()
+            .ok_or_else(|| invalid("model.safetensors.index.json: no weight_map"))?;
+        let mut files: Vec<&str> = weight_map.values().filter_map(|f| f.as_str()).collect();
+        files.sort_unstable();
+        files.dedup();
+        let mut arrays = BTreeMap::new();
+        let mut maps = BTreeMap::new();
+        for file in &files {
+            arrays.extend(s.load_safetensors(&dir.join(file)).map_err(runtime)?);
+            let map = mapped(&dir.join(file))?;
+            for name in map.tensors.keys() {
+                maps.insert(name.clone(), (map.file.clone(), map.tensors[name].clone()));
+            }
+        }
+        let arrays = std::cell::RefCell::new(arrays);
+        let prefix = "model.language_model.";
+        let take = |name: &str| -> Result<Array> {
+            arrays
+                .borrow_mut()
+                .remove(&format!("{prefix}{name}"))
+                .ok_or_else(|| invalid(format!("the weights have no {prefix}{name}")))
+        };
+        // A vector, in the type of the arithmetic.
+        let vector = |name: &str| -> Result<Array> { s.astype(&take(name)?, a.float).map_err(runtime) };
+        // One plus a norm's weight, as transformers' RMS norms scale by.
+        let norm = |name: &str| -> Result<Array> {
+            let weight = s.astype(&take(name)?, dtype::MLX_FLOAT32).map_err(runtime)?;
+            s.astype(&s.add(&weight, &Array::scalar(1.0)).map_err(runtime)?, a.float)
+                .map_err(runtime)
+        };
+        let quantize = |weights: &Array| -> Result<Option<Quantized>> {
+            match options.weights {
+                Weights::Quantized { bits, group_size } => {
+                    Ok(Some(s.quantize(weights, group_size, bits).map_err(runtime)?))
+                }
+                _ => Ok(None),
+            }
+        };
+        let matrix = |name: &str| -> Result<Matrix> {
+            let rows = take(&format!("{name}.weight"))?;
+            Ok(match quantize(&rows)? {
+                Some(q) => Matrix::Quantized(q),
+                None => Matrix::Dense(rows),
+            })
+        };
+        // A matrix too small or too sensitive to round: the routers, the gates.
+        let dense = |name: &str| -> Result<Matrix> { Ok(Matrix::Dense(take(&format!("{name}.weight"))?)) };
+        let matrices = |name: &str| -> Result<Matrices> {
+            let all = take(name)?;
+            Ok(match quantize(&all)? {
+                Some(q) => Matrices::Quantized(q),
+                None => Matrices::Dense(all),
+            })
+        };
+        // A convolution's weights, `[channels, 1, kernel]`, as `[kernel, channels]`.
+        let conv = |name: &str| -> Result<Array> {
+            let weight = take(name)?;
+            let shape = weight.shape();
+            let weight = s.reshape(&weight, &[shape[0], shape[2]]).map_err(runtime)?;
+            s.astype(&s.transpose(&weight, &[1, 0]).map_err(runtime)?, a.float)
+                .map_err(runtime)
+        };
+        let mixing = |name: &str, inject: bool| -> Result<Mixing> {
+            Ok(Mixing {
+                norm: s
+                    .reshape(&norm(&format!("{name}.hc_norm.weight"))?, &[streams, hidden])
+                    .map_err(runtime)?,
+                down: dense(&format!("{name}.input_mix_weight_down"))?,
+                up: dense(&format!("{name}.input_mix_weight_up"))?,
+                inject: if inject {
+                    Some(dense(&format!("{name}.block_inject_weight"))?)
+                } else {
+                    None
+                },
+            })
+        };
+        let host = |name: &str| -> Result<(std::sync::Arc<memmap2::Mmap>, (String, Vec<usize>, usize, usize))> {
+            maps.get(&format!("{prefix}{name}"))
+                .cloned()
+                .ok_or_else(|| invalid(format!("the weights have no {prefix}{name}")))
+        };
+        let longs = |name: &str| -> Result<Vec<i64>> {
+            let (file, (kind, _, start, end)) = host(name)?;
+            if kind != "I64" {
+                return Err(invalid(format!("{prefix}{name} is {kind}, not I64")));
+            }
+            Ok(file[start..end]
+                .chunks_exact(8)
+                .map(|b| i64::from_le_bytes(b.try_into().expect("8 bytes")))
+                .collect())
+        };
+
+        let mut layers = Vec::with_capacity(layer_count);
+        for (index, &is_full) in full.iter().enumerate() {
+            let at = |name: &str| format!("layers.{index}.{name}");
+            let attention = if is_full {
+                Attention::Full(Full {
+                    q: matrix(&at("self_attn.q_proj"))?,
+                    q_norm: norm(&at("self_attn.q_norm.weight"))?,
+                    k: matrix(&at("self_attn.k_proj"))?,
+                    k_norm: norm(&at("self_attn.k_norm.weight"))?,
+                    v: matrix(&at("self_attn.v_proj"))?,
+                    o: matrix(&at("self_attn.o_proj"))?,
+                })
+            } else {
+                let a_log = s
+                    .astype(&take(&at("linear_attn.A_log"))?, dtype::MLX_FLOAT32)
+                    .map_err(runtime)?;
+                Attention::Linear(Linear {
+                    qkv: matrix(&at("linear_attn.in_proj_qkv"))?,
+                    z: matrix(&at("linear_attn.in_proj_z"))?,
+                    b: dense(&at("linear_attn.in_proj_b"))?,
+                    a: dense(&at("linear_attn.in_proj_a"))?,
+                    conv: conv(&at("linear_attn.conv1d.weight"))?,
+                    decay: s.negative(&s.exp(&a_log).map_err(runtime)?).map_err(runtime)?,
+                    dt_bias: s
+                        .astype(&take(&at("linear_attn.dt_bias"))?, dtype::MLX_FLOAT32)
+                        .map_err(runtime)?,
+                    norm: vector(&at("linear_attn.norm.weight"))?,
+                    out: matrix(&at("linear_attn.out_proj"))?,
+                })
+            };
+            let experts = Experts {
+                router: dense(&at("mlp.gate"))?,
+                gate_up: matrices(&at("mlp.experts.gate_up_proj"))?,
+                down: matrices(&at("mlp.experts.down_proj"))?,
+                shared_gate: matrix(&at("mlp.shared_expert.gate_proj"))?,
+                shared_up: matrix(&at("mlp.shared_expert.up_proj"))?,
+                shared_down: matrix(&at("mlp.shared_expert.down_proj"))?,
+                shared_expert_gate: dense(&at("mlp.shared_expert_gate"))?,
+            };
+            // Layer `i`'s PLE is the config's layer `i + 1`'s.
+            let ple = if ple_layers.contains(&(index + 1)) {
+                let parts = int("split_ngram_parts")? as usize;
+                let mut table_parts = Vec::with_capacity(parts);
+                let mut shape = None;
+                for part in 0..parts {
+                    let name = at(&format!("ple.ple_embedding.ngram_embedding.shard_{part}.weight"));
+                    let (file, (kind, part_shape, start, _)) = host(&name)?;
+                    if kind != "BF16" || shape.get_or_insert(part_shape.clone()) != &part_shape {
+                        return Err(invalid(format!(
+                            "{prefix}{name}: not a part like the others, of bfloat16s"
+                        )));
+                    }
+                    // Its MLX array is not used.
+                    arrays.borrow_mut().remove(&format!("{prefix}{name}"));
+                    table_parts.push((file, start));
+                }
+                let shape = shape.ok_or_else(|| invalid("a PLE table of no parts"))?;
+                let sizes = longs(&at("ple.ple_embedding.ngram_heads_vocab_sizes"))?;
+                let offsets = longs(&at("ple.ple_embedding.ngram_heads_offsets"))?;
+                let heads_per_ngram = int("heads_per_ngram")? as usize;
+                if sizes.len() != offsets.len() || sizes.len() != heads_per_ngram * (int("ngram_size")? as usize - 1) {
+                    return Err(invalid("the PLE's heads are not the config's"));
+                }
+                for name in ["layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets"] {
+                    arrays
+                        .borrow_mut()
+                        .remove(&format!("{prefix}{}", at(&format!("ple.ple_embedding.{name}"))));
+                }
+                Some(Ple {
+                    table: Table {
+                        parts: table_parts,
+                        rows_per_part: shape[0],
+                        width: shape[1],
+                        multipliers: longs(&at("ple.ple_embedding.layer_multipliers"))?,
+                        heads: sizes.into_iter().zip(offsets).collect(),
+                        heads_per_ngram,
+                        eos,
+                    },
+                    key: matrix(&at("ple.key_proj"))?,
+                    value: matrix(&at("ple.value_proj"))?,
+                    norm_key: s
+                        .reshape(&norm(&at("ple.norm_key.weight"))?, &[streams, hidden])
+                        .map_err(runtime)?,
+                    norm_query: s
+                        .reshape(&norm(&at("ple.norm_query.weight"))?, &[streams, hidden])
+                        .map_err(runtime)?,
+                    norm_conv: s
+                        .reshape(&norm(&at("ple.norm_conv.weight"))?, &[streams, hidden])
+                        .map_err(runtime)?,
+                    conv: conv(&at("ple.conv1d.weight"))?,
+                })
+            } else {
+                None
+            };
+            layers.push(Layer {
+                attention,
+                experts,
+                ple,
+                attention_mixing: mixing(&at("attn_hyper_connection"), true)?,
+                experts_mixing: mixing(&at("mlp_hyper_connection"), true)?,
+            });
+        }
+        let embedding = matrix("embed_tokens")?;
+        let mixer = mixing("hyper_connection_mixer", false)?;
+        let output = {
+            let rows = arrays
+                .borrow_mut()
+                .remove("lm_head.weight")
+                .ok_or_else(|| invalid("the weights have no lm_head.weight"))?;
+            match quantize(&rows)? {
+                Some(q) => Matrix::Quantized(q),
+                None => Matrix::Dense(rows),
+            }
+        };
+        let delta_rule = Kernel::new(
+            "barz_qwen4_delta_rule",
+            &["q", "k", "v", "g", "beta", "state_in", "T"],
+            &["y", "state_out"],
+            DELTA_RULE,
+        )
+        .map_err(runtime)?;
+        let model = Qwen4Mlx {
+            s,
+            a,
+            delta_rule,
+            layers,
+            embedding,
+            output,
+            mixer,
+            hidden,
+            streams,
+            heads: int("num_attention_heads")? as i32,
+            kv_heads: int("num_key_value_heads")? as i32,
+            head_dim,
+            rotated,
+            rope_base: float(&rope["rope_theta"], "rope_theta")? as f32,
+            linear_k_heads: int("linear_num_key_heads")? as i32,
+            linear_v_heads: int("linear_num_value_heads")? as i32,
+            linear_k_dim: int("linear_key_head_dim")? as i32,
+            linear_v_dim: int("linear_value_head_dim")? as i32,
+            linear_kernel: int("linear_conv_kernel_dim")? as i32,
+            ple_kernel: int("ple_conv_kernel_size")? as i32,
+            ple_dilation: int("ngram_size")? as i32,
+            top_k: int("num_experts_per_tok")? as i32,
+            vocabulary: int("vocab_size")? as usize,
+            eps: float(&text["rms_norm_eps"], "rms_norm_eps")? as f32,
+            max_positions: options.max_positions,
+            cache: None,
+            position: 0,
+            logits: Vec::new(),
+        };
+        // Read, converted and quantized now, not at the first token.
+        barz_mlx::eval(&model.weights()).map_err(runtime)?;
+        drop(arrays);
+        barz_mlx::clear_cache();
+        Ok(model)
+    }
+
+    /// Every array of the model's weights.
+    fn weights(&self) -> Vec<&Array> {
+        fn add_mixing(m: &Mixing) -> Vec<&Array> {
+            let mut v = vec![&m.norm];
+            v.extend(m.down.arrays());
+            v.extend(m.up.arrays());
+            if let Some(inject) = &m.inject {
+                v.extend(inject.arrays());
+            }
+            v
+        }
+        let mut all: Vec<&Array> = Vec::new();
+        all.extend(add_mixing(&self.mixer));
+        all.extend(self.embedding.arrays());
+        all.extend(self.output.arrays());
+        for layer in &self.layers {
+            all.extend(add_mixing(&layer.attention_mixing));
+            all.extend(add_mixing(&layer.experts_mixing));
+            match &layer.attention {
+                Attention::Linear(l) => {
+                    all.extend([&l.conv, &l.decay, &l.dt_bias, &l.norm]);
+                    for m in [&l.qkv, &l.z, &l.b, &l.a, &l.out] {
+                        all.extend(m.arrays());
+                    }
+                }
+                Attention::Full(f) => {
+                    all.extend([&f.q_norm, &f.k_norm]);
+                    for m in [&f.q, &f.k, &f.v, &f.o] {
+                        all.extend(m.arrays());
+                    }
+                }
+            }
+            let e = &layer.experts;
+            all.extend(e.gate_up.arrays());
+            all.extend(e.down.arrays());
+            for m in [
+                &e.router,
+                &e.shared_gate,
+                &e.shared_up,
+                &e.shared_down,
+                &e.shared_expert_gate,
+            ] {
+                all.extend(m.arrays());
+            }
+            if let Some(p) = &layer.ple {
+                all.extend([&p.norm_key, &p.norm_query, &p.norm_conv, &p.conv]);
+                all.extend(p.key.arrays());
+                all.extend(p.value.arrays());
+            }
+        }
+        all
+    }
+
+    /// An empty cache.
+    fn empty(&self) -> barz_mlx::Result<Cache> {
+        let s = &self.s;
+        let conv_channels = 2 * self.linear_k_heads * self.linear_k_dim + self.linear_v_heads * self.linear_v_dim;
+        let layers = self
+            .layers
+            .iter()
+            .map(|layer| {
+                Ok(match layer.attention {
+                    Attention::Linear(_) => LayerCache::Linear {
+                        conv: s.zeros(&[1, self.linear_kernel - 1, conv_channels], self.a.float)?,
+                        state: s.zeros(
+                            &[1, self.linear_v_heads, self.linear_v_dim, self.linear_k_dim],
+                            dtype::MLX_FLOAT32,
+                        )?,
+                    },
+                    Attention::Full(_) => LayerCache::Full {
+                        keys: s.zeros(&[1, self.kv_heads, 0, self.head_dim], self.a.float)?,
+                        values: s.zeros(&[1, self.kv_heads, 0, self.head_dim], self.a.float)?,
+                    },
+                })
+            })
+            .collect::<barz_mlx::Result<_>>()?;
+        let ple_history = (self.ple_kernel - 1) * self.ple_dilation;
+        Ok(Cache {
+            layers,
+            ple_conv: s.zeros(&[1, ple_history, self.streams * self.hidden], self.a.float)?,
+            tokens: [self.eos(), self.eos()],
+            position: 0,
+        })
+    }
+
+    fn eos(&self) -> i64 {
+        self.layers
+            .iter()
+            .find_map(|l| l.ple.as_ref().map(|p| p.table.eos))
+            .unwrap_or(0)
+    }
+
+    /// `x` (`[1, count, streams × hidden]`), each stream RMS-normed and scaled by `weight`
+    /// (`[streams, hidden]`): `[1, count, streams, hidden]`.
+    fn grouped_norm(&self, x: &Array, weight: &Array) -> barz_mlx::Result<Array> {
+        let s = &self.s;
+        let count = x.shape()[1];
+        let x = s.reshape(x, &[1, count, self.streams, self.hidden])?;
+        s.multiply(&s.rms_norm(&x, None, self.eps)?, weight)
+    }
+
+    fn silu(&self, x: &Array) -> barz_mlx::Result<Array> {
+        self.s.multiply(x, &self.s.sigmoid(x)?)
+    }
+
+    /// The streams `x` mixed into one input (`[1, count, hidden]`), and the weights by which
+    /// its output goes back into each stream (`[1, count, streams, 1]`).
+    fn mixed(&self, mixing: &Mixing, x: &Array) -> barz_mlx::Result<(Array, Option<Array>)> {
+        let (s, a) = (&self.s, self.a);
+        let count = x.shape()[1];
+        let normed = self.grouped_norm(x, &mixing.norm)?;
+        let flat = s.reshape(&normed, &[1, count, self.streams * self.hidden])?;
+        let streams = Array::scalar(self.streams as f32);
+        let streams = s.astype(&streams, a.float)?;
+        let low = self.silu(&s.divide(&mixing.down.linear(s, a, &flat)?, &streams)?)?;
+        let weights = s.sigmoid(&mixing.up.linear(s, a, &low)?)?;
+        let weights = s.reshape(&weights, &[1, count, self.streams, self.hidden])?;
+        let input = s.mean_axis(&s.multiply(&weights, &normed)?, 2, false)?;
+        let inject = match &mixing.inject {
+            Some(inject) => {
+                let w = s.sigmoid(&s.divide(&inject.linear(s, a, &flat)?, &streams)?)?;
+                let two = s.astype(&Array::scalar(2.0), a.float)?;
+                Some(s.expand_dims(&s.multiply(&w, &two)?, 3)?)
+            }
+            None => None,
+        };
+        Ok((input, inject))
+    }
+
+    /// The streams `x` with `output` (`[1, count, hidden]`) added into each by `inject`.
+    fn injected(&self, x: &Array, output: &Array, inject: &Array) -> barz_mlx::Result<Array> {
+        let s = &self.s;
+        let count = x.shape()[1];
+        let added = s.multiply(&s.expand_dims(output, 2)?, inject)?;
+        s.add(x, &s.reshape(&added, &[1, count, self.streams * self.hidden])?)
+    }
+
+    /// A causal depthwise convolution of `x` (`[1, count, channels]`) by `weights`
+    /// (`[kernel, channels]`), `dilation` positions apart, after `history` (the positions
+    /// before, `[1, (kernel - 1) × dilation, channels]`), then SiLU: the output, and the
+    /// history after `x`.
+    fn convolved(
+        &self,
+        x: &Array,
+        history: &Array,
+        weights: &Array,
+        dilation: i32,
+    ) -> barz_mlx::Result<(Array, Array)> {
+        let s = &self.s;
+        let count = x.shape()[1];
+        let channels = x.shape()[2];
+        let kernel = weights.shape()[0];
+        let before = history.shape()[1];
+        let all = s.concatenate(&[history, x], 1)?;
+        let mut sum: Option<Array> = None;
+        for j in 0..kernel {
+            // Tap j reads `(kernel - 1 - j) × dilation` positions back.
+            let from = before - (kernel - 1 - j) * dilation;
+            let tap = s.slice(&all, &[0, from, 0], &[1, from + count, channels])?;
+            let w = s.slice(weights, &[j, 0], &[j + 1, channels])?;
+            let term = s.multiply(&tap, &w)?;
+            sum = Some(match sum {
+                Some(sum) => s.add(&sum, &term)?,
+                None => term,
+            });
+        }
+        let total = before + count;
+        let history = s.slice(&all, &[0, total - before, 0], &[1, total, channels])?;
+        Ok((self.silu(&sum.expect("a kernel of taps"))?, history))
+    }
+
+    /// The PLE added to the streams `x`.
+    fn ple(&self, ple: &Ple, x: &Array, tokens: &[i64], cache: &mut Cache) -> barz_mlx::Result<Array> {
+        let (s, a) = (&self.s, self.a);
+        let count = tokens.len() as i32;
+        let rows = ple.table.rows(cache.tokens, tokens);
+        let width = (rows.len() / tokens.len()) as i32;
+        let embeddings = s.astype(&Array::from_f32(&rows, &[1, count, width]), a.float)?;
+        if let [.., second, last] = tokens {
+            cache.tokens = [*second, *last];
+        } else if let [only] = tokens {
+            cache.tokens = [cache.tokens[1], *only];
+        }
+        let keys = self.grouped_norm(&ple.key.linear(s, a, &embeddings)?, &ple.norm_key)?;
+        let value = ple.value.linear(s, a, &embeddings)?;
+        let query = self.grouped_norm(x, &ple.norm_query)?;
+        let root = s.astype(&Array::scalar((self.hidden as f32).sqrt()), a.float)?;
+        let gate = s.divide(&s.sum_axis(&s.multiply(&keys, &query)?, 3, true)?, &root)?;
+        let floor = s.astype(&Array::scalar(1e-6), a.float)?;
+        let gate = s.multiply(&s.sqrt(&s.maximum(&s.abs(&gate)?, &floor)?)?, &s.sign(&gate)?)?;
+        let gated = s.multiply(&s.sigmoid(&gate)?, &s.expand_dims(&value, 2)?)?;
+        let flat = s.reshape(&gated, &[1, count, self.streams * self.hidden])?;
+        let normed = s.reshape(
+            &self.grouped_norm(&flat, &ple.norm_conv)?,
+            &[1, count, self.streams * self.hidden],
+        )?;
+        let (convolved, history) = self.convolved(&normed, &cache.ple_conv, &ple.conv, self.ple_dilation)?;
+        cache.ple_conv = history;
+        s.add(x, &s.add(&flat, &convolved)?)
+    }
+
+    /// A linear layer over `x` (`[1, count, hidden]`).
+    fn linear(&self, layer: &Linear, x: &Array, cache: &mut LayerCache) -> barz_mlx::Result<Array> {
+        let (s, a) = (&self.s, self.a);
+        let LayerCache::Linear { conv, state } = cache else {
+            unreachable!("a linear layer's cache")
+        };
+        let count = x.shape()[1];
+        let (hk, hv, dk, dv) = (
+            self.linear_k_heads,
+            self.linear_v_heads,
+            self.linear_k_dim,
+            self.linear_v_dim,
+        );
+        let (mixed, history) = self.convolved(&layer.qkv.linear(s, a, x)?, conv, &layer.conv, 1)?;
+        *conv = history;
+        let part = |from: i32, to: i32, heads: i32, dim: i32| -> barz_mlx::Result<Array> {
+            s.reshape(
+                &s.slice(&mixed, &[0, 0, from], &[1, count, to])?,
+                &[1, count, heads, dim],
+            )
+        };
+        let (key_width, value_width) = (hk * dk, hv * dv);
+        let q = part(0, key_width, hk, dk)?;
+        let k = part(key_width, 2 * key_width, hk, dk)?;
+        let v = part(2 * key_width, 2 * key_width + value_width, hv, dv)?;
+        // L2-normalized, as RMS norms: one over the root of the width more, and the queries
+        // that again, the attention's scale.
+        let eps = 1e-6 / dk as f32;
+        let root = s.astype(&Array::scalar((dk as f32).sqrt()), a.float)?;
+        let width = s.astype(&Array::scalar(dk as f32), a.float)?;
+        let q = s.divide(&s.rms_norm(&q, None, eps)?, &width)?;
+        let k = s.divide(&s.rms_norm(&k, None, eps)?, &root)?;
+        let beta = s.sigmoid(&layer.b.linear(s, a, x)?)?;
+        // The decay, a factor: exp(-exp(A_log) × softplus(a + dt_bias)), in 32-bit floats.
+        let shifted = s.add(
+            &s.astype(&layer.a.linear(s, a, x)?, dtype::MLX_FLOAT32)?,
+            &layer.dt_bias,
+        )?;
+        let softplus = s.select(
+            &s.greater_equal(&shifted, &Array::scalar(20.0))?,
+            &shifted,
+            &s.log1p(&s.exp(&shifted)?)?,
+        )?;
+        let decay = s.exp(&s.multiply(&layer.decay, &softplus)?)?;
+        let ran = self.delta_rule.apply(
+            s,
+            &[&q, &k, &v, &decay, &beta, state, &Array::scalar_i32(count)],
+            &[
+                ("InT", Template::Type(q.dtype())),
+                ("Dk", Template::Int(dk)),
+                ("Dv", Template::Int(dv)),
+                ("Hk", Template::Int(hk)),
+                ("Hv", Template::Int(hv)),
+            ],
+            [32, dv, hv],
+            [32, 4, 1],
+            &[(&[1, count, hv, dv], q.dtype()), (&[1, hv, dv, dk], dtype::MLX_FLOAT32)],
+        )?;
+        let [y, new_state] = <[Array; 2]>::try_from(ran)
+            .map_err(|_| barz_mlx::Error("the delta rule did not return two arrays".into()))?;
+        *state = new_state;
+        // Each head RMS-normed by the norm's weight, then gated.
+        let z = s.reshape(&layer.z.linear(s, a, x)?, &[1, count, hv, dv])?;
+        let y = s.multiply(&s.rms_norm(&y, Some(&layer.norm), self.eps)?, &s.sigmoid(&z)?)?;
+        layer.out.linear(s, a, &s.reshape(&y, &[1, count, hv * dv])?)
+    }
+
+    /// A full layer over `x` (`[1, count, hidden]`) at positions `start..`.
+    fn full(&self, layer: &Full, x: &Array, start: i32, cache: &mut LayerCache) -> barz_mlx::Result<Array> {
+        let (s, a) = (&self.s, self.a);
+        let LayerCache::Full { keys, values } = cache else {
+            unreachable!("a full layer's cache")
+        };
+        let count = x.shape()[1];
+        let d = self.head_dim;
+        let by_head = |x: &Array| s.transpose(x, &[0, 2, 1, 3]);
+        let rotate = |x: &Array| s.rope(x, self.rotated, Some(self.rope_base), start, None);
+        let qg = s.reshape(&layer.q.linear(s, a, x)?, &[1, count, self.heads, 2 * d])?;
+        let q = s.slice(&qg, &[0, 0, 0, 0], &[1, count, self.heads, d])?;
+        let gate = s.reshape(
+            &s.slice(&qg, &[0, 0, 0, d], &[1, count, self.heads, 2 * d])?,
+            &[1, count, self.heads * d],
+        )?;
+        let q = rotate(&by_head(&s.rms_norm(&q, Some(&layer.q_norm), self.eps)?)?)?;
+        let k = s.reshape(&layer.k.linear(s, a, x)?, &[1, count, self.kv_heads, d])?;
+        let k = rotate(&by_head(&s.rms_norm(&k, Some(&layer.k_norm), self.eps)?)?)?;
+        let v = by_head(&s.reshape(&layer.v.linear(s, a, x)?, &[1, count, self.kv_heads, d])?)?;
+        *keys = s.concatenate(&[keys, &k], 2)?;
+        *values = s.concatenate(&[values, &v], 2)?;
+        let mask = if count > 1 { Mask::Causal } else { Mask::All };
+        let attended = s.attention(&q, keys, values, 1.0 / (d as f32).sqrt(), mask)?;
+        let attended = s.reshape(&by_head(&attended)?, &[1, count, self.heads * d])?;
+        layer.o.linear(s, a, &s.multiply(&attended, &s.sigmoid(&gate)?)?)
+    }
+
+    /// The mixture of experts over `x` (`[1, count, hidden]`).
+    fn experts(&self, e: &Experts, x: &Array) -> barz_mlx::Result<Array> {
+        let (s, a) = (&self.s, self.a);
+        let count = x.shape()[1];
+        let x = s.reshape(x, &[count, self.hidden])?;
+        let scores = s.softmax(&s.astype(&e.router.linear(s, a, &x)?, dtype::MLX_FLOAT32)?, 1)?;
+        let k = self.top_k;
+        let chosen = s.slice(&s.argpartition(&s.negative(&scores)?, k - 1, 1)?, &[0, 0], &[count, k])?;
+        let weights = s.take_along(&scores, &chosen, 1)?;
+        let weights = s.divide(&weights, &s.sum_axis(&weights, 1, true)?)?;
+        let weights = s.astype(&weights, a.float)?;
+        let routed = s.reshape(&x, &[count, 1, 1, self.hidden])?;
+        let gate_up = e.gate_up.linear(s, a, &routed, &chosen)?;
+        let width = gate_up.shape()[3] / 2;
+        let gate = s.slice(&gate_up, &[0, 0, 0, 0], &[count, k, 1, width])?;
+        let up = s.slice(&gate_up, &[0, 0, 0, width], &[count, k, 1, 2 * width])?;
+        let down = e.down.linear(s, a, &s.multiply(&self.silu(&gate)?, &up)?, &chosen)?;
+        let down = s.reshape(&down, &[count, k, self.hidden])?;
+        let routed = s.sum_axis(&s.multiply(&down, &s.expand_dims(&weights, 2)?)?, 1, false)?;
+        let shared = e.shared_down.linear(
+            s,
+            a,
+            &s.multiply(
+                &self.silu(&e.shared_gate.linear(s, a, &x)?)?,
+                &e.shared_up.linear(s, a, &x)?,
+            )?,
+        )?;
+        let shared = s.multiply(&shared, &s.sigmoid(&e.shared_expert_gate.linear(s, a, &x)?)?)?;
+        s.reshape(&s.add(&routed, &shared)?, &[1, count, self.hidden])
+    }
+
+    /// The decoder over `tokens`, at the cache's position, which it takes: the cache after
+    /// them, the streams after each layer if `layers`, and the last position's logits if
+    /// asked.
+    fn forward(
+        &self,
+        tokens: &[i64],
+        mut cache: Cache,
+        logits: bool,
+        mut layers: Option<&mut Vec<Array>>,
+    ) -> barz_mlx::Result<(Cache, Option<Array>)> {
+        let (s, a) = (&self.s, self.a);
+        let count = tokens.len() as i32;
+        let start = cache.position as i32;
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let embedded = self.embedding.rows(s, a, &Array::from_i32(&ids, &[count]))?;
+        let embedded = s.reshape(&embedded, &[1, count, 1, self.hidden])?;
+        let mut h = s.reshape(
+            &s.broadcast_to(&embedded, &[1, count, self.streams, self.hidden])?,
+            &[1, count, self.streams * self.hidden],
+        )?;
+        for (index, layer) in self.layers.iter().enumerate() {
+            if let Some(ple) = &layer.ple {
+                h = self.ple(ple, &h, tokens, &mut cache)?;
+            }
+            let (input, inject) = self.mixed(&layer.attention_mixing, &h)?;
+            let attended = match &layer.attention {
+                Attention::Linear(l) => self.linear(l, &input, &mut cache.layers[index])?,
+                Attention::Full(f) => self.full(f, &input, start, &mut cache.layers[index])?,
+            };
+            h = self.injected(&h, &attended, &inject.expect("a layer's mixing injects"))?;
+            let (input, inject) = self.mixed(&layer.experts_mixing, &h)?;
+            let fed = self.experts(&layer.experts, &input)?;
+            h = self.injected(&h, &fed, &inject.expect("a layer's mixing injects"))?;
+            if let Some(layers) = layers.as_deref_mut() {
+                layers.push(h.clone());
+            }
+        }
+        cache.position += tokens.len();
+        let last = if logits {
+            let width = self.streams * self.hidden;
+            let last = s.slice(&h, &[0, count - 1, 0], &[1, count, width])?;
+            let (mixed, _) = self.mixed(&self.mixer, &last)?;
+            // In 32-bit floats against a rounded output embedding: 16-bit logits of this
+            // size are an eighth apart.
+            let mixed = if matches!(self.output, Matrix::Quantized(_)) {
+                s.astype(&mixed, dtype::MLX_FLOAT32)?
+            } else {
+                mixed
+            };
+            Some(self.output.linear(s, a, &mixed)?)
+        } else {
+            None
+        };
+        Ok((cache, last))
+    }
+
+    /// Appends `tokens` to the cache; the logits after the last of them if `logits`.
+    fn run(&mut self, tokens: &[TokenId], logits: bool) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let (start, count) = (self.position, tokens.len());
+        if start + count > self.max_positions {
+            return Err(Error::ContextFull {
+                needed: start + count,
+                max: self.max_positions,
+            });
+        }
+        if let Some(token) = tokens.iter().find(|&&t| t as usize >= self.vocabulary) {
+            return Err(invalid(format!("token {token} is past the vocabulary")));
+        }
+        let tokens: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
+        // A copy of the arrays' references: what fails leaves the cache as it was.
+        let cache = match &self.cache {
+            Some(cache) => cache.clone(),
+            None => self.empty().map_err(runtime)?,
+        };
+        let (cache, last) = self.forward(&tokens, cache, logits, None).map_err(runtime)?;
+        match last {
+            Some(last) => self.logits = self.s.to_f32(&last).map_err(runtime)?,
+            None => barz_mlx::eval(&cache.arrays()).map_err(runtime)?,
+        }
+        self.position = cache.position;
+        self.cache = Some(cache);
+        Ok(())
+    }
+
+    /// The residual streams after each layer for `tokens` from an empty cache, as 32-bit
+    /// floats, layer by layer then position by position: where this decoder parts from the
+    /// reference. The cache is left as it was.
+    pub fn layer_streams(&self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
+        let tokens: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
+        let mut layers = Vec::new();
+        self.forward(&tokens, self.empty().map_err(runtime)?, false, Some(&mut layers))
+            .map_err(runtime)?;
+        layers.iter().map(|l| self.s.to_f32(l).map_err(runtime)).collect()
+    }
+}
+
+impl Cache {
+    fn arrays(&self) -> Vec<&Array> {
+        let mut all = vec![&self.ple_conv];
+        for layer in &self.layers {
+            match layer {
+                LayerCache::Linear { conv, state } => all.extend([conv, state]),
+                LayerCache::Full { keys, values } => all.extend([keys, values]),
+            }
+        }
+        all
+    }
+}
+
+impl CausalLm for Qwen4Mlx {
+    fn max_positions(&self) -> usize {
+        self.max_positions
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.vocabulary
+    }
+
+    fn position(&self) -> usize {
+        self.position
+    }
+
+    /// To the start, or where it is: the linear layers' state holds no earlier position.
+    fn truncate(&mut self, position: usize) -> Result<()> {
+        if position == self.position {
+            return Ok(());
+        }
+        if position != 0 {
+            return Err(invalid(format!(
+                "Qwen4's cache is cut back only to its start, not to {position} of {}",
+                self.position
+            )));
+        }
+        self.cache = None;
+        self.position = 0;
+        Ok(())
+    }
+
+    fn rewindable(&self) -> bool {
+        false
+    }
+
+    /// The cache's arrays themselves, not copies: what is run after makes arrays of its
+    /// own, and these stay as they are.
+    fn save(&mut self) -> Result<Option<Saved>> {
+        Ok(Some(Saved(Box::new(self.cache.clone()))))
+    }
+
+    fn restore(&mut self, saved: &Saved) -> Result<()> {
+        let saved = saved
+            .0
+            .downcast_ref::<Option<Cache>>()
+            .ok_or_else(|| invalid("a saved cache that is not this model's"))?;
+        self.cache = saved.clone();
+        self.position = saved.as_ref().map_or(0, |c| c.position);
+        Ok(())
+    }
+
+    fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
+        self.run(tokens, false)
+    }
+
+    fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
+        self.run(&[token], true)?;
+        Ok(&self.logits)
+    }
+
+    fn prefill_inputs(&mut self, inputs: &[Input]) -> Result<()> {
+        let tokens = only_tokens(inputs)?;
+        self.run(&tokens, false)
+    }
+
+    fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
+        let tokens = only_tokens(std::slice::from_ref(input))?;
+        self.run(&tokens, true)?;
+        Ok(&self.logits)
+    }
+}
+
+/// The tokens of `inputs`; this decoder takes no embeddings yet.
+fn only_tokens(inputs: &[Input]) -> Result<Vec<TokenId>> {
+    inputs
+        .iter()
+        .map(|i| {
+            i.token()
+                .ok_or_else(|| invalid("Qwen4 on MLX takes tokens only, not embeddings"))
+        })
+        .collect()
+}
