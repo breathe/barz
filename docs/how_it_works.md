@@ -140,8 +140,8 @@ must come from the same source as the runtime.
 `provable.builds` lists LiteRT, MLX, the model sources, the conversions and the platforms'
 inputs: built once per change, pushed to the private binary cache (models uncompressed), and
 rooted by provable's lock. Every garbage-collection root is provable's. Test data made with
-the converters lives only in the checks' shell (`testEnv`); the development shell stays
-light.
+the converters is in no shell (`testEnv` in the flake): each test binary's check is given what
+it reads (`testVariables`), and the development shell stays light.
 
 ## Opening a model
 
@@ -784,10 +784,12 @@ test host above; on Android they are built for a device.
 - **Tests** run by hand with nextest, as the checks run them: one process a test.
 - **When a test runs again.** `compile` builds every test binary, and each binary is a
   check of its own (`tests.<crate>.<binary>`, the GPU's in `tests-gpu`), run again when its
-  binary, its shell or what it reads from the tree changes. That last is only the
-  workspace's `Cargo.toml` and `.config/nextest.toml` (`data` in the flake): the tests take
-  their data from the store, by the `BARZ_*` variables of the checks' shell, so a change to
-  any test data changes that shell and runs every test again. provable's `lib.cargo` builds
+  binary, its shell, its test data or what it reads from the tree changes. That last is only
+  the workspace's `Cargo.toml` and `.config/nextest.toml` (`data` in the flake). Test data
+  comes from the store by `BARZ_*` variables, and the flake says which each binary reads
+  (`testVariables`, given to `lib.cargo` as `members`): new data runs again the tests that
+  read it and no others, and is fetched only when they run. The checks' shell, which every
+  test is keyed by, holds the toolchain and no data. provable's `lib.cargo` builds
   the checks' binaries from their source and shell alone: without incremental compilation,
   without debug info, and with the build folder's paths mapped to fixed ones
   (`/provable/source`, `/provable/target`), so the same sources give the same binary in any
@@ -797,6 +799,7 @@ test host above; on Android they are built for a device.
   with it a test that finds a `BARZ_*` data variable unset fails and names it
   (`barz_testing::absent`), since one that returned early would pass having tested nothing.
   The development shell and the iPhone do not set it: there the test skips, saying why.
-- **On the GPU in a check**, on macOS, provable gives the check a private folder for Metal's
-  compiled shaders and keeps it between runs, so they are compiled when they change and not
-  on every load.
+- **On the GPU in a check**, one check at a time has the machine's GPU (the `gpu` lock,
+  `exclusive` in the flake; within a binary, nextest's `gpu` group). On macOS provable gives
+  the check a private folder for Metal's compiled shaders and keeps it between runs, so they
+  are compiled when they change and not on every load.

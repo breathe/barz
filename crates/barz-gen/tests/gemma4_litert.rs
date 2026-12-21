@@ -2,7 +2,7 @@
 //! answers a question through barz's own chat renderer, tokenizer and session, and its
 //! chunked prefill agrees with decoding one token at a time.
 //!
-//! The bundle is test data of the checks' shell only (flake.nix, `testEnv`); a plain
+//! The bundle is test data of the checks only (flake.nix, `testEnv`); a plain
 //! `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 

@@ -5,7 +5,7 @@
 //! cargo run --release -p barz-gen --example gemma4_mlx_bench -- HF_DIR stored|float32|q8|q4
 //! ```
 //!
-//! `HF_DIR` holds the model as Google publishes it (`BARZ_GEMMA4_HF` in the checks' shell).
+//! `HF_DIR` holds the model as Google publishes it (`BARZ_GEMMA4_HF` in the checks).
 //! It loads the decoder with its weights as published (16-bit floats), widened to 32 bits,
 //! or quantized by MLX to 8 or 4 bits in groups of 64 as `mlx-lm` does, then measures: a
 //! short chat prompt's time to first token; a long prompt's (about 1000 tokens) and its

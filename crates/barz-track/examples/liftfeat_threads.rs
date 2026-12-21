@@ -5,7 +5,7 @@
 //!
 //!   cargo run --release -p barz-track --example liftfeat_threads -- [THREADS ...]
 //!
-//! Needs BARZ_LIFTFEAT_TESTDATA (the checks' shell sets it).
+//! Needs BARZ_LIFTFEAT_TESTDATA (`tests.barz-track.liftfeat` is given it).
 
 use barz_infer::litert::LiteRt;
 use barz_infer::{LoadedModel, Tensor};

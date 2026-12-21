@@ -3,7 +3,7 @@
 //! models compiled with their weights mapped from the bundle, the decoder reusing the
 //! embedder's.
 //!
-//! The bundle is test data of the checks' shell only (flake.nix, `testEnv`); a plain
+//! The bundle is test data of the checks only (flake.nix, `testEnv`); a plain
 //! `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 

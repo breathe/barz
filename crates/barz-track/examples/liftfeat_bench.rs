@@ -5,7 +5,7 @@
 //!   cargo run --release -p barz-track --example liftfeat_bench -- cpu|cpuN|gpu|gpu16
 //!
 //! `gpu` asks for full precision, as the tests do; `gpu16` is LiteRT's default on Metal,
-//! half. Needs BARZ_LIFTFEAT_TESTDATA (the checks' shell sets it). Each time is the median
+//! half. Needs BARZ_LIFTFEAT_TESTDATA (`tests.barz-track.liftfeat` is given it). Each time is the median
 //! of the runs after the first, which pays for compiling and for buffers made once.
 
 use barz_infer::litert::LiteRt;
@@ -50,7 +50,7 @@ fn timed<T>(mut step: impl FnMut() -> T) -> (f64, T) {
 
 fn main() {
     let which = std::env::args().nth(1).unwrap_or_else(|| "cpu".into());
-    // The checks' shell sets it; a leading `~/` is the app's own container on an iOS device.
+    // That check is given it; a leading `~/` is the app's own container on an iOS device.
     let dir: PathBuf = barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA");
     let path = dir.join("liftfeat_480x640.tflite");
     let runtime = LiteRt::new().unwrap();

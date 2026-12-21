@@ -6,7 +6,7 @@
 //! model sees the image is shown where it answers about one (barz-agent's
 //! `tests/qwen4_agent.rs`).
 //!
-//! The bundle and the images are test data of the checks' shell only (flake.nix, `testEnv`);
+//! The bundle and the images are test data of the checks only (flake.nix, `testEnv`);
 //! a plain `cargo test` skips these.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 

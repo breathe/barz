@@ -17,7 +17,7 @@
 //! four cuts through it, the token at each decoded: measured against the reference, and
 //! against barz's own decoded distribution there, which it must be (`reference::Paths`).
 //!
-//! The data is the checks' shell's only (flake.nix, `testEnv`); a plain `cargo test` skips
+//! The data is the checks' only (flake.nix, `testEnv`); a plain `cargo test` skips
 //! this. Not on aarch64-linux, which has no converter. `--nocapture` prints the table.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 

@@ -2,7 +2,7 @@
 //! assistant given a tool of the application's own, which asks the model on the side through
 //! its call; and a tracker used by itself.
 //!
-//! The bundle and the images are test data of the checks' shell only (flake.nix, `testEnv`);
+//! The bundle and the images are test data of the checks only (flake.nix, `testEnv`);
 //! a plain `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 

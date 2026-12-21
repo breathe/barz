@@ -6,7 +6,7 @@
 //! For now this reads the data and checks it is well-formed; barz's preprocessing, prompts and
 //! vision models are to be compared against it.
 //!
-//! The data is the checks' shell's only (flake.nix, `testEnv`); a plain `cargo test` skips
+//! The data is the checks' only (flake.nix, `testEnv`); a plain `cargo test` skips
 //! this. Not on aarch64-linux, which has no converter.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 

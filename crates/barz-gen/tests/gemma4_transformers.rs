@@ -12,7 +12,7 @@
 //! - in lockstep with the converted bundle on LiteRT's CPU, the distance is measured over
 //!   the whole vocabulary, and the first step the two choose differently is named.
 //!
-//! The data is the checks' shell's only (flake.nix, `testEnv`); a plain `cargo test` skips
+//! The data is the checks' only (flake.nix, `testEnv`); a plain `cargo test` skips
 //! this. Not on aarch64-linux, which has no converter, nor on a phone, which runs no Python.
 #![cfg(all(
     feature = "litert",

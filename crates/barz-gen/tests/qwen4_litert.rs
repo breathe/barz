@@ -6,7 +6,7 @@
 //! one position at a time, and a session that would have cut its cache back runs it again
 //! from the start, to the same logits.
 //!
-//! The bundle is test data of the checks' shell only (flake.nix, `testEnv`); a plain
+//! The bundle is test data of the checks only (flake.nix, `testEnv`); a plain
 //! `cargo test` skips these. Not on aarch64-linux, which has no converter environment for
 //! the tokenizer's reference.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]

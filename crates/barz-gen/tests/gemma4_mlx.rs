@@ -6,7 +6,7 @@
 //! is. On the same weights in float32 the distributions should all but coincide: what is
 //! left is the order of the arithmetic.
 //!
-//! macOS only, on the GPU (MLX's CPU would take minutes). The data is the checks' shell's
+//! macOS only, on the GPU (MLX's CPU would take minutes). The data is the checks'
 //! only; a plain `cargo test` skips this. `--nocapture` prints the tables.
 #![cfg(all(feature = "mlx", target_os = "macos"))]
 

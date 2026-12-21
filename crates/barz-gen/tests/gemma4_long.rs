@@ -7,7 +7,7 @@
 //! call as the reference: so a model that holds up at a thousand tokens and falls apart at
 //! twenty thousand, or whose calls fail after the fifth turn, is seen.
 //!
-//! The data is the checks' shell's only; a plain `cargo test` skips this. Not on
+//! The data is the checks' only; a plain `cargo test` skips this. Not on
 //! aarch64-linux, which has no converter to make the reference. `--nocapture` prints the
 //! tables.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]

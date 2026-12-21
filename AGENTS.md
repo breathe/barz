@@ -22,10 +22,11 @@
   (`provable shell-env --deferred`) before each Bash command, so run `cargo`, `provable` and
   the rest directly. Elsewhere: `provable shell -- <command>`.
 - The development shell stays light: test data made with the model converters (and converted
-  models such as the Gemma 4 bundle) is only in the checks' shell (`flake.nix`, `testEnv`).
-  A plain `cargo test` skips the tests that read it, printing why (`barz_testing::absent`; in
-  the checks' shell a missing one fails); `provable prove` runs them,
-  and `provable run <check>` runs one by hand in the checks' shell.
+  models such as the Gemma 4 bundle) is in no shell. The flake gives each test binary's check
+  the `BARZ_*` variables it reads (`testVariables`): a test that reads a new one is listed
+  there, or its check fails, naming it. A plain `cargo test` skips such tests, printing why
+  (`barz_testing::absent`); `provable prove` runs them, and `provable run <check>` runs one by
+  hand with its data.
 - Run tests by hand with `cargo nextest run` (or `provable run <check>`), not `cargo test`:
   nextest gives each test its own process, as the checks do, so one test's memory, GPU state
   or redirected standard error cannot reach another's.

@@ -2,7 +2,7 @@
 //! question, a request to find something, a request to follow it, and frames to follow it
 //! in. Checked on what the callback was told, which is all an application sees.
 //!
-//! The bundle and the images are test data of the checks' shell only (flake.nix, `testEnv`);
+//! The bundle and the images are test data of the checks only (flake.nix, `testEnv`);
 //! a plain `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
 

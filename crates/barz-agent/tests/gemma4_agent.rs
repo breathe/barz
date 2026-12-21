@@ -2,7 +2,7 @@
 //! a tool agent over two turns, an image and a follow-up, and a conversation too long for its
 //! context. Each prints its events (`--nocapture`).
 //!
-//! The bundle and the test images are test data of the checks' shell only (flake.nix,
+//! The bundle and the test images are test data of the checks only (flake.nix,
 //! `testEnv`); a plain `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 

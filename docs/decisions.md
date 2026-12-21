@@ -729,6 +729,28 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Measured at the commit adding this entry (`git log -S 'fails in a check, and skips
   elsewhere' -- docs/decisions.md`) on the M5 Mac: that variable's lines taken out of
   `flake.nix`, then `provable prove tests.barz-gen.qwen4`.
+- **2026-12-20 — Each test binary is given its own test data, and runs again only for that.**
+  All of it was in the one shell every test is keyed by, so any new dataset ran every test
+  (the entry of the same day on what a test reads says so; this supersedes that part). The
+  flake now lists what each binary reads (`testVariables`), and provable's `lib.cargo` gives
+  it (`members`, its 3eac0b3). `BARZ_DATA_REQUIRED` stays in the shell, not among them, so a
+  provable too old to know `members` fails the tests and does not skip them. On whole gates
+  of 87 checks, one dataset at another store path with the same files each time: nothing
+  changed, none ran (3 s); an unrelated dataset given to one small binary, that binary's 2;
+  Qwen4's bundle, the 10 that read it, none of them Gemma 4 on MLX; Gemma 4's MLX weights,
+  the 4 that read them, no Qwen4 agent; the test images both families share, the 14 that
+  read them. With the images not listed for `barz-agent.qwen4_agent` its two image tests
+  fail and name the variable, and the check has no pass.
+  Measured at the commit adding this entry (`git log -S 'is given its own test data' --
+  docs/decisions.md`) on the M5 Mac: a dataset in `testEnv` wrapped in `pkgs.symlinkJoin`,
+  then `provable prove`.
+- **2026-12-20 — One GPU check at a time on a machine.** nextest runs the GPU tests of one
+  binary in turn, but provable ran the binaries' checks side by side, four at most, and in
+  one gate macOS stopped a command buffer of Gemma 4's float32 load on MLX as too slow
+  (`kIOGPUCommandBufferCallbackErrorTimeout`) while `gemma4_long` had the GPU too. That they
+  got in each other's way is inferred from the overlap; it was seen once. They now take a
+  machine-wide lock (`exclusive = [ "gpu" ]`), which is no part of a key.
+  Seen in run `20261221T021754806Z-29495` on the M5 Mac.
 
 ## Generation and sampling
 

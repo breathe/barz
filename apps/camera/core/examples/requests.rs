@@ -8,7 +8,7 @@
 //! THINKING is `off`, `on`, or the most tokens of thinking before each answer or call. Each
 //! request is sent with the image as a new photo; one written `first >> second` is two turns
 //! about the same photo. With none given, a list of its own. The bundle and the tracker are
-//! `BARZ_GEMMA4_BUNDLE` and `BARZ_LIFTFEAT_TESTDATA`, the checks' shell's; `BARZ_DEVICE`
+//! `BARZ_GEMMA4_BUNDLE` and `BARZ_LIFTFEAT_TESTDATA`, which the checks have; `BARZ_DEVICE`
 //! (`gpu`, the default, or `cpu`).
 use barz_agent::Image;
 use barz_camera::{Camera, Config};

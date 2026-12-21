@@ -126,10 +126,6 @@
         {
           # barz-litert-sys links against this LiteRT (its build.rs reads the variable).
           LITERT_LIB_DIR = "${litert pkgs}/lib";
-          # LiteRT's own small test models, read by the tests at run time.
-          BARZ_LITERT_TESTDATA = (litert pkgs).testdata;
-          # SentencePiece models and Google's encodings of the tokenizer's test inputs.
-          BARZ_SPM_TESTDATA = pkgs.callPackage ./nix/testdata/spm.nix { };
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           # barz-mlx-sys links against this MLX (its build.rs reads the variable).
@@ -140,10 +136,18 @@
           RUSTFLAGS = "-C link-arg=-Wl,-rpath,${litert pkgs}/lib";
         };
 
+      # Test data light enough for the development shell too.
+      lightTestEnv = pkgs: {
+        # LiteRT's own small test models, read by the tests at run time.
+        BARZ_LITERT_TESTDATA = (litert pkgs).testdata;
+        # SentencePiece models and Google's encodings of the tokenizer's test inputs.
+        BARZ_SPM_TESTDATA = pkgs.callPackage ./nix/testdata/spm.nix { };
+      };
+
       # Test data made with the converters, or converted models: heavy to realise (the
-      # converter environment is ~4 GB, a Gemma 4 bundle 2.8 GB), so only the checks' shell
-      # carries it. Tests that read it skip, saying so, where it is not set; `provable run
-      # <check>` runs one in the checks' shell.
+      # converter environment is ~4 GB, a Gemma 4 bundle 2.8 GB), so no shell carries it:
+      # each check is given what its tests read (testVariables). Tests that read it skip,
+      # saying so, where it is not set; `provable run <check>` runs one with its data.
       testEnv =
         pkgs:
         pkgs.lib.optionalAttrs (converters pkgs ? litert-torch-tiny) {
@@ -216,18 +220,117 @@
           };
         };
 
-      # What the checks run with: the toolchain, and all the test data. provable is not in
-      # it, so a new provable does not make every check run again. Of the converters, only
-      # their outputs are (testEnv).
+      # The test data each test binary reads, by the binary's name in `tests.<name>`: all its
+      # check is given, so new data runs only the tests that read it again, and is fetched
+      # only when they run. A binary that reads a variable not listed for it here fails
+      # (BARZ_DATA_REQUIRED, below); a name that is no variable is an error of evaluation.
+      testVariables =
+        pkgs:
+        let
+          mac = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin;
+          reads =
+            {
+              "barz-gen.sentencepiece" = [ "BARZ_SPM_TESTDATA" ];
+              "barz-infer.litert" = [ "BARZ_LITERT_TESTDATA" ];
+              "barz-litert.simple_model" = [ "BARZ_LITERT_TESTDATA" ];
+              "barz-litert-sys.smoke" = [ "BARZ_LITERT_TESTDATA" ];
+            }
+            // pkgs.lib.optionalAttrs (converters pkgs ? litert-torch-tiny) {
+              "barz-agent.gemma4_agent" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+              ];
+              # The images are Gemma 4's.
+              "barz-agent.qwen4_agent" = [
+                "BARZ_QWEN4_BUNDLE"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+              ];
+              "barz-camera.session" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+                "BARZ_LIFTFEAT_TESTDATA"
+                "BARZ_QWEN4_BUNDLE"
+              ];
+              "barz-ffi.c" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+                "BARZ_LIFTFEAT_TESTDATA"
+                "BARZ_QWEN4_BUNDLE"
+              ];
+              "barz-gen.gemma4" = [ "BARZ_GEMMA4_TOKENIZER_TESTDATA" ];
+              "barz-gen.gemma4_agent" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.gemma4_chat" = [ "BARZ_GEMMA4_CHAT_TESTDATA" ];
+              "barz-gen.gemma4_litert" = [ "BARZ_GEMMA4_BUNDLE" ];
+              "barz-gen.gemma4_long" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_LONG_REFERENCE_TESTDATA"
+              ]
+              ++ mac [
+                "BARZ_GEMMA4_HF"
+                "BARZ_GEMMA4_MLX"
+                "BARZ_GEMMA4_MLX_QAT"
+              ];
+              "barz-gen.gemma4_mlx" = mac [
+                "BARZ_GEMMA4_HF"
+                "BARZ_GEMMA4_MLX"
+                "BARZ_GEMMA4_MLX_QAT"
+                "BARZ_GEMMA4_QAT_HF"
+                "BARZ_GEMMA4_QAT_REFERENCE_TESTDATA"
+                "BARZ_GEMMA4_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.gemma4_reference" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.gemma4_transformers" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_HF"
+                "BARZ_GEMMA4_REFERENCE_TESTDATA"
+                "BARZ_TRANSFORMERS_PYTHON"
+              ];
+              "barz-gen.gemma4_vision" = [ "BARZ_GEMMA4_BUNDLE" ];
+              "barz-gen.gemma4_vision_reference" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.qwen4" = [ "BARZ_QWEN4_TOKENIZER_TESTDATA" ];
+              "barz-gen.qwen4_chat" = [ "BARZ_QWEN4_CHAT_TESTDATA" ];
+              "barz-gen.qwen4_litert" = [
+                "BARZ_QWEN4_BUNDLE"
+                "BARZ_QWEN4_TOKENIZER_TESTDATA"
+              ];
+              # The images are Gemma 4's here too.
+              "barz-gen.qwen4_vision" = [
+                "BARZ_QWEN4_BUNDLE"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+              ];
+              "barz-infer.converted" = [ "BARZ_CONVERTED_TESTDATA" ];
+              "barz-litertlm.gemma4_bundle" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_TOKENIZER_TESTDATA"
+              ];
+              "barz-track" = [ "BARZ_LIFTFEAT_TESTDATA" ];
+              "barz-track.liftfeat" = [ "BARZ_LIFTFEAT_TESTDATA" ];
+            };
+        in
+        builtins.mapAttrs (_: names: {
+          env = pkgs.lib.getAttrs names (lightTestEnv pkgs // testEnv pkgs);
+        }) reads;
+
+      # What the checks run with: the toolchain, and no test data (testVariables). provable is
+      # not in it, so a new provable does not make every check run again.
       toolchain =
         pkgs:
         pkgs.mkShell (
           shellEnv pkgs
-          // testEnv pkgs
           // {
-            # All the test data is here: a test that finds one of its variables unset fails and
-            # does not skip (barz_testing::absent), so a check cannot pass having tested
-            # nothing.
+            # A test that finds a data variable unset fails and does not skip
+            # (barz_testing::absent), so a check cannot pass having tested nothing. Here, for
+            # every test alike, and not among the variables given to each: a provable too old
+            # to read those gives none, and the tests then fail and do not skip.
             BARZ_DATA_REQUIRED = "1";
             packages = [
               pkgs.cargo
@@ -284,10 +387,7 @@
       # the model too large for one.
       iosTestData =
         pkgs:
-        builtins.removeAttrs (shellEnv pkgs // testEnv pkgs) [
-          "LITERT_LIB_DIR"
-          "MLX_LIB_DIR"
-          "RUSTFLAGS"
+        builtins.removeAttrs (lightTestEnv pkgs // testEnv pkgs) [
           "BARZ_TRANSFORMERS_PYTHON"
           "BARZ_GEMMA4_HF"
           "BARZ_GEMMA4_MLX"
@@ -370,6 +470,7 @@
           # The toolchain, plus provable to run the checks and rust-analyzer for editors.
           default = pkgs.mkShell (
             shellEnv pkgs
+            // lightTestEnv pkgs
             // {
               inputsFrom = [ (toolchain pkgs) ];
               packages = [
@@ -395,7 +496,7 @@
             src = cargoSrc;
             shell = self.devShells.${system pkgs}.checks;
             # What the tests read from the tree when they run: only what nextest needs. They
-            # take their data from the store, by the BARZ_* variables of the checks' shell,
+            # take their data from the store, by the BARZ_* variables each is given (`members`),
             # or embed it when compiled; so an edit that leaves a test's binary as it was
             # runs it again for nothing, and a test that reads more fails here.
             data = nixpkgs.lib.fileset.toSource {
@@ -405,21 +506,23 @@
                 ./.config/nextest.toml
               ];
             };
-            apart.gpu = "test(/gpu/)";
+            members = testVariables pkgs;
+            # Given the GPU, and saying so: with BARZ_GPU_REQUIRED a GPU test that finds no
+            # device, or whose delegate chose a software renderer, fails (barz-testing).
+            apart.gpu = {
+              filter = "test(/gpu/)";
+              gpu = true;
+              env.BARZ_GPU_REQUIRED = "1";
+            };
           };
         in
         checks
         // {
-          # Given the GPU, and saying so: with BARZ_GPU_REQUIRED a GPU test that finds no
-          # device, or whose delegate chose a software renderer, fails (barz-testing).
-          tests-gpu = checks.tests-gpu // {
-            gpu = true;
-            command = [
-              "env"
-              "BARZ_GPU_REQUIRED=1"
-            ]
-            ++ checks.tests-gpu.command;
-          };
+          # One at a time on the machine, whichever binary: nextest's rule (.config/nextest.toml)
+          # holds within one binary only, and with two of these at once macOS stopped a
+          # command buffer of the other's as too slow (a GPU timeout, loading Gemma 4 in
+          # float32 on MLX).
+          tests-gpu = checks.tests-gpu // { exclusive = [ "gpu" ]; };
         }
         # barz for Android (arm64), built: the libraries an app links and every test binary,
         # with the NDK and LiteRT for Android, all of them Nix's. A commit that breaks the

@@ -13,14 +13,14 @@ pub fn gpu_required() -> bool {
     std::env::var_os("BARZ_GPU_REQUIRED").is_some()
 }
 
-/// Whether the check running this test promises its data (the checks' shell, flake.nix).
+/// Whether the check running this test promises its data (every check does: the checks' shell, flake.nix).
 pub fn data_required() -> bool {
     std::env::var_os("BARZ_DATA_REQUIRED").is_some()
 }
 
 /// Whether the test data the variable `var` names is absent, for a test to skip without it.
 /// The development shell has none of it, to stay light, and an iPhone is given only what fits
-/// it: there the test skips, as this prints. The checks' shell promises all of it
+/// it: there the test skips, as this prints. A check promises all its tests read
 /// ([`data_required`]), and there an absent one is a failure that names it: a test that
 /// returned early would pass, having tested nothing.
 pub fn absent(var: &str) -> bool {
@@ -33,7 +33,7 @@ fn absent_where(var: &str, absent: bool, required: bool) -> bool {
             !required,
             "BARZ_DATA_REQUIRED: this check promises its test data, but {var} is not set"
         );
-        eprintln!("skipped: {var} is set only in the checks' shell (`provable run <check>` runs this there)");
+        eprintln!("skipped: {var} is given only to its check (`provable run <check>` runs this there)");
     }
     absent
 }

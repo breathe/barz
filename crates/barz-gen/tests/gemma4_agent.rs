@@ -9,7 +9,7 @@
 //!
 //! Each prints its transcript and what each turn did with the cache (`--nocapture`).
 //!
-//! The bundle and the test images are test data of the checks' shell only (flake.nix,
+//! The bundle and the test images are test data of the checks only (flake.nix,
 //! `testEnv`); a plain `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
