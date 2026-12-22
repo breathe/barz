@@ -912,6 +912,15 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   it if not admitted; it runs nothing and takes a few seconds. A checkout turns it on
   itself (AGENTS.md): Git takes no hooks from a repository, and provable refuses a shell
   with a `shellHook`.
+- **2026-12-22 — A commit lands only once x86_64-linux has passed too, and the gate pushes
+  it.** Linux was checked by hand, so `main` could move for days without it, and a person or
+  an agent pushed what the gate had admitted. The gate now asks max-framework, takes passes
+  only if that machine's key signed them, and pushes. It waits up to 75 minutes: five
+  whole runs there took 6 (most of it reused), 37, 38, 48 and 66. The pre-push hook judges with
+  `--no-channel`: `--only-judge` alone also publishes and lands, so inside the gate's own push
+  it would have pushed again, without end (read in provable's code at `55b909d`).
+  Measured on max-framework, the last at `ae8ac3d` (an id from before the repository was
+  made public): `provable prove`, from each run's start to its last file in `.provable/runs`.
 
 ## Generation and sampling
 

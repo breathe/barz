@@ -35,9 +35,10 @@
 - `provable prove` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
   `tests.*`) and reuses a pass until something they read changes. Records are in
   `.provable/`.
-- Before a commit lands: `cargo fmt`, `git add`, `provable prove --brief --staged`, commit, then
-  `provable admit --brief --only-judge main && git push origin main`. The judgement is made
-  from the passes alone and runs nothing. `--brief` says only what did not pass, and the exit
+- To land a commit: `cargo fmt`, `git add`, `provable prove --brief --staged`, commit, then
+  `provable admit --brief main`. It asks max-framework for x86_64-linux's part, waits for it
+  (up to 75 minutes when nothing can be reused) and pushes the commit to `origin` itself: do
+  not push `main` there by hand. `--brief` says only what did not pass, and the exit
   status the rest: do not cut the output with `tail` or `grep`, which hide a failure and give
   their own status for provable's.
 - A run takes its source once, at its start: `--staged` proves the index, just what the commit
@@ -68,10 +69,10 @@
   there being no device. By hand: `nix develop .#android -c cargo build --target
   aarch64-linux-android ...`.
 - Nix only sees files Git tracks: `git add` a new file before building.
-- `x86_64-linux` is checked on `max-framework` (`ssh max-framework`; its login shell is
-  fish, so run `bash -s`). Push with `git push max-framework main`: its checkout updates in
-  place.
-- The repository lives at `github.com/breathe/barz`, public, the `origin` remote. Push a
-  commit there once it is gated.
+- `x86_64-linux` is checked on `max-framework`, when the gate asks. To look into a failure
+  there: `ssh max-framework` (its login shell is fish, so run `bash -s`), and `git push
+  max-framework main`, which updates its checkout in place.
+- The repository lives at `github.com/breathe/barz`, public, the `origin` remote. The
+  gate pushes to it.
 - Everything pushed is public: no personal address, home path, device or team id in a commit or
   its message. Commit as the no-reply address (`git log -1 --format=%ae`).

@@ -2,6 +2,8 @@
 # Refuses a push to `main` of a commit provable has not admitted: the commit is judged from
 # the passes there are, and nothing is run. Other branches go as they are. On in a checkout
 # once Git is told where its hooks are: git config core.hooksPath .githooks
+# The gate's own push of an admitted commit comes through here too, so the judgement must not
+# publish or land (--no-channel): it would push again, and each push would ask again.
 # To push past it, deliberately: git push --no-verify
 set -euo pipefail
 
@@ -18,7 +20,7 @@ while read -r _ commit remote_ref _; do
   else
     provable=(nix --extra-experimental-features "nix-command flakes" run --inputs-from . "provable#provable" --)
   fi
-  if ! "${provable[@]}" admit --brief --only-judge --rev "$commit" main >&2 </dev/null; then
+  if ! "${provable[@]}" admit --brief --only-judge --no-channel --rev "$commit" main >&2 </dev/null; then
     echo "pre-push: main at ${commit:0:7} is not admitted, so it is not pushed (AGENTS.md, \"Before a commit lands\")" >&2
     exit 1
   fi

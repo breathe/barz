@@ -24,11 +24,6 @@
         "aarch64-linux"
         "aarch64-darwin"
       ];
-      # The systems a commit must have passed on before it lands. A gate reads only its own
-      # machine's passes until the target shares them (passKeys, through the binary cache), so
-      # this is the gating Mac's system. x86_64-linux passes on max-framework, by hand for now;
-      # no aarch64-linux machine checks barz yet.
-      mainSystems = [ "aarch64-darwin" ];
       forSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       system = pkgs: pkgs.stdenv.hostPlatform.system;
 
@@ -686,14 +681,36 @@
         }
       );
 
-      provable.targets.main.checks = nixpkgs.lib.genAttrs mainSystems (_: [
-        "fmt"
-        "clippy"
-        "compile"
-        "tests"
-        "tests-gpu"
-        "ios-build"
-        "android-build"
-      ]);
+      # The gate is the Mac's. It asks max-framework for x86_64-linux's part, and takes the
+      # passes that machine signed from the binary cache. No aarch64-linux machine checks barz.
+      provable.targets.main =
+        let
+          everywhere = [
+            "fmt"
+            "clippy"
+            "compile"
+            "tests"
+            "tests-gpu"
+            "android-build"
+          ];
+        in
+        {
+          checks.aarch64-darwin = everywhere ++ [ "ios-build" ];
+          checks.x86_64-linux = everywhere;
+          channelAuthority = "barz-channel";
+          channelCosigner = "barz-channel-pq";
+          channelKeys = import ./nix/channel-keys.nix;
+          # Where the gate asks for x86_64-linux's part, and max-framework looks.
+          channelRemote = "origin";
+          passAuthority = "barz-passes";
+          passKeys = import ./nix/pass-keys.nix;
+          # Seconds. x86_64-linux with nothing to reuse has taken 37 to 66 minutes.
+          wait = 4500;
+          # An admitted commit is pushed here by the gate, never forced.
+          land = {
+            remote = "origin";
+            branch = "main";
+          };
+        };
     };
 }

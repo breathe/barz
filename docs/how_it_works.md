@@ -830,8 +830,16 @@ test host above; on Android they are built for a device.
 
 - **The flake**: the Rust toolchain for `aarch64-darwin`, `x86_64-linux` and
   `aarch64-linux`; provable's `fmt`, `clippy`, `compile`, `tests` and `tests-gpu` checks,
-  and the platforms' (`ios-build`, `android-build`, `ios-tests`). `main` is gated on
-  `aarch64-darwin`'s passes; `x86_64-linux` is checked on max-framework.
+  and the platforms' (`ios-build`, `android-build`, `ios-tests`). `main` requires
+  them of `aarch64-darwin` and, `ios-build` excepted, of `x86_64-linux`.
+- **How a commit lands** (`provable admit main`, on the Mac): the gate proves the Mac's part,
+  asks for x86_64-linux's by a signed ref on `origin` (`refs/provable/wanted/main`), and waits.
+  max-framework finds the request, runs the checks in a checkout of its own and puts its
+  passes in the binary cache, signed by a key in its TPM. The gate takes only passes signed by
+  that key (`nix/pass-keys.nix`), then pushes the commit to `main` and moves the target's
+  channel, signed by two keys in the Mac's Secure Enclave (`nix/channel-keys.nix`), if the
+  channel offers anything; it offers nothing yet. `.githooks/pre-push` judges that push like
+  any other, without publishing.
 - **`ios-build`**, which the gate requires, a host check (it takes Xcode from the machine):
   the XCFrameworks, the camera app built from them with `xcodebuild` (unsigned, so it needs
   no team), and every test binary built for a device. A commit that no longer builds for

@@ -59,7 +59,6 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Reproducibility and distribution
 
-- **x86_64-linux's passes are not shared with the gate** (through the binary cache), and
-  aarch64-linux is not checked.
+- **aarch64-linux is not checked**: no machine is set up to.
 - **No channel** offers LiteRT, barz and the converted models to other repositories (wanted
   when one needs them).

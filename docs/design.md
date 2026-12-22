@@ -187,8 +187,10 @@ hide where it came from.
   Nix derivation, deterministic, every input a converter would decide for itself stated.
   Converted models come from the binary cache like any other build, never compressed.
 - A gated checkpoint's token is a named provable credential, never a value in the flake.
-- `main` is gated by provable on the Mac's passes; `x86_64-linux` and `aarch64-linux` are
-  checked too, their passes shared with the gate through the binary cache.
+- `main` is gated by provable on the Mac, and a commit lands only once it has passed on
+  every system barz is checked on: `aarch64-darwin`, `x86_64-linux` and `aarch64-linux`. The
+  other machines' passes reach the gate signed, through the binary cache, and the gate itself
+  pushes what it admits.
 - Every garbage-collection root is provable's.
 - LiteRT, barz and the converted models are offered to other repositories through a channel,
   when one needs them.
