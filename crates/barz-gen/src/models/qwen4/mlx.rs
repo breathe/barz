@@ -29,13 +29,20 @@
 //! a token attends to the 512 complete groups that score highest against its queries, and to
 //! its own unfinished group. Up to 2051 positions that is every position before.
 //!
+//! An image's embeddings ([`vision`]) stand where tokens would, and are rotated by their row
+//! and column in it, not by their place in the sequence; what follows goes on from the
+//! image's longer side. All else counts positions as they come: the cache, the groups, and
+//! which of them are selected.
+//!
 //! The cache is each full layer's keys and values, with its indexer's compressed keys and the
 //! keys of the group not finished; each linear layer's state and the last three positions
 //! before its convolution; and the PLE's last positions and tokens. The
 //! linear layers' state is overwritten by every token, so the cache is not cut back
 //! ([`CausalLm::rewindable`]): it is saved whole and put back ([`CausalLm::save`]).
 
-use crate::causal_lm::{CausalLm, Error, Input, Result, Saved};
+pub mod vision;
+
+use crate::causal_lm::{CausalLm, Error, Input, Place, Result, Saved};
 use crate::tokenizer::TokenId;
 pub use barz_mlx::Device;
 use barz_mlx::{Array, Dtype, Kernel, Mask, Quantized, Stream, Template, dtype};
@@ -70,6 +77,12 @@ pub struct Options {
 /// The most tokens run at once: a longer prefill is run in parts, whose attention's masks
 /// and scores, of a size of this times the positions held, stay small.
 const RUN_AT_ONCE: usize = 2048;
+
+/// The JSON file `name` of the model in `dir`.
+fn json(dir: &Path, name: &str) -> Result<serde_json::Value> {
+    let bytes = std::fs::read(dir.join(name)).map_err(|e| invalid(format!("{name}: {e}")))?;
+    serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{name}: {e}")))
+}
 
 fn runtime(error: barz_mlx::Error) -> Error {
     Error::Runtime(Box::new(error))
@@ -327,11 +340,11 @@ impl Table {
 /// A safetensors file's tensors, mapped: by name, the type, shape and the bytes' place.
 struct Mapped {
     file: std::sync::Arc<memmap2::Mmap>,
-    tensors: BTreeMap<String, Place>,
+    tensors: BTreeMap<String, Span>,
 }
 
 /// A tensor in a safetensors file: its type, its shape and where its bytes start and end.
-type Place = (String, Vec<usize>, usize, usize);
+type Span = (String, Vec<usize>, usize, usize);
 
 fn mapped(path: &Path) -> Result<Mapped> {
     let failed = |e: &dyn std::fmt::Display| invalid(format!("{}: {e}", path.display()));
@@ -456,6 +469,55 @@ struct Cache {
     ple_conv: Array,
     tokens: [i64; 2],
     position: usize,
+    /// Where each position of the indexer's unfinished group is rotated, in three axes.
+    tail: Vec<Turned>,
+    /// Where the next token is rotated, and where the image last begun was.
+    next: i32,
+    image: i32,
+}
+
+/// Where a position is rotated, in time, height and width: a token by its place in the
+/// sequence in all three, an image's embedding by its row and column.
+type Turned = [i32; 3];
+
+impl Cache {
+    /// Where each of `inputs`, next in the sequence, is rotated, as transformers'
+    /// `get_rope_index` has it. An image takes as many places in the sequence as its longer
+    /// side has embeddings, not as many as it has.
+    fn turned(&mut self, inputs: &[Input]) -> Vec<Turned> {
+        inputs
+            .iter()
+            .map(|input| match input {
+                Input::Embedding(_, Some(Place { row, column, .. })) => {
+                    let (row, column) = (*row as i32, *column as i32);
+                    if (row, column) == (0, 0) {
+                        self.image = self.next;
+                    }
+                    self.next = self.next.max(self.image + row.max(column) + 1);
+                    [self.image, self.image + row, self.image + column]
+                }
+                _ => {
+                    self.next += 1;
+                    [self.next - 1; 3]
+                }
+            })
+            .collect()
+    }
+}
+
+/// How a run of positions is rotated: MLX's own rotation, from a place on, or by the cosines
+/// and sines of each position's angles, `[positions, rotated / 2]`.
+#[derive(Debug)]
+enum Rotation {
+    From(i32),
+    Each(Array, Array),
+}
+
+/// A run's rotations: of its positions, and of the indexer's groups it completes.
+#[derive(Debug)]
+struct Rotations {
+    each: Rotation,
+    groups: Rotation,
 }
 
 /// Qwen4's text decoder on MLX, with one sequence's cache.
@@ -475,6 +537,8 @@ pub struct Qwen4Mlx {
     head_dim: i32,
     rotated: i32,
     rope_base: f32,
+    /// Of each pair rotated, its frequency and the axis it turns by.
+    turns: Vec<(f32, usize)>,
     index_heads: i32,
     index_dim: i32,
     /// The positions of a group, and the groups a token attends to.
@@ -506,11 +570,7 @@ impl Qwen4Mlx {
         if options.device != Device::Gpu {
             return Err(invalid("Qwen4 on MLX runs on the GPU only"));
         }
-        let read = |name: &str| -> Result<serde_json::Value> {
-            let bytes = std::fs::read(dir.join(name)).map_err(|e| invalid(format!("{name}: {e}")))?;
-            serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{name}: {e}")))
-        };
-        let config = read("config.json")?;
+        let config = json(dir, "config.json")?;
         if config["model_type"].as_str() != Some("qwen4_moe") {
             return Err(invalid("config.json: not Qwen4 (qwen4_moe)"));
         }
@@ -575,7 +635,7 @@ impl Qwen4Mlx {
             },
         };
 
-        let index = read("model.safetensors.index.json")?;
+        let index = json(dir, "model.safetensors.index.json")?;
         let weight_map = index["weight_map"]
             .as_object()
             .ok_or_else(|| invalid("model.safetensors.index.json: no weight_map"))?;
@@ -653,7 +713,7 @@ impl Qwen4Mlx {
                 },
             })
         };
-        let host = |name: &str| -> Result<(std::sync::Arc<memmap2::Mmap>, Place)> {
+        let host = |name: &str| -> Result<(std::sync::Arc<memmap2::Mmap>, Span)> {
             maps.get(&format!("{prefix}{name}"))
                 .cloned()
                 .ok_or_else(|| invalid(format!("the weights have no {prefix}{name}")))
@@ -802,6 +862,22 @@ impl Qwen4Mlx {
         let periods: Vec<f32> = (0..rotated / 2)
             .map(|i| (rope_base.powf(f64::from(2 * i) / f64::from(rotated)) / f64::from(group)) as f32)
             .collect();
+        // Interleaved: time, height, width, time... while an axis has pairs left of its
+        // section, and time from there on.
+        let sections: Vec<i32> = rope["mrope_section"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|n| n.as_i64().map(|n| n as i32)).collect())
+            .unwrap_or_default();
+        if sections.len() != 3 {
+            return Err(invalid("config.json: text_config.rope_parameters.mrope_section"));
+        }
+        let turns = (0..rotated / 2)
+            .map(|i| {
+                let axis = (i % 3) as usize;
+                let frequency = rope_base.powf(-f64::from(2 * i) / f64::from(rotated)) as f32;
+                (frequency, if i / 3 < sections[axis] { axis } else { 0 })
+            })
+            .collect();
         let model = Qwen4Mlx {
             s,
             a,
@@ -817,6 +893,7 @@ impl Qwen4Mlx {
             head_dim,
             rotated,
             rope_base: rope_base as f32,
+            turns,
             index_heads: int("indexer_n_heads")? as i32,
             index_dim: int("indexer_head_dim")? as i32,
             group,
@@ -928,7 +1005,55 @@ impl Qwen4Mlx {
             ple_conv: s.zeros(&[1, ple_history, self.streams * self.hidden], self.a.float)?,
             tokens: [self.eos(), self.eos()],
             position: 0,
+            tail: Vec::new(),
+            next: 0,
+            image: 0,
         })
+    }
+
+    /// How positions at `places` are rotated, `step` places of the sequence a position.
+    fn rotation(&self, places: &[Turned], step: i32) -> barz_mlx::Result<Rotation> {
+        let first = places.first().map_or(0, |p| p[0]);
+        let in_line = |(i, place): (usize, &Turned)| *place == [first + i as i32 * step; 3];
+        if first % step == 0 && places.iter().enumerate().all(in_line) {
+            return Ok(Rotation::From(first / step));
+        }
+        let shape = [places.len() as i32, self.turns.len() as i32];
+        let turned = |turn: fn(f32) -> f32| {
+            let angles = places
+                .iter()
+                .flat_map(|place| self.turns.iter().map(|&(f, axis)| turn(place[axis] as f32 * f)));
+            Array::from_f32(&angles.collect::<Vec<_>>(), &shape)
+        };
+        Ok(Rotation::Each(turned(f32::cos), turned(f32::sin)))
+    }
+
+    /// `x` (`[..., positions, width]`) rotated, by `periods` for MLX's own if they are not
+    /// those of `rope_base`.
+    fn rotate(&self, x: &Array, rotation: &Rotation, periods: Option<&Array>) -> barz_mlx::Result<Array> {
+        let s = &self.s;
+        let (cos, sin) = match rotation {
+            Rotation::From(at) => {
+                let base = periods.is_none().then_some(self.rope_base);
+                return s.rope(x, self.rotated, base, *at, periods);
+            }
+            Rotation::Each(cos, sin) => (cos, sin),
+        };
+        let shape = x.shape();
+        let last = shape.len() - 1;
+        let part = |from: i32, to: i32| {
+            let (mut start, mut stop) = (vec![0; shape.len()], shape.clone());
+            (start[last], stop[last]) = (from, to);
+            s.slice(x, &start, &stop)
+        };
+        let half = self.rotated / 2;
+        let wide = |x: Array| s.astype(&x, dtype::MLX_FLOAT32);
+        let (a, b) = (wide(part(0, half)?)?, wide(part(half, self.rotated)?)?);
+        let narrow = |x: Array| s.astype(&x, self.a.float);
+        let turned_a = s.subtract(&s.multiply(&a, cos)?, &s.multiply(&b, sin)?)?;
+        let turned_b = s.add(&s.multiply(&b, cos)?, &s.multiply(&a, sin)?)?;
+        let rest = part(self.rotated, shape[last])?;
+        s.concatenate(&[&narrow(turned_a)?, &narrow(turned_b)?, &rest], last as i32)
     }
 
     fn eos(&self) -> i64 {
@@ -1122,6 +1247,7 @@ impl Qwen4Mlx {
         indexer: &Indexer,
         x: &Array,
         start: i32,
+        rotations: &Rotations,
         groups: &mut Array,
         tail: &mut Array,
     ) -> barz_mlx::Result<Option<Array>> {
@@ -1137,8 +1263,7 @@ impl Qwen4Mlx {
             let whole = s.astype(&s.reshape(&whole, &[1, made, group, d])?, dtype::MLX_FLOAT32)?;
             let mean = s.astype(&s.mean_axis(&whole, 2, false)?, a.float)?;
             let compressed = s.rms_norm(&mean, Some(&indexer.k_norm), self.eps)?;
-            let before = groups.shape()[1];
-            let compressed = s.rope(&compressed, self.rotated, None, before, Some(&self.group_periods))?;
+            let compressed = self.rotate(&compressed, &rotations.groups, Some(&self.group_periods))?;
             *groups = s.concatenate(&[groups, &compressed], 1)?;
         }
         *tail = s.slice(&ungrouped, &[0, made * group, 0], &[1, held, d])?;
@@ -1152,7 +1277,7 @@ impl Qwen4Mlx {
             &[1, count, heads, d],
         )?;
         let q = s.transpose(&s.rms_norm(&q, Some(&indexer.q_norm), self.eps)?, &[0, 2, 1, 3])?;
-        let q = s.rope(&q, self.rotated, Some(self.rope_base), start, None)?;
+        let q = self.rotate(&q, &rotations.each, None)?;
         // A group's score: its key by each head's query, what is above 0 added up.
         let keys = s.transpose(&s.expand_dims(groups, 1)?, &[0, 1, 3, 2])?;
         let scores = s.matmul(
@@ -1193,7 +1318,14 @@ impl Qwen4Mlx {
     }
 
     /// A full layer over `x` (`[1, count, hidden]`) at positions `start..`.
-    fn full(&self, layer: &Full, x: &Array, start: i32, cache: &mut LayerCache) -> barz_mlx::Result<Array> {
+    fn full(
+        &self,
+        layer: &Full,
+        x: &Array,
+        start: i32,
+        rotations: &Rotations,
+        cache: &mut LayerCache,
+    ) -> barz_mlx::Result<Array> {
         let (s, a) = (&self.s, self.a);
         let LayerCache::Full {
             keys,
@@ -1207,7 +1339,7 @@ impl Qwen4Mlx {
         let count = x.shape()[1];
         let d = self.head_dim;
         let by_head = |x: &Array| s.transpose(x, &[0, 2, 1, 3]);
-        let rotate = |x: &Array| s.rope(x, self.rotated, Some(self.rope_base), start, None);
+        let rotate = |x: &Array| self.rotate(x, &rotations.each, None);
         let qg = s.reshape(&layer.q.linear(s, a, x)?, &[1, count, self.heads, 2 * d])?;
         let q = s.slice(&qg, &[0, 0, 0, 0], &[1, count, self.heads, d])?;
         let gate = s.reshape(
@@ -1220,7 +1352,7 @@ impl Qwen4Mlx {
         let v = by_head(&s.reshape(&layer.v.linear(s, a, x)?, &[1, count, self.kv_heads, d])?)?;
         *keys = s.concatenate(&[keys, &k], 2)?;
         *values = s.concatenate(&[values, &v], 2)?;
-        let selected = self.selected(&layer.indexer, x, start, groups, tail)?;
+        let selected = self.selected(&layer.indexer, x, start, rotations, groups, tail)?;
         let mask = match &selected {
             Some(selected) => Mask::Array(selected),
             None if count > 1 => Mask::Causal,
@@ -1262,34 +1394,68 @@ impl Qwen4Mlx {
         s.reshape(&s.add(&routed, &shared)?, &[1, count, self.hidden])
     }
 
-    /// The decoder over `tokens`, at the cache's position, which it takes: the cache after
+    /// `inputs` as the decoder starts from them, `[count, hidden]`: each token's embedding,
+    /// and those given.
+    fn embedded(&self, inputs: &[Input], tokens: &[i64]) -> barz_mlx::Result<Array> {
+        let (s, a) = (&self.s, self.a);
+        let count = tokens.len() as i32;
+        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let embedded = self.embedding.rows(s, a, &Array::from_i32(&ids, &[count]))?;
+        if inputs.iter().all(|i| i.token().is_some()) {
+            return Ok(embedded);
+        }
+        let width = self.hidden as usize;
+        let mut rows = vec![0.0; inputs.len() * width];
+        let mut given = vec![0; inputs.len()];
+        for ((input, row), given) in inputs.iter().zip(rows.chunks_exact_mut(width)).zip(&mut given) {
+            if let Input::Embedding(embedding, _) = input {
+                row.copy_from_slice(embedding);
+                *given = 1;
+            }
+        }
+        let rows = s.astype(&Array::from_f32(&rows, &[count, self.hidden]), a.float)?;
+        let given = s.astype(&Array::from_i32(&given, &[count, 1]), dtype::MLX_BOOL)?;
+        s.select(&given, &rows, &embedded)
+    }
+
+    /// The decoder over `inputs`, at the cache's position, which it takes: the cache after
     /// them, the streams after each layer if `layers`, and the last position's logits if
     /// asked.
     fn forward(
         &self,
-        tokens: &[i64],
+        inputs: &[Input],
         mut cache: Cache,
         logits: bool,
         mut layers: Option<&mut Vec<Array>>,
     ) -> barz_mlx::Result<(Cache, Option<Array>)> {
         let (s, a) = (&self.s, self.a);
+        // An embedding hashes into the PLE's table as the token it stands for.
+        let tokens: Vec<i64> = inputs.iter().filter_map(standing).map(i64::from).collect();
         let count = tokens.len() as i32;
         let start = cache.position as i32;
-        let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        let embedded = self.embedding.rows(s, a, &Array::from_i32(&ids, &[count]))?;
-        let embedded = s.reshape(&embedded, &[1, count, 1, self.hidden])?;
+        let places = cache.turned(inputs);
+        let mut grouped = std::mem::take(&mut cache.tail);
+        grouped.extend(&places);
+        let whole = grouped.chunks_exact(self.group as usize);
+        cache.tail = whole.remainder().to_vec();
+        let firsts: Vec<Turned> = whole.map(|group| group[0]).collect();
+        let rotations = Rotations {
+            each: self.rotation(&places, 1)?,
+            groups: self.rotation(&firsts, self.group)?,
+        };
+        let embedded = s.reshape(&self.embedded(inputs, &tokens)?, &[1, count, 1, self.hidden])?;
         let mut h = s.reshape(
             &s.broadcast_to(&embedded, &[1, count, self.streams, self.hidden])?,
             &[1, count, self.streams * self.hidden],
         )?;
         for (index, layer) in self.layers.iter().enumerate() {
             if let Some(ple) = &layer.ple {
-                h = self.ple(ple, &h, tokens, &mut cache)?;
+                h = self.ple(ple, &h, &tokens, &mut cache)?;
             }
             let (input, inject) = self.mixed(&layer.attention_mixing, &h)?;
             let attended = match &layer.attention {
                 Attention::Linear(l) => self.linear(l, &input, &mut cache.layers[index])?,
-                Attention::Full(f) => self.full(f, &input, start, &mut cache.layers[index])?,
+                Attention::Full(f) => self.full(f, &input, start, &rotations, &mut cache.layers[index])?,
             };
             h = self.injected(&h, &attended, &inject.expect("a layer's mixing injects"))?;
             let (input, inject) = self.mixed(&layer.experts_mixing, &h)?;
@@ -1299,7 +1465,7 @@ impl Qwen4Mlx {
                 layers.push(h.clone());
             }
         }
-        cache.position += tokens.len();
+        cache.position += inputs.len();
         let last = if logits {
             let width = self.streams * self.hidden;
             let last = s.slice(&h, &[0, count - 1, 0], &[1, count, width])?;
@@ -1318,38 +1484,53 @@ impl Qwen4Mlx {
         Ok((cache, last))
     }
 
-    /// `tokens` as the decoder takes them, if they fit after `start` positions and are of the
-    /// vocabulary.
-    fn checked(&self, start: usize, tokens: &[TokenId]) -> Result<Vec<i64>> {
-        if start + tokens.len() > self.max_positions {
+    /// Whether `inputs` fit after `start` positions and are what the decoder takes: tokens of
+    /// the vocabulary, and embeddings of its width that say their places.
+    fn check(&self, start: usize, inputs: &[Input]) -> Result<()> {
+        if start + inputs.len() > self.max_positions {
             return Err(Error::ContextFull {
-                needed: start + tokens.len(),
+                needed: start + inputs.len(),
                 max: self.max_positions,
             });
         }
-        if let Some(token) = tokens.iter().find(|&&t| t as usize >= self.vocabulary) {
-            return Err(invalid(format!("token {token} is past the vocabulary")));
+        for input in inputs {
+            if let Input::Embedding(embedding, _) = input
+                && embedding.len() != self.hidden as usize
+            {
+                return Err(invalid(format!(
+                    "an embedding of {} numbers; the model's are {}",
+                    embedding.len(),
+                    self.hidden
+                )));
+            }
+            match standing(input) {
+                None => return Err(invalid("Qwen4 takes an embedding with its place in its image")),
+                Some(token) if token as usize >= self.vocabulary => {
+                    return Err(invalid(format!("token {token} is past the vocabulary")));
+                }
+                Some(_) => {}
+            }
         }
-        Ok(tokens.iter().map(|&t| t as i64).collect())
+        Ok(())
     }
 
-    /// Appends `tokens` to the cache; the logits after the last of them if `logits`.
-    fn run(&mut self, tokens: &[TokenId], logits: bool) -> Result<()> {
-        if tokens.is_empty() {
+    /// Appends `inputs` to the cache; the logits after the last of them if `logits`.
+    fn run(&mut self, inputs: &[Input], logits: bool) -> Result<()> {
+        if inputs.is_empty() {
             return Ok(());
         }
-        let tokens = self.checked(self.position, tokens)?;
+        self.check(self.position, inputs)?;
         // A copy of the arrays' references: what fails leaves the cache as it was.
         let mut cache = match &self.cache {
             Some(cache) => cache.clone(),
             None => self.empty().map_err(runtime)?,
         };
-        let (before, tokens) = tokens.split_at((tokens.len() - 1) / RUN_AT_ONCE * RUN_AT_ONCE);
+        let (before, last) = inputs.split_at((inputs.len() - 1) / RUN_AT_ONCE * RUN_AT_ONCE);
         for part in before.chunks(RUN_AT_ONCE) {
             cache = self.forward(part, cache, false, None).map_err(runtime)?.0;
             barz_mlx::eval(&cache.arrays()).map_err(runtime)?;
         }
-        let (cache, last) = self.forward(tokens, cache, logits, None).map_err(runtime)?;
+        let (cache, last) = self.forward(last, cache, logits, None).map_err(runtime)?;
         match last {
             Some(last) => self.logits = self.s.to_f32(&last).map_err(runtime)?,
             None => barz_mlx::eval(&cache.arrays()).map_err(runtime)?,
@@ -1359,16 +1540,16 @@ impl Qwen4Mlx {
         Ok(())
     }
 
-    /// The residual streams after each layer for `tokens` from an empty cache, as 32-bit
+    /// The residual streams after each layer for `inputs` from an empty cache, as 32-bit
     /// floats, layer by layer then position by position: where this decoder parts from the
     /// reference. The cache is left as it was.
-    pub fn layer_streams(&self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
-        if tokens.is_empty() {
-            return Err(invalid("no tokens, no streams"));
+    pub fn layer_streams(&self, inputs: &[Input]) -> Result<Vec<Vec<f32>>> {
+        if inputs.is_empty() {
+            return Err(invalid("no inputs, no streams"));
         }
-        let tokens = self.checked(0, tokens)?;
+        self.check(0, inputs)?;
         let mut layers = Vec::new();
-        self.forward(&tokens, self.empty().map_err(runtime)?, false, Some(&mut layers))
+        self.forward(inputs, self.empty().map_err(runtime)?, false, Some(&mut layers))
             .map_err(runtime)?;
         layers.iter().map(|l| self.s.to_f32(l).map_err(runtime)).collect()
     }
@@ -1442,33 +1623,28 @@ impl CausalLm for Qwen4Mlx {
     }
 
     fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
-        self.run(tokens, false)
+        self.run(&Input::tokens(tokens), false)
     }
 
     fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
-        self.run(&[token], true)?;
+        self.run(&[Input::Token(token)], true)?;
         Ok(&self.logits)
     }
 
     fn prefill_inputs(&mut self, inputs: &[Input]) -> Result<()> {
-        let tokens = only_tokens(inputs)?;
-        self.run(&tokens, false)
+        self.run(inputs, false)
     }
 
     fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
-        let tokens = only_tokens(std::slice::from_ref(input))?;
-        self.run(&tokens, true)?;
+        self.run(std::slice::from_ref(input), true)?;
         Ok(&self.logits)
     }
 }
 
-/// The tokens of `inputs`; this decoder takes no embeddings yet.
-fn only_tokens(inputs: &[Input]) -> Result<Vec<TokenId>> {
-    inputs
-        .iter()
-        .map(|i| {
-            i.token()
-                .ok_or_else(|| invalid("Qwen4 on MLX takes tokens only, not embeddings"))
-        })
-        .collect()
+/// The token that stands where `input` does; none for an embedding that does not say.
+fn standing(input: &Input) -> Option<TokenId> {
+    match input {
+        Input::Token(token) => Some(*token),
+        Input::Embedding(_, place) => place.map(|p| p.token),
+    }
 }

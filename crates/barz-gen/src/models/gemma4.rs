@@ -84,7 +84,7 @@ pub fn expand_images(tokens: &[TokenId], images: &[Vec<Arc<[f32]>>]) -> Result<V
         }
         let image = images.next().expect("counted");
         out.push(Input::Token(BEGIN_IMAGE));
-        out.extend(image.iter().map(|e| Input::Embedding(e.clone())));
+        out.extend(image.iter().map(|e| Input::Embedding(e.clone(), None)));
         out.push(Input::Token(END_IMAGE));
     }
     Ok(out)

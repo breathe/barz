@@ -2,9 +2,9 @@
 //! decoder's width for each of its squares, nearly the same on the GPU as on the CPU, and
 //! a smaller allowance of tokens gives fewer.
 //!
-//! barz has no float reference for Qwen4, so this does not say the rows are right: that the
-//! model sees the image is shown where it answers about one (barz-agent's
-//! `tests/qwen4_agent.rs`).
+//! This does not say the rows are right: they are not measured against the float reference,
+//! which MLX's are (`tests/qwen4_mlx_vision.rs`). That the model sees the image is shown where
+//! it answers about one (barz-agent's `tests/qwen4_agent.rs`).
 //!
 //! The bundle and the images are test data of the checks only (flake.nix, `testEnv`);
 //! a plain `cargo test` skips these.
@@ -12,7 +12,7 @@
 
 use barz_gen::bundle::VisionOptions;
 use barz_gen::image::Rgb8;
-use barz_gen::models::qwen4::image::{SIDE, preprocess};
+use barz_gen::models::qwen4::image::{SIDE, Vision, preprocess};
 use barz_gen::models::qwen4::vision::{Qwen4Vision, present};
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;

@@ -227,6 +227,11 @@
             qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
             qwen4-35b-a3b-hf = self.packages.${system pkgs}.qwen4-35b-a3b-hf;
           };
+          # The same with images in the texts, and each image's embeddings.
+          BARZ_QWEN4_VISION_REFERENCE_TESTDATA = pkgs.callPackage ./nix/testdata/qwen4-vision-reference.nix {
+            qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
+            qwen4-35b-a3b-hf = self.packages.${system pkgs}.qwen4-35b-a3b-hf;
+          };
         };
 
       # The test data each test binary reads, by the binary's name in `tests.<name>`: all its
@@ -323,6 +328,10 @@
               "barz-gen.qwen4_long" = mac [
                 "BARZ_QWEN4_HF"
                 "BARZ_QWEN4_LONG_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.qwen4_mlx_vision" = mac [
+                "BARZ_QWEN4_HF"
+                "BARZ_QWEN4_VISION_REFERENCE_TESTDATA"
               ];
               "barz-gen.qwen4_litert" = [
                 "BARZ_QWEN4_BUNDLE"

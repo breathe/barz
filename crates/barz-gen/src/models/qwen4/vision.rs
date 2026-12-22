@@ -13,7 +13,7 @@
 //! the model family's (`models::qwen4`); this runs the models, as LiteRT-LM's vision
 //! executor does: squares past the image's are zero, at position `[-1, -1]`.
 
-use super::image::SQUARE_FLOATS;
+use super::image::{SQUARE_FLOATS, Vision};
 use crate::bundle::{VisionOptions, invalid, runtime};
 use crate::causal_lm::Result;
 use barz_litert::{Accelerators, CompileOptions, CompiledModel, CpuOptions, Environment, GpuOptions, TensorBuffer};
@@ -129,16 +129,15 @@ impl Qwen4Vision {
             width,
         })
     }
+}
 
-    /// The most tokens an image can be: the squares the encoder takes.
-    pub fn capacity(&self) -> usize {
+impl Vision for Qwen4Vision {
+    /// The squares the encoder takes.
+    fn capacity(&self) -> usize {
         self.capacity
     }
 
-    /// Encodes two `frames` of a video, or an image as both: each frame's squares
-    /// ([`SQUARE_FLOATS`] each) at the `positions` they share (an `[x, y]` pair a square).
-    /// An embedding of the decoder's width for each square, in order.
-    pub fn encode(&mut self, frames: [&[f32]; 2], positions: &[i32]) -> Result<Vec<Arc<[f32]>>> {
+    fn encode(&mut self, frames: [&[f32]; 2], positions: &[i32]) -> Result<Vec<Arc<[f32]>>> {
         let n = positions.len() / 2;
         let [squares, second] = frames;
         if n == 0

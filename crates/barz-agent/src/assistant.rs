@@ -348,11 +348,12 @@ impl Assistant {
     }
 
     /// The model in the folder `config` names, on MLX: Gemma 4, with its vision models if they
-    /// are there, or Qwen4's text decoder.
+    /// are there, or Qwen4 with its own, likewise.
     #[cfg(all(feature = "mlx", target_os = "macos"))]
     fn on_mlx(config: &Config, events: &Events, tokenizer: Tokenizer, family: Family) -> Result<Loaded, String> {
         use barz_gen::models::gemma4::mlx::vision::{self, Gemma4MlxVision};
         use barz_gen::models::gemma4::mlx::{self as gemma4, Gemma4Mlx};
+        use barz_gen::models::qwen4::mlx::vision::{self as qwen4_vision, Qwen4MlxVision};
         use barz_gen::models::qwen4::mlx::{self as qwen4, Qwen4Mlx};
         const GROUP: i32 = 64;
         let at = |e: barz_gen::causal_lm::Error| format!("{}: {e}", config.model.display());
@@ -396,9 +397,15 @@ impl Assistant {
                     };
                     Qwen4Mlx::load(&config.model, options).map_err(at)
                 })?;
-                let format = Qwen4::new(tokenizer)
+                let mut format = Qwen4::new(tokenizer)
                     .map_err(|e| e.to_string())?
                     .thinking_tokens(config.thinking_tokens);
+                if qwen4_vision::present(&config.model).map_err(at)? {
+                    let vision = events.loading("vision", device(true), || {
+                        Qwen4MlxVision::load(&config.model).map_err(at)
+                    })?;
+                    format = format.vision(vision, config.image_tokens).map_err(|e| e.to_string())?;
+                }
                 Ok((Box::new(lm), Box::new(format)))
             }
         }

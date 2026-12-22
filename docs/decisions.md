@@ -849,6 +849,38 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   trained weights 0.825 and 0.189 (another model than the reference's, as for text);
   barz's bundle on LiteRT's GPU 0.816 and 0.371.
   Measured at the commit that adds this entry, on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_vision_reference`, and `tests.barz-gen.gemma4_vision_reference` for the CPU.
+- **2026-12-22 — Qwen4 sees on MLX, its images placed as transformers places them.** The
+  encoder is written out from the published weights, and an embedding now says where in its
+  image it is and which token it stands for (`causal_lm::Place`), because the decoder rotates
+  an image's rows by row and column. A runtime that does not place them so takes no notice:
+  the bundle's positions run on through an image, as LiteRT-LM has it. Against transformers
+  in float32, on ten images of 54 to 551 tokens, two of them pairs of different frames:
+  - The encoder's rows are the reference's (2e-5 of their size away at most, cosine
+    1.000000). So are the decoder's distributions after images of up to 260 tokens and a
+    video of two pairs (237 of 237 top tokens, mean KL at most 0.0002).
+  - Over a text of 3,298 inputs with four images of 550 tokens they are not: top-1 0.934 and
+    mean KL 0.041 after the images. Nor is transformers its own there: with every layer's
+    streams moved by a millionth it measures 0.931 to 0.949 and 0.025 to 0.042 against itself,
+    in three runs of different noise. The cause is the choice of experts: a row whose eighth
+    and ninth are within a few millionths of each other goes to the other one, is then about
+    1% away, and the rows after it follow. Sent to the experts of the run without noise, the
+    same noisy run has every top token right and a KL of 0.0000, no row more than 2e-4 away
+    after any layer. barz's first is row 403 at the second layer, which is among the first with
+    noise too (its two experts 5e-7 apart). What the indexer selects is held
+    apart from that, by the streams after the first full layer at the end of that text: 2e-5
+    from the reference at the median, and 6e-4 with the groups of an image rotated as text.
+  - At 8 bits, as an application runs it: top-1 0.82 to 0.93 and mean KL 0.04 to 0.19 by text.
+  The encoder's arithmetic is in 32-bit floats though its weights are published in 16: in 16
+  a row of the test photo came out at cosine 0.80 and the image 4% away. With MLX's TF32, which
+  an application has on the M5, it is 0.3 to 2% away, the least row at 0.986. An image of 260
+  tokens takes 0.09 s, one of 550 0.2 s, and one of 4,096, the most barz takes, 4.4 s: the
+  model's processor allows four times that, and the time grows with the square.
+  Measured at the commit adding this entry (`git log -S 'Qwen4 sees on MLX' --
+  docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_mlx_vision`;
+  transformers against itself: `hf_qwen4_reference.py` over the long text alone, the
+  embeddings and each layer's streams multiplied by one plus 1e-6 of normal noise, and the
+  router's choice replaced by the other run's (its weights still the noisy run's own); the groups
+  as text, and 16 bits: by editing `forward` and the encoder's `load`.
 - **2026-12-21 — barz runs a model on MLX on the GPU alone.** MLX's CPU has no fast kernels
   for 16-bit floats: Gemma 4 at 4 bits had not finished one short answer in five minutes.
   It also compiles fused operations by running the machine's C++ compiler, which an

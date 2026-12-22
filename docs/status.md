@@ -18,8 +18,7 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Models and backends
 
-- **Qwen4 on MLX is its text decoder alone, from the published weights**: no images or video,
-  nor decoding ahead.
+- **Qwen4 on MLX does not decode ahead**, and runs from the published weights alone.
 
 ## Conversation, tools and media
 

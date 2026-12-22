@@ -571,7 +571,7 @@ fn image_prompts_match_the_processor() {
             .iter()
             .map(|i| match i {
                 Input::Token(t) => *t,
-                Input::Embedding(_) => IMAGE,
+                Input::Embedding(..) => IMAGE,
             })
             .collect();
         assert_eq!(ids, p.ids, "{case}: the expanded prompt's ids");

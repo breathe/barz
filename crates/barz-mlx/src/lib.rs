@@ -509,6 +509,8 @@ impl Stream {
         tanh => mlx_tanh;
         negative => mlx_negative;
         exp => mlx_exp;
+        /// The error function.
+        erf => mlx_erf;
         /// The natural logarithm of one more than the element.
         log1p => mlx_log1p;
         /// One over one more than the exponential of minus the element.
@@ -723,6 +725,12 @@ impl Stream {
     /// there is one.
     pub fn rms_norm(&self, x: &Array, weight: Option<&Array>, eps: f32) -> Result<Array> {
         made(|result| unsafe { sys::mlx_fast_rms_norm(result, x.0, or_none(weight), eps, self.0) })
+    }
+
+    /// `x` less its mean along the last axis, over the root of its variance there, times
+    /// `weight` and plus `bias`.
+    pub fn layer_norm(&self, x: &Array, weight: &Array, bias: &Array, eps: f32) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_fast_layer_norm(result, x.0, weight.0, bias.0, eps, self.0) })
     }
 
     /// Rotary position embedding of the last axis, of `dims`, the next to last being the

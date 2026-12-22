@@ -26,4 +26,7 @@ python3.withPackages (p: [
   p.torch
   p.safetensors
   p.numpy
+  # For the image processor.
+  p.pillow
+  p.torchvision
 ])

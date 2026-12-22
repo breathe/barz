@@ -225,8 +225,7 @@ LiteRT-LM bundle, for LiteRT; a folder is a model as Hugging Face holds it (`con
 `tokenizer.json`, Qwen4's under `tokenizer-compat`, and its safetensors, published or
 converted by `mlx-lm`), for MLX, on a Mac's GPU. Above that the two are one: the agent holds its model as a `Box<dyn CausalLm>`.
 Its family is the one whose marks the model's tokenizer has (`Family::of`): Gemma 4 or
-Qwen4, with its vision models if they are there (Qwen4 on MLX has none written, and
-refuses a photo). The
+Qwen4, with its vision models if they are there. The
 `session` event says the family and the runtime, and nothing in the configuration does.
 What a family or a runtime lacks is refused in words, a setting that only LiteRT has
 (`threads`, `gpu_cache`, `xnnpack_weight_cache`, a `device` of `cpu`) given with a folder
@@ -335,23 +334,32 @@ image's rows into the prompt. `barz_agent::gemma4::Gemma4` encodes each image on
 
 ### Qwen4's images
 
-Qwen4's images are specified by what LiteRT-LM does with its bundle, the only implementation
-it has (`models::qwen4::image`, `models::qwen4::vision`):
+What an image becomes is what LiteRT-LM makes of it for its bundle, on both runtimes
+(`models::qwen4::image`); what runs the encoder is an `image::Vision`, one a runtime:
 
 - the size is Gemma 4's rule with other numbers: scaled to the most pixels the image's
   tokens allow, each side rounded down to a multiple of 32, growing as well as shrinking. A
-  token is a 32 x 32 square (2 x 2 of the model's patches), at most 576 of them (a square
-  image of 768 pixels a side); the assistant's `image_tokens` is the most an image takes,
+  token is a 32 x 32 square (2 x 2 of the model's patches), at most 576 of them in the
+  bundle (a square image of 768 pixels a side) and 4096 on MLX; the assistant's `image_tokens` is the most an image takes,
   any number up to that;
 - the resize is barz's own, the antialiased bicubic the model's Hugging Face processor
   uses; LiteRT-LM uses stb's Catmull-Rom in linear light. Pixels are scaled to -1..1;
-- the encoder has one signature, which takes the squares (the image's first, then zeros at
+- the bundle's encoder (`vision::Qwen4Vision`) has one signature, which takes the squares (the image's first, then zeros at
   position (-1, -1)) twice over, as the two frames its patches span in time, and returns a
   row a square; the adapter maps the image's rows to the decoder's width;
+- MLX's (`mlx::vision::Qwen4MlxVision`, after transformers' `Qwen4MoeVisionModel`) runs the
+  image's own squares alone, at any size, and comes to the decoder's width itself;
 - in the prompt the rows stand where `<|image_pad|>` was, between `<|vision_start|>` and
   `<|vision_end|>`, which stay tokens; the per-layer embedder, reading a window of tokens,
   is asked for each row as the position of no token (-1), and sees -1 there from the
-  tokens after.
+  tokens after;
+- each row says its place (`causal_lm::Place`): its row and column in the image, and the pad
+  token it stands for. The bundle's driver does not ask, its positions running on through
+  the image. The decoder on MLX does what transformers does: it rotates a row by three
+  numbers, the image's place in the sequence and that plus its row and its column, and what
+  follows goes on from the image's longer side; and it hashes the pad token into the
+  per-layer embedding. While all it holds is text the three are one, and MLX's own rotation
+  is used.
 
 ### Video
 

@@ -267,6 +267,14 @@ unsafe extern "C" {
         data: *mut ::core::ffi::c_void,
         dtor: ::core::option::Option<unsafe extern "C" fn(arg1: *mut ::core::ffi::c_void)>,
     );
+    pub fn mlx_fast_layer_norm(
+        res: *mut mlx_array,
+        x: mlx_array,
+        weight: mlx_array,
+        bias: mlx_array,
+        eps: f32,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_fast_metal_kernel_config_new() -> mlx_fast_metal_kernel_config;
     pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config);
     pub fn mlx_fast_metal_kernel_config_add_output_arg(
@@ -425,6 +433,7 @@ unsafe extern "C" {
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
     pub fn mlx_divide(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_erf(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_exp(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_expand_dims(
         res: *mut mlx_array,

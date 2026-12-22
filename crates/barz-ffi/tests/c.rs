@@ -253,8 +253,8 @@ extern "C" fn get_weather(context: *mut c_void, call: *mut BarzCall, arguments: 
 
 /// A conversation with the weather tool, on the model `config` names, whose family and
 /// runtime nothing else says: the tool is declared and called the same on each, and a
-/// photo then goes to it the same way, or is refused by one that `sees` nothing.
-fn the_weather_and_a_photo(config: &Value, family: &str, runtime: &str, sees: bool) {
+/// photo then goes to it the same way.
+fn the_weather_and_a_photo(config: &Value, family: &str, runtime: &str) {
     let config = CString::new(config.to_string()).unwrap();
     let mut told = Told::default();
     let context = (&raw mut told).cast::<c_void>();
@@ -270,7 +270,7 @@ fn the_weather_and_a_photo(config: &Value, family: &str, runtime: &str, sees: bo
         .iter()
         .map(|e| e["model"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(loaded, if sees { &["decoder", "vision"][..] } else { &["decoder"] });
+    assert_eq!(loaded, ["decoder", "vision"]);
 
     let system = CString::new("You are terse. Use the tool for any weather question.").unwrap();
     assert!(unsafe { barz_system(barz, system.as_ptr()) });
@@ -304,17 +304,7 @@ fn the_weather_and_a_photo(config: &Value, family: &str, runtime: &str, sees: bo
     let before = told.named("text").len();
     let (width, height, rgb) = coffee();
     let text = CString::new("Now leave the weather. What is in this photo? One sentence.").unwrap();
-    let sent = unsafe { barz_send(barz, text.as_ptr(), rgb.as_ptr(), width, height) };
-    assert_eq!(sent, sees);
-    if !sees {
-        let error = told.named("error").pop().unwrap();
-        assert!(
-            error["message"].as_str().unwrap().contains("no vision models"),
-            "{error}"
-        );
-        unsafe { barz_close(barz) };
-        return;
-    }
+    assert!(unsafe { barz_send(barz, text.as_ptr(), rgb.as_ptr(), width, height) });
     let answer: String = told.named("text")[before..]
         .iter()
         .map(|e| e["delta"].as_str().unwrap().to_string())
@@ -334,7 +324,7 @@ fn a_tool_of_the_applications_on_qwen4() {
     let model = barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm");
     // Eight threads: on one, the default, a model this size writes a token in seconds.
     let config = json!({"model": model, "device": "cpu", "threads": 8, "max_positions": 2048, "max_tokens": 300});
-    the_weather_and_a_photo(&config, "qwen4", "litert", true);
+    the_weather_and_a_photo(&config, "qwen4", "litert");
 }
 
 /// Another runtime: Gemma 4 on MLX, the model a folder.
@@ -345,11 +335,10 @@ fn a_tool_of_the_applications_on_mlx_on_the_gpu() {
         return;
     }
     let config = json!({"model": barz_testing::data_path("BARZ_GEMMA4_MLX_QAT"), "max_positions": 2048});
-    the_weather_and_a_photo(&config, "gemma4", "mlx", true);
+    the_weather_and_a_photo(&config, "gemma4", "mlx");
 }
 
 /// Both at once: Qwen4 on MLX, from the weights as published, rounded to 8 bits as they load.
-/// It is its text decoder alone, and says so to a photo.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_tool_of_the_applications_on_qwen4_on_mlx_on_the_gpu() {
@@ -359,7 +348,7 @@ fn a_tool_of_the_applications_on_qwen4_on_mlx_on_the_gpu() {
     let config = json!({
         "model": barz_testing::data_path("BARZ_QWEN4_HF"), "bits": 8, "max_positions": 4096, "max_tokens": 300,
     });
-    the_weather_and_a_photo(&config, "qwen4", "mlx", false);
+    the_weather_and_a_photo(&config, "qwen4", "mlx");
 }
 
 #[test]

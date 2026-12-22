@@ -11,7 +11,7 @@
 
 mod reference;
 
-use barz_gen::causal_lm::{CausalLm, Error};
+use barz_gen::causal_lm::{CausalLm, Error, Input};
 use barz_gen::models::qwen4::mlx::{Options, Qwen4Mlx, Weights};
 use barz_gen::tokenizer::Tokenizer;
 use barz_mlx::Device;
@@ -101,7 +101,7 @@ fn residual_streams_in_float32_on_the_gpu_are_the_references() {
     let (name, tokens, theirs) = reference_layers(&dir);
     let text = texts.iter().find(|t| t.name == name).unwrap();
     assert_eq!(tokenizer.encode(&text.text)[..tokens], text.ids[..tokens]);
-    let ours = lm.layer_streams(&text.ids[..tokens]).unwrap();
+    let ours = lm.layer_streams(&Input::tokens(&text.ids[..tokens])).unwrap();
     assert_eq!(ours.len(), theirs.len());
     let width = theirs[0].len() / tokens;
     eprintln!("{:>5} {:>12} {:>12}", "layer", "relative", "worst cos");
@@ -243,6 +243,8 @@ fn a_cache_carried_on_put_back_and_filled_on_the_gpu_is_one_filled_at_once() {
     let full = |e: Error| matches!(e, Error::ContextFull { .. });
     assert!(full(lm.decode(ids[1]).unwrap_err()));
     assert_eq!(lm.position(), max);
-    assert!(full(lm.layer_streams(&vec![ids[0]; max + 1]).unwrap_err()));
+    assert!(full(
+        lm.layer_streams(&vec![Input::Token(ids[0]); max + 1]).unwrap_err()
+    ));
     assert!(lm.layer_streams(&[]).is_err());
 }

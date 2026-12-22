@@ -435,7 +435,7 @@ impl Step {
             for (row, input) in rows.chunks_exact_mut(embedder.width).zip(inputs) {
                 match input {
                     Input::Token(t) => embedder.run(&[], *t as i32, row)?,
-                    Input::Embedding(e) => row.copy_from_slice(e),
+                    Input::Embedding(e, _) => row.copy_from_slice(e),
                 }
             }
         }
@@ -449,10 +449,10 @@ impl Step {
                     Input::Token(t) => per_layer_embedder.run(&so_far, *t as i32, row)?,
                     // An embedder that reads the tokens before is asked for this row too,
                     // as the position of no token it is, which is how LiteRT-LM asks it.
-                    Input::Embedding(_) if per_layer_embedder.window > 1 => {
+                    Input::Embedding(..) if per_layer_embedder.window > 1 => {
                         per_layer_embedder.run(&so_far, NO_TOKEN, row)?
                     }
-                    Input::Embedding(_) => row.copy_from_slice(pad_per_layer),
+                    Input::Embedding(..) => row.copy_from_slice(pad_per_layer),
                 }
                 so_far.push(input.token().map_or(NO_TOKEN, |t| t as i32));
             }
@@ -796,7 +796,7 @@ impl BundleLm {
                         self.logits.len()
                     )));
                 }
-                Input::Embedding(e) if e.len() != self.embedder.width => {
+                Input::Embedding(e, _) if e.len() != self.embedder.width => {
                     return Err(invalid(format!(
                         "an embedding of {} values; this model's are {}",
                         e.len(),

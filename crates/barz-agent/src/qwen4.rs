@@ -1,5 +1,5 @@
 //! Qwen4 as an agent's [`Format`]: its chat format, its images and videos (preprocessed and
-//! encoded by the bundle's vision models, once each), its tool grammar, and reading its turns.
+//! encoded by the model's vision models, once each), its tool grammar, and reading its turns.
 
 use crate::encoded::Encoded;
 use crate::{Error, Format, Image, LabelledBox, Media, Response, Video};
@@ -7,8 +7,8 @@ use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::{Bounded, Constraint, Unconstrained};
 use barz_gen::grammar::TokenTexts;
-use barz_gen::models::qwen4::vision::Qwen4Vision;
-use barz_gen::models::qwen4::{self, ToolGrammar, VideoRows, detection, image, video};
+use barz_gen::models::qwen4::image::Vision;
+use barz_gen::models::qwen4::{self, ImageRows, ToolGrammar, VideoRows, detection, image, video};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
 use std::sync::{Arc, OnceLock};
 
@@ -16,11 +16,11 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug)]
 pub struct Qwen4 {
     tokenizer: Tokenizer,
-    vision: Option<Qwen4Vision>,
+    vision: Option<Box<dyn Vision>>,
     /// The most tokens an image is encoded as.
     image_tokens: usize,
     /// Images encoded, each once for as long as its pixels are shared.
-    encoded: Encoded<Vec<Arc<[f32]>>>,
+    encoded: Encoded<ImageRows>,
     /// Videos encoded, likewise by their frames.
     videos: Encoded<VideoRows>,
     /// The tokens a video takes over all its pairs of frames.
@@ -72,21 +72,21 @@ impl Qwen4 {
         self
     }
 
-    /// Takes images, through `vision` (the bundle's), each as at most `image_tokens` tokens
-    /// (no more than the encoder takes: [`Qwen4Vision::capacity`]).
-    pub fn vision(mut self, vision: Qwen4Vision, image_tokens: usize) -> Result<Self, Error> {
+    /// Takes images, through `vision`, each as at most `image_tokens` tokens (no more than
+    /// the encoder takes: [`Vision::capacity`]).
+    pub fn vision(mut self, vision: impl Vision + 'static, image_tokens: usize) -> Result<Self, Error> {
         if image_tokens == 0 || image_tokens > vision.capacity() {
             return Err(Error::Format(format!(
-                "an image of {image_tokens} tokens; the bundle takes 1 to {}",
+                "an image of {image_tokens} tokens; the model takes 1 to {}",
                 vision.capacity()
             )));
         }
-        self.vision = Some(vision);
+        self.vision = Some(Box::new(vision));
         self.image_tokens = image_tokens;
         Ok(self)
     }
 
-    fn encode(&mut self, image: &Image) -> Result<Vec<Arc<[f32]>>, Error> {
+    fn encode(&mut self, image: &Image) -> Result<ImageRows, Error> {
         if let Some(rows) = self.encoded.get(std::slice::from_ref(image)) {
             return Ok(rows);
         }
@@ -103,9 +103,12 @@ impl Qwen4 {
             self.image_tokens,
         )
         .map_err(|e| Error::Format(e.to_string()))?;
-        let rows = vision
-            .encode([&squares.squares, &squares.squares], &squares.positions)
-            .map_err(|e| Error::Format(e.to_string()))?;
+        let rows = ImageRows {
+            embeddings: vision
+                .encode([&squares.squares, &squares.squares], &squares.positions)
+                .map_err(|e| Error::Format(e.to_string()))?,
+            across: squares.width / image::SIDE,
+        };
         self.encoded.insert(std::slice::from_ref(image), rows.clone());
         Ok(rows)
     }
@@ -133,9 +136,12 @@ impl Qwen4 {
         let pairs = video::preprocess(&frames, &video.seconds, self.video_tokens, self.image_tokens).map_err(format)?;
         let mut rows = VideoRows::with_capacity(pairs.len());
         for pair in pairs {
-            let encoded = vision
-                .encode([&pair.first.squares, &pair.second], &pair.first.positions)
-                .map_err(|e| Error::Format(e.to_string()))?;
+            let encoded = ImageRows {
+                embeddings: vision
+                    .encode([&pair.first.squares, &pair.second], &pair.first.positions)
+                    .map_err(|e| Error::Format(e.to_string()))?,
+                across: pair.first.width / image::SIDE,
+            };
             rows.push((pair.seconds, encoded));
         }
         self.videos.insert(&video.frames, rows.clone());

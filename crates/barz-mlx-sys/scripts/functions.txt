@@ -35,9 +35,11 @@ mlx_default_cpu_stream_new
 mlx_default_gpu_stream_new
 mlx_dequantize
 mlx_divide
+mlx_erf
 mlx_eval
 mlx_exp
 mlx_expand_dims
+mlx_fast_layer_norm
 mlx_fast_metal_kernel_apply
 mlx_fast_metal_kernel_config_add_output_arg
 mlx_fast_metal_kernel_config_add_template_arg_dtype

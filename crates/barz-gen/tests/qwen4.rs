@@ -408,8 +408,12 @@ fn a_prompts_images_and_videos_stand_where_their_parts_were() {
         ..Conversation::default()
     };
     let row = |v: f32| -> Arc<[f32]> { Arc::from(vec![v; 4]) };
-    let image = vec![row(1.0), row(2.0)];
-    let video: qwen4::VideoRows = vec![(0.25, vec![row(3.0)]), (1.0, vec![row(4.0), row(5.0)])];
+    let of = |values: &[f32], across: usize| qwen4::ImageRows {
+        embeddings: values.iter().map(|&v| row(v)).collect(),
+        across,
+    };
+    let image = of(&[1.0, 2.0], 1);
+    let video: qwen4::VideoRows = vec![(0.25, of(&[3.0], 1)), (1.0, of(&[4.0, 5.0], 2))];
     let inputs = qwen4::prompt_with_images(
         &conversation,
         t,
@@ -421,18 +425,32 @@ fn a_prompts_images_and_videos_stand_where_their_parts_were() {
     // The rows, in order, and the text between them.
     let mut texts = vec![Vec::new()];
     let mut rows = Vec::new();
+    let mut places = Vec::new();
     for input in &inputs {
         match input {
             Input::Token(token) => texts.last_mut().unwrap().push(*token),
-            Input::Embedding(row) => {
+            Input::Embedding(row, place) => {
                 if !texts.last().unwrap().is_empty() || rows.is_empty() {
                     texts.push(Vec::new());
                 }
                 rows.push(row[0]);
+                let place = place.unwrap();
+                places.push((t.id_to_piece(place.token).unwrap(), place.row, place.column));
             }
         }
     }
     assert_eq!(rows, [1.0, 2.0, 3.0, 4.0, 5.0]);
+    let (image_pad, video_pad) = ("<|image_pad|>", "<|video_pad|>");
+    assert_eq!(
+        places,
+        [
+            (image_pad, 0, 0),
+            (image_pad, 1, 0),
+            (video_pad, 0, 0),
+            (video_pad, 0, 0),
+            (video_pad, 0, 1)
+        ]
+    );
     let texts: Vec<String> = texts.iter().map(|tokens| t.decode(tokens).unwrap()).collect();
     assert_eq!(texts.len(), 4, "{texts:?}");
     assert!(
@@ -448,7 +466,7 @@ fn a_prompts_images_and_videos_stand_where_their_parts_were() {
         .iter()
         .filter_map(|i| match i {
             Input::Token(token) => Some(*token),
-            Input::Embedding(_) => None,
+            Input::Embedding(..) => None,
         })
         .collect();
     assert_eq!(tokens, t.encode(&texts.concat()));

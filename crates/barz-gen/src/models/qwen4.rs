@@ -38,7 +38,7 @@ pub mod vision;
 
 pub use grammar::ToolGrammar;
 
-use crate::causal_lm::Input;
+use crate::causal_lm::{Input, Place};
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
 use crate::models::py;
 use crate::tokenizer::{TokenId, Tokenizer};
@@ -132,11 +132,36 @@ pub const IMAGE_PAD: &str = "<|image_pad|>";
 /// has its own `<|vision_start|>` and `<|vision_end|>`.
 pub const VIDEO_MARK: &str = "<|vision_start|><|video_pad|><|vision_end|>";
 
-/// A video as the decoder takes it: for each pair of its frames, when it is (seconds) and
-/// its embeddings, a row a token.
-pub type VideoRows = Vec<(f64, Vec<Arc<[f32]>>)>;
+/// An image, or two frames of a video, as the decoder takes it: its embeddings, one a token,
+/// in reading order, `across` of them to a row of the image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageRows {
+    pub embeddings: Vec<Arc<[f32]>>,
+    pub across: usize,
+}
 
-/// [`prompt`], with each image part's mark replaced by that image's embeddings, a row for
+impl ImageRows {
+    /// The decoder's inputs, each in the place of a `pad` token.
+    fn inputs(&self, pad: TokenId) -> impl Iterator<Item = Input> {
+        self.embeddings.iter().enumerate().map(move |(i, embedding)| {
+            let place = Place {
+                token: pad,
+                row: (i / self.across) as u32,
+                column: (i % self.across) as u32,
+            };
+            Input::Embedding(embedding.clone(), Some(place))
+        })
+    }
+}
+
+/// A video as the decoder takes it: for each pair of its frames, when it is (seconds) and
+/// its embeddings.
+pub type VideoRows = Vec<(f64, ImageRows)>;
+
+/// The piece a video's embeddings stand in the place of.
+const VIDEO_PAD: &str = "<|video_pad|>";
+
+/// [`prompt`], with each image part's mark replaced by that image's embeddings, one for
 /// each of its tokens: `images` gives them, in the conversation's order. The marks around
 /// it stay as the tokens they are. Each video part is replaced whole by its pairs of
 /// frames, in order, each `<1.5 seconds><|vision_start|>`, its rows, `<|vision_end|>`
@@ -146,12 +171,15 @@ pub type VideoRows = Vec<(f64, Vec<Arc<[f32]>>)>;
 pub fn prompt_with_images(
     conversation: &Conversation,
     tokenizer: &Tokenizer,
-    images: &[Vec<Arc<[f32]>>],
+    images: &[ImageRows],
     videos: &[VideoRows],
 ) -> Result<Vec<Input>, Error> {
-    let pad = tokenizer
-        .piece_to_id(IMAGE_PAD)
-        .ok_or_else(|| Error(format!("the tokenizer has no {IMAGE_PAD}")))?;
+    let id = |piece: &str| {
+        tokenizer
+            .piece_to_id(piece)
+            .ok_or_else(|| Error(format!("the tokenizer has no {piece}")))
+    };
+    let (pad, video_pad) = (id(IMAGE_PAD)?, id(VIDEO_PAD)?);
     let mut inputs = Vec::new();
     let (mut placed, mut shown) = (0, 0);
     for segment in segments(conversation, true)? {
@@ -162,7 +190,7 @@ pub fn prompt_with_images(
                         for (seconds, rows) in videos.get(shown).into_iter().flatten() {
                             let opening = format!("{}<|vision_start|>", video::mark(*seconds));
                             inputs.extend(tokenizer.encode(&opening).into_iter().map(Input::Token));
-                            inputs.extend(rows.iter().map(|row| Input::Embedding(row.clone())));
+                            inputs.extend(rows.inputs(video_pad));
                             inputs.extend(tokenizer.encode("<|vision_end|>").into_iter().map(Input::Token));
                         }
                         shown += 1;
@@ -171,7 +199,7 @@ pub fn prompt_with_images(
                         if token != pad {
                             inputs.push(Input::Token(token));
                         } else if let Some(image) = images.get(placed) {
-                            inputs.extend(image.iter().map(|row| Input::Embedding(row.clone())));
+                            inputs.extend(image.inputs(pad));
                             placed += 1;
                         } else {
                             placed += 1;

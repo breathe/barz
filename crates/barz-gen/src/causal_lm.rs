@@ -30,12 +30,23 @@ use std::fmt;
 use std::sync::Arc;
 
 /// One position's input: a token, or an embedding of the model's width given directly (an
-/// image's soft token, say). Embeddings compare by value, so a session's cache planning sees
-/// the same image as the same rows.
+/// image's soft token, say), with its place in the image for a model that asks for it.
+/// Embeddings compare by value, so a session's cache planning sees the same image as the
+/// same rows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     Token(TokenId),
-    Embedding(Arc<[f32]>),
+    Embedding(Arc<[f32]>, Option<Place>),
+}
+
+/// Where an embedding is in the image it is of: its row and column among the image's
+/// embeddings, which are given in reading order, (0, 0) beginning an image; and the token
+/// that stands for one such in a text (Qwen4's `<|image_pad|>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub token: TokenId,
+    pub row: u32,
+    pub column: u32,
 }
 
 impl Input {
@@ -48,7 +59,7 @@ impl Input {
     pub fn token(&self) -> Option<TokenId> {
         match self {
             Input::Token(t) => Some(*t),
-            Input::Embedding(_) => None,
+            Input::Embedding(..) => None,
         }
     }
 }

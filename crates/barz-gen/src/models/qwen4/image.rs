@@ -1,10 +1,9 @@
-//! Qwen4's image preprocessing, for the vision encoder of the bundle published for LiteRT-LM:
+//! Qwen4's image preprocessing, for its vision encoder on either runtime:
 //! an RGB image resized, keeping its aspect ratio, to the most pixels a number of image
 //! tokens allows, then cut into the 32×32 squares the encoder takes, one for each token.
 //!
 //! The steps are LiteRT-LM's for this model (`qwen4_data_processor.cc`,
-//! `image_preprocessor_utils.cc`), which is the only implementation the bundle has: barz has
-//! no float reference for Qwen4.
+//! `image_preprocessor_utils.cc`), which is the only implementation the bundle has.
 //!
 //! - the size ([`target_size`]): scaled by `sqrt(tokens·32·32 / (h·w))`, each side then
 //!   rounded down to a multiple of 32 (2×2 patches of 16, which the encoder merges into one
@@ -19,10 +18,11 @@
 //!   squares row-major over the image, a square's pixels row-major with RGB interleaved; each
 //!   square's position `[x, y]` (column, row) among the squares.
 //!
-//! The encoder takes a fixed number of squares: the driver (`qwen4::vision`) pads these to
-//! it, and gives the image twice, as the two frames its patches span in time.
+//! The encoder is given the image twice, as the two frames its patches span in time. The
+//! bundle's takes a fixed number of squares, to which its driver (`qwen4::vision`) pads.
 
 use crate::image::{Rgb8, resize};
+use std::sync::Arc;
 
 /// Pixels on a side of a square: 2×2 patches of 16.
 pub const SIDE: usize = 32;
@@ -46,6 +46,19 @@ impl Squares {
     pub fn tokens(&self) -> usize {
         self.positions.len() / 2
     }
+}
+
+/// Qwen4's vision models on a runtime: an image's squares, or two frames' of a video, to the
+/// embeddings the decoder takes in their place.
+pub trait Vision: std::fmt::Debug {
+    /// The most tokens an image can be.
+    fn capacity(&self) -> usize;
+
+    /// Encodes two `frames` of a video, or an image as both: each frame's squares
+    /// ([`SQUARE_FLOATS`] each) at the `positions` they share (an `[x, y]` pair a square), a
+    /// whole image's in reading order. An embedding of the decoder's width for each square,
+    /// in order.
+    fn encode(&mut self, frames: [&[f32]; 2], positions: &[i32]) -> crate::causal_lm::Result<Vec<Arc<[f32]>>>;
 }
 
 /// What preprocessing refuses.

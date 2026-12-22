@@ -532,7 +532,7 @@ impl Gemma4Mlx {
             let mut rows = vec![0.0; inputs.len() * width];
             let mut there = vec![0; inputs.len()];
             for ((input, row), there) in inputs.iter().zip(rows.chunks_exact_mut(width)).zip(&mut there) {
-                if let Input::Embedding(embedding) = input {
+                if let Input::Embedding(embedding, _) = input {
                     if embedding.len() != width {
                         return Err(invalid(format!(
                             "an embedding of {} numbers; the model's are {width}",
