@@ -463,7 +463,31 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   - The transcript keeps messages, not pixels: kept, a session's photos would only grow.
   - A failed turn puts the window back. A question too long for the context used to cost
     every turn before it.
-  - 65% was chosen for seldom rebuilds; what it costs the answers has not been measured.
+  - 65% was chosen for seldom rebuilds; what it costs the answers is measured below.
+- **2026-12-21 — What a trimmed conversation costs, and why the default stays.** Eight made-up
+  conversations of 21 turns, Gemma 4 E2B in 16 bits on MLX, 4,096 positions where 10,700 would
+  hold it all. Right answers, by where the answer was:
+
+  | history | said early | result seen once | long report, could be had again | wrong, not owned | rule kept | turns failed | inputs run |
+  |---|---|---|---|---|---|---|---|
+  | everything shown | 32/32 | 16/16 | 16/16 | 3 | 168/168 | 0 | 81,088 |
+  | oldest turns dropped to 65% (the default) | 0/32 | 0/16 | 0/16 | 1 | 88/160 | 8 | 101,554 |
+  | the same to 50% | 2/32 | 0/16 | 6/16 | 16 | 72/160 | 8 | 92,206 |
+  | old reports cut to a note | 24/32 | 16/16 | 0/16 | 16 | 152/160 | 8 | 98,408 |
+  | the same in the turn in progress too | 24/32 | 16/16 | 0/16 | 28 | 168/168 | 0 | 130,620 |
+  | old calls and reports taken out | 24/32 | 16/16 | 0/16 | 16 | 152/160 | 8 | 87,062 |
+
+  The model holds up over the whole length, so what is lost is the history's doing. The
+  default forgets all that was said early and says so. Shortening reports keeps what was said,
+  at no more inputs run, but asked for a reading from a report that is gone the model gives
+  the same unit's reading from another site's report still in sight, as if it were the one
+  asked for (16 of 16), and never calls the tool again, however the note is worded. With calls
+  taken out it also stops calling for new reports (56 of 72 questions about the turn at hand
+  right, 72 under every other). In the turn in progress, shortening turns a turn that fails
+  for length into a wrong answer. So none is offered as it is: a wrong reading given as right
+  is worse than one said to be missing. An application whose tool results are never asked for
+  again can take the measured ones from the example.
+  Measured at `ce471ef` on the M5 Mac: `cargo run --release -p barz-agent --example history_bench -- HF_DIR 8` (`HF_DIR`: `BARZ_GEMMA4_HF`).
 - **2026-12-22 — An image's rows are found by its pixels held weakly, not by their
   address.** Both families kept what the vision model made of an image under the address of
   its pixels, for good. Once the pixels were freed (a turn dropped, a tool's crop), another
@@ -885,11 +909,20 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 Undecided; each becomes a design change (and a status entry while unbuilt) once decided, or
 is dropped. None is a gap in status.md until then.
 
-- **Which history strategies barz should offer.** Wanted first is a measure: a long
-  conversation that is trimmed, whose later questions need early facts and tools' results,
-  scored beside the inputs run again. Then the candidates, each kept only if it earns it:
-  old tool results shortened, old images replaced by a placeholder, dropped turns summarised
-  by the model. A strategy in the configuration or through C waits for an application.
+- **Which history strategies barz should offer.** Shortening old tool results is the one worth
+  having, if the model can be kept from answering out of another result (2026-12-21, above).
+  To try: Qwen4, a stronger model, on the same conversations; a result's place said in every
+  row, not once at its head. Then old images replaced by a placeholder, and dropped turns
+  summarised by the model. A strategy in the configuration or through C waits for an
+  application.
+- **Stopping a turn midway.** `Session::generate_with` can stop at any token; `barz_send` gives
+  a C caller no way to ask it to. Wanted if so: something another thread may use without
+  touching the assistant's handle, checked at each token and between rounds, and a rule for
+  what the transcript keeps of a turn that was stopped.
+- **How a thing that itself moves is followed.** The design wants it. Every frame is matched
+  against the first, so a thing that turns, or has few features in its box, is lost.
+  Matching against a frame renewed as it goes, or a small model made for following one thing:
+  measure both on recorded clips.
 - **References deeper still.** The long conversation reaches 25,917 tokens of the 131,072
   Gemma 4 E2B takes. Whether to measure at 64k and 128k, and what that costs (the reference
   on the CPU, the cache on a phone), is open.
