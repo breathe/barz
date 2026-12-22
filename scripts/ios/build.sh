@@ -45,7 +45,7 @@ pinned() {
 flake() { echo "$root#$1"; }
 
 litert() {
-  local sdk=$1 source accelerator dir
+  local sdk=$1 source accelerator xcode dir key
   source=$(pinned litert-source "$(flake litert.iosSource)")
   case "$sdk" in
   iphoneos) accelerator=$(pinned accelerator-iphoneos "$(flake litert.sources.iosAccelerators.iphoneos)") ;;
@@ -53,8 +53,10 @@ litert() {
   *) echo "SDK: iphoneos or iphonesimulator" >&2; exit 2 ;;
   esac
   dir="$kept/litert-$sdk"
-  # Built for this source and this accelerator, or built again.
-  if [ "$(cat "$dir/pinned" 2>/dev/null)" != "$source $accelerator" ] || [ ! -f "$dir/lib/libLiteRt.dylib" ]; then
+  # Built from this source and accelerator by this Xcode and SDK, or built again.
+  xcode="$(x /usr/bin/xcodebuild -version | tr '\n' ' ')$(x /usr/bin/xcrun --sdk "$sdk" --show-sdk-build-version)"
+  key="$source $accelerator $xcode"
+  if [ "$(cat "$dir/pinned" 2>/dev/null)" != "$key" ] || [ ! -f "$dir/lib/libLiteRt.dylib" ]; then
     echo "building LiteRT for $sdk (about ten minutes); the log is $dir.log" >&2
     rm -rf "$dir"
     mkdir -p "$kept"
@@ -63,7 +65,7 @@ litert() {
       "$root/nix/litert/build-ios.sh" "$sdk" "$source" "$dir" >"$dir.log" 2>&1
     ) || { tail -20 "$dir.log" >&2; exit 1; }
     install -m644 "$accelerator" "$dir/lib/libLiteRtMetalAccelerator.dylib"
-    echo "$source $accelerator" >"$dir/pinned"
+    echo "$key" >"$dir/pinned"
   fi
   echo "$dir/lib"
 }

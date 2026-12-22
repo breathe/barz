@@ -58,17 +58,26 @@ impl std::fmt::Debug for Recorder {
 }
 
 impl Recorder {
-    /// Events to `sink`, and appended to the file at `path` if one is given.
-    pub fn new(sink: impl FnMut(&str) + 'static, path: Option<&Path>) -> std::io::Result<Recorder> {
-        let file = path
-            .map(|p| std::fs::OpenOptions::new().create(true).append(true).open(p))
-            .transpose()?;
-        Ok(Recorder {
+    /// Events to `sink`, and appended to the file at `path` if one is given. One that cannot
+    /// be opened is told to `sink` as an `error` event, there being no recorder to tell it.
+    pub fn new(sink: impl FnMut(&str) + 'static, path: Option<&Path>) -> Result<Recorder, String> {
+        let mut recorder = Recorder {
             start: Instant::now(),
             seq: 0,
             sink: Box::new(sink),
-            file,
-        })
+            file: None,
+        };
+        if let Some(path) = path {
+            match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                Ok(file) => recorder.file = Some(file),
+                Err(e) => {
+                    let message = format!("the event record: {}: {e}", path.display());
+                    recorder.emit("error", serde_json::json!({"message": message}));
+                    return Err(message);
+                }
+            }
+        }
+        Ok(recorder)
     }
 
     /// Milliseconds since the session opened.

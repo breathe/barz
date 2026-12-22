@@ -274,9 +274,10 @@ pub struct Assistant {
 }
 
 impl Assistant {
-    /// Loads the models `config` names, telling `sink` every event from the first.
+    /// Loads the models `config` names, telling `sink` every event from the first, a failure
+    /// among them: whatever goes wrong here is told as an `error` event before it is returned.
     pub fn open(config: &Config, sink: impl FnMut(&str) + 'static) -> Result<Assistant, String> {
-        let recorder = Recorder::new(sink, config.events.as_deref()).map_err(|e| format!("the event record: {e}"))?;
+        let recorder = Recorder::new(sink, config.events.as_deref())?;
         let events = Events::new(recorder);
         match Self::load(config, &events) {
             Ok(agent) => Ok(Assistant { events, agent }),

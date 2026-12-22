@@ -345,6 +345,11 @@ fn a_bad_configuration_opens_nothing_and_says_why() {
     for (config, why) in [
         (r#"{"model": "/nowhere/model.litertlm"}"#, "/nowhere/model.litertlm"),
         (r#"{"modle": "x"}"#, "no setting"),
+        // Its record cannot be written, so nothing is there yet to tell events with.
+        (
+            r#"{"model": "x", "events": "/nowhere/events.jsonl"}"#,
+            "/nowhere/events.jsonl",
+        ),
         // A folder is MLX's: with a setting that is LiteRT's on macOS, and at all elsewhere.
         (r#"{"model": "/", "threads": 2}"#, "MLX"),
         (r#"{"model": "/", "device": "cpu"}"#, "MLX"),
