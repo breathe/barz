@@ -20,7 +20,8 @@
 //!
 //! The transcript is a JSON object a line: first the settings, then each turn, with what was
 //! asked and is right, and in order what happened: the window the history left whenever it
-//! changed it, the prompt's length, the inputs run, thoughts, calls and results. `BARZ_NAMED_ROWS`
+//! changed it, the prompt's length, the inputs run, thoughts, calls and results; and what the
+//! cache was given each round, token by token, which `history_replay` runs again. `BARZ_NAMED_ROWS`
 //! has every row of a report name its site, and not the report alone; `BARZ_THINKING` has the
 //! model think before each answer or call, for at most that many tokens, which are taken from
 //! the positions. macOS only.
@@ -45,11 +46,33 @@ fn main() {
     use std::time::Instant;
 
     /// A causal LM lent out, with fewer positions than its cache has: one load serves every
-    /// conversation and every context.
+    /// conversation and every context. It writes down what the cache is given.
     #[derive(Debug)]
     struct Within<'a> {
         lm: &'a mut Box<dyn CausalLm>,
         max: usize,
+        rounds: Rc<RefCell<Vec<Round>>>,
+    }
+
+    /// What a round did with the cache: the positions kept, the tokens then given, and those
+    /// the model wrote.
+    #[derive(Debug, Default)]
+    struct Round {
+        kept: usize,
+        given: Vec<TokenId>,
+        written: Vec<TokenId>,
+    }
+
+    impl Within<'_> {
+        fn given(&self, inputs: &[Input]) {
+            let mut rounds = self.rounds.borrow_mut();
+            let round = rounds.last_mut().expect("a feed cuts the cache back first");
+            round.given.extend(inputs.iter().map(|i| i.token().expect("no image")));
+        }
+        fn written(&self, token: TokenId) {
+            let mut rounds = self.rounds.borrow_mut();
+            rounds.last_mut().expect("a prompt first").written.push(token);
+        }
     }
 
     impl CausalLm for Within<'_> {
@@ -63,6 +86,10 @@ fn main() {
             self.lm.position()
         }
         fn truncate(&mut self, position: usize) -> LmResult<()> {
+            self.rounds.borrow_mut().push(Round {
+                kept: position,
+                ..Round::default()
+            });
             self.lm.truncate(position)
         }
         fn rewindable(&self) -> bool {
@@ -78,15 +105,19 @@ fn main() {
             self.lm.prefill(tokens)
         }
         fn decode(&mut self, token: TokenId) -> LmResult<&[f32]> {
+            self.written(token);
             self.lm.decode(token)
         }
         fn decode_choosing(&mut self, token: TokenId, choice: &Choice<'_>) -> LmResult<TokenId> {
+            self.written(token);
             self.lm.decode_choosing(token, choice)
         }
         fn prefill_inputs(&mut self, inputs: &[Input]) -> LmResult<()> {
+            self.given(inputs);
             self.lm.prefill_inputs(inputs)
         }
         fn decode_input(&mut self, input: &Input) -> LmResult<&[f32]> {
+            self.given(std::slice::from_ref(input));
             self.lm.decode_input(input)
         }
     }
@@ -441,7 +472,14 @@ fn main() {
                 max_rounds: 12,
                 ..AgentOptions::default()
             };
-            let mut agent = Agent::new(Within { lm: &mut lm, max }, format, options).unwrap();
+            let rounds: Rc<RefCell<Vec<Round>>> = Rc::default();
+            let within = Within {
+                lm: &mut lm,
+                max,
+                rounds: rounds.clone(),
+            };
+            let mut agent = Agent::new(within, format, options).unwrap();
+            rounds.take();
             let events: Rc<RefCell<Vec<Value>>> = Rc::default();
             agent.history(Chosen(history(), events.clone()));
             agent.thinking(thinking.is_some());
@@ -507,6 +545,11 @@ fn main() {
                     Ok(reply) => (Some(reply.text), None),
                     Err(e) => (None, Some(e.to_string())),
                 };
+                let cache: Vec<Value> = rounds
+                    .take()
+                    .into_iter()
+                    .map(|r| json!({"kept": r.kept, "given": r.given, "written": r.written}))
+                    .collect();
                 write(json!({
                     "history": name,
                     "conversation": c,
@@ -514,6 +557,7 @@ fn main() {
                     "user": text,
                     "asked": asked,
                     "events": events.take(),
+                    "cache": cache,
                     "answer": answer,
                     "error": error,
                 }));

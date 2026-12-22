@@ -10,6 +10,7 @@
 //! only; a plain `cargo test` skips this. `--nocapture` prints the tables.
 #![cfg(all(feature = "mlx", target_os = "macos"))]
 
+mod cut_back;
 mod reference;
 
 use barz_gen::models::gemma4::mlx::{Gemma4Mlx, Options, Weights};
@@ -329,4 +330,21 @@ fn a_question_on_the_side_leaves_the_cache_as_it_was_on_the_gpu() {
     // Another model's cache is refused.
     let mut lm = Gemma4Mlx::load(&dir, options).unwrap();
     assert!(lm.restore(&barz_gen::causal_lm::Saved(Box::new(1))).is_err());
+}
+
+#[test]
+fn a_cache_cut_back_keeps_no_trace_of_what_went_on_the_gpu() {
+    if absent("BARZ_GEMMA4_MLX") {
+        return;
+    }
+    let dir = barz_testing::data_path("BARZ_GEMMA4_MLX");
+    let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
+    let options = Options {
+        device: Device::Gpu,
+        weights: Weights::Stored,
+        max_positions: 1024,
+    };
+    let mut lm = Gemma4Mlx::load(&dir, options).unwrap();
+    // In 16-bit floats the kept part, run in a piece of another size, is rounded otherwise.
+    cut_back::assert_cut_back_leaves_no_trace(&mut lm, &tokenizer, 0.03);
 }

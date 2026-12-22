@@ -6,6 +6,8 @@
 //! `cargo test` skips these. Not on aarch64-linux, which has no converter.
 #![cfg(all(feature = "litert", not(all(target_os = "linux", target_arch = "aarch64"))))]
 
+mod cut_back;
+
 use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::chat::{Conversation, Message, Role};
@@ -204,4 +206,22 @@ fn gpu_prefill_agrees_with_decoding_each_token() {
     eprintln!("GPU prefill vs decode: relative difference {d}");
     assert_eq!(argmax(&chunked), argmax(&stepped));
     assert!(d <= 1e-2, "prefill and decode differ by {d} of the largest logit");
+}
+
+#[test]
+fn a_cache_cut_back_keeps_no_trace_of_what_went() {
+    if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    let (mut lm, tokenizer) = load(Device::Cpu);
+    cut_back::assert_cut_back_leaves_no_trace(&mut lm, &tokenizer, 1e-6);
+}
+
+#[test]
+fn a_cache_cut_back_keeps_no_trace_of_what_went_on_the_gpu() {
+    if absent("BARZ_GEMMA4_BUNDLE") || !barz_testing::gpu_present() {
+        return;
+    }
+    let (mut lm, tokenizer) = barz_testing::on_gpu_hardware(|| load(Device::Gpu));
+    cut_back::assert_cut_back_leaves_no_trace(&mut lm, &tokenizer, 1e-6);
 }

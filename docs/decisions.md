@@ -622,6 +622,36 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   history_bench -- HF_DIR TRANSCRIPT 8 4096 everything,drop-65,note,error`, with
   `BARZ_THINKING=256` and 4352 for thinking, and `100..104` for the four; then `cargo run -p
   barz-agent --example history_score -- TRANSCRIPT`.
+- **2026-12-22 — What a shorter conversation costs is what was taken out, not the cache.** A
+  history changes two things at once, the words the model is shown and how its cache came by
+  them. `history_bench` now writes what the cache was given, and `history_replay` gives the
+  model the same words again after the same prompts with the cache filled otherwise. Four of
+  the conversations above, Qwen4 at 8 bits, each round against a cache emptied and given the
+  whole prompt at once: mean KL, and how often the likeliest token is the same.
+
+  | history | as it ran | in two pieces (rounding) | the whole conversation |
+  |---|---|---|---|
+  | the default | 0.005, 99.3% | 0.007, 99.1% | 0.094, 96.6% |
+  | `ShortenResults` | 0.005, 99.6% | 0.006, 99.2% | 0.038, 98.4% |
+  | the default, thinking | 0.005, 98.4% | 0.005, 98.6% | 0.164, 93.5% |
+  | `ShortenResults`, thinking | 0.004, 98.7% | 0.005, 98.5% | 0.085, 95.9% |
+
+  Each time it trims, Qwen4's cache is emptied and filled again, and is then a fresh one's
+  exactly. Rounds only added to it are away by what rounding is without thinking (0.006), and
+  by a little more with it (0.005 for 0.004); a conversation is added to in many pieces where
+  the comparison has two, which may be why and was not tried. So tuning a history is about
+  what it leaves in, and nothing is to be won by filling the cache otherwise.
+  Gemma 4's cache is cut back, not emptied. In eight conversations under both histories all
+  40 rounds after a cut are, to every digit printed, those of a fresh cache given its prompt
+  in two pieces parted there. No test compared that before (one asked only that a trimmed
+  conversation still answer); `tests/cut_back` now does, on LiteRT's CPU and GPU and on MLX:
+  cut back to seven points of 900, what follows is the same to the bit whatever stood there.
+  Two faults put in on purpose, a mask one position too wide and what MLX had run ahead not
+  dropped, fail it at every point.
+  Measured at the commit adding this entry (`git log -S 'is what was taken out, not the cache'
+  -- docs/decisions.md`) on the M5 Mac: `history_bench` as in the entry above, over `0..4` and
+  `drop-65,note` (Gemma 4: `8`), then `cargo run --release -p barz-agent --features mlx
+  --example history_replay -- HF_DIR TRANSCRIPT note`, and `drop-65`.
 - **2026-12-22 — A history's window is held to the photos and the calls themselves.** The check of
   what a history leaves counted a message's images, so an application's own could show another
   photo in the turn in progress; and it passed over a tool call without an id, or two under
