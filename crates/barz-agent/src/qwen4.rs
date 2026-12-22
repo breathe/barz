@@ -1,6 +1,7 @@
 //! Qwen4 as an agent's [`Format`]: its chat format, its images and videos (preprocessed and
 //! encoded by the bundle's vision models, once each), its tool grammar, and reading its turns.
 
+use crate::encoded::Encoded;
 use crate::{Error, Format, Image, LabelledBox, Media, Response, Video};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
@@ -9,7 +10,6 @@ use barz_gen::grammar::TokenTexts;
 use barz_gen::models::qwen4::vision::Qwen4Vision;
 use barz_gen::models::qwen4::{self, ToolGrammar, VideoRows, detection, image, video};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 /// Qwen4's part of an agent.
@@ -19,11 +19,10 @@ pub struct Qwen4 {
     vision: Option<Qwen4Vision>,
     /// The most tokens an image is encoded as.
     image_tokens: usize,
-    /// Images encoded, by their pixels' address and size: an image is encoded once for as
-    /// long as its pixels are shared.
-    encoded: HashMap<(usize, usize), Vec<Arc<[f32]>>>,
-    /// Videos encoded, by their frames' pixels' addresses.
-    videos: HashMap<Vec<usize>, VideoRows>,
+    /// Images encoded, each once for as long as its pixels are shared.
+    encoded: Encoded<Vec<Arc<[f32]>>>,
+    /// Videos encoded, likewise by their frames.
+    videos: Encoded<VideoRows>,
     /// The tokens a video takes over all its pairs of frames.
     video_tokens: usize,
     stop: Vec<TokenId>,
@@ -54,8 +53,8 @@ impl Qwen4 {
             tokenizer,
             vision: None,
             image_tokens: 0,
-            encoded: HashMap::new(),
-            videos: HashMap::new(),
+            encoded: Encoded::new(),
+            videos: Encoded::new(),
             video_tokens: video::TOKENS,
             stop,
             thinking: false,
@@ -88,9 +87,8 @@ impl Qwen4 {
     }
 
     fn encode(&mut self, image: &Image) -> Result<Vec<Arc<[f32]>>, Error> {
-        let key = (image.pixels.as_ptr() as usize, image.pixels.len());
-        if let Some(rows) = self.encoded.get(&key) {
-            return Ok(rows.clone());
+        if let Some(rows) = self.encoded.get(std::slice::from_ref(image)) {
+            return Ok(rows);
         }
         let vision = self
             .vision
@@ -108,16 +106,15 @@ impl Qwen4 {
         let rows = vision
             .encode([&squares.squares, &squares.squares], &squares.positions)
             .map_err(|e| Error::Format(e.to_string()))?;
-        self.encoded.insert(key, rows.clone());
+        self.encoded.insert(std::slice::from_ref(image), rows.clone());
         Ok(rows)
     }
 
     /// A video's pairs of frames, each as its time and its rows. Encoded once, for as long
     /// as its frames' pixels are shared.
     fn encode_video(&mut self, video: &Video) -> Result<VideoRows, Error> {
-        let key: Vec<usize> = video.frames.iter().map(|f| f.pixels.as_ptr() as usize).collect();
-        if let Some(rows) = self.videos.get(&key) {
-            return Ok(rows.clone());
+        if let Some(rows) = self.videos.get(&video.frames) {
+            return Ok(rows);
         }
         let vision = self
             .vision
@@ -141,7 +138,7 @@ impl Qwen4 {
                 .map_err(|e| Error::Format(e.to_string()))?;
             rows.push((pair.seconds, encoded));
         }
-        self.videos.insert(key, rows.clone());
+        self.videos.insert(&video.frames, rows.clone());
         Ok(rows)
     }
 

@@ -1,6 +1,7 @@
 //! Gemma 4 as an agent's [`Format`]: its chat format, its images (preprocessed and encoded
 //! by its vision models on whichever runtime, once per image), its tool grammar, and reading its turns.
 
+use crate::encoded::Encoded;
 use crate::{Error, Format, Image, LabelledBox, Media, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
@@ -9,7 +10,6 @@ use barz_gen::grammar::TokenTexts;
 use barz_gen::models::gemma4::image::{self, Vision};
 use barz_gen::models::gemma4::{self, ToolGrammar, detection};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
-use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 /// Gemma 4's stop tokens: `<eos>`, `<turn|>`, and `<|tool_response>` (a call awaiting its
@@ -22,9 +22,8 @@ pub struct Gemma4 {
     vision: Option<Box<dyn Vision>>,
     /// The soft-token budget images are encoded at.
     budget: usize,
-    /// Images encoded, by their pixels' address and size: an image is encoded once for as
-    /// long as its pixels are shared.
-    encoded: HashMap<(usize, usize), Vec<Arc<[f32]>>>,
+    /// Images encoded, each once for as long as its pixels are shared.
+    encoded: Encoded<Vec<Arc<[f32]>>>,
     tool_call: Option<TokenId>,
     /// The tokenizer's texts for the tool grammar, made at the first turn that needs one
     /// and kept: the grammar is built anew each round, its index is not.
@@ -64,7 +63,7 @@ impl Gemma4 {
             tokenizer,
             vision,
             budget,
-            encoded: HashMap::new(),
+            encoded: Encoded::new(),
             tool_call,
             texts: OnceLock::new(),
             open_thought: false,
@@ -106,9 +105,8 @@ impl Gemma4 {
     }
 
     fn encode(&mut self, image: &Image) -> Result<Vec<Arc<[f32]>>, Error> {
-        let key = (image.pixels.as_ptr() as usize, image.pixels.len());
-        if let Some(rows) = self.encoded.get(&key) {
-            return Ok(rows.clone());
+        if let Some(rows) = self.encoded.get(std::slice::from_ref(image)) {
+            return Ok(rows);
         }
         let vision = self
             .vision
@@ -124,7 +122,7 @@ impl Gemma4 {
         )
         .map_err(|e| Error::Format(e.to_string()))?;
         let rows = vision.embed(&patches).map_err(|e| Error::Format(e.to_string()))?;
-        self.encoded.insert(key, rows.clone());
+        self.encoded.insert(std::slice::from_ref(image), rows.clone());
         Ok(rows)
     }
 }

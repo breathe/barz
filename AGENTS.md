@@ -35,10 +35,15 @@
 - `provable prove` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
   `tests.*`) and reuses a pass until something they read changes. Records are in
   `.provable/`.
-- Before a commit lands: `cargo fmt`, `git add`, `provable prove --staged`, commit, then
-  `provable admit --only-judge main`, which judges the commit from the passes alone and runs nothing.
-  Push only what it says is `admitted`. A run takes its source once, at its start: `--staged` proves
-  the index, just what the commit will hold, and the checkout can be edited while it runs.
+- Before a commit lands: `cargo fmt`, `git add`, `provable prove --brief --staged`, commit, then
+  `provable admit --brief --only-judge main && git push origin main`. The judgement is made
+  from the passes alone and runs nothing. `--brief` says only what did not pass, and the exit
+  status the rest: do not cut the output with `tail` or `grep`, which hide a failure and give
+  their own status for provable's.
+- A run takes its source once, at its start: `--staged` proves the index, just what the commit
+  will hold, and the checkout can be edited while it runs.
+- `.githooks/pre-push` refuses a push of `main` that provable has not admitted. Turn it on once
+  in each checkout: `git config core.hooksPath .githooks`.
 - On macOS, Claude Code's sandbox blocks Metal: the GPU tests (`*gpu*`) crash inside it
   with SIGSEGV. Run `provable prove` outside the sandbox when those must run.
 - ML models are never compressed in the binary cache: weights (safetensors, `.litertlm`

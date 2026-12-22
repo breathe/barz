@@ -24,8 +24,6 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Conversation, tools and media
 
-- **History does not replace old images with a placeholder or summarise dropped turns**:
-  only whole turns go, the oldest first.
 - **Retrieval is not begun.**
 - **Video only through the agent** (`Agent::send_with`): not the assistant's configuration,
   the C interface, or the camera app.

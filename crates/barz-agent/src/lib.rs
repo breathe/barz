@@ -9,15 +9,19 @@
 //! What happens streams out as [`Event`]s. What is model-specific (the chat format, images,
 //! the tool grammar, reading a turn back) is a [`Format`]: [`gemma4::Gemma4`] for Gemma 4.
 //!
-//! When the conversation no longer fits the context, the oldest turns go, never the system
-//! prompt or the tools, down to about 65% of the context, so the turns after are
-//! incremental again; the rebuild is an event (docs/how_it_works.md, "From a conversation
-//! to model inputs").
+//! Every message is kept in the agent's transcript. What the model is shown of it, once not all
+//! fits, is a [`history::History`]'s to say: by default the oldest turns go, never the system
+//! prompt or the tools, down to about 65% of the context, so the turns after are incremental
+//! again. The rebuild is an event (docs/how_it_works.md, "From a conversation to model
+//! inputs").
 
 #[cfg(feature = "litert")]
 pub mod assistant;
 #[cfg(feature = "litert")]
+mod encoded;
+#[cfg(feature = "litert")]
 pub mod gemma4;
+pub mod history;
 #[cfg(feature = "litert")]
 pub mod qwen4;
 pub mod record;
@@ -28,6 +32,7 @@ use barz_gen::constraint::Constraint;
 use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::{Session, Stop};
 use barz_gen::tokenizer::TokenId;
+use history::{DropOldest, Entry, History, Room};
 use serde_json::{Map, Value};
 use std::fmt;
 use std::sync::Arc;
@@ -206,7 +211,7 @@ pub enum Event {
 /// Why the cache was rebuilt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rebuild {
-    /// The oldest turns were dropped to fit the context.
+    /// The history was changed to fit the context: by default, the oldest turns dropped.
     Trimmed,
     /// The rendered conversation differs from what the cache holds (an earlier part changed).
     Changed,
@@ -243,11 +248,13 @@ pub enum Error {
     UnknownTool(String),
     /// The model kept calling tools for more rounds than allowed.
     TooManyRounds(usize),
-    /// The conversation cannot fit the context even with every turn dropped.
+    /// The conversation does not fit the context, whatever its history left out.
     DoesNotFit {
         needed: usize,
         max: usize,
     },
+    /// The history left a window the model cannot be shown, or failed.
+    History(String),
 }
 
 impl fmt::Display for Error {
@@ -260,6 +267,7 @@ impl fmt::Display for Error {
             Error::DoesNotFit { needed, max } => {
                 write!(f, "the conversation needs {needed} positions; the context has {max}")
             }
+            Error::History(what) => write!(f, "history: {what}"),
         }
     }
 }
@@ -284,7 +292,7 @@ pub trait Ask {
     /// Has the model find `what` in `image`, asked and read in its family's own form for
     /// boxes ([`Format::detection_question`]). An error for a family that has none.
     fn detect(&mut self, what: &str, image: &Image) -> Result<Detection, Error>;
-    /// The conversation's newest image, if it still holds one: what a tool that was handed
+    /// The newest image the model is still shown, if any: what a tool that was handed
     /// no image of its own asks about.
     fn last_image(&self) -> Option<Image>;
 }
@@ -319,8 +327,8 @@ impl Media {
 struct Aside<'a, M, F> {
     session: &'a mut Session<M>,
     format: &'a mut F,
-    /// What the conversation's messages show, by message.
-    media: &'a [Vec<Media>],
+    /// What the model is shown of the conversation.
+    window: &'a [Entry],
 }
 
 impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
@@ -361,7 +369,7 @@ impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
     }
 
     fn last_image(&self) -> Option<Image> {
-        self.media.iter().flatten().rev().find_map(|m| match m {
+        self.window.iter().flat_map(|e| &e.media).rev().find_map(|m| match m {
             Media::Image(image) => Some(image.clone()),
             Media::Video(_) => None,
         })
@@ -404,9 +412,14 @@ impl Default for AgentOptions {
 pub struct Agent<M, F> {
     session: Session<M>,
     format: F,
-    conversation: Conversation,
-    /// What each message shows, in the order of its image and video parts.
-    media: Vec<Vec<Media>>,
+    system: Option<Message>,
+    /// The tools and the settings every prompt has; its messages are none.
+    settings: Conversation,
+    /// Every message since the system prompt, without what it showed.
+    transcript: Vec<Message>,
+    /// What the model is shown of them.
+    window: Vec<Entry>,
+    history: Box<dyn History>,
     tools: Vec<RegisteredTool>,
     options: AgentOptions,
     sampler: SamplerState,
@@ -417,7 +430,8 @@ impl<M: fmt::Debug, F: fmt::Debug> fmt::Debug for Agent<M, F> {
         f.debug_struct("Agent")
             .field("session", &self.session)
             .field("format", &self.format)
-            .field("messages", &self.conversation.messages.len())
+            .field("messages", &self.transcript.len())
+            .field("shown", &self.window.len())
             .field("tools", &self.tools.iter().map(|t| &t.name).collect::<Vec<_>>())
             .finish()
     }
@@ -428,24 +442,25 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
         Ok(Agent {
             session: Session::new(lm)?,
             format,
-            conversation: Conversation::default(),
-            media: Vec::new(),
+            system: None,
+            settings: Conversation::default(),
+            transcript: Vec::new(),
+            window: Vec::new(),
+            history: Box::new(DropOldest::default()),
             tools: Vec::new(),
             sampler: SamplerState::new(options.sampler.clone()),
             options,
         })
     }
 
-    /// Sets the system prompt, the conversation's first message.
+    /// Sets the system prompt, shown before every message.
     pub fn system(&mut self, text: impl Into<String>) {
-        let message = Message::text(Role::System, text);
-        match self.conversation.messages.first() {
-            Some(m) if m.role == Role::System => self.conversation.messages[0] = message,
-            _ => {
-                self.conversation.messages.insert(0, message);
-                self.media.insert(0, Vec::new());
-            }
-        }
+        self.system = Some(Message::text(Role::System, text));
+    }
+
+    /// Sets how the conversation is fitted to the context ([`history`]).
+    pub fn history(&mut self, history: impl History + 'static) {
+        self.history = Box::new(history);
     }
 
     /// Registers a tool: its declaration (an OpenAI-style function, as the model sees it) and
@@ -464,15 +479,22 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     ) {
         let function = declaration.get("function").unwrap_or(&declaration);
         let name = function["name"].as_str().unwrap_or_default().to_string();
-        self.conversation.tools.push(declaration);
+        self.settings.tools.push(declaration);
         self.tools.push(RegisteredTool {
             name,
             run: Box::new(run),
         });
     }
 
-    pub fn conversation(&self) -> &Conversation {
-        &self.conversation
+    /// Every message since the system prompt, whatever the model is still shown of them. An
+    /// image or a video is a part here and its pixels are not kept: the window has those.
+    pub fn transcript(&self) -> &[Message] {
+        &self.transcript
+    }
+
+    /// The conversation as the model is shown it now.
+    pub fn conversation(&self) -> Conversation {
+        shown(&self.system, &self.settings, &self.window)
     }
 
     /// Whether the model is asked to think before it answers or calls a tool, where its
@@ -480,12 +502,12 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     /// thing not yet found calls the tracker, reads that nothing is boxed, and stops;
     /// thinking, it reasons that it must find the thing first, and does.
     pub fn thinking(&mut self, on: bool) {
-        self.conversation.enable_thinking = on;
+        self.settings.enable_thinking = on;
     }
 
     /// How hard the model thinks, when it does, where its family has degrees of it (Qwen4).
     pub fn effort(&mut self, effort: Effort) {
-        self.conversation.effort = effort;
+        self.settings.effort = effort;
     }
 
     pub fn session(&self) -> &Session<M> {
@@ -508,15 +530,12 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             parts.push(Part::Text(text.into()));
             message.content = Content::Parts(parts);
         }
-        self.conversation.messages.push(message);
-        self.media.push(media.to_vec());
+        self.push(message, media.to_vec());
 
         let mut usage = Usage::default();
         let mut calls = 0;
         for round in 0..self.options.max_rounds {
-            let trimmed = self.fit()?;
-            let all_media: Vec<Media> = self.media.iter().flatten().cloned().collect();
-            let prompt = self.format.prompt(&self.conversation, &all_media)?;
+            let (prompt, trimmed) = self.fit()?;
             on_event(&Event::Prompt {
                 round,
                 inputs: prompt.len(),
@@ -524,7 +543,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             // The tools' grammar, if their calls are held to it, and whatever else the
             // format holds a turn to (a bound on its thinking), with tools or without.
             let constrained: &[Tool] = match self.options.constrain_tools {
-                true => &self.conversation.tools,
+                true => &self.settings.tools,
                 false => &[],
             };
             let mut grammar = self.format.grammar(constrained)?;
@@ -600,7 +619,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             reply.tool_calls = response.tool_calls.clone();
             reply.written = self.format.written(&out)?;
             if response.tool_calls.is_empty() || stop == Stop::Length {
-                self.push(reply);
+                self.push(reply, Vec::new());
                 on_event(&Event::TurnEnd { usage });
                 return Ok(Reply {
                     text: response.content,
@@ -609,9 +628,15 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 });
             }
 
+            // Every call is one that can be run, before any is: a tool may do something.
+            for call in &reply.tool_calls {
+                if !self.tools.iter().any(|t| t.name == call.name) {
+                    return Err(Error::UnknownTool(call.name.clone()));
+                }
+            }
             // Run each call; its result answers it by id.
             for (i, call) in reply.tool_calls.iter_mut().enumerate() {
-                call.id = Some(format!("call-{}-{i}", self.conversation.messages.len()));
+                call.id = Some(format!("call-{}-{i}", self.transcript.len()));
             }
             let results: Vec<(String, String, Value)> = reply
                 .tool_calls
@@ -630,7 +655,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                     let mut aside = Aside {
                         session: &mut self.session,
                         format: &mut self.format,
-                        media: &self.media,
+                        window: &self.window,
                     };
                     let result = (tool.run)(&arguments, &mut aside);
                     on_event(&Event::ToolResult {
@@ -641,66 +666,71 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 })
                 .collect::<Result<_, Error>>()?;
             calls += results.len();
-            self.push(reply);
+            self.push(reply, Vec::new());
             for (id, name, result) in results {
                 let mut message = Message::text(Role::Tool, result.to_string());
                 message.tool_call_id = Some(id);
                 message.name = Some(name);
-                self.push(message);
+                self.push(message, Vec::new());
             }
         }
         Err(Error::TooManyRounds(self.options.max_rounds))
     }
 
-    fn push(&mut self, message: Message) {
-        self.conversation.messages.push(message);
-        self.media.push(Vec::new());
+    fn push(&mut self, message: Message, media: Vec<Media>) {
+        self.transcript.push(message.clone());
+        self.window.push(Entry { message, media });
     }
 
-    /// Drops the oldest turns (never a system prompt, the tools, or the turn in progress)
-    /// while the next round cannot fit, down to about 65% of the context. Whether it dropped
-    /// any.
-    fn fit(&mut self) -> Result<bool, Error> {
-        let max = self.session.lm().max_positions();
-        let fits = |agent: &mut Self, budget: usize| -> Result<(bool, usize), Error> {
-            let media: Vec<Media> = agent.media.iter().flatten().cloned().collect();
-            let needed = agent.format.prompt(&agent.conversation, &media)?.len() + agent.options.max_tokens;
-            Ok((needed <= budget, needed))
-        };
-        if fits(self, max)?.0 {
-            return Ok(false);
+    /// The next round's prompt, the window fitted to the context by the history, and whether
+    /// that changed it. On an error the window is as it was.
+    fn fit(&mut self) -> Result<(Vec<Input>, bool), Error> {
+        let before = self.window.clone();
+        let fitted = self.fitted();
+        if fitted.is_err() {
+            self.window = before;
         }
-        let target = max * 65 / 100;
-        let first = usize::from(
-            self.conversation
-                .messages
-                .first()
-                .is_some_and(|m| m.role == Role::System),
-        );
-        loop {
-            // The oldest turn: a user message and everything up to the next one. The last
-            // user message is the turn in progress, kept.
-            let users: Vec<usize> = (first..self.conversation.messages.len())
-                .filter(|&i| self.conversation.messages[i].role == Role::User)
-                .collect();
-            if users.len() < 2 {
-                let (fit, needed) = fits(self, max)?;
-                return if fit {
-                    Ok(true)
-                } else {
-                    Err(Error::DoesNotFit { needed, max })
-                };
-            }
-            let (start, end) = (users[0], users[1]);
-            self.conversation.messages.drain(start..end);
-            self.media.drain(start..end);
-            if fits(self, target)?.0 {
-                return Ok(true);
-            }
+        fitted
+    }
+
+    fn fitted(&mut self) -> Result<(Vec<Input>, bool), Error> {
+        let max = self.session.lm().max_positions();
+        let answer = self.options.max_tokens;
+        let (system, settings, format) = (&self.system, &self.settings, &mut self.format);
+        let mut prompt = |window: &[Entry]| {
+            let media: Vec<Media> = window.iter().flat_map(|e| &e.media).cloned().collect();
+            format.prompt(&shown(system, settings, window), &media)
+        };
+        let changed = self.history.fit(
+            &mut self.window,
+            &mut Room {
+                transcript: &self.transcript,
+                positions: max,
+                rewindable: self.session.lm().rewindable(),
+                needed: &mut |window| Ok(prompt(window)?.len() + answer),
+            },
+        )?;
+        history::check(&self.window, &self.transcript)?;
+        let prompt = prompt(&self.window)?;
+        let needed = prompt.len() + answer;
+        match needed <= max {
+            true => Ok((prompt, changed)),
+            false => Err(Error::DoesNotFit { needed, max }),
         }
     }
 }
 
+/// The conversation of `window`'s messages after the system prompt.
+fn shown(system: &Option<Message>, settings: &Conversation, window: &[Entry]) -> Conversation {
+    Conversation {
+        messages: system
+            .iter()
+            .chain(window.iter().map(|e| &e.message))
+            .cloned()
+            .collect(),
+        ..settings.clone()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,5 +859,80 @@ mod tests {
             Role::System,
             "the system prompt stays"
         );
+        assert_eq!(agent.transcript().len(), 14, "every message is kept");
+        assert!(agent.conversation().messages.len() < 14);
+    }
+
+    fn toy(max: usize) -> Agent<Echo, Bytes> {
+        let lm = Echo {
+            cache: Vec::new(),
+            max,
+            script: vec![2, 3, 4],
+            logits: Vec::new(),
+        };
+        let options = AgentOptions {
+            max_tokens: 8,
+            ..AgentOptions::default()
+        };
+        Agent::new(lm, Bytes, options).unwrap()
+    }
+
+    /// An application's history: the first turn is what matters, and stays.
+    struct KeepFirst;
+
+    impl History for KeepFirst {
+        fn fit(&mut self, window: &mut Vec<Entry>, room: &mut Room<'_>) -> Result<bool, Error> {
+            if room.needed(window)? <= room.positions() {
+                return Ok(false);
+            }
+            window.drain(2..window.len() - 1);
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn an_applications_history_says_what_the_model_is_shown() {
+        let mut agent = toy(50);
+        agent.history(KeepFirst);
+        let mut rebuilt = 0;
+        agent.send("my name is Ada", &[], |_| ()).unwrap();
+        for _ in 0..6 {
+            agent
+                .send("a longer question", &[], |e| {
+                    rebuilt += usize::from(matches!(e, Event::ContextRebuilt { .. }))
+                })
+                .unwrap();
+        }
+        assert!(rebuilt > 0, "the context never filled");
+        assert_eq!(
+            agent.conversation().messages[0].content,
+            Content::Text("my name is Ada".into())
+        );
+        assert_eq!(agent.transcript().len(), 14);
+    }
+
+    /// A history that forgets the question asked.
+    struct ForgetAll;
+
+    impl History for ForgetAll {
+        fn fit(&mut self, window: &mut Vec<Entry>, _: &mut Room<'_>) -> Result<bool, Error> {
+            window.clear();
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn a_window_refused_or_too_long_is_put_back_and_the_conversation_goes_on() {
+        let mut agent = toy(40);
+        agent.send("hello", &[], |_| ()).unwrap();
+        agent.history(ForgetAll);
+        assert!(matches!(agent.send("again", &[], |_| ()), Err(Error::History(_))));
+        assert_eq!(agent.conversation().messages.len(), 3);
+        agent.history(DropOldest::default());
+        let long = "x".repeat(60);
+        assert!(matches!(agent.send(&long, &[], |_| ()), Err(Error::DoesNotFit { .. })));
+        assert_eq!(agent.conversation().messages.len(), 4);
+        agent.send("hello", &[], |_| ()).unwrap();
+        assert_eq!(agent.transcript().len(), 6);
     }
 }

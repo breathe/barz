@@ -92,11 +92,13 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
   call, tool result), serializable, independent of any backend. A renderer per family turns
   a window of it into inputs, deterministically; chat templates are rendered in Rust,
   string-exact against the model's own.
-- **History is kept once, with no strategies to choose.** The window always keeps the system
-  prompt, the tools and the turn in progress; the oldest turns go first, with hysteresis so
-  the turns after are incremental again. Old images, which cost the most context and memory
-  on a device, are replaced by a placeholder before whole turns are dropped, and dropped
-  turns are summarised by the model into the window.
+- **The history is the application's to shape.** Every message is kept in a transcript that
+  is only added to; what the model is shown of it is a window, and once not all fits, one
+  strategy says what the window holds, before each round. An application may give its own;
+  the default drops the oldest turns, with hysteresis so the turns after are incremental
+  again. The system prompt, the tools and the turn in progress are always shown, and a
+  window that breaks this, parts a tool's call from its result, or does not fit is refused,
+  whoever made it.
 - **Retrieval (RAG), with ephemeral parts**: retrieved context is a transcript part marked
   ephemeral and rendered last, next to the message it serves, so dropping it next turn
   rebuilds only the tail of the cache.

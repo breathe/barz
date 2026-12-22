@@ -312,7 +312,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     2,048 and has no indexer; beyond it is not written.
 
   Against transformers in float32, with MLX's float32 true (MLX, 2026-12-21): every layer's
-  four streams within 3.3e-6 of the reference's (cosine 1.00000000); over 3,074 tokens of
+  four streams within 3.3e-6 of the reference's (cosine 1.00000000), over the first 16
+  tokens of one text; over 3,074 tokens of
   the seven texts top-1 0.998, mean KL 0.0003, perplexity ratio 1.0000; prefilled against
   decoded at four cuts a text, top-1 1.000, KL at most 0.0003. In its stored 16-bit floats
   on the M5: loaded in 5.9 s, 609 tokens a second of prefill (962 tokens), 45 a second
@@ -335,8 +336,9 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   | 4 bits, groups of 32 | 0.865 | 0.119 | 1.045 | 66 to 70 | 22 |
   | 4 bits, groups of 64 | 0.850 | 0.141 | 1.068 | 62 | 20 |
 
-  So 8 bits lose nothing 16-bit arithmetic has not lost already, and 4 bits are taken in
-  groups of 32. The speeds are of single runs, the machine also uploading. Prefilled
+  So on these seven texts 8 bits are about as far from the reference as the 16-bit floats
+  themselves, and 4 bits are taken in groups of 32. The rows are of all the texts' positions
+  together; the KL is over the reference's 64 likeliest tokens and the rest as one. The speeds are of single runs, the machine also uploading. Prefilled
   against decoded, all four differ as 16-bit arithmetic does (mean KL 0.017 to 0.020, at
   most 0.15).
   Measured at the commit adding this entry (`git log -S 'there is no converted' --
@@ -447,6 +449,26 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   of the 15 run on. A thought the model closes itself gets none. The words are part of the
   thought, shown as such.
   Measured at `ff66fa2` on the M5 Mac; command unknown.
+- **2026-12-22 — The history is the application's to shape; barz keeps one default and
+  checks every window.** Reverses "with no strategies to choose" (2026-12-17), whose reason
+  was one implementation and not one for each binding: that stays. What must be exact, a
+  cache holding the inputs it was given, is the session's and holds for any window, so a
+  strategy cannot break it. What a strategy decides is what is forgotten, and only the
+  application knows what matters: dropping the oldest turns loses an instruction in the
+  first message before yesterday's small talk. The old rule also deleted from the only copy
+  of the conversation. Settled with it:
+  - A strategy changes the window in place and never sees the system prompt or the tools.
+  - It may rewrite the text of a tool's result in the turn in progress, since that is what
+    outgrows a context with no older turn left to drop. No strategy of barz's does yet.
+  - The transcript keeps messages, not pixels: kept, a session's photos would only grow.
+  - A failed turn puts the window back. A question too long for the context used to cost
+    every turn before it.
+  - 65% was chosen for seldom rebuilds; what it costs the answers has not been measured.
+- **2026-12-22 — An image's rows are found by its pixels held weakly, not by their
+  address.** Both families kept what the vision model made of an image under the address of
+  its pixels, for good. Once the pixels were freed (a turn dropped, a tool's crop), another
+  image of the same size could be put at that address and the model be shown the rows of the
+  first. It was found by reading, not seen to happen.
 
 ## Applications and the C interface
 
@@ -841,6 +863,13 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   got in each other's way is inferred from the overlap; it was seen once. They now take a
   machine-wide lock (`exclusive = [ "gpu" ]`), which is no part of a key.
   Seen in run `20261221T021754806Z-29495` on the M5 Mac.
+- **2026-12-22 — A push of `main` is judged first, by a Git hook.** `6a3100f` was pushed
+  though its gate had failed clippy: provable had said so on its first lines and in its exit
+  status, and what was read was the end of the output and the status of the `tail` that cut
+  it. `.githooks/pre-push` asks `provable admit --only-judge` about the commit and refuses
+  it if not admitted; it runs nothing and takes a few seconds. A checkout turns it on
+  itself (AGENTS.md): Git takes no hooks from a repository, and provable refuses a shell
+  with a `shellHook`.
 
 ## Generation and sampling
 
@@ -856,6 +885,11 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 Undecided; each becomes a design change (and a status entry while unbuilt) once decided, or
 is dropped. None is a gap in status.md until then.
 
+- **Which history strategies barz should offer.** Wanted first is a measure: a long
+  conversation that is trimmed, whose later questions need early facts and tools' results,
+  scored beside the inputs run again. Then the candidates, each kept only if it earns it:
+  old tool results shortened, old images replaced by a placeholder, dropped turns summarised
+  by the model. A strategy in the configuration or through C waits for an application.
 - **References deeper still.** The long conversation reaches 25,917 tokens of the 131,072
   Gemma 4 E2B takes. Whether to measure at 64k and 128k, and what that costs (the reference
   on the CPU, the cache on a phone), is open.

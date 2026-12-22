@@ -235,14 +235,19 @@ and `image_tokens`.
 
 ## From a conversation to model inputs
 
-History is kept once, in `barz-agent`, with no strategies to choose.
+The history is kept once, in `barz-agent`.
 
 1. **The transcript is the source of truth**: messages of parts (text, image or video, tool
    call, tool result), serializable, independent of any backend.
 2. **A renderer per family** turns a window of the transcript into inputs, deterministically.
-3. **The history policy** keeps the window under the context: always the system prompt, the
-   tools and the turn in progress; the oldest turns go first; with hysteresis, trimming to
-   about 65% of the context so the turns after are incremental again.
+3. **The window is what the model is shown of it** (`barz_agent::history`). The transcript
+   keeps every message; the window starts the same and holds the images' pixels, which go
+   when it drops them. Before each round, in the middle of a turn too, the agent's `History`
+   may change the window in place; it is told the positions there are, what any window would
+   need, and whether the cache can be cut back. `DropOldest` is the default: nothing while
+   the round fits, then the oldest turns, down to 65% of the context. What a `History`
+   leaves is checked (`history::check`) and must fit, or the turn fails and the window is
+   put back. The system prompt and the tools are in neither, and always shown.
 4. **The KV rule**: the cache holds exactly the inputs it was given. Each turn renders and
    plans: keep the longest common prefix, rewind the rest, prefill what follows. An ordinary
    turn keeps everything; a tool result is an append.

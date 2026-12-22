@@ -50,6 +50,8 @@ pub enum Weights {
     Stored,
     /// As published, each widened to 32-bit floats where it is used, and the arithmetic in
     /// those: what the float reference computes (widened whole, the model would be 227 GB).
+    /// On the M5 only with `MLX_ENABLE_TF32=0` set before MLX is first used: MLX otherwise
+    /// multiplies matrices of 32-bit floats in fewer bits.
     Float32,
     /// The matrices rounded by MLX to `bits` bits in groups of `group_size`, the rest as
     /// published.
@@ -1182,22 +1184,27 @@ impl Qwen4Mlx {
         Ok((cache, last))
     }
 
-    /// Appends `tokens` to the cache; the logits after the last of them if `logits`.
-    fn run(&mut self, tokens: &[TokenId], logits: bool) -> Result<()> {
-        if tokens.is_empty() {
-            return Ok(());
-        }
-        let (start, count) = (self.position, tokens.len());
-        if start + count > self.max_positions {
+    /// `tokens` as the decoder takes them, if they fit after `start` positions and are of the
+    /// vocabulary.
+    fn checked(&self, start: usize, tokens: &[TokenId]) -> Result<Vec<i64>> {
+        if start + tokens.len() > self.max_positions {
             return Err(Error::ContextFull {
-                needed: start + count,
+                needed: start + tokens.len(),
                 max: self.max_positions,
             });
         }
         if let Some(token) = tokens.iter().find(|&&t| t as usize >= self.vocabulary) {
             return Err(invalid(format!("token {token} is past the vocabulary")));
         }
-        let tokens: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
+        Ok(tokens.iter().map(|&t| t as i64).collect())
+    }
+
+    /// Appends `tokens` to the cache; the logits after the last of them if `logits`.
+    fn run(&mut self, tokens: &[TokenId], logits: bool) -> Result<()> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let tokens = self.checked(self.position, tokens)?;
         // A copy of the arrays' references: what fails leaves the cache as it was.
         let cache = match &self.cache {
             Some(cache) => cache.clone(),
@@ -1217,7 +1224,10 @@ impl Qwen4Mlx {
     /// floats, layer by layer then position by position: where this decoder parts from the
     /// reference. The cache is left as it was.
     pub fn layer_streams(&self, tokens: &[TokenId]) -> Result<Vec<Vec<f32>>> {
-        let tokens: Vec<i64> = tokens.iter().map(|&t| t as i64).collect();
+        if tokens.is_empty() {
+            return Err(invalid("no tokens, no streams"));
+        }
+        let tokens = self.checked(0, tokens)?;
         let mut layers = Vec::new();
         self.forward(&tokens, self.empty().map_err(runtime)?, false, Some(&mut layers))
             .map_err(runtime)?;
