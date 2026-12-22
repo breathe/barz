@@ -35,9 +35,10 @@
 - `provable prove` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
   `tests.*`) and reuses a pass until something they read changes. Records are in
   `.provable/`.
-- Before a commit lands: `cargo fmt`, `git add`, `provable prove`, commit, then
-  `provable admit --only-judge main`, which judges the commit from the passes alone and runs nothing. A
-  file left unstaged after checking is a commit the passes do not cover.
+- Before a commit lands: `cargo fmt`, `git add`, `provable prove --staged`, commit, then
+  `provable admit --only-judge main`, which judges the commit from the passes alone and runs nothing.
+  Push only what it says is `admitted`. A run takes its source once, at its start: `--staged` proves
+  the index, just what the commit will hold, and the checkout can be edited while it runs.
 - On macOS, Claude Code's sandbox blocks Metal: the GPU tests (`*gpu*`) crash inside it
   with SIGSEGV. Run `provable prove` outside the sandbox when those must run.
 - ML models are never compressed in the binary cache: weights (safetensors, `.litertlm`
