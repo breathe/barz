@@ -71,7 +71,7 @@ fn main() {
         },
         "q4" => Weights::Quantized {
             bits: 4,
-            group_size: 64,
+            group_size: 32,
         },
         other => panic!("{other}: {usage}"),
     };

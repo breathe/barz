@@ -321,6 +321,28 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   -- docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_mlx`, and
   `cargo run --release -p barz-gen --features mlx --example qwen4_mlx_bench -- $(nix build
   --no-link --print-out-paths .#qwen4-35b-a3b-hf) stored`.
+- **2026-12-21 — Qwen4 on MLX is rounded to 8 or 4 bits as it loads; there is no converted
+  model.** Reading the published weights and rounding them takes 1.4 to 5.4 s, about what
+  reading them alone does (5.9 s), and the n-gram table is read from the published files
+  either way. A converted model would save disk (114 GB), and is worth making when the
+  model is to go to another machine. Against the float reference, every text decoded
+  (3,074 tokens), and tokens a second decoded and memory after a short prompt:
+
+  | weights | top-1 | mean KL | perplexity ratio | tokens/s | GiB |
+  |---|---|---|---|---|---|
+  | published, 16-bit floats | 0.935 | 0.026 | 1.007 | 45 | 66 |
+  | 8 bits, groups of 64 | 0.939 | 0.027 | 1.009 | 58 | 36 |
+  | 4 bits, groups of 32 | 0.865 | 0.119 | 1.045 | 66 to 70 | 22 |
+  | 4 bits, groups of 64 | 0.850 | 0.141 | 1.068 | 62 | 20 |
+
+  So 8 bits lose nothing 16-bit arithmetic has not lost already, and 4 bits are taken in
+  groups of 32. The speeds are of single runs, the machine also uploading. Prefilled
+  against decoded, all four differ as 16-bit arithmetic does (mean KL 0.017 to 0.020, at
+  most 0.15).
+  Measured at the commit adding this entry (`git log -S 'there is no converted' --
+  docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_mlx`, and the
+  bench of the entry before with `stored`, `q8` and `q4`; groups of 64 at 4 bits by editing
+  both.
 
 ## Tools and the grammar
 

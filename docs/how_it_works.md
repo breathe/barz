@@ -470,6 +470,8 @@ only:
   of the experts only the 8 chosen for a token; the model widened whole would be 227 GB.
   Its tests set `MLX_ENABLE_TF32=0` first: MLX otherwise multiplies float32 matrices of
   more than one row in TF32 on the M5, and a prefill then departs from decoding.
+- `Weights::Quantized` rounds the matrices to 8 or 4 bits as they load (`mlx_quantize`),
+  the routers, gates and mixings and the n-gram table excepted: there is no converted model.
 
 ### Choosing the token
 

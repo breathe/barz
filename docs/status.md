@@ -20,8 +20,7 @@ measurements behind an item are in decisions.md; how the code works today is
 
 - **Qwen4 on MLX is its text decoder alone, from the published weights**: up to 2,048
   positions (the full layers' indexer, which selects what they attend to past that, is not
-  written); in 16-bit floats, 70 GB on the GPU, with no conversion to 4 bits of barz's own;
-  no images or video; the assistant does not open it, nor decode ahead on it.
+  written); no images or video; the assistant does not open it, nor decode ahead on it.
 
 ## Conversation, tools and media
 

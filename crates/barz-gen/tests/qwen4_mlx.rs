@@ -123,3 +123,39 @@ fn next_token_distributions_in_float32_on_the_gpu_are_the_references() {
     }
     assert_paths(&measured.paths, 1.0, 1e-4, 1e-3);
 }
+
+/// Asserts that the model with `weights` is as close to the float reference as `top1` and
+/// `mean_kl` say over every text decoded, and that its prefills and decodes agree as 16-bit
+/// arithmetic lets them.
+fn assert_follows(weights: Weights, top1: f64, mean_kl: f64) {
+    let Some(measured) = measured(weights) else {
+        return;
+    };
+    let (_, _, m) = measured.rows.iter().find(|(name, ..)| name == "all decoded").unwrap();
+    assert!(m.top1() >= top1, "top-1 agreement {:.3} < {top1}", m.top1());
+    assert!(m.mean_kl() <= mean_kl, "mean KL {:.4} > {mean_kl}", m.mean_kl());
+    assert_paths(&measured.paths, 0.89, 0.04, 0.3);
+}
+
+#[test]
+fn next_token_distributions_in_the_published_floats_on_the_gpu_follow_the_references() {
+    assert_follows(Weights::Stored, 0.92, 0.04);
+}
+
+#[test]
+fn next_token_distributions_at_8_bits_on_the_gpu_follow_the_references() {
+    let weights = Weights::Quantized {
+        bits: 8,
+        group_size: 64,
+    };
+    assert_follows(weights, 0.92, 0.04);
+}
+
+#[test]
+fn next_token_distributions_at_4_bits_on_the_gpu_follow_the_references() {
+    let weights = Weights::Quantized {
+        bits: 4,
+        group_size: 32,
+    };
+    assert_follows(weights, 0.85, 0.14);
+}
