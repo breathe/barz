@@ -15,7 +15,7 @@ import re
 import subprocess
 import sys
 
-COMMIT = "fc59a59"
+COMMIT = "7c3ee4e"
 
 
 def show(path):

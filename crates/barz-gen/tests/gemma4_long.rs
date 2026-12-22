@@ -1,5 +1,5 @@
 //! Gemma 4 E2B over a long agent conversation, against transformers in float32 on the
-//! published weights (nix/testdata/gemma4-long-reference.nix): 25,917 tokens, fifteen
+//! published weights (nix/testdata/gemma4-long-reference.nix): 25,852 tokens, fifteen
 //! turns with tool calls whose results are barz's own documents and sources. Run as an agent
 //! runs it: what the user and the tools supply prefilled, what the model writes decoded, the
 //! cache growing through it all. Measured by depth (`reference::BANDS`), over the positions
@@ -105,8 +105,8 @@ mod litert {
         Some(measure_conversation(&mut lm, &text, &tokenizer))
     }
 
-    // Measured on the M5 (25,917 tokens, 1,413 positions the model writes), top-1 by depth
-    // 0.842, 0.811, 0.827, 0.833 and mean KL at most 0.549 (1-4k): no worse at 16-26k than at
+    // Measured on the M5 (25,852 tokens, 1,413 positions the model writes), top-1 by depth
+    // 0.842, 0.802, 0.821, 0.843 and mean KL at most 0.496 (1-4k): no worse at 16-26k than at
     // 4k. Of 14 tool calls, 12 opened as the reference opens them and 6 made token for token
     // as it makes them, the misses at every depth, from the first turn on.
     #[test]
@@ -116,8 +116,8 @@ mod litert {
         }
     }
 
-    // On the GPU (fp32), the M5: top-1 by depth 0.895, 0.792, 0.827, 0.826, mean KL at most
-    // 0.575; 12 calls opened, 7 the same.
+    // On the GPU (fp32), the M5: top-1 by depth 0.895, 0.802, 0.826, 0.836, mean KL at most
+    // 0.513; 12 calls opened, 5 the same.
     #[test]
     fn a_long_conversation_on_the_bundle_on_the_gpu_holds_to_its_end() {
         if !barz_testing::gpu_present() {
@@ -155,7 +155,7 @@ mod mlx {
         Some(measure_conversation(&mut lm, &text, &tokenizer))
     }
 
-    // Measured on the M5: top-1 by depth 1.000, 1.000, 1.000, 0.998, mean KL at most 0.0001;
+    // Measured on the M5: top-1 by depth 1.000, 1.000, 0.998, 1.000, mean KL at most 0.0001;
     // every call opened and made as the reference's. The same computation to the end.
     #[test]
     fn a_long_conversation_in_float32_on_the_gpu_is_the_references() {
@@ -164,8 +164,8 @@ mod mlx {
         }
     }
 
-    // The published weights rounded to 4 bits, on the M5: top-1 by depth 0.895, 0.821, 0.832,
-    // 0.839, mean KL at most 0.532; 11 calls opened, 6 the same.
+    // The published weights rounded to 4 bits, on the M5: top-1 by depth 0.895, 0.821, 0.824,
+    // 0.845, mean KL at most 0.476; 11 calls opened, 6 the same.
     #[test]
     fn a_long_conversation_at_4_bits_on_the_gpu_holds_to_its_end() {
         if let Some(c) = measured("BARZ_GEMMA4_MLX", Weights::Stored) {
@@ -174,8 +174,8 @@ mod mlx {
     }
 
     // The trained weights as MLX's 4 bits exactly, against the published model's reference,
-    // on the M5: top-1 by depth 0.895, 0.925, 0.885, 0.893, mean KL at most 0.157; 13 calls
-    // opened, 9 the same: the closest of the 4-bit models, at every depth.
+    // on the M5: top-1 by depth 0.895, 0.925, 0.882, 0.899, mean KL at most 0.155; 13 calls
+    // opened, 8 the same: the closest of the 4-bit models, at every depth.
     #[test]
     fn a_long_conversation_at_4_bits_trained_for_them_on_the_gpu_holds_to_its_end() {
         if let Some(c) = measured("BARZ_GEMMA4_MLX_QAT", Weights::Stored) {

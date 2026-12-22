@@ -756,7 +756,7 @@ cuts through it (past the sliding window too) and decodes the token at each, and
 
 **At depth**, a long agent conversation (`crates/barz-gen/testdata/gemma4-long-conversation.json`,
 assembled by `nix/testdata/gemma4_long_conversation.py` from barz's own documents and
-sources at one commit: fifteen turns, 14 tool calls, 25,917 tokens). Its reference
+sources at one commit: fifteen turns, 14 tool calls, 25,852 tokens). Its reference
 (`nix/testdata/gemma4-long-reference.nix`, `hf_long_reference.py`) renders it with the
 model's own template and runs transformers in chunks of 1,024 through its own cache, after
 checking on the first 2,048 tokens that chunked and whole agree, and records where the model

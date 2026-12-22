@@ -71,5 +71,7 @@
 - `x86_64-linux` is checked on `max-framework` (`ssh max-framework`; its login shell is
   fish, so run `bash -s`). Push with `git push max-framework main`: its checkout updates in
   place.
-- The repository lives at `github.com/breathe/barz` (private), the `origin` remote. Push a
+- The repository lives at `github.com/breathe/barz`, public, the `origin` remote. Push a
   commit there once it is gated.
+- Everything pushed is public: no personal address, home path, device or team id in a commit or
+  its message. Commit as the no-reply address (`git log -1 --format=%ae`).

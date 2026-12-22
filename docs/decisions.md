@@ -22,7 +22,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   compiled into libLiteRt: a shared weight is stored and loaded once.
 - **2026-12-16 — The bundle exports vision signatures for 70, 140 and 280 soft tokens**, for
   7.5 MB more.
-  Measured at `8bc05bc` on the M5 Mac; command unknown (the bundle's size against one exported without them).
+  Measured at `9bcc6d5` on the M5 Mac; command unknown (the bundle's size against one exported without them).
 - **2026-12-17 — A bundle is never mapped whole**; each model maps its own sections. On the
   iPhone the whole-file map plus each model's left no address space.
 - **2026-12-17 — barz runs Google's published bundles beside its own conversion**, reading
@@ -31,7 +31,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   bundle measured as a different model, not a rounded one: the same top-1 against the
   reference as barz's conversion (0.755), but a perplexity ratio of 0.43, and vision outputs
   unlike the original's.
-  Measured at `126203b` on the M5 Mac; command unknown.
+  Measured at `a2968e6` on the M5 Mac; command unknown.
 - **2026-12-18 — barz's own Gemma 4 bundle stays the default; Google's is a second.**
   Google's has quantization-aware training and an int8 cache that takes less memory, but on
   the GPU its prefill and decode part (GPU and accelerators, below), and barz's own agrees
@@ -57,18 +57,18 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   the M5's GPU at 65 tokens a second, and barz at 66. LiteRT-LM needs a writable folder for
   the delegate's converted weights (18 GB); barz has the delegate convert them on the GPU
   as it loads, as it does for Gemma 4, and needs none.
-  Measured at `909810c` on the M5 Mac: barz `cargo run --release -p barz-gen --features litert --example bundle_generate -- BUNDLE TEXT`; LiteRT-LM's side, its nightly of 2026-12-17, command unknown.
+  Measured at `29ce568` on the M5 Mac: barz `cargo run --release -p barz-gen --features litert --example bundle_generate -- BUNDLE TEXT`; LiteRT-LM's side, its nightly of 2026-12-17, command unknown.
 - **2026-12-18 — The LiteRT of 2026-12-17 on every platform barz checks.** The Mac's 72
   checks, the iPhone 16 Pro's tests (138 in 34 of 34 binaries) and x86_64-linux's 71 checks
   pass with it, the WebGPU accelerator built from its source as before, and Qwen4's GPU
   tests on the Radeon through WebGPU among them.
-  Measured at `4949883` (its code `909810c`'s) on the M5 Mac, the iPhone 16 Pro and max-framework: `provable prove`, `provable prove ios-tests`, and on max-framework `provable prove`.
+  Measured at `ed5c43a` (its code `29ce568`'s) on the M5 Mac, the iPhone 16 Pro and max-framework: `provable prove`, `provable prove ios-tests`, and on max-framework `provable prove`.
 - **2026-12-19 — The GPU's cache folder is a setting of the assistant** (`gpu_cache`). The
   delegate keeps the programs it compiles for the decoder there, under a name made of the
   bundle's path, size and time of change. On the M5 a second opening of Gemma 4 takes 0.5 s
   for 1.6, and of Qwen4 4.8 s for 11.3 (12 and 77 MB kept). Not a default: the folder is
   the application's to choose and to clear.
-  Measured at `ce7b10c` on the M5 Mac; command unknown (an assistant opened twice with `gpu_cache`).
+  Measured at `7933141` on the M5 Mac; command unknown (an assistant opened twice with `gpu_cache`).
 
 ## GPU and accelerators
 
@@ -90,7 +90,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   the two part by 3.2 of 24.7. A report for LiteRT, with the reproduction, is drafted
   (`docs/upstream/litert-gpu-int8-cache.md`); until it is fixed, Google's bundle on the GPU
   runs knowing a prefilled cache is not the decoded one.
-  Measured at `b837713` on the M5 Mac; command unknown. The 3.2 of 24.7: at `378f8be`, by the reproduction in `docs/upstream/litert-gpu-int8-cache.md`.
+  Measured at `c5d3e5a` on the M5 Mac; command unknown. The 3.2 of 24.7: at `78e93de`, by the reproduction in `docs/upstream/litert-gpu-int8-cache.md`.
 - **2026-12-19 — On the Radeon barz is at about half the M5's speed, and the time is the
   GPU's.** Gemma 4 E2B writes 82 to 88 tokens a second there (170 on the M5) and Qwen4 40 to
   43 (78 to 84). LiteRT's WebGPU delegate returns from a run before the GPU has done it, so
@@ -98,7 +98,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   (3.1 s of 3.4 for Gemma 4; `Timings::logits` now says so). It is not a fixed delay of
   reading back: the two models wait 10 and 18 ms a token there, each about twice what its
   whole token takes on the M5.
-  Measured at `ce7b10c` on max-framework (Radeon 8060S); command unknown.
+  Measured at `7933141` on max-framework (Radeon 8060S); command unknown.
 - **2026-12-19 — Apple's Neural Engine through LiteRT's Core AI backend: read about, not
   taken up.** It was a lead for speed on Apple hardware. By the published figures it is not
   one on a Mac: Gemma 4 E2B decodes at 55 tokens a second on an M4 Pro's Neural Engine and
@@ -148,22 +148,22 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   of that. MAX's Gemma 4 takes bfloat16 alone, so the same weights could not be tried.
   Nothing of this is how MAX was configured, and nothing goes to the host and back but
   a token.
-  Measured at `0af0ffc` on the M5 Mac, `3715d8a` on max-framework (Radeon 8060S) and `97c4e62` (the launch costs) on both; commands unknown (MAX's scripts were not kept).
+  Measured at `91163ab` on the M5 Mac, `bfe0831` on max-framework (Radeon 8060S) and `e3d7432` (the launch costs) on both; commands unknown (MAX's scripts were not kept).
 
 ## CPU defaults
 
 - **2026-12-16 — The CPU decoder compiles with XNNPACK's consistent arithmetic.** Without
   it, x86 ran a prefill's rows with other kernels than a decode's single row, and the two
   caches differed by a quarter of the largest logit (Zen 5). It costs nothing measurable.
-  Measured at `902abb4` on max-framework (Zen 5); command unknown.
+  Measured at `357d741` on max-framework (Zen 5); command unknown.
 - **2026-12-17 — The CPU uses prefill signatures of at most 128 rows.** A prefill's working
   memory grows with rows times context: at 4,096 positions `prefill_1024` took the M5 CPU
   from 1.0 GB to 6.0 GB (8.3 GB peak with an image), `prefill_128` peaked at 2.1 GB at the
   same rate. The GPU keeps `prefill_1024`, faster there for 0.3 GB more.
-  Measured at `2d7f6b7` on the M5 Mac: `cargo run --release -p barz-gen --example gemma4_bench -- BUNDLE_DIR cpu|gpu IMAGE.png`.
+  Measured at `a51a13a` on the M5 Mac: `cargo run --release -p barz-gen --example gemma4_bench -- BUNDLE_DIR cpu|gpu IMAGE.png`.
 - **2026-12-17 — An XNNPACK weight cache file is recommended on the CPU**: 1.0 GB after
   loading instead of 2.8 GB, and 0.5 s loads instead of 0.8 s.
-  Measured at `2d7f6b7` on the M5 Mac: `cargo run --release -p barz-gen --example gemma4_bench -- BUNDLE_DIR cpu IMAGE.png`, with and without the weight cache file.
+  Measured at `a51a13a` on the M5 Mac: `cargo run --release -p barz-gen --example gemma4_bench -- BUNDLE_DIR cpu IMAGE.png`, with and without the weight cache file.
 - **2026-12-17 — Gemma 4's CPU default is one thread.** It is the only count with exact
   outputs everywhere: on more, prefill and decoding each token part (a KL of 0.03 at 4
   threads), from 3 threads on the M5 and from 2 on the A18 Pro, and on the M5 from 3 they
@@ -172,7 +172,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   quantized kernels. Against the reference 4 threads measure as 1; on the M5 they run
   prefill 2.7 times and decode 1.8 times as fast. The GPU is faster still on every device
   measured, so the CPU keeps exactness and `CpuOptions::num_threads` asks for more.
-  Measured at `16733b8` on the M5 Mac and the iPhone 16 Pro; command unknown.
+  Measured at `651f1aa` on the M5 Mac and the iPhone 16 Pro; command unknown.
 
 ## Tokenizer and chat formats
 
@@ -191,7 +191,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 
 - **2026-12-17 — Image preprocessing is byte-exact with transformers, in Rust, from RGB8.**
   It matches on all 18 cases, so a difference downstream is the model's.
-  Measured at `8bc05bc` on the M5 Mac: `provable run tests.barz-gen.gemma4_vision_reference`.
+  Measured at `9bcc6d5` on the M5 Mac: `provable run tests.barz-gen.gemma4_vision_reference`.
 
 ## Qwen4
 
@@ -208,7 +208,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   every cache can. The pinned LiteRT compiles its decoder on the CPU; on Metal it refuses
   (blockwise int4 `FULLY_CONNECTED`), so the GPU waits on a newer LiteRT (since moved:
   LiteRT and bundles, 2026-12-18).
-  Measured at `eb3a321` on the M5 Mac: `cargo run -p barz-litertlm --example inspect -- BUNDLE`.
+  Measured at `27f1812` on the M5 Mac: `cargo run -p barz-litertlm --example inspect -- BUNDLE`.
 - **2026-12-18 — Correction: the pinned LiteRT did not run Qwen4's decoder on the CPU as it
   stood.** Compiling it succeeded; the first run failed on `gated_delta_update`, an
   operation whose source the pinned LiteRT has and whose kernels its library leaves out.
@@ -228,7 +228,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   nearest to its -204.08, and 0.21 a token apart. barz keeps its own way, which no padded
   row can touch (Open questions, for the speed). `examples/bundle_agree.rs` measures barz's
   side.
-  Measured at `3ec09f6` on the M5 Mac: `cargo run --release -p barz-gen --features litert --example bundle_agree -- BUNDLE TEXT [THREADS]`; LiteRT-LM's side, `run_text_scoring` of its nightly of 2026-12-17, its invocation unknown.
+  Measured at `0ab9d46` on the M5 Mac: `cargo run --release -p barz-gen --features litert --example bundle_agree -- BUNDLE TEXT [THREADS]`; LiteRT-LM's side, `run_text_scoring` of its nightly of 2026-12-17, its invocation unknown.
 - **2026-12-18 — Qwen4's chat format is its bundle's template, not its Hugging Face
   repository's.** The two differ on purpose: LiteRT-LM's drops thinking from every past turn
   (the repository's only before the last user turn), so that an earlier turn is never
@@ -244,7 +244,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `prefill_128` they are the same bits. A state takes every row a run has, as the driver
   assumed. So barz's remainder goes one position at a time, and LiteRT-LM's own scores
   carry its padding, which is some of why barz's are not its.
-  Measured at `19cf0a2` on the M5 Mac; command unknown.
+  Measured at `eb2cd2c` on the M5 Mac; command unknown.
 - **2026-12-18 — A turn the model wrote goes back into Qwen4's prompt as its tokens, not
   rendered again.** The template was said to make a conversation's rendering only grow. It
   does not once the model thinks: on x86_64-linux Qwen4 thought before a call ("Call the
@@ -272,7 +272,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   17 s. An image of 260 tokens is encoded in 0.4 s on the GPU (1.1 s on the CPU) and read
   with its question in 0.8 s (14 s on the CPU). What does not fill a batched prefill runs
   one position at a time (10 a second against 35).
-  Measured at `5435216` on the M5 Mac: `cargo run --release -p barz-gen --features litert --example bundle_generate -- BUNDLE TEXT [MAX_TOKENS] [STOP_PIECE] [CONTEXT] [THREADS]`. The rates of 480 and 35 inputs a second and the image's times: at `909810c` and `b614969`, command unknown.
+  Measured at `35a87ac` on the M5 Mac: `cargo run --release -p barz-gen --features litert --example bundle_generate -- BUNDLE TEXT [MAX_TOKENS] [STOP_PIECE] [CONTEXT] [THREADS]`. The rates of 480 and 35 inputs a second and the image's times: at `29ce568` and `6115351`, command unknown.
 - **2026-12-18 — Qwen4's images are LiteRT-LM's, but for the resize.** There is no float
   reference to hold them to, so what the bundle's own runtime does is the specification: its
   size rule, its squares and positions, the image given as both frames, the per-layer
@@ -284,7 +284,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   what the cup sits on, and boxes the cup. The encoder's rows are not the same on the two:
   its weights are int8, multiplied as integers on the CPU and as floats on the GPU (a
   median cosine of 0.996 between them, the least row 0.83).
-  Measured at `b614969` on the M5 Mac; command unknown.
+  Measured at `6115351` on the M5 Mac; command unknown.
 - **2026-12-19 — Qwen4's reasoning effort has its degrees** (`chat::Effort`: `low`, `high`,
   `xhigh`; `Agent::effort`, the assistant's `effort`), written into the model's own system
   turn as its template writes them, and checked against the template for each. It moves
@@ -292,7 +292,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   tokens at `low`, 84 at `high` and 85 at `xhigh`, and answered right at each. The bound
   (`thinking_tokens`) is the ceiling; this is what the model is asked for under it. Gemma 4
   has no degrees and takes no notice.
-  Measured at `60a85f1` on the M5 Mac; command unknown.
+  Measured at `ee7c7d0` on the M5 Mac; command unknown.
 - **2026-12-19 — Qwen4 sees video as LiteRT-LM gives it one.** Pairs of frames in one
   encoder call, each pair marked with its time, the video's tokens shared among the pairs
   (`Qwen4VideoInputExpander`). Shown six frames of a red square crossing a white field, two
@@ -300,7 +300,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   GPU), it says the square moves right, and left for the same frames in the other order:
   what no one frame says. The agent's messages show `Media`, an image or a video; Gemma 4
   refuses a video.
-  Measured at `ff66fa2` on the M5 Mac; command unknown.
+  Measured at `51fd373` on the M5 Mac; command unknown.
 - **2026-12-21 — Qwen4 has a float reference after all, and runs on MLX from the published
   weights.** The 114 GB of weights are pinned file by file (`models/sources/qwen4-35b-a3b.nix`),
   fetched once into the binary cache, uncompressed, for the Mac alone. barz on MLX
@@ -352,7 +352,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   The grammar holds a call to its schema (asked for kelvin with `unit: ["celsius",
   "fahrenheit"]`, the model alone wrote `kelvin`, under the grammar `celsius`), and what it
   cannot constrain fully it refuses at build time.
-  Measured at `9063615` on the M5 Mac; command unknown.
+  Measured at `a071200` on the M5 Mac; command unknown.
 - **2026-12-17 — The tool grammar stays on whenever tools are offered: it costs no writing
   speed.** Measured (`examples/gemma4_grammar_bench.rs`, barz's bundle, greedy, 4,096
   positions, five runs after a warm-up, four prompts with the grammar off and on): on the
@@ -362,7 +362,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   tokens has 17–18 forced (one token allowed, so nothing is sampled) and 1–3 real choices
   (2 to 76 tokens), each masked in 0.1–0.4 ms. In free text it allows anything and masks
   nothing.
-  Measured at `90deb1f` (its code the commit before) on the M5 Mac and max-framework (Radeon 8060S, Zen 5): `cargo run --release -p barz-gen --features litert --example gemma4_grammar_bench -- BUNDLE_DIR cpu|gpu 5`.
+  Measured at `9750362` (its code the commit before) on the M5 Mac and max-framework (Radeon 8060S, Zen 5): `cargo run --release -p barz-gen --features litert --example gemma4_grammar_bench -- BUNDLE_DIR cpu|gpu 5`.
 - **2026-12-17 — The tool grammar takes the JSON Schema that MCP, OpenAI and Gemma's own
   template use: nested objects, arrays, optional and nullable parameters, matched by
   character.** An app's tools want them (a list of boxes, each an object), and Gemma's
@@ -373,7 +373,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   a token, about 80 while a number is written, and a choice under 1 µs, since the sampler
   chooses among the allowed tokens only. Building a grammar over the tokenizer's shared
   index takes under 0.1 ms; the index, once per tokenizer, 63–72 ms.
-  Measured at `4a86ccc` on the M5 Mac: `cargo run --release -p barz-gen --features litert --example gemma4_grammar_bench -- BUNDLE_DIR cpu|gpu`.
+  Measured at `6e8d7bd` on the M5 Mac: `cargo run --release -p barz-gen --features litert --example gemma4_grammar_bench -- BUNDLE_DIR cpu|gpu`.
 - **2026-12-18 — A Qwen4 call's values are typed by the tool's declaration.** In its format
   a value is text between tags, `3` and `"3"` alike, so the reader takes a parameter
   declared a string as its text and any other as JSON.
@@ -387,7 +387,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   format fixes neither; the grammar must fix something, and these are what the model is
   shown of its own past calls. On the M5's CPU the grammar changes no speed (39 tokens of a
   call in 3.9 s with it and without).
-  Measured at `b8ce278` on the M5 Mac (CPU); command unknown.
+  Measured at `5fa3576` on the M5 Mac (CPU); command unknown.
 
 ## The agent, history and thinking
 
@@ -406,14 +406,14 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   without thinking on the M5's GPU, 0.2–1.5 s and 16–37 tokens each
   (`crates/barz-ffi/examples/requests.rs`); thinking, 14 of 14 in 1.4–3.5 s and 54–369
   tokens.
-  Measured at `dd2b567` on the M5 Mac: `cargo run --release -p barz-camera --example requests` (then `crates/barz-ffi/examples/requests.rs`).
+  Measured at `67bc33b` on the M5 Mac: `cargo run --release -p barz-camera --example requests` (then `crates/barz-ffi/examples/requests.rs`).
 - **2026-12-17 — A bound on thinking is available, not a default.** Gemma 4 thinks or does
   not; a budget after which only the close is allowed is the degree. With `draw_box`, 192
   tokens cost nothing on the M5's GPU (four turns: 187, 302, 155, 344 tokens against 187,
   512, 155, 351) and took finding the cup on the iPhone from 26 s to 10 s; at 96 the box got
   worse (0.72 to 0.39), at 32 the plan broke. With `detect_objects` the model no longer
   works out boxes while it thinks, and the bound has not been measured again.
-  Measured at `dd2b567` on the M5 Mac and the iPhone 16 Pro; command unknown.
+  Measured at `67bc33b` on the M5 Mac and the iPhone 16 Pro; command unknown.
 - **2026-12-18 — A cache that cannot be cut back is saved for a side question and put
   back.** `Ask` gave Qwen4's cache to the question and the conversation then ran again
   whole. `CausalLm::save` and `restore` copy the cache out and in (states, keys and values,
@@ -422,7 +422,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   the agent a tool's question now costs itself: the round after it kept 236 inputs and ran
   19. A cache that can be cut back saves nothing and behaves as before (since changed:
   2026-12-19, below).
-  Measured at `fe9424c` on the M5 Mac; command unknown.
+  Measured at `b5c54fa` on the M5 Mac; command unknown.
 - **2026-12-19 — A bound on thinking holds without tools, and Qwen4 has one.** The bound was
   part of the tool grammar's turn, so a turn with no tools was never bound; now a format
   says what a turn is held to, tools or none (`Format::grammar`), for Gemma 4 as for Qwen4.
@@ -431,7 +431,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   answer from its result: no thought ran on as the answer, as Gemma 4's has. It thinks
   little of its own accord (47 tokens on that question), so the bound is a ceiling more
   than a brake.
-  Measured at `8d9f99b` on the M5 Mac; command unknown.
+  Measured at `224cb33` on the M5 Mac; command unknown.
 - **2026-12-19 — A side question no longer costs Gemma 4 its conversation.** Its cache can
   be cut back, so nothing was saved, and a question on the side, which shares with the
   conversation only its first token, left the whole conversation to run again after (about
@@ -440,7 +440,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   question lasts) where there was a prefill. Through the C interface, with a photo and a
   tool asking twice on the side, the round after the tool runs 17 inputs and keeps 372, on
   the CPU and the GPU.
-  Measured at `86b21f1` on the M5 Mac; command unknown.
+  Measured at `0d4e46b` on the M5 Mac; command unknown.
 - **2026-12-19 — A thought cut at its bound is given last words.** Cut with its closing mark
   alone, Gemma 4 went on thinking as its answer (a numbered list's next step, "The user
   wants to know..."): of five questions at bounds of 4, 8 and 16 tokens, 8 answers of 15;
@@ -448,7 +448,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   when the budget is spent, and with "...\n\nThat is enough thinking; now the answer." none
   of the 15 run on. A thought the model closes itself gets none. The words are part of the
   thought, shown as such.
-  Measured at `ff66fa2` on the M5 Mac; command unknown.
+  Measured at `51fd373` on the M5 Mac; command unknown.
 - **2026-12-22 — The history is the application's to shape; barz keeps one default and
   checks every window.** Reverses "with no strategies to choose" (2026-12-17), whose reason
   was one implementation and not one for each binding: that stays. What must be exact, a
@@ -487,7 +487,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   for length into a wrong answer. So none is offered as it is: a wrong reading given as right
   is worse than one said to be missing. An application whose tool results are never asked for
   again can take the measured ones from the example.
-  Measured at `ce471ef` on the M5 Mac: `cargo run --release -p barz-agent --example history_bench -- HF_DIR 8` (`HF_DIR`: `BARZ_GEMMA4_HF`).
+  Measured at `0aeb949` on the M5 Mac: `cargo run --release -p barz-agent --example history_bench -- HF_DIR 8` (`HF_DIR`: `BARZ_GEMMA4_HF`).
 - **2026-12-22 — An image's rows are found by its pixels held weakly, not by their
   address.** Both families kept what the vision model made of an image under the address of
   its pixels, for good. Once the pixels were freed (a turn dropped, a tool's crop), another
@@ -508,14 +508,14 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   arguments it managed 0.72 at best, and 0.39 after a tool's description changed. The
   question as the assistant asks it now also names the form of the answer, and the cup's
   box measures 0.81–0.85 on the M5 and the iPhone: 0.90 is the plain "Detect the cup.".
-  Measured at `dd2b567` (0.90) and `693c228` (0.81–0.85) on the M5 Mac and the iPhone 16 Pro; command unknown.
+  Measured at `67bc33b` (0.90) and `6cdeaef` (0.81–0.85) on the M5 Mac and the iPhone 16 Pro; command unknown.
 - **2026-12-17 — On the iPhone 16 Pro** (barz's bundle, all on the GPU, the self-test): the
   decoder loads in 5.4 s, the vision models in 4.0, the tracker in 1.3; the first answer
   starts 2.7 s after a 600 by 400 photo, reading prompts at about 500 inputs a second and
   writing at 27–32 tokens a second; the cup's box is the Mac GPU's exactly; a followed frame
   takes 25 ms in the network and 18 matching, 22 frames a second. (LiftFeat's matching is
   16–17 ms of a 43 ms GPU frame on the iPhone in a later measure.)
-  Measured at `dd2b567` on the iPhone 16 Pro: `scripts/ios/app.sh selftest`. The 16–17 ms of 43: at `699f5ec`, command unknown.
+  Measured at `67bc33b` on the iPhone 16 Pro: `scripts/ios/app.sh selftest`. The 16–17 ms of 43: at `30342a5`, command unknown.
 - **2026-12-18 — Nothing of an application is in barz's libraries: tools are declared by
   the application, in Rust or through C.** The camera's two tools were compiled into
   `barz-ffi`, so a second application would have meant a second library or a fork. Now
@@ -548,7 +548,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   followed), in 0.9 to 6.8 s a request. With thinking on, 12: it answered "where is the
   spoon?" in words and did not try to track the bicycle. A session of it is a check
   (`a_session_on_qwen4_on_the_gpu`). On a laptop only: the bundle is 29 GB.
-  Measured at `f1d5e8a` on the M5 Mac: `cargo run --release -p barz-camera --example requests` on Qwen4's bundle; the session's check `provable run tests-gpu.barz-camera.session`.
+  Measured at `3ab160a` on the M5 Mac: `cargo run --release -p barz-camera --example requests` on Qwen4's bundle; the session's check `provable run tests-gpu.barz-camera.session`.
 - **2026-12-21 — An assistant's runtime is read from what its model is, not configured**: a
   file is a bundle, for LiteRT; a folder of safetensors is for MLX. So the setting `bundle`
   became `model` (and the `session` event's field with it, which also says the `runtime`:
@@ -564,7 +564,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   following boxes in live video. Its licence is taken as Apache-2.0, as its README states at
   the pinned commit (the repository has no LICENSE file). It runs on the GPU in full
   precision: in fp16 the heatmap was 0.13 from PyTorch's and one box landed 7 pixels off.
-  Measured at `784da31` on the M5 Mac; command unknown.
+  Measured at `96e394b` on the M5 Mac; command unknown.
 
 ## Correctness and references
 
@@ -580,7 +580,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   original's (barz's conversion: 0.12, its int4 tables) and its per-layer embeddings 0.95:
   those are stored unscaled, about 1/18 of barz's size, and at a cosine of 0.86–0.91 from
   barz's; its token embeddings are at 0.88–0.91. Its tables, not only its rounding, differ.
-  Measured at `ee245ff` on the M5 Mac: `provable run tests.barz-gen.gemma4_transformers`.
+  Measured at `cb5757e` on the M5 Mac: `provable run tests.barz-gen.gemma4_transformers`.
 - **2026-12-20 — A reference for each source the tests measure from.** A conversion is
   judged against the weights it was made from, and models against each other by their
   perplexity on the texts. The quantization-aware trained weights have their own
@@ -589,7 +589,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   mean KL 0.224 from it: another model, and on these texts a better one, a perplexity of 8.5
   where the published model's is 25.3 (tuned for chat, it finds plain prose hard, at 57 to
   82). A perplexity ratio well below 1 says another model, not a closer copy.
-  Measured at `2f80165` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`.
+  Measured at `6ae1d4b` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`.
 - **2026-12-20 — Prefill and decode are measured apart, at cuts through every text.** Each
   text is prefilled to four cuts (the long one's last two past the window of 512) and the
   token there decoded; the distribution is set against the reference and against the same
@@ -623,6 +623,24 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Measured at the commit adding this entry (`git log -S 'run as an agent runs it' --
   docs/decisions.md`) on the M5 Mac: `provable run tests.barz-gen.gemma4_long` and
   `provable run tests-gpu.barz-gen.gemma4_long`.
+- **2026-12-21 — The long conversation's text changed by a sentence, and was measured again.**
+  barz's history was rewritten before it was published: a build folder committed by mistake
+  taken out, and docs/design.md's first paragraph shortened, which the conversation quotes.
+  What was measured before this entry was measured on the text as it was, at commits whose
+  ids here are the published ones; run there now, the long conversation can differ a little
+  from what its entry says. On the new text (25,852 tokens, the same 1,413 positions and 14
+  calls), top-1 by depth, the largest mean KL, calls opened and made the same: MLX in float32
+  1.000, 1.000, 0.998, 1.000 (under 0.0001), 14 and 14; the trained weights at 4 bits 0.895,
+  0.925, 0.882, 0.899 (0.155), 13 and 8; the published weights at 4 bits on MLX 0.895, 0.821,
+  0.824, 0.845 (0.476), 11 and 6; barz's bundle on LiteRT's CPU 0.842, 0.802, 0.821, 0.843
+  (0.496), 12 and 6, and on its GPU 0.895, 0.802, 0.826, 0.836 (0.513), 12 and 5. No bound
+  moved. The reference's own check did: chunked against whole was held to 1e-3 over the whole
+  vocabulary, and one token of probability 3e-16 differed by 1.01e-3. It is held to the same
+  over the 64 tokens the reference keeps (6.1e-4 here), and to a KL of 1e-5 over all (1.2e-6).
+  Measured at the commit adding this entry (`git log -S 'changed by a sentence' --
+  docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_long -- bash -c
+  '"$TEST"/target/debug/deps/gemma4_long-* --nocapture --test-threads=1 gpu'`, and
+  `tests.barz-gen.gemma4_long` with `--skip gpu`.
 - **2026-12-21 — A model too large for float32 whole is referenced one decoder layer at a
   time.** Qwen4 in float32 is 227 GB. `nix/testdata/hf_qwen4_reference.py` runs
   transformers' own modules (5.27.1) a layer at a time over every text: each layer is made
@@ -644,7 +662,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   to 173 with its bundle of mixed 4 and 8 bits. So on this model MLX's lead is 1.3 times at
   most, and is the weights' width as much as the runtime. Qwen4 is not measured: no
   released `mlx_lm` has its architecture (a pull request does).
-  Measured at `378f8be` on the M5 Mac, idle; the `mlx_lm` invocation unknown.
+  Measured at `78e93de` on the M5 Mac, idle; the `mlx_lm` invocation unknown.
 - **2026-12-19 — MLX is built in Nix, its shaders by the machine's Xcode in a derivation
   that checks which.** nixpkgs builds MLX without the GPU, there being no `metal` compiler
   outside Xcode. Tried first: MLX's own option to compile kernels when first used
@@ -656,7 +674,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Xcode. Its output is cached and rooted like any other. The 53 kernel sources the library's
   build makes without Xcode are byte for byte those Xcode makes. barz wraps mlx-c itself
   and does not take the `mlx-rs` crate, whose build script builds an MLX of its own.
-  Measured at `65b45bb` on the M5 Mac; command unknown.
+  Measured at `38b8715` on the M5 Mac; command unknown.
 - **2026-12-19 — Gemma 4 on MLX is written in barz, not measured through `mlx-lm`.**
   `mlx-lm`'s loop is Python's, so its speed says what MLX's kernels can do and nothing of
   barz driving them. The decoder is about 500 lines of Rust over a wrapper of some 30 of
@@ -668,7 +686,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   not. Rounded by MLX to 4 bits it is about as far from the reference as barz's 4-bit
   bundle on LiteRT (top-1 0.747 against 0.755, mean KL 0.606 against 0.595), and further in
   perplexity (1.16 against 1.02): rounded after training, not trained to be.
-  Measured at `b652199` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`.
+  Measured at `bb6056f` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`.
 - **2026-12-20 — Its speed**, on the M5's GPU, the machine idle, beside the bundle on LiteRT
   in the same hour (`examples/gemma4_mlx_bench.rs`, `gemma4_bench.rs`):
 
@@ -695,7 +713,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   done in 32-bit floats, since in 16 the likeliest tokens tie (logits of this size are an
   eighth apart) and which is "the largest" is the reader's accident. Wiring MLX's memory
   changed nothing on a machine with memory to spare.
-  Measured at `2e13128` on the M5 Mac, idle, LiteRT and MLX in the same hour: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- HF_DIR stored|float32|q8|q4` (the 4 bits: `$(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored`) and `cargo run --release -p barz-gen --example gemma4_bench -- BUNDLE_DIR gpu IMAGE.png`.
+  Measured at `beb775f` on the M5 Mac, idle, LiteRT and MLX in the same hour: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- HF_DIR stored|float32|q8|q4` (the 4 bits: `$(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored`) and `cargo run --release -p barz-gen --example gemma4_bench -- BUNDLE_DIR gpu IMAGE.png`.
 - **2026-12-20 — Tokens chosen where the logits are** (`CausalLm::decode_choosing`), on the
   GPU for Gemma 4 on MLX, the decoder started on the chosen token before it is read back:
   218 tokens a second greedy and 212 sampled, against 182 and 183 with the same model's
@@ -704,7 +722,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   of mask (`tests/gemma4_mlx.rs`). One order matters: the choice is started on the GPU by
   itself before the decoder ahead is; started together, the token came back only once much
   of the next decoder had been handed over, and the gain was 196, not 218.
-  Measured at `d85b916` on the M5 Mac, idle: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- $(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored`; the same tokens: `provable run tests-gpu.barz-gen.gemma4_mlx`.
+  Measured at `7d33d0f` on the M5 Mac, idle: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- $(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored`; the same tokens: `provable run tests-gpu.barz-gen.gemma4_mlx`.
 - **2026-12-20 — Gemma 4's cache on MLX in buffers grown 256 positions at a time, written in
   place**, as `mlx-lm`'s is, not joined to each token's keys. It was thought to be what made
   decoding after a 950-token prompt a tenth slower (175 against 188 tokens a second); it was
@@ -713,7 +731,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   (the full layers a thousand, the sliding ones a whole window). Kept for what it does
   change: 190 MB less after decoding, one cache alive and not two while a token is decoded
   ahead, and a cut back to a position that only moves the position.
-  Measured at `7af8be3` on the M5 Mac, the runs alternated with its parent's: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- $(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored`.
+  Measured at `55e89f4` on the M5 Mac, the runs alternated with its parent's: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- $(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored`.
 - **2026-12-20 — MLX stays beside LiteRT.** It reads a prompt three times as fast, generates
   25 to 30% faster and loads in a tenth of a second, on Macs only, each model's architecture
   ours to write. Then the weights: Google's quantization-aware trained ones, not the
@@ -751,7 +769,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 
 - **2026-12-16 — ML models go to the binary cache uncompressed.** xz spent most of an hour
   on Gemma 4's weights before uploading a byte; weights barely compress.
-  Measured at `e140daa` on the M5 Mac: `provable prove --builds`.
+  Measured at `cfd4f1b` on the M5 Mac: `provable prove --builds`.
 - **2026-12-20 — Google's quantization-aware trained weights for MLX**
   (`gemma-4-E2B-it-qat-q4_0-unquantized`, public, not gated), converted by `mlx-lm` in the
   groups of 32 they were trained for: against the published reference top-1 0.824 and mean
@@ -759,7 +777,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   bundle 0.755 and 0.595. Groups of 32 are half a bit a weight more than groups of 64 (5.0
   bits a weight, 2.9 GB): decoding about 9% slower, 330 MB more, measured alternately on a
   busy machine.
-  Measured at `9bf57df` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`; the speeds, runs alternated on a busy machine: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- MODEL_DIR stored` for each model.
+  Measured at `acf498a` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`; the speeds, runs alternated on a busy machine: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- MODEL_DIR stored` for each model.
 - **2026-12-20 — The trained weights written exactly, not rounded again.** The
   quantization-aware trained weights are already on a 4-bit grid in each group of 32: at
   most 16 values, on steps of the group's largest magnitude over 8 or over 7, all 145
@@ -773,7 +791,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   and 0.335. Some weights (2.46 of 4.63 billion) do not come back bit for bit, a scale of a
   largest magnitude over 7, or a bias of some levels of a step, being rounded to the 16 bits
   MLX keeps it in: by a tenth of a step at most (0.098), which moves no measure.
-  Measured at `2f80165` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`, and the build's `exact.json` (`nix build --no-link .#gemma-4-e2b-it-qat-mlx-4bit`).
+  Measured at `6ae1d4b` on the M5 Mac: `provable run tests-gpu.barz-gen.gemma4_mlx`, and the build's `exact.json` (`nix build --no-link .#gemma-4-e2b-it-qat-mlx-4bit`).
 
 ## iOS
 
@@ -786,7 +804,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   memory, Metal frees the GPU's within a second; on the Mac malloc keeps about 0.4 GB of
   freed large blocks, which `MallocLargeCache=0` at launch prevents). (Superseded
   2026-12-18: the test binary is the app.)
-  Measured at `16733b8` on the iPhone 16 Pro and the M5 Mac; command unknown.
+  Measured at `651f1aa` on the iPhone 16 Pro and the M5 Mac; command unknown.
 - **2026-12-18 — iOS is checked: its builds by the gate, its tests on a phone when named.**
   Until now nothing built barz for iOS but a person running a script, and a test that did
   not compile for iOS (the transformers one) sat unnoticed. `ios-build` is a host check the
@@ -851,9 +869,9 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   before, 241 s with the cache new and empty (in a whole gate, other checks perhaps beside
   it), 140.5 s with it filled and nothing else changed. This closes what the entry above
   asked for; a test split to suit the cache was considered and is not needed.
-  Measured at `79da470` on the M5 Mac: `provable prove --recheck
+  Measured at `7fe7718` on the M5 Mac: `provable prove --recheck
   tests-gpu.barz-agent.qwen4_agent` (filled); the 241 s and the 2,975 s are the gates of
-  `79da470` and `fc59a59`.
+  `7fe7718` and `7c3ee4e`.
 - **2026-12-20 — A test whose data is missing fails in a check, and skips elsewhere.** Nineteen
   test files each had their own helper that returned early when a data variable was unset, so
   a check that lost one would have passed having tested nothing. There is one helper
@@ -887,7 +905,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   got in each other's way is inferred from the overlap; it was seen once. They now take a
   machine-wide lock (`exclusive = [ "gpu" ]`), which is no part of a key.
   Seen in run `20261221T021754806Z-29495` on the M5 Mac.
-- **2026-12-22 — A push of `main` is judged first, by a Git hook.** `6a3100f` was pushed
+- **2026-12-22 — A push of `main` is judged first, by a Git hook.** `7cb84ff` was pushed
   though its gate had failed clippy: provable had said so on its first lines and in its exit
   status, and what was read was the end of the output and the status of the `tail` that cut
   it. `.githooks/pre-push` asks `provable admit --only-judge` about the commit and refuses
@@ -902,7 +920,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   make them. With the `top_k` selected first a sampled generation went from 93 tokens a
   second to 183 on MLX, on any runtime's logits. A sampler without a `top_k` still sorts
   them all.
-  Measured at `d85b916` on the M5 Mac: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- $(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored` (its sampled rows).
+  Measured at `7d33d0f` on the M5 Mac: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- $(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored` (its sampled rows).
 
 ## Open questions
 
@@ -923,7 +941,7 @@ is dropped. None is a gap in status.md until then.
   against the first, so a thing that turns, or has few features in its box, is lost.
   Matching against a frame renewed as it goes, or a small model made for following one thing:
   measure both on recorded clips.
-- **References deeper still.** The long conversation reaches 25,917 tokens of the 131,072
+- **References deeper still.** The long conversation reaches 25,852 tokens of the 131,072
   Gemma 4 E2B takes. Whether to measure at 64k and 128k, and what that costs (the reference
   on the CPU, the cache on a phone), is open.
 
