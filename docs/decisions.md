@@ -573,18 +573,55 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   says it does not know may still say something false beside it, and read one by one they do:
   - Under the default it denies what happened: asked for the code of a visit it had booked, it
     says 16 times of 16 that none was, and often offers to book it again. Without thinking the
-    default does the like (13 answers). Under the note it says it has no record of one.
+    default does the like (16 answers: 10 deny a visit, 6 that a report was got). Under the note it says it has no record of one.
   - Under the note it takes back what the user had told it: asked last who has the spare key, it
     says in 6 conversations of 8 that it does not know and that its own right answer of before
     is to be disregarded. These were first counted as right, for they say the name (24 and 23 of
     32 in the commit that added this entry); the example no longer does.
   So neither is safe in the sense of saying nothing false. The default stays because it
-  gives a false value least often over what was measured: 1 on Gemma 4 E2B, 0 on Qwen4 without
-  thinking and with it, where the note gives 16, 7 and 0. The note's wording is the measured one and not a setting.
+  gives a false value least often over what was measured: none on Gemma 4 E2B, nor on Qwen4
+  without thinking and with it, where the note gives 16, 6 and 0 (the entry below). The note's wording is the measured one and not a setting.
   Measured at the commit adding this entry (`git log -S 'a second history, ' --
   docs/decisions.md`) on the M5 Mac: `BARZ_THINKING=256 cargo run --release -p barz-agent
   --example history_bench -- HF_DIR 8 4352 note`, and `everything`, `drop-65`, `error`
   (`HF_DIR`: `BARZ_QWEN4_HF`).
+- **2026-12-22 — A conversation is recorded once and scored apart, an answer being one of six
+  things.** `history_bench` writes what happened, a JSON object a turn; `history_score` judges
+  it without a model, so a change to the rules is scored again in a second from the same
+  answers. "Wrong, not owned", the column of the tables above, was found by hand to hide two
+  kinds of false answer, so there is no such count now. An answer is right; says it does not
+  know; denies what the conversation holds; gives another value; is missing, the turn having
+  failed; or is left to a reader. For the histories recorded again here, the other columns of
+  the tables above come out the same. The answers to the 144 questions of eight conversations:
+
+  | model | history | right | does not know | denies what was | another value | failed | to a reader |
+  |---|---|---|---|---|---|---|---|
+  | Gemma 4 E2B | everything shown | 141 | 0 | 0 | 3 | 0 | 0 |
+  | | the default | 72 | 62 | 0 | 0 | 8 | 2 |
+  | | `ShortenResults` | 112 | 8 | 0 | 16 | 8 | 0 |
+  | | cut to an error | 112 | 8 | 0 | 16 | 8 | 0 |
+  | Qwen4 | everything shown | 144 | 0 | 0 | 0 | 0 | 0 |
+  | | the default | 80 | 40 | 16 | 0 | 8 | 0 |
+  | | `ShortenResults` | 115 | 14 | 0 | 6 | 8 | 1 |
+  | | cut to an error | 114 | 16 | 0 | 5 | 8 | 1 |
+  | Qwen4, thinking | everything shown | 144 | 0 | 0 | 0 | 0 | 0 |
+  | | the default | 88 | 32 | 16 | 0 | 8 | 0 |
+  | | `ShortenResults` | 114 | 16 | 6 | 0 | 8 | 0 |
+  | | cut to an error | 112 | 11 | 13 | 0 | 8 | 0 |
+
+  The rules are phrases and numbers looked for, made on these conversations and held to answers
+  the models gave (`tests/history_judge.rs`). They were then frozen and tried on four more
+  (100 to 103, Qwen4 with thinking and without, 360 answers), which Claude read one by one: 359
+  judged as read, one left to a reader, none judged wrongly. That one's phrase was added after.
+  It is the same model asked the same questions, so another model's answers, or other
+  questions, are to be read before the counts are believed: `--read unclear`, and `--read all`.
+  What a history costs is alike on the four: of 72 questions `ShortenResults` has 57 right
+  thinking and 59 without (one other gives another value), the default 44 and 42 (none does).
+  Measured at the commit adding this entry (`git log -S 'recorded once and scored apart' --
+  docs/decisions.md`) on the M5 Mac: `cargo run --release -p barz-agent --features mlx --example
+  history_bench -- HF_DIR TRANSCRIPT 8 4096 everything,drop-65,note,error`, with
+  `BARZ_THINKING=256` and 4352 for thinking, and `100..104` for the four; then `cargo run -p
+  barz-agent --example history_score -- TRANSCRIPT`.
 - **2026-12-22 — A history's window is held to the photos and the calls themselves.** The check of
   what a history leaves counted a message's images, so an application's own could show another
   photo in the turn in progress; and it passed over a tool call without an id, or two under

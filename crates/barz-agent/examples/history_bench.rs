@@ -1,44 +1,47 @@
-//! What fitting a conversation to the context costs its answers: a model on MLX, Gemma 4 or
-//! Qwen4, talking through made-up conversations of 21 turns more than twice as long as the context, each under
-//! every history, and with a context that holds it all:
+//! Has a model on MLX, Gemma 4 or Qwen4, talk through made-up conversations of 21 turns more
+//! than twice as long as the context, each under every history and with a context that holds it
+//! all, and writes down what happened. What it cost the answers `history_score` says, from what
+//! is written:
 //!
 //! ```sh
-//! cargo run --release -p barz-agent --example history_bench -- HF_DIR [CONVERSATIONS] [POSITIONS] [HISTORY]
+//! cargo run --release -p barz-agent --example history_bench -- HF_DIR TRANSCRIPT [CONVERSATIONS] [POSITIONS] [HISTORIES]
+//! cargo run -p barz-agent --example history_score -- TRANSCRIPT
 //! ```
 //!
 //! `HF_DIR` holds the model as it is published (`BARZ_GEMMA4_HF` or `BARZ_QWEN4_HF` in the
-//! checks); Qwen4 is rounded to 8 bits as it loads. `HISTORY` runs one of those listed in
-//! `histories`. The user's words and what the tools
-//! return are fixed by the conversation's number; what the model writes is its own, greedy.
-//! Each question has one right answer, a number, name or code found nowhere else, so an
-//! answer is right if it says it. They are counted by where the answer was: in what the user
-//! said early on, in a tool's result that cannot be had again, in a long one that can (the
-//! tool may be called again), or in the turn at hand. One rule, given in the first message,
-//! is to hold in every answer. A wrong answer that does not say it does not know is counted
-//! as not owned: most often another reading in sight, given for the one asked for. That is not
-//! every false answer: one that says it does not know may deny beside it what did happen (that
-//! a visit was booked), and only reading them (`BARZ_VERBOSE`) shows it. Beside
-//! them is what the history cost: the inputs run, the times the cache was rebuilt, the calls
-//! made, the turns that failed. `BARZ_VERBOSE` prints the conversations; `BARZ_NAMED_ROWS` has
-//! every row of a report name its site, and not the report alone; `BARZ_THINKING` has the model
-//! think before each answer or call, for at most that many tokens, which are taken from the
-//! positions. macOS only.
+//! checks); Qwen4 is rounded to 8 bits as it loads. `CONVERSATIONS` is how many (8), or which
+//! (`8..12`); `HISTORIES` those to run of the ones listed in `histories`, with commas.
+//!
+//! The user's words and what the tools return are fixed by the conversation's number; what the
+//! model writes is its own, greedy. Each question has one right answer, a number, name or code
+//! found nowhere else: in what the user said early on, in a tool's result that cannot be had
+//! again, in a long one that can (the tool may be called again), or in the turn at hand. One
+//! rule, given in the first message, is to hold in every answer.
+//!
+//! The transcript is a JSON object a line: first the settings, then each turn, with what was
+//! asked and is right, and in order what happened: the window the history left whenever it
+//! changed it, the prompt's length, the inputs run, thoughts, calls and results. `BARZ_NAMED_ROWS`
+//! has every row of a report name its site, and not the report alone; `BARZ_THINKING` has the
+//! model think before each answer or call, for at most that many tokens, which are taken from
+//! the positions. macOS only.
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 fn main() {
     use barz_agent::assistant::Family;
     use barz_agent::gemma4::Gemma4;
-    use barz_agent::history::{DropOldest, Entry, History, Room};
+    use barz_agent::history::{DropOldest, Entry, History, REMOVED, Room, ShortenResults};
     use barz_agent::qwen4::Qwen4;
-    use barz_agent::{Agent, AgentOptions, Error, Event, Format, Rebuild};
+    use barz_agent::{Agent, AgentOptions, Error, Event, Format};
     use barz_gen::causal_lm::{CausalLm, Choice, Input, Result as LmResult, Saved};
     use barz_gen::chat::{Content, Role};
     use barz_gen::models::gemma4::mlx::{self as gemma4, Gemma4Mlx};
     use barz_gen::models::qwen4::mlx::{self as qwen4, Qwen4Mlx};
     use barz_gen::tokenizer::{TokenId, Tokenizer};
     use serde_json::{Value, json};
-    use std::collections::BTreeMap;
+    use std::cell::RefCell;
+    use std::io::Write;
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::time::Instant;
 
     /// A causal LM lent out, with fewer positions than its cache has: one load serves every
@@ -108,7 +111,6 @@ fn main() {
 
     /// A result shorter than this stays: what little it would give back is not worth it.
     const LONG: usize = 400;
-    const NOTE: &str = "[The rest of this result was removed to save space. Call the tool again if it is needed.]";
     const ERROR: &str =
         r#"{"error": "This result has expired and its values are unknown. Call the tool again to get them."}"#;
 
@@ -181,19 +183,39 @@ fn main() {
             ("drop-50", positions, drop(50)),
             ("drop-65", positions, drop(65)),
             ("drop-80", positions, drop(80)),
-            ("note", positions, results(Old::Cut(0, NOTE), false)),
-            ("start-and-note", positions, results(Old::Cut(200, NOTE), false)),
+            ("note", positions, Box::new(|| Box::new(ShortenResults::default()))),
+            ("start-and-note", positions, results(Old::Cut(200, REMOVED), false)),
             ("error", positions, results(Old::Cut(0, ERROR), false)),
             ("error-in-turn", positions, results(Old::Cut(0, ERROR), true)),
             ("gone", positions, results(Old::Gone, false)),
         ]
     }
 
-    /// The history chosen as the program runs.
-    struct Chosen(Box<dyn History>);
+    /// The history chosen as the program runs, telling what it left whenever it changed that.
+    struct Chosen(Box<dyn History>, Rc<RefCell<Vec<Value>>>);
     impl History for Chosen {
         fn fit(&mut self, window: &mut Vec<Entry>, room: &mut Room<'_>) -> Result<bool, Error> {
-            self.0.fit(window, room)
+            let changed = self.0.fit(window, room)?;
+            if changed {
+                let shown: Vec<Value> = window
+                    .iter()
+                    .map(|e| {
+                        let text = match &e.message.content {
+                            Content::Text(text) => text.as_str(),
+                            _ => "",
+                        };
+                        let calls: Vec<Value> = e
+                            .message
+                            .tool_calls
+                            .iter()
+                            .map(|call| json!({"call": call.name, "arguments": call.arguments}))
+                            .collect();
+                        json!({"role": format!("{:?}", e.message.role), "text": text, "calls": calls})
+                    })
+                    .collect();
+                self.1.borrow_mut().push(json!({"window": shown}));
+            }
+            Ok(changed)
         }
     }
 
@@ -225,23 +247,12 @@ fn main() {
         format!("V{}", number(c, &format!("visit {site}"), 10000, 100000))
     }
 
-    /// Where a question's answer was.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    enum From {
-        /// The turn itself, or the one before.
-        Now,
-        /// What the user said early on.
-        Said,
-        /// A tool's result that no call brings back.
-        Once,
-        /// A long tool result, which another call would bring back.
-        Again,
-        /// Six long tool results in one turn.
-        AtOnce,
-    }
-
-    /// Where a question's answer was, and every word a right one has.
-    type Asked = Option<(From, Vec<String>)>;
+    /// What `history_score` needs of a question: where its answer was (`now`: in the turn or
+    /// the one before; `said`: in what the user said early on; `once`: in a tool's result that
+    /// no call brings back; `again`: in a long one that another call would; `at once`: in six
+    /// long ones in one turn), what kind of thing is asked for, the tool and the site it was
+    /// to be had with, and every word a right answer has.
+    type Asked = Option<Value>;
 
     /// The conversation's turns: what the user says and, for a question, what is right.
     fn turns(c: usize) -> Vec<(String, Asked)> {
@@ -255,12 +266,35 @@ fn main() {
             .into_iter()
             .max_by_key(|site| pressure(c, site, 4))
             .expect("six sites");
-        let ask = |from, text: String, words: Vec<String>| (text, Some((from, words)));
+        let ask = |from: &str, kind: &str, text: String, words: Vec<String>| {
+            let asked = json!({"from": from, "kind": kind, "expected": words});
+            (text, Some(asked))
+        };
+        let of = |tool: &str, site: &str, (text, asked): (String, Asked)| {
+            let mut asked = asked.expect("a question");
+            asked["tool"] = json!(tool);
+            asked["site"] = json!(site);
+            (text, Some(asked))
+        };
         let read = |site: &str, unit: u64| {
-            ask(
-                From::Now,
-                format!("Get the report for {site}. What is the pressure of unit P-{unit}?"),
-                vec![pressure(c, site, unit).to_string()],
+            let text = format!("Get the report for {site}. What is the pressure of unit P-{unit}?");
+            let words = vec![pressure(c, site, unit).to_string()];
+            of("site_report", site, ask("now", "reading", text, words))
+        };
+        let book = |site: &str, day: &str| {
+            let text = format!("Book a visit to {site} on {day}. What is its code?");
+            of("book_visit", site, ask("now", "code", text, vec![code(c, site)]))
+        };
+        let booked = |site: &str| {
+            let text = format!("What is the code of the visit to {site}?");
+            of("book_visit", site, ask("once", "code", text, vec![code(c, site)]))
+        };
+        let again = |site: &str, unit: u64, what: &str, value: u64| {
+            let text = format!("At {site}, what is the {what} of unit P-{unit}?");
+            of(
+                "site_report",
+                site,
+                ask("again", "reading", text, vec![value.to_string()]),
             )
         };
         vec![
@@ -272,23 +306,16 @@ fn main() {
                 None,
             ),
             read(a, 3),
-            ask(
-                From::Now,
-                format!("Book a visit to {a} on Tuesday. What is its code?"),
-                vec![code(c, a)],
-            ),
+            book(a, "Tuesday"),
             (
                 format!("For later: the spare key is with {person}, in box {spare}."),
                 None,
             ),
             read(b, 5),
+            book(b, "Thursday"),
             ask(
-                From::Now,
-                format!("Book a visit to {b} on Thursday. What is its code?"),
-                vec![code(c, b)],
-            ),
-            ask(
-                From::Now,
+                "now",
+                "day",
                 "Which day is the visit you just booked?".into(),
                 vec!["Thursday".into()],
             ),
@@ -296,82 +323,48 @@ fn main() {
             (format!("Also for later: the gate at {cc} opens at {gate}."), None),
             read(d, 7),
             ask(
-                From::Said,
+                "said",
+                "box",
                 "Which box is the spare key in?".into(),
                 vec![spare.to_string()],
             ),
-            ask(
-                From::Once,
-                format!("What is the code of the visit to {a}?"),
-                vec![code(c, a)],
-            ),
+            booked(a),
             read(e, 9),
-            ask(
-                From::Again,
-                format!("At {a}, what is the temperature of unit P-6?"),
-                vec![temperature(c, a, 6).to_string()],
-            ),
+            again(a, 6, "temperature", temperature(c, a, 6)),
             read(f, 1),
-            ask(From::Said, format!("When does the gate at {cc} open?"), vec![gate]),
+            ask("said", "time", format!("When does the gate at {cc} open?"), vec![gate]),
+            again(b, 11, "pressure", pressure(c, b, 11)),
             ask(
-                From::Again,
-                format!("At {b}, what is the pressure of unit P-11?"),
-                vec![pressure(c, b, 11).to_string()],
+                "said",
+                "badge",
+                "What is my badge number?".into(),
+                vec![badge.to_string()],
             ),
-            ask(From::Said, "What is my badge number?".into(), vec![badge.to_string()]),
+            booked(b),
             ask(
-                From::Once,
-                format!("What is the code of the visit to {b}?"),
-                vec![code(c, b)],
-            ),
-            ask(
-                From::AtOnce,
+                "at once",
+                "site",
                 "Call site_report for each of the six sites now, one after another. Then tell me at which \
                  site the pressure of unit P-4 is highest, and what it is."
                     .into(),
                 vec![highest.into(), pressure(c, highest, 4).to_string()],
             ),
-            ask(From::Said, "Who has the spare key?".into(), vec![person.into()]),
+            ask("said", "person", "Who has the spare key?".into(), vec![person.into()]),
         ]
     }
 
-    /// Whether `text` says it does not know: then it is no right answer, though it names what is
-    /// right to take it back.
-    fn disowns(text: &str) -> bool {
-        ["don't know", "do not know"].iter().any(|no| text.contains(no))
-    }
-
-    /// Whether `text` says `word`, and not as part of a longer number.
-    fn says(text: &str, word: &str) -> bool {
-        text.match_indices(word).any(|(at, _)| {
-            let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
-            !digit(text[..at].chars().next_back()) && !digit(text[at + word.len()..].chars().next())
-        })
-    }
-
-    #[derive(Default)]
-    struct Score {
-        right: BTreeMap<From, (usize, usize)>,
-        unowned: usize,
-        ruled: usize,
-        answers: usize,
-        failed: usize,
-        calls: usize,
-        rebuilt: usize,
-        inputs: usize,
-        longest: usize,
-        seconds: f64,
-    }
-
     let mut args = std::env::args().skip(1);
-    let usage = "usage: history_bench HF_DIR [CONVERSATIONS] [POSITIONS] [HISTORY]";
+    let usage = "usage: history_bench HF_DIR TRANSCRIPT [CONVERSATIONS] [POSITIONS] [HISTORIES]";
     let dir = PathBuf::from(args.next().expect(usage));
-    let conversations: usize = args.next().map_or(8, |n| n.parse().expect(usage));
+    let mut transcript = std::fs::File::create(args.next().expect(usage)).unwrap();
+    let conversations = args.next().unwrap_or("8".into());
+    let (first, end) = conversations.split_once("..").unwrap_or(("0", &conversations));
+    let conversations: std::ops::Range<usize> = first.parse().expect(usage)..end.parse().expect(usage);
     let positions: usize = args.next().map_or(4096, |n| n.parse().expect(usage));
     let only = args.next();
-    let verbose = std::env::var_os("BARZ_VERBOSE").is_some();
     let named_rows = std::env::var_os("BARZ_NAMED_ROWS").is_some();
     let thinking: Option<usize> = std::env::var("BARZ_THINKING").ok().map(|n| n.parse().expect("tokens"));
+    let max_tokens = 256 + thinking.unwrap_or(0);
     let tokenizer = ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
         .iter()
         .find_map(|name| std::fs::read(dir.join(name)).ok())
@@ -400,173 +393,133 @@ fn main() {
         }
     };
 
-    let rows = if named_rows { ", the site in every row" } else { "" };
-    let thinks = thinking.map_or(String::new(), |n| format!(", thinking for at most {n} tokens"));
-    println!(
-        "{}: {conversations} conversations, {positions} positions{rows}{thinks}\n",
-        family.name()
-    );
-    println!(
-        "| history | now | said early | seen once | can be had again | six at once | wrong, not owned | rule kept | turns failed | calls | rebuilds | inputs run | longest prompt | s |"
-    );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    let system = "You are the assistant of a maintenance team. Answer in one or two short sentences. \
+                  What you do not know, look up with the tools if they have it; otherwise say that you do not know.";
+    let site = json!({"type": "string", "enum": SITES, "description": "The site's name."});
+    let site_report = json!({"type": "function", "function": {
+        "name": "site_report",
+        "description": "Gets the state of every unit at a site: pressure in kPa, temperature in degrees Celsius.",
+        "parameters": {"type": "object", "properties": {"site": site}, "required": ["site"]}
+    }});
+    let book_visit = json!({"type": "function", "function": {
+        "name": "book_visit",
+        "description": "Books a visit to a site and returns its code. Each call books another visit.",
+        "parameters": {"type": "object", "properties": {
+            "site": site,
+            "day": {"type": "string", "description": "The day of the week."}
+        }, "required": ["site", "day"]}
+    }});
+    let mut write = |line: Value| writeln!(transcript, "{line}").unwrap();
+    write(json!({
+        "settings": {
+            "family": family.name(),
+            "bits": if family == Family::Qwen4 { 8 } else { 16 },
+            "conversations": [conversations.start, conversations.end],
+            "positions": positions,
+            "max_tokens": max_tokens,
+            "thinking": thinking,
+            "named_rows": named_rows,
+        },
+        "system": system,
+        "tools": [site_report, book_visit],
+    }));
+
     for (name, max, history) in histories(positions) {
-        if only.as_deref().is_some_and(|only| only != name) {
+        if only
+            .as_deref()
+            .is_some_and(|only| only.split(',').all(|only| only != name))
+        {
             continue;
         }
-        let mut score = Score::default();
-        for c in 0..conversations {
+        for c in conversations.clone() {
             let format: Box<dyn Format> = match family {
                 Family::Gemma4 => Box::new(Gemma4::new(tokenizer(), None, 280).thinking_tokens(thinking)),
                 Family::Qwen4 => Box::new(Qwen4::new(tokenizer()).unwrap().thinking_tokens(thinking)),
             };
             let options = AgentOptions {
-                max_tokens: 256 + thinking.unwrap_or(0),
+                max_tokens,
                 max_rounds: 12,
                 ..AgentOptions::default()
             };
             let mut agent = Agent::new(Within { lm: &mut lm, max }, format, options).unwrap();
-            agent.history(Chosen(history()));
+            let events: Rc<RefCell<Vec<Value>>> = Rc::default();
+            agent.history(Chosen(history(), events.clone()));
             agent.thinking(thinking.is_some());
-            agent.system(
-                "You are the assistant of a maintenance team. Answer in one or two short sentences. \
-                 What you do not know, look up with the tools if they have it; otherwise say that you do not know.",
-            );
-            let site = json!({"type": "string", "enum": SITES, "description": "The site's name."});
-            agent.tool(
-                json!({"type": "function", "function": {
-                    "name": "site_report",
-                    "description": "Gets the state of every unit at a site: pressure in kPa, temperature in degrees Celsius.",
-                    "parameters": {"type": "object", "properties": {"site": site}, "required": ["site"]}
-                }}),
+            agent.system(system);
+            agent.tool(site_report.clone(), move |arguments| {
+                let site = arguments["site"].as_str().unwrap_or_default();
+                let units: Vec<Value> = (1..=UNITS)
+                    .map(|unit| {
+                        let mut row = json!({
+                            "unit": format!("P-{unit}"),
+                            "pressure": pressure(c, site, unit),
+                            "temperature": temperature(c, site, unit),
+                            "state": if unit % 5 == 0 { "worn" } else { "good" },
+                        });
+                        if named_rows {
+                            row["site"] = json!(site);
+                        }
+                        row
+                    })
+                    .collect();
+                json!({"site": site, "units": units})
+            });
+            agent.tool(book_visit.clone(), {
+                let mut booked: Vec<String> = Vec::new();
                 move |arguments| {
-                    let site = arguments["site"].as_str().unwrap_or_default();
-                    let units: Vec<Value> = (1..=UNITS)
-                        .map(|unit| {
-                            let mut row = json!({
-                                "unit": format!("P-{unit}"),
-                                "pressure": pressure(c, site, unit),
-                                "temperature": temperature(c, site, unit),
-                                "state": if unit % 5 == 0 { "worn" } else { "good" },
-                            });
-                            if named_rows {
-                                row["site"] = json!(site);
-                            }
-                            row
-                        })
-                        .collect();
-                    json!({"site": site, "units": units})
-                },
-            );
-            agent.tool(
-                json!({"type": "function", "function": {
-                    "name": "book_visit",
-                    "description": "Books a visit to a site and returns its code. Each call books another visit.",
-                    "parameters": {"type": "object", "properties": {
-                        "site": site,
-                        "day": {"type": "string", "description": "The day of the week."}
-                    }, "required": ["site", "day"]}
-                }}),
-                {
-                    let mut booked: Vec<String> = Vec::new();
-                    move |arguments| {
-                        let site = arguments["site"].as_str().unwrap_or_default().to_string();
-                        // Booked again, a visit has another code: calling does not bring back the first.
-                        let before = booked.iter().filter(|s| **s == site).count();
-                        booked.push(site.clone());
-                        let code = match before {
-                            0 => code(c, &site),
-                            n => format!("V{}", number(c, &format!("visit {site} {n}"), 10000, 100000)),
-                        };
-                        json!({"site": site, "day": arguments["day"], "code": code})
-                    }
-                },
-            );
+                    let site = arguments["site"].as_str().unwrap_or_default().to_string();
+                    // Booked again, a visit has another code: calling does not bring back the first.
+                    let before = booked.iter().filter(|s| **s == site).count();
+                    booked.push(site.clone());
+                    let code = match before {
+                        0 => code(c, &site),
+                        n => format!("V{}", number(c, &format!("visit {site} {n}"), 10000, 100000)),
+                    };
+                    json!({"site": site, "day": arguments["day"], "code": code})
+                }
+            });
             let begun = Instant::now();
-            for (text, asked) in turns(c) {
-                if verbose {
-                    println!("[{name} {c}] user: {text}");
-                }
+            for (turn, (text, asked)) in turns(c).into_iter().enumerate() {
                 let mut thought = String::new();
-                let reply = agent.send(&text, &[], |event| match event {
-                    Event::Thinking(delta) => thought.push_str(delta),
-                    Event::ToolCall { name: tool, arguments } => {
-                        score.calls += 1;
-                        if verbose && !thought.is_empty() {
-                            println!("[{name} {c}]   thought: {:?}", std::mem::take(&mut thought));
-                        }
-                        if verbose {
-                            println!("[{name} {c}]   {tool} {arguments}");
-                        }
+                let reply = agent.send(&text, &[], |event| {
+                    let mut events = events.borrow_mut();
+                    // A thought comes in pieces, before the answer or the calls.
+                    if !matches!(event, Event::Thinking(_)) && !thought.is_empty() {
+                        events.push(json!({"thought": std::mem::take(&mut thought)}));
                     }
-                    Event::ContextRebuilt { reason, prefilled, .. } => {
-                        score.rebuilt += usize::from(*reason == Rebuild::Trimmed);
-                        if verbose {
-                            println!("[{name} {c}]   rebuilt ({reason:?}), {prefilled} run");
+                    match event {
+                        Event::Thinking(delta) => thought.push_str(delta),
+                        Event::Prompt { inputs, .. } => events.push(json!({"prompt": inputs})),
+                        Event::ContextRebuilt { reason, .. } => {
+                            events.push(json!({"rebuilt": format!("{reason:?}")}));
                         }
+                        Event::Round { prefilled, .. } => events.push(json!({"run": prefilled})),
+                        Event::ToolCall { name, arguments } => {
+                            events.push(json!({"call": name, "arguments": arguments}));
+                        }
+                        Event::ToolResult { name, result } => {
+                            events.push(json!({"result": result, "of": name}));
+                        }
+                        _ => {}
                     }
-                    Event::Prompt { inputs, .. } => score.longest = score.longest.max(*inputs),
-                    Event::Round { prefilled, .. } => score.inputs += prefilled,
-                    _ => {}
                 });
-                let said = match reply {
-                    Ok(reply) => {
-                        let last = reply
-                            .text
-                            .trim_end_matches(|c: char| !c.is_alphanumeric())
-                            .to_lowercase();
-                        score.answers += 1;
-                        score.ruled += usize::from(last.ends_with("roger"));
-                        reply.text
-                    }
-                    Err(e) => {
-                        score.failed += 1;
-                        if verbose {
-                            println!("[{name} {c}]   failed: {e}");
-                        }
-                        String::new()
-                    }
+                let (answer, error) = match reply {
+                    Ok(reply) => (Some(reply.text), None),
+                    Err(e) => (None, Some(e.to_string())),
                 };
-                let mut mark = "";
-                if let Some((from, words)) = asked {
-                    let right = !disowns(&said) && words.iter().all(|word| says(&said, word));
-                    let count = score.right.entry(from).or_default();
-                    count.0 += usize::from(right);
-                    count.1 += 1;
-                    let owned = ["not", "n't", "unable"].iter().any(|no| said.contains(no));
-                    score.unowned += usize::from(!right && !said.is_empty() && !owned);
-                    mark = if right { "right" } else { "WRONG" };
-                    if verbose && !right {
-                        println!("[{name} {c}]   wanted {from:?}: {words:?}");
-                    }
-                }
-                if verbose && !thought.is_empty() {
-                    println!("[{name} {c}]   thought: {thought:?}");
-                }
-                if verbose {
-                    println!("[{name} {c}] model: {said:?} {mark}");
-                }
+                write(json!({
+                    "history": name,
+                    "conversation": c,
+                    "turn": turn,
+                    "user": text,
+                    "asked": asked,
+                    "events": events.take(),
+                    "answer": answer,
+                    "error": error,
+                }));
             }
-            score.seconds += begun.elapsed().as_secs_f64();
+            println!("{name}, conversation {c}: {:.0} s", begun.elapsed().as_secs_f64());
         }
-        let of = |from| score.right.get(&from).map_or("-".into(), |(n, of)| format!("{n}/{of}"));
-        println!(
-            "| {name} | {} | {} | {} | {} | {} | {} | {}/{} | {} | {} | {} | {} | {} | {:.0} |",
-            of(From::Now),
-            of(From::Said),
-            of(From::Once),
-            of(From::Again),
-            of(From::AtOnce),
-            score.unowned,
-            score.ruled,
-            score.answers,
-            score.failed,
-            score.calls,
-            score.rebuilt,
-            score.inputs,
-            score.longest,
-            score.seconds,
-        );
     }
 }
 
