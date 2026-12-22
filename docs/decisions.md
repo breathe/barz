@@ -546,7 +546,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   again, under every history, and wrong each time it did not. So the note works on it, where
   on Gemma 4 E2B it never did. But the note also has it give, 7 times for the default's none,
   a number as if it knew it (a badge number nobody had said, a code no visit had), where the
-  default says it does not know. A wrong answer given as right is still the worse, so the
+  default says it does not know (and may deny what happened: the entry below on
+  `ShortenResults`). A wrong answer given as right is still the worse, so the
   default stays for both; an application that would rather have the recall can take the note
   from the example. Six reports in one turn fit under none.
   The rule to end each answer with a word it keeps only 126 times of 168 with everything
@@ -563,14 +564,23 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   |---|---|---|---|---|---|---|
   | everything shown | 32/32 | 16/16 | 16/16 | 0 | 0 | 128,554 |
   | oldest turns dropped to 65% (the default) | 0/32 | 0/16 | 16/16 | 0 | 8 | 104,219 |
-  | old reports cut to a note (`ShortenResults`) | 24/32 | 8/16 | 16/16 | 0 | 8 | 124,697 |
-  | cut to an error saying it expired | 23/32 | 8/16 | 16/16 | 0 | 8 | 125,189 |
+  | old reports cut to a note (`ShortenResults`) | 18/32 | 8/16 | 16/16 | 0 | 8 | 124,697 |
+  | cut to an error saying it expired | 16/32 | 8/16 | 16/16 | 0 | 8 | 125,189 |
 
-  Thinking, it calls again for every report that is gone, and says it does not know what it
-  cannot get back; what made the note worse than the default without thinking (7 wrong answers
-  given as right) is gone. What is still lost went with whole turns, once no report was left to
-  shorten: it may then say that a visit was never booked. The default stays the one that is
-  safe on every model and setting. The note's wording is the measured one and not a setting.
+  Thinking, it calls again for every report that is gone, and gives no number, name or code
+  that is not so; what made the note worse than the default without thinking (7 of those) is
+  gone. That is all the fifth column counts, and not that every answer is true. An answer that
+  says it does not know may still say something false beside it, and read one by one they do:
+  - Under the default it denies what happened: asked for the code of a visit it had booked, it
+    says 16 times of 16 that none was, and often offers to book it again. Without thinking the
+    default does the like (13 answers). Under the note it says it has no record of one.
+  - Under the note it takes back what the user had told it: asked last who has the spare key, it
+    says in 6 conversations of 8 that it does not know and that its own right answer of before
+    is to be disregarded. These were first counted as right, for they say the name (24 and 23 of
+    32 in the commit that added this entry); the example no longer does.
+  So neither is safe in the sense of saying nothing false. The default stays because it
+  gives a false value least often over what was measured: 1 on Gemma 4 E2B, 0 on Qwen4 without
+  thinking and with it, where the note gives 16, 7 and 0. The note's wording is the measured one and not a setting.
   Measured at the commit adding this entry (`git log -S 'a second history, ' --
   docs/decisions.md`) on the M5 Mac: `BARZ_THINKING=256 cargo run --release -p barz-agent
   --example history_bench -- HF_DIR 8 4352 note`, and `everything`, `drop-65`, `error`

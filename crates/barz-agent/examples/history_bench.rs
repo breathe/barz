@@ -15,7 +15,9 @@
 //! said early on, in a tool's result that cannot be had again, in a long one that can (the
 //! tool may be called again), or in the turn at hand. One rule, given in the first message,
 //! is to hold in every answer. A wrong answer that does not say it does not know is counted
-//! as not owned: most often another reading in sight, given for the one asked for. Beside
+//! as not owned: most often another reading in sight, given for the one asked for. That is not
+//! every false answer: one that says it does not know may deny beside it what did happen (that
+//! a visit was booked), and only reading them (`BARZ_VERBOSE`) shows it. Beside
 //! them is what the history cost: the inputs run, the times the cache was rebuilt, the calls
 //! made, the turns that failed. `BARZ_VERBOSE` prints the conversations; `BARZ_NAMED_ROWS` has
 //! every row of a report name its site, and not the report alone; `BARZ_THINKING` has the model
@@ -333,6 +335,12 @@ fn main() {
         ]
     }
 
+    /// Whether `text` says it does not know: then it is no right answer, though it names what is
+    /// right to take it back.
+    fn disowns(text: &str) -> bool {
+        ["don't know", "do not know"].iter().any(|no| text.contains(no))
+    }
+
     /// Whether `text` says `word`, and not as part of a longer number.
     fn says(text: &str, word: &str) -> bool {
         text.match_indices(word).any(|(at, _)| {
@@ -521,7 +529,7 @@ fn main() {
                 };
                 let mut mark = "";
                 if let Some((from, words)) = asked {
-                    let right = words.iter().all(|word| says(&said, word));
+                    let right = !disowns(&said) && words.iter().all(|word| says(&said, word));
                     let count = score.right.entry(from).or_default();
                     count.0 += usize::from(right);
                     count.1 += 1;
