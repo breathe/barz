@@ -3,3 +3,4 @@ Vendor/
 Generated/
 
 *.xcodeproj/
+/build/
