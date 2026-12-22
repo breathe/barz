@@ -266,7 +266,10 @@
                 "BARZ_LIFTFEAT_TESTDATA"
                 "BARZ_QWEN4_BUNDLE"
               ]
-              ++ mac [ "BARZ_GEMMA4_MLX_QAT" ];
+              ++ mac [
+                "BARZ_GEMMA4_MLX_QAT"
+                "BARZ_QWEN4_HF"
+              ];
               "barz-gen.gemma4" = [ "BARZ_GEMMA4_TOKENIZER_TESTDATA" ];
               "barz-gen.gemma4_agent" = [
                 "BARZ_GEMMA4_BUNDLE"
@@ -624,6 +627,10 @@
           };
         }
       );
+
+      # What is signed of this repository names it, so that no other project's passes or
+      # commits are taken for its.
+      provable.project = "barz";
 
       provable.homes = [ "CARGO_HOME" ];
 

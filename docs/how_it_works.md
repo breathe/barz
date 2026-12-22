@@ -222,14 +222,16 @@ for each in the per-layer embedding. Its vision models are written out the same 
 `barz_agent::Agent`, opened from a JSON configuration, telling everything it does as events.
 The configuration's `model` is a path, and what is there says the runtime: a file is a
 LiteRT-LM bundle, for LiteRT; a folder is a model as Hugging Face holds it (`config.json`,
-`tokenizer.json`, `model.safetensors`, published or converted by `mlx-lm`), for MLX, on a
-Mac's GPU. Above that the two are one: the agent holds its model as a `Box<dyn CausalLm>`.
+`tokenizer.json`, Qwen4's under `tokenizer-compat`, and its safetensors, published or
+converted by `mlx-lm`), for MLX, on a Mac's GPU. Above that the two are one: the agent holds its model as a `Box<dyn CausalLm>`.
 Its family is the one whose marks the model's tokenizer has (`Family::of`): Gemma 4 or
-Qwen4 (on MLX, Gemma 4 alone), with its vision models if they are there. The
+Qwen4, with its vision models if they are there (Qwen4 on MLX has none written, and
+refuses a photo). The
 `session` event says the family and the runtime, and nothing in the configuration does.
 What a family or a runtime lacks is refused in words, a setting that only LiteRT has
 (`threads`, `gpu_cache`, `xnnpack_weight_cache`, a `device` of `cpu`) given with a folder
-among them. It has no
+among them. MLX's own is `bits`: a folder's matrices rounded to 8 or 4 as they load, in groups
+of 64, else as the folder holds them. It has no
 tools of its own. The configuration names, among the rest, `device`, `thinking`, `effort`
 and `image_tokens`.
 

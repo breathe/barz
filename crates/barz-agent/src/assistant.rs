@@ -30,9 +30,13 @@ use std::time::Instant;
 /// How an assistant is opened.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// The model: a LiteRT-LM bundle, which LiteRT runs, or a folder (`config.json`,
-    /// `tokenizer.json`, `model.safetensors`), which MLX runs.
+    /// The model: a LiteRT-LM bundle, which LiteRT runs, or a folder as Hugging Face holds
+    /// the model (`config.json`, its tokenizer, its safetensors), which MLX runs.
     pub model: PathBuf,
+    /// The bits MLX rounds a folder's matrices to as it loads them, 4 or 8, in groups of 64;
+    /// none for the weights as the folder holds them. A folder converted to fewer bits holds
+    /// them rounded already, and is refused with this.
+    pub bits: Option<i32>,
     /// Where each model runs.
     pub device: Device,
     pub vision_on_gpu: bool,
@@ -66,7 +70,8 @@ pub struct Config {
 }
 
 impl Config {
-    /// From JSON: `model` (required), `device` and `vision_device` (`"gpu"` or `"cpu"`; the
+    /// From JSON: `model` (required), `bits` (4 or 8, for MLX; the weights as they are),
+    /// `device` and `vision_device` (`"gpu"` or `"cpu"`; the
     /// second defaults to the first), `threads` (the CPU's, 1), `max_positions` (4096),
     /// `image_tokens` (280),
     /// `max_tokens` (768), `thinking` (false for none, true for as much as the model likes,
@@ -82,7 +87,8 @@ impl Config {
     /// As [`Config::from_json`], from the object itself: an application with settings of its
     /// own takes them out first.
     pub fn from_object(object: &Map<String, Value>) -> Result<Config, String> {
-        const KEYS: [&str; 12] = [
+        const KEYS: [&str; 13] = [
+            "bits",
             "effort",
             "thinking",
             "model",
@@ -119,6 +125,13 @@ impl Config {
         };
         Ok(Config {
             model: path(object, "model")?.ok_or("the configuration names no model")?,
+            bits: match object.get("bits") {
+                None | Some(Value::Null) => None,
+                Some(n) => match n.as_i64() {
+                    Some(bits @ (4 | 8)) => Some(bits as i32),
+                    _ => return Err(format!("bits is 4 or 8, not {n}")),
+                },
+            },
             device: if on_gpu { Device::Gpu } else { Device::Cpu },
             vision_on_gpu: self::on_gpu(object, "vision_device", on_gpu)?,
             threads: match number("threads", 0)? {
@@ -208,6 +221,9 @@ impl Source {
         let model = &config.model;
         let at = |path: &Path, e: String| format!("{}: {e}", path.display());
         if !model.is_dir() {
+            if config.bits.is_some() {
+                return Err("bits is MLX's, and this model is a bundle, which LiteRT runs as it is".into());
+            }
             let bundle = Bundle::open(model).map_err(|e| at(model, e.to_string()))?;
             let tokenizer = Tokenizer::from_bundle(&bundle).map_err(|e| e.to_string())?;
             return Ok((Source::Bundle(bundle), tokenizer));
@@ -232,9 +248,11 @@ impl Source {
         if config.device == Device::Cpu || !config.vision_on_gpu {
             return Err("MLX runs a model on the GPU alone; on the CPU, LiteRT runs its bundle".into());
         }
-        let path = model.join("tokenizer.json");
-        let bytes = std::fs::read(&path).map_err(|e| at(&path, e.to_string()))?;
-        let tokenizer = Tokenizer::from_hf_json(&bytes).map_err(|e| at(&path, e.to_string()))?;
+        // Qwen4 is published with a tokenizer of another kind at the top, and this one below.
+        let path = ["tokenizer.json", "tokenizer-compat/tokenizer.json"].map(|name| model.join(name));
+        let path = path.iter().find(|path| path.is_file()).unwrap_or(&path[0]);
+        let bytes = std::fs::read(path).map_err(|e| at(path, e.to_string()))?;
+        let tokenizer = Tokenizer::from_hf_json(&bytes).map_err(|e| at(path, e.to_string()))?;
         Ok((Source::Folder, tokenizer))
     }
 
@@ -330,32 +348,60 @@ impl Assistant {
     }
 
     /// The model in the folder `config` names, on MLX: Gemma 4, with its vision models if they
-    /// are there.
+    /// are there, or Qwen4's text decoder.
     #[cfg(all(feature = "mlx", target_os = "macos"))]
     fn on_mlx(config: &Config, events: &Events, tokenizer: Tokenizer, family: Family) -> Result<Loaded, String> {
         use barz_gen::models::gemma4::mlx::vision::{self, Gemma4MlxVision};
-        use barz_gen::models::gemma4::mlx::{self, Gemma4Mlx, Weights};
-        if family != Family::Gemma4 {
-            return Err(format!("barz does not run {} on MLX", family.name()));
-        }
+        use barz_gen::models::gemma4::mlx::{self as gemma4, Gemma4Mlx};
+        use barz_gen::models::qwen4::mlx::{self as qwen4, Qwen4Mlx};
+        const GROUP: i32 = 64;
         let at = |e: barz_gen::causal_lm::Error| format!("{}: {e}", config.model.display());
-        let lm = events.loading("decoder", device(true), || {
-            let options = mlx::Options {
-                device: mlx::Device::Gpu,
-                weights: Weights::Stored,
-                max_positions: config.max_positions,
-            };
-            Gemma4Mlx::load(&config.model, options).map_err(at)
-        })?;
-        let mut vision: Option<Box<dyn Vision>> = None;
-        if vision::present(&config.model).map_err(at)? {
-            let loaded = events.loading("vision", device(true), || {
-                Gemma4MlxVision::load(&config.model, mlx::Device::Gpu, Weights::Stored).map_err(at)
-            })?;
-            vision = Some(takes(config, loaded)?);
+        match family {
+            Family::Gemma4 => {
+                let lm = events.loading("decoder", device(true), || {
+                    let options = gemma4::Options {
+                        device: gemma4::Device::Gpu,
+                        weights: config
+                            .bits
+                            .map_or(gemma4::Weights::Stored, |bits| gemma4::Weights::Quantized {
+                                bits,
+                                group_size: GROUP,
+                            }),
+                        max_positions: config.max_positions,
+                    };
+                    Gemma4Mlx::load(&config.model, options).map_err(at)
+                })?;
+                let mut vision: Option<Box<dyn Vision>> = None;
+                if vision::present(&config.model).map_err(at)? {
+                    let loaded = events.loading("vision", device(true), || {
+                        Gemma4MlxVision::load(&config.model, gemma4::Device::Gpu, gemma4::Weights::Stored).map_err(at)
+                    })?;
+                    vision = Some(takes(config, loaded)?);
+                }
+                let format =
+                    Gemma4::new(tokenizer, vision, config.image_tokens).thinking_tokens(config.thinking_tokens);
+                Ok((Box::new(lm), Box::new(format)))
+            }
+            Family::Qwen4 => {
+                let lm = events.loading("decoder", device(true), || {
+                    let options = qwen4::Options {
+                        device: qwen4::Device::Gpu,
+                        weights: config
+                            .bits
+                            .map_or(qwen4::Weights::Stored, |bits| qwen4::Weights::Quantized {
+                                bits,
+                                group_size: GROUP,
+                            }),
+                        max_positions: config.max_positions,
+                    };
+                    Qwen4Mlx::load(&config.model, options).map_err(at)
+                })?;
+                let format = Qwen4::new(tokenizer)
+                    .map_err(|e| e.to_string())?
+                    .thinking_tokens(config.thinking_tokens);
+                Ok((Box::new(lm), Box::new(format)))
+            }
         }
-        let format = Gemma4::new(tokenizer, vision, config.image_tokens).thinking_tokens(config.thinking_tokens);
-        Ok((Box::new(lm), Box::new(format)))
     }
 
     #[cfg(not(all(feature = "mlx", target_os = "macos")))]
@@ -506,12 +552,15 @@ mod tests {
         assert_eq!(thinking("40"), Ok((true, Some(40))));
         assert!(thinking("0").is_err() && thinking(r#""yes""#).is_err());
         assert!(config.events.is_none());
+        assert_eq!(config.bits, None, "the weights as they are");
+        assert_eq!(Config::from_json(r#"{"model": "b", "bits": 8}"#).unwrap().bits, Some(8));
 
         for (bad, why) in [
             (r#"{"device": "gpu"}"#, "no model"),
             (r#"{"model": "b", "devise": "cpu"}"#, "no setting \"devise\""),
             (r#"{"model": "b", "device": "npu"}"#, "\"gpu\" or \"cpu\""),
             (r#"{"model": "b", "max_positions": -1}"#, "whole number"),
+            (r#"{"model": "b", "bits": 3}"#, "4 or 8"),
             (r#"["model"]"#, "not a JSON object"),
         ] {
             let error = Config::from_json(bad).unwrap_err();

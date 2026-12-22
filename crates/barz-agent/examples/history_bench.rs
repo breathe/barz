@@ -1,13 +1,14 @@
-//! What fitting a conversation to the context costs its answers: Gemma 4 E2B on MLX, talking
-//! through made-up conversations of 21 turns more than twice as long as the context, each under
+//! What fitting a conversation to the context costs its answers: a model on MLX, Gemma 4 or
+//! Qwen4, talking through made-up conversations of 21 turns more than twice as long as the context, each under
 //! every history, and with a context that holds it all:
 //!
 //! ```sh
 //! cargo run --release -p barz-agent --example history_bench -- HF_DIR [CONVERSATIONS] [POSITIONS] [HISTORY]
 //! ```
 //!
-//! `HF_DIR` holds the model as Google publishes it (`BARZ_GEMMA4_HF` in the checks);
-//! `HISTORY` runs one of those listed in `histories`. The user's words and what the tools
+//! `HF_DIR` holds the model as it is published (`BARZ_GEMMA4_HF` or `BARZ_QWEN4_HF` in the
+//! checks); Qwen4 is rounded to 8 bits as it loads. `HISTORY` runs one of those listed in
+//! `histories`. The user's words and what the tools
 //! return are fixed by the conversation's number; what the model writes is its own, greedy.
 //! Each question has one right answer, a number, name or code found nowhere else, so an
 //! answer is right if it says it. They are counted by where the answer was: in what the user
@@ -21,12 +22,15 @@
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 fn main() {
+    use barz_agent::assistant::Family;
     use barz_agent::gemma4::Gemma4;
     use barz_agent::history::{DropOldest, Entry, History, Room};
-    use barz_agent::{Agent, AgentOptions, Error, Event, Rebuild};
+    use barz_agent::qwen4::Qwen4;
+    use barz_agent::{Agent, AgentOptions, Error, Event, Format, Rebuild};
     use barz_gen::causal_lm::{CausalLm, Choice, Input, Result as LmResult, Saved};
     use barz_gen::chat::{Content, Role};
-    use barz_gen::models::gemma4::mlx::{Device, Gemma4Mlx, Options, Weights};
+    use barz_gen::models::gemma4::mlx::{self as gemma4, Gemma4Mlx};
+    use barz_gen::models::qwen4::mlx::{self as qwen4, Qwen4Mlx};
     use barz_gen::tokenizer::{TokenId, Tokenizer};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
@@ -37,7 +41,7 @@ fn main() {
     /// conversation and every context.
     #[derive(Debug)]
     struct Within<'a> {
-        lm: &'a mut Gemma4Mlx,
+        lm: &'a mut Box<dyn CausalLm>,
         max: usize,
     }
 
@@ -357,16 +361,39 @@ fn main() {
     let only = args.next();
     let verbose = std::env::var_os("BARZ_VERBOSE").is_some();
     let named_rows = std::env::var_os("BARZ_NAMED_ROWS").is_some();
-    let options = Options {
-        device: Device::Gpu,
-        weights: Weights::Stored,
-        max_positions: EVERYTHING,
+    let tokenizer = ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
+        .iter()
+        .find_map(|name| std::fs::read(dir.join(name)).ok())
+        .expect("a tokenizer.json");
+    let tokenizer = || Tokenizer::from_hf_json(&tokenizer).unwrap();
+    let family = Family::of(&tokenizer()).unwrap();
+    let mut lm: Box<dyn CausalLm> = match family {
+        Family::Gemma4 => {
+            let options = gemma4::Options {
+                device: gemma4::Device::Gpu,
+                weights: gemma4::Weights::Stored,
+                max_positions: EVERYTHING,
+            };
+            Box::new(Gemma4Mlx::load(&dir, options).unwrap())
+        }
+        Family::Qwen4 => {
+            let options = qwen4::Options {
+                device: qwen4::Device::Gpu,
+                weights: qwen4::Weights::Quantized {
+                    bits: 8,
+                    group_size: 64,
+                },
+                max_positions: EVERYTHING,
+            };
+            Box::new(Qwen4Mlx::load(&dir, options).unwrap())
+        }
     };
-    let mut lm = Gemma4Mlx::load(&dir, options).unwrap();
-    let tokenizer = std::fs::read(dir.join("tokenizer.json")).unwrap();
 
     let rows = if named_rows { ", the site in every row" } else { "" };
-    println!("{conversations} conversations, {positions} positions{rows}\n");
+    println!(
+        "{}: {conversations} conversations, {positions} positions{rows}\n",
+        family.name()
+    );
     println!(
         "| history | now | said early | seen once | can be had again | six at once | wrong, not owned | rule kept | turns failed | calls | rebuilds | inputs run | longest prompt | s |"
     );
@@ -377,7 +404,10 @@ fn main() {
         }
         let mut score = Score::default();
         for c in 0..conversations {
-            let format = Gemma4::new(Tokenizer::from_hf_json(&tokenizer).unwrap(), None, 280);
+            let format: Box<dyn Format> = match family {
+                Family::Gemma4 => Box::new(Gemma4::new(tokenizer(), None, 280)),
+                Family::Qwen4 => Box::new(Qwen4::new(tokenizer()).unwrap()),
+            };
             let options = AgentOptions {
                 max_tokens: 256,
                 max_rounds: 12,
@@ -521,5 +551,5 @@ fn main() {
 
 #[cfg(not(all(feature = "mlx", target_os = "macos")))]
 fn main() {
-    eprintln!("history_bench runs Gemma 4 on MLX, on macOS");
+    eprintln!("history_bench runs a model on MLX, on macOS");
 }

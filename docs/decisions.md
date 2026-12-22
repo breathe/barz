@@ -527,6 +527,34 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   docs/decisions.md`) on the M5 Mac: `BARZ_NAMED_ROWS=1 BARZ_VERBOSE=1 cargo run --release -p
   barz-agent --example history_bench -- HF_DIR 8 4096 error`, and `everything`,
   `error-in-turn`.
+- **2026-12-22 — Qwen4 mostly calls again for a report that is gone, and the default still
+  stays.** The same eight conversations, Qwen4-35B-A3B at 8 bits on MLX, not thinking, 4,096
+  positions where 18,400 would hold it all:
+
+  | history | said early | result seen once | long report, could be had again | wrong, not owned | turns failed | inputs run |
+  |---|---|---|---|---|---|---|
+  | everything shown | 32/32 | 16/16 | 16/16 | 0 | 0 | 131,468 |
+  | oldest turns dropped to 65% (the default), or to 80% | 0/32 | 0/16 | 8/16 | 0 | 8 | 118,418 |
+  | the same to 50% | 0/32 | 0/16 | 12/16 | 3 | 8 | 111,516 |
+  | old reports cut to a note | 16/32 | 13/16 | 14/16 | 7 | 8 | 167,896 |
+  | cut to their start and a note | 14/32 | 9/16 | 10/16 | 9 | 8 | 163,948 |
+  | cut to an error saying it expired | 16/32 | 13/16 | 13/16 | 6 | 8 | 167,033 |
+  | the same in the turn in progress too | 16/32 | 13/16 | 13/16 | 9 | 1 | 200,419 |
+  | old calls and reports taken out | 19/32 | 16/16 | 10/16 | 7 | 9 | 142,269 |
+
+  Asked for a reading from a report that is gone, it was right each time it called the tool
+  again, under every history, and wrong each time it did not. So the note works on it, where
+  on Gemma 4 E2B it never did. But the note also has it give, 7 times for the default's none,
+  a number as if it knew it (a badge number nobody had said, a code no visit had), where the
+  default says it does not know. A wrong answer given as right is still the worse, so the
+  default stays for both; an application that would rather have the recall can take the note
+  from the example. Six reports in one turn fit under none.
+  The rule to end each answer with a word it keeps only 126 times of 168 with everything
+  shown, so that column says nothing of a history here. It is the model's: with the tools
+  declared, Google's bundle on LiteRT leaves the word out of its first answer too.
+  Measured at the commit adding this entry (`git log -S 'mostly calls again for a report' --
+  docs/decisions.md`) on the M5 Mac: `BARZ_VERBOSE=1 cargo run --release -p barz-agent --example
+  history_bench -- HF_DIR 8` (`HF_DIR`: `BARZ_QWEN4_HF`).
 - **2026-12-22 — An image's rows are found by its pixels held weakly, not by their
   address.** Both families kept what the vision model made of an image under the address of
   its pixels, for good. Once the pixels were freed (a turn dropped, a tool's crop), another
@@ -988,11 +1016,11 @@ Undecided; each becomes a design change (and a status entry while unbuilt) once 
 is dropped. None is a gap in status.md until then.
 
 - **Which history strategies barz should offer.** Shortening old tool results is the one worth
-  having, if the model can be kept from answering out of another result (2026-12-21 and
-  2026-12-22, above: neither the note's wording nor naming the place in every row does it for
-  Gemma 4 E2B). To try: Qwen4, a stronger model, on the same conversations. Then old images replaced by a placeholder, and dropped turns
-  summarised by the model. A strategy in the configuration or through C waits for an
-  application.
+  having, if the model can be kept from answering without the result (2026-12-21 and
+  2026-12-22, above). Qwen4 mostly calls the tool again; Gemma 4 E2B never does. To try: Qwen4
+  thinking, which may see that it does not know. Then old images replaced by a placeholder,
+  and dropped turns summarised by the model. A strategy in the configuration or through C
+  waits for an application.
 - **Stopping a turn midway.** `Session::generate_with` can stop at any token; `barz_send` gives
   a C caller no way to ask it to. Wanted if so: something another thread may use without
   touching the assistant's handle, checked at each token and between rounds, and a rule for
