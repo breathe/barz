@@ -92,7 +92,7 @@ fn main() {
         Options {
             device: barz_mlx::Device::Gpu,
             weights,
-            max_positions: qwen4::mlx::MAX_POSITIONS,
+            max_positions: 32768,
         },
     )
     .unwrap();

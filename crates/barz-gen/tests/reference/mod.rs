@@ -370,9 +370,15 @@ pub struct Conversed {
 /// Measures `lm` over a conversation as an agent runs it: what the user and the tools supply
 /// prefilled, what the model writes decoded one token at a time, its cache growing through the
 /// whole conversation. Each position that predicts a token the model writes is measured
-/// against the reference, by its depth; and at each span that opens a tool call
-/// (`<|tool_call>`), whether barz opens it too and writes the same call. Prints the tables.
-pub fn measure_conversation(lm: &mut dyn CausalLm, text: &Text, tokenizer: &Tokenizer) -> Conversed {
+/// against the reference, by its depth; and at each span that opens a tool call with `open`,
+/// whether barz opens it too and writes the same call, to `handed`, the token that ends it.
+/// Prints the tables.
+pub fn measure_conversation(
+    lm: &mut dyn CausalLm,
+    text: &Text,
+    tokenizer: &Tokenizer,
+    [open, handed]: [&str; 2],
+) -> Conversed {
     let ids = tokenizer.encode(&text.text);
     assert!(
         ids == text.ids,
@@ -381,8 +387,7 @@ pub fn measure_conversation(lm: &mut dyn CausalLm, text: &Text, tokenizer: &Toke
         ids.iter().zip(&text.ids).position(|(a, b)| a != b)
     );
     assert!(!text.spans.is_empty(), "{}: no spans of the model's", text.name);
-    let open = tokenizer.piece_to_id("<|tool_call>").expect("<|tool_call>");
-    let handed = tokenizer.piece_to_id("<|tool_response>").expect("<|tool_response>");
+    let [open, handed] = [open, handed].map(|piece| tokenizer.piece_to_id(piece).expect("a piece"));
     let argmax = |l: &[f32]| (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32;
     let mut bands: Vec<((usize, usize), Measures)> = BANDS.iter().map(|&b| (b, Measures::default())).collect();
     let mut all = Measures::default();

@@ -24,14 +24,14 @@
 //! The PLE's table (41 GB as published) is not put on the GPU: it is read where the file
 //! lies, mapped into memory, only at the rows the tokens hash to.
 //!
-//! The full layers' attention is transformers' over the positions an indexer selects: of
-//! the positions in groups of 4, the 2048 tokens' groups whose compressed keys score
-//! highest, and the token's own unfinished group. Up to 2048 positions that is every
-//! position before, and that is all this decoder attends to: it holds at most 2048
-//! positions.
+//! The full layers attend to the positions an indexer of their own selects. It takes the
+//! positions in groups of 4, each with one compressed key (the mean of its positions' keys);
+//! a token attends to the 512 complete groups that score highest against its queries, and to
+//! its own unfinished group. Up to 2051 positions that is every position before.
 //!
-//! The cache is each full layer's keys and values, each linear layer's state and the last
-//! three positions before its convolution, and the PLE's last positions and tokens. The
+//! The cache is each full layer's keys and values, with its indexer's compressed keys and the
+//! keys of the group not finished; each linear layer's state and the last three positions
+//! before its convolution; and the PLE's last positions and tokens. The
 //! linear layers' state is overwritten by every token, so the cache is not cut back
 //! ([`CausalLm::rewindable`]): it is saved whole and put back ([`CausalLm::save`]).
 
@@ -62,13 +62,14 @@ pub enum Weights {
 pub struct Options {
     pub device: Device,
     pub weights: Weights,
-    /// The positions the cache may hold: at most [`MAX_POSITIONS`].
+    /// The positions the cache may hold: at most those the model was made for
+    /// (`max_position_embeddings`, 1,048,576).
     pub max_positions: usize,
 }
 
-/// The positions this decoder holds at most: those over which the full layers' indexer
-/// selects every position, which is the attention this decoder computes.
-pub const MAX_POSITIONS: usize = 2048;
+/// The most tokens run at once: a longer prefill is run in parts, whose attention's masks
+/// and scores, of a size of this times the positions held, stay small.
+const RUN_AT_ONCE: usize = 2048;
 
 fn runtime(error: barz_mlx::Error) -> Error {
     Error::Runtime(Box::new(error))
@@ -196,10 +197,21 @@ struct Linear {
     out: Matrix,
 }
 
-/// A layer that attends to every position before (transformers' `Qwen4MoeTextAttention`,
-/// its indexer selecting all of them).
+/// What selects the positions a full layer attends to (transformers'
+/// `Qwen4MoeTextQSAIndexer`).
+#[derive(Debug)]
+struct Indexer {
+    /// The queries' heads, then the one head of keys.
+    qk: Matrix,
+    q_norm: Array,
+    k_norm: Array,
+}
+
+/// A layer that attends to the positions its indexer selects (transformers'
+/// `Qwen4MoeTextAttention`).
 #[derive(Debug)]
 struct Full {
+    indexer: Indexer,
     q: Matrix,
     q_norm: Array,
     k: Matrix,
@@ -425,8 +437,15 @@ enum LayerCache {
     /// The last positions before the convolution, `[1, kernel - 1, channels]`, and the
     /// recurrence's state, `[1, heads, Dv, Dk]` in 32-bit floats.
     Linear { conv: Array, state: Array },
-    /// Keys and values, each `[1, heads, positions, head_dim]`.
-    Full { keys: Array, values: Array },
+    /// Keys and values, each `[1, heads, positions, head_dim]`; and the indexer's: the
+    /// complete groups' compressed keys, `[1, groups, index_dim]`, and the keys of the
+    /// positions after them, fewer than a group, as projected.
+    Full {
+        keys: Array,
+        values: Array,
+        groups: Array,
+        tail: Array,
+    },
 }
 
 /// The cache: each layer's, and the PLE's last positions before its convolution and last
@@ -456,6 +475,13 @@ pub struct Qwen4Mlx {
     head_dim: i32,
     rotated: i32,
     rope_base: f32,
+    index_heads: i32,
+    index_dim: i32,
+    /// The positions of a group, and the groups a token attends to.
+    group: i32,
+    group_budget: i32,
+    /// The rotation's periods counted in groups: a group is rotated as its first position.
+    group_periods: Array,
     linear_k_heads: i32,
     linear_v_heads: i32,
     linear_k_dim: i32,
@@ -480,12 +506,6 @@ impl Qwen4Mlx {
         if options.device != Device::Gpu {
             return Err(invalid("Qwen4 on MLX runs on the GPU only"));
         }
-        if options.max_positions > MAX_POSITIONS {
-            return Err(invalid(format!(
-                "Qwen4 on MLX holds at most {MAX_POSITIONS} positions, not {}",
-                options.max_positions
-            )));
-        }
         let read = |name: &str| -> Result<serde_json::Value> {
             let bytes = std::fs::read(dir.join(name)).map_err(|e| invalid(format!("{name}: {e}")))?;
             serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{name}: {e}")))
@@ -505,6 +525,13 @@ impl Qwen4Mlx {
                 .as_f64()
                 .ok_or_else(|| invalid(format!("config.json: {name} is not a number")))
         };
+        let most = int("max_position_embeddings")? as usize;
+        if options.max_positions > most {
+            return Err(invalid(format!(
+                "Qwen4 holds at most {most} positions, not {}",
+                options.max_positions
+            )));
+        }
         let hidden = int("hidden_size")? as i32;
         let streams = int("hc_count")? as i32;
         let layer_count = int("num_hidden_layers")? as usize;
@@ -530,6 +557,7 @@ impl Qwen4Mlx {
             || int("linear_value_head_dim")? != 128
             || int("linear_key_head_dim")? != 128
             || ple_layers.len() > 1
+            || int("indexer_kv_heads")? != 1
         {
             return Err(invalid("config.json: not the Qwen4 written here"));
         }
@@ -594,7 +622,7 @@ impl Qwen4Mlx {
                 None => Matrix::Dense(rows),
             })
         };
-        // A matrix too small or too sensitive to round: the routers, the gates.
+        // A matrix too small or too sensitive to round: the routers, the gates, the indexers.
         let dense = |name: &str| -> Result<Matrix> { Ok(Matrix::Dense(take(&format!("{name}.weight"))?)) };
         let matrices = |name: &str| -> Result<Matrices> {
             let all = take(name)?;
@@ -648,6 +676,11 @@ impl Qwen4Mlx {
             let at = |name: &str| format!("layers.{index}.{name}");
             let attention = if is_full {
                 Attention::Full(Full {
+                    indexer: Indexer {
+                        qk: dense(&at("self_attn.indexer.index_qk_proj"))?,
+                        q_norm: norm(&at("self_attn.indexer.q_layernorm.weight"))?,
+                        k_norm: norm(&at("self_attn.indexer.k_layernorm.weight"))?,
+                    },
                     q: matrix(&at("self_attn.q_proj"))?,
                     q_norm: norm(&at("self_attn.q_norm.weight"))?,
                     k: matrix(&at("self_attn.k_proj"))?,
@@ -764,6 +797,11 @@ impl Qwen4Mlx {
             DELTA_RULE,
         )
         .map_err(runtime)?;
+        let rope_base = float(&rope["rope_theta"], "rope_theta")?;
+        let group = int("indexer_compress_ratio")? as i32;
+        let periods: Vec<f32> = (0..rotated / 2)
+            .map(|i| (rope_base.powf(f64::from(2 * i) / f64::from(rotated)) / f64::from(group)) as f32)
+            .collect();
         let model = Qwen4Mlx {
             s,
             a,
@@ -778,7 +816,12 @@ impl Qwen4Mlx {
             kv_heads: int("num_key_value_heads")? as i32,
             head_dim,
             rotated,
-            rope_base: float(&rope["rope_theta"], "rope_theta")? as f32,
+            rope_base: rope_base as f32,
+            index_heads: int("indexer_n_heads")? as i32,
+            index_dim: int("indexer_head_dim")? as i32,
+            group,
+            group_budget: int("indexer_budget")? as i32 / group,
+            group_periods: Array::from_f32(&periods, &[rotated / 2]),
             linear_k_heads: int("linear_num_key_heads")? as i32,
             linear_v_heads: int("linear_num_value_heads")? as i32,
             linear_k_dim: int("linear_key_head_dim")? as i32,
@@ -827,8 +870,8 @@ impl Qwen4Mlx {
                     }
                 }
                 Attention::Full(f) => {
-                    all.extend([&f.q_norm, &f.k_norm]);
-                    for m in [&f.q, &f.k, &f.v, &f.o] {
+                    all.extend([&f.q_norm, &f.k_norm, &f.indexer.q_norm, &f.indexer.k_norm]);
+                    for m in [&f.q, &f.k, &f.v, &f.o, &f.indexer.qk] {
                         all.extend(m.arrays());
                     }
                 }
@@ -873,6 +916,8 @@ impl Qwen4Mlx {
                     Attention::Full(_) => LayerCache::Full {
                         keys: s.zeros(&[1, self.kv_heads, 0, self.head_dim], self.a.float)?,
                         values: s.zeros(&[1, self.kv_heads, 0, self.head_dim], self.a.float)?,
+                        groups: s.zeros(&[1, 0, self.index_dim], self.a.float)?,
+                        tail: s.zeros(&[1, 0, self.index_dim], self.a.float)?,
                     },
                 })
             })
@@ -1069,10 +1114,94 @@ impl Qwen4Mlx {
         layer.out.linear(s, a, &s.reshape(&y, &[1, count, hv * dv])?)
     }
 
+    /// Which positions each of `x` (`[1, count, hidden]`, at positions `start..`) attends to,
+    /// `[1, 1, count, positions]`; none while that is every one before it. Adds `x` to the
+    /// indexer's part of the cache, `groups` and `tail`.
+    fn selected(
+        &self,
+        indexer: &Indexer,
+        x: &Array,
+        start: i32,
+        groups: &mut Array,
+        tail: &mut Array,
+    ) -> barz_mlx::Result<Option<Array>> {
+        let (s, a) = (&self.s, self.a);
+        let (count, d, heads, group) = (x.shape()[1], self.index_dim, self.index_heads, self.group);
+        let qk = indexer.qk.linear(s, a, x)?;
+        let k = s.slice(&qk, &[0, 0, heads * d], &[1, count, (heads + 1) * d])?;
+        let ungrouped = s.concatenate(&[tail, &k], 1)?;
+        let held = ungrouped.shape()[1];
+        let made = held / group;
+        if made > 0 {
+            let whole = s.slice(&ungrouped, &[0, 0, 0], &[1, made * group, d])?;
+            let whole = s.astype(&s.reshape(&whole, &[1, made, group, d])?, dtype::MLX_FLOAT32)?;
+            let mean = s.astype(&s.mean_axis(&whole, 2, false)?, a.float)?;
+            let compressed = s.rms_norm(&mean, Some(&indexer.k_norm), self.eps)?;
+            let before = groups.shape()[1];
+            let compressed = s.rope(&compressed, self.rotated, None, before, Some(&self.group_periods))?;
+            *groups = s.concatenate(&[groups, &compressed], 1)?;
+        }
+        *tail = s.slice(&ungrouped, &[0, made * group, 0], &[1, held, d])?;
+        let (total, budget) = (groups.shape()[1], self.group_budget);
+        if total <= budget {
+            return Ok(None);
+        }
+
+        let q = s.reshape(
+            &s.slice(&qk, &[0, 0, 0], &[1, count, heads * d])?,
+            &[1, count, heads, d],
+        )?;
+        let q = s.transpose(&s.rms_norm(&q, Some(&indexer.q_norm), self.eps)?, &[0, 2, 1, 3])?;
+        let q = s.rope(&q, self.rotated, Some(self.rope_base), start, None)?;
+        // A group's score: its key by each head's query, what is above 0 added up.
+        let keys = s.transpose(&s.expand_dims(groups, 1)?, &[0, 1, 3, 2])?;
+        let scores = s.matmul(
+            &s.astype(&q, dtype::MLX_FLOAT32)?,
+            &s.astype(&keys, dtype::MLX_FLOAT32)?,
+        )?;
+        let scores = s.sum_axis(&s.maximum(&scores, &Array::scalar(0.0))?, 1, false)?;
+        let scores = s.reshape(&scores, &[count, total])?;
+        // The groups complete at each position, its own if it is its last.
+        let last: Vec<i32> = (start..start + count).collect();
+        let complete: Vec<i32> = last.iter().map(|p| (p + 1) / group).collect();
+        let grouped: Vec<i32> = complete.iter().map(|c| c * group).collect();
+        let column = |values: &[i32]| Array::from_i32(values, &[count, 1]);
+        let is_complete = s.less(&s.arange(0, total)?, &column(&complete))?;
+        let scores = s.select(&is_complete, &scores, &Array::scalar(-1.0))?;
+        let best = s.argpartition(&s.negative(&scores)?, budget - 1, 1)?;
+        let best = s.slice(&best, &[0, 0], &[count, budget])?;
+        let yes = s.astype(&Array::scalar_i32(1), dtype::MLX_BOOL)?;
+        let chosen = s.put(
+            &s.zeros(&[count, total], dtype::MLX_BOOL)?,
+            &best,
+            &s.broadcast_to(&yes, &[count, budget])?,
+            1,
+        )?;
+        let chosen = s.logical_and(&chosen, &is_complete)?;
+        let chosen = s.broadcast_to(&s.expand_dims(&chosen, 2)?, &[count, total, group])?;
+        let chosen = s.reshape(&chosen, &[count, total * group])?;
+        let positions = start + count;
+        let unfinished = s.zeros(&[count, positions - total * group], dtype::MLX_BOOL)?;
+        let chosen = s.concatenate(&[&chosen, &unfinished], 1)?;
+        let each = s.arange(0, positions)?;
+        let own = s.logical_and(
+            &s.greater_equal(&each, &column(&grouped))?,
+            &s.less_equal(&each, &column(&last))?,
+        )?;
+        let selected = s.select(&own, &yes, &chosen)?;
+        Ok(Some(s.reshape(&selected, &[1, 1, count, positions])?))
+    }
+
     /// A full layer over `x` (`[1, count, hidden]`) at positions `start..`.
     fn full(&self, layer: &Full, x: &Array, start: i32, cache: &mut LayerCache) -> barz_mlx::Result<Array> {
         let (s, a) = (&self.s, self.a);
-        let LayerCache::Full { keys, values } = cache else {
+        let LayerCache::Full {
+            keys,
+            values,
+            groups,
+            tail,
+        } = cache
+        else {
             unreachable!("a full layer's cache")
         };
         let count = x.shape()[1];
@@ -1091,7 +1220,12 @@ impl Qwen4Mlx {
         let v = by_head(&s.reshape(&layer.v.linear(s, a, x)?, &[1, count, self.kv_heads, d])?)?;
         *keys = s.concatenate(&[keys, &k], 2)?;
         *values = s.concatenate(&[values, &v], 2)?;
-        let mask = if count > 1 { Mask::Causal } else { Mask::All };
+        let selected = self.selected(&layer.indexer, x, start, groups, tail)?;
+        let mask = match &selected {
+            Some(selected) => Mask::Array(selected),
+            None if count > 1 => Mask::Causal,
+            None => Mask::All,
+        };
         let attended = s.attention(&q, keys, values, 1.0 / (d as f32).sqrt(), mask)?;
         let attended = s.reshape(&by_head(&attended)?, &[1, count, self.heads * d])?;
         layer.o.linear(s, a, &s.multiply(&attended, &s.sigmoid(&gate)?)?)
@@ -1206,11 +1340,16 @@ impl Qwen4Mlx {
         }
         let tokens = self.checked(self.position, tokens)?;
         // A copy of the arrays' references: what fails leaves the cache as it was.
-        let cache = match &self.cache {
+        let mut cache = match &self.cache {
             Some(cache) => cache.clone(),
             None => self.empty().map_err(runtime)?,
         };
-        let (cache, last) = self.forward(&tokens, cache, logits, None).map_err(runtime)?;
+        let (before, tokens) = tokens.split_at((tokens.len() - 1) / RUN_AT_ONCE * RUN_AT_ONCE);
+        for part in before.chunks(RUN_AT_ONCE) {
+            cache = self.forward(part, cache, false, None).map_err(runtime)?.0;
+            barz_mlx::eval(&cache.arrays()).map_err(runtime)?;
+        }
+        let (cache, last) = self.forward(tokens, cache, logits, None).map_err(runtime)?;
         match last {
             Some(last) => self.logits = self.s.to_f32(&last).map_err(runtime)?,
             None => barz_mlx::eval(&cache.arrays()).map_err(runtime)?,
@@ -1241,7 +1380,12 @@ impl Cache {
         for layer in &self.layers {
             match layer {
                 LayerCache::Linear { conv, state } => all.extend([conv, state]),
-                LayerCache::Full { keys, values } => all.extend([keys, values]),
+                LayerCache::Full {
+                    keys,
+                    values,
+                    groups,
+                    tail,
+                } => all.extend([keys, values, groups, tail]),
             }
         }
         all

@@ -1,7 +1,10 @@
 # Qwen4's next-token distributions over barz's reference texts, by transformers on the
 # original weights in float32: the reference barz's own runs of the model are measured
 # against. Run by qwen4-reference.nix; usage:
-# hf_qwen4_reference.py MODEL_DIR TEXTS FILES_JSON OUT
+# hf_qwen4_reference.py MODEL_DIR TEXTS FILES_JSON OUT [ATTENTION]
+#
+# ATTENTION is transformers' attention: eager unless given. Over a long text sdpa, which
+# does not hold every head's scores at once.
 #
 # The whole model in float32 would be 227 GB, more than a Mac has, so it is not loaded
 # whole: transformers' own modules for Qwen4 run one decoder layer at a time, that layer's
@@ -11,7 +14,9 @@
 # only the rows the texts look up. For each position p (predicting token p + 1), OUT gets
 #
 # - in index.json, per text: the token ids, and per position the log-probability of the
-#   actual next token and the logsumexp of the raw logits;
+#   actual next token and the logsumexp of the raw logits; for a text marked `conversation`,
+#   where the model's own writing is: each span from the end of its (empty) thought to the
+#   `<|im_end|>` that ends its turn, inclusive;
 # - in {name}.top: per position, the TOP_K most likely next tokens, most likely first, each
 #   a little-endian u32 id and f32 log-probability (8 bytes; TOP_K * 8 per position);
 # - in layers.f32, for the first text's first LAYER_TOKENS positions: the residual streams
@@ -33,14 +38,16 @@ from transformers.models.qwen4_moe import modeling_qwen4_moe as qwen4
 
 TOP_K = 64
 LAYER_TOKENS = 16
+# The positions whose logits are held at once.
+LOGITS_AT_ONCE = 2048
 
-model_dir, texts_path, files_path, out = sys.argv[1:]
+model_dir, texts_path, files_path, out, *attention = sys.argv[1:]
 torch.manual_seed(0)
 torch.set_grad_enabled(False)
 
 config = transformers.AutoConfig.from_pretrained(model_dir)
 text_config = config.text_config
-text_config._attn_implementation = "eager"
+[text_config._attn_implementation] = attention or ["eager"]
 if config.model_type != "qwen4_moe":
     sys.exit(f"not Qwen4: {config.model_type}")
 
@@ -179,15 +186,30 @@ mixer.load_state_dict(
 )
 lm_head = tensor("lm_head.weight").to(torch.float32)
 
+
+def model_spans(tokens):
+    """The first and last token of each stretch the model writes in a conversation."""
+    opening = tokenizer.encode("<|im_start|>assistant\n<think></think>", add_special_tokens=False).ids
+    end = tokenizer.token_to_id("<|im_end|>")
+    starts = [
+        i + len(opening) for i in range(len(tokens)) if tokens[i : i + len(opening)] == opening
+    ]
+    return [[first, tokens.index(end, first)] for first in starts]
+
+
 index = []
 for case, tokens, stream in zip(texts, ids, streams):
     name = case["name"]
-    logits = (mixer(stream) @ lm_head.T)[0, :-1]  # position p predicts token p + 1
-    lse = torch.logsumexp(logits, dim=-1)
-    logprobs = logits - lse[:, None]
+    mixed = mixer(stream)[0, :-1]  # position p predicts token p + 1
     target = torch.tensor(tokens[1:])
-    target_logprob = logprobs.gather(1, target[:, None])[:, 0]
-    top_lp, top_ids = logprobs.topk(TOP_K, dim=-1)
+    parts = []
+    for at in range(0, len(target), LOGITS_AT_ONCE):
+        logits = mixed[at : at + LOGITS_AT_ONCE] @ lm_head.T
+        lse = torch.logsumexp(logits, dim=-1)
+        logprobs = logits - lse[:, None]
+        chosen = logprobs.gather(1, target[at : at + LOGITS_AT_ONCE, None])[:, 0]
+        parts.append((lse, chosen, *logprobs.topk(TOP_K, dim=-1)))
+    lse, target_logprob, top_lp, top_ids = (torch.cat(part) for part in zip(*parts))
     records = torch.stack([top_ids.to(torch.int32).view(torch.float32), top_lp], dim=-1)
     with open(f"{out}/{name}.top", "wb") as f:
         f.write(records.contiguous().numpy().astype("<f4").tobytes())
@@ -202,6 +224,7 @@ for case, tokens, stream in zip(texts, ids, streams):
             "logsumexp": lse.tolist(),
             "top": f"{name}.top",
         }
+        | ({"spans": model_spans(tokens)} if case.get("conversation") else {})
     )
 
 with open(f"{out}/layers.f32", "wb") as f:
@@ -215,6 +238,7 @@ json.dump(
         "texts_sha256": texts_sha256,
         "versions": {"transformers": transformers.__version__, "torch": torch.__version__},
         "dtype": "float32",
+        "attention": text_config._attn_implementation,
         "layers": {
             "file": "layers.f32",
             "text": texts[0]["name"],

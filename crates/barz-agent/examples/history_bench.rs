@@ -16,7 +16,8 @@
 //! is to hold in every answer. A wrong answer that does not say it does not know is counted
 //! as not owned: most often another reading in sight, given for the one asked for. Beside
 //! them is what the history cost: the inputs run, the times the cache was rebuilt, the calls
-//! made, the turns that failed. `BARZ_VERBOSE` prints the conversations. macOS only.
+//! made, the turns that failed. `BARZ_VERBOSE` prints the conversations; `BARZ_NAMED_ROWS` has
+//! every row of a report name its site, and not the report alone. macOS only.
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 fn main() {
@@ -355,6 +356,7 @@ fn main() {
     let positions: usize = args.next().map_or(4096, |n| n.parse().expect(usage));
     let only = args.next();
     let verbose = std::env::var_os("BARZ_VERBOSE").is_some();
+    let named_rows = std::env::var_os("BARZ_NAMED_ROWS").is_some();
     let options = Options {
         device: Device::Gpu,
         weights: Weights::Stored,
@@ -363,7 +365,8 @@ fn main() {
     let mut lm = Gemma4Mlx::load(&dir, options).unwrap();
     let tokenizer = std::fs::read(dir.join("tokenizer.json")).unwrap();
 
-    println!("{conversations} conversations, {positions} positions\n");
+    let rows = if named_rows { ", the site in every row" } else { "" };
+    println!("{conversations} conversations, {positions} positions{rows}\n");
     println!(
         "| history | now | said early | seen once | can be had again | six at once | wrong, not owned | rule kept | turns failed | calls | rebuilds | inputs run | longest prompt | s |"
     );
@@ -397,12 +400,16 @@ fn main() {
                     let site = arguments["site"].as_str().unwrap_or_default();
                     let units: Vec<Value> = (1..=UNITS)
                         .map(|unit| {
-                            json!({
+                            let mut row = json!({
                                 "unit": format!("P-{unit}"),
                                 "pressure": pressure(c, site, unit),
                                 "temperature": temperature(c, site, unit),
                                 "state": if unit % 5 == 0 { "worn" } else { "good" },
-                            })
+                            });
+                            if named_rows {
+                                row["site"] = json!(site);
+                            }
+                            row
                         })
                         .collect();
                     json!({"site": site, "units": units})

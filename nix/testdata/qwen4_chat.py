@@ -10,9 +10,6 @@ import sys
 
 from transformers.utils.chat_template_utils import _compile_jinja_template
 
-template_path, cases_path, fixtures_path, out = sys.argv[1:]
-template = _compile_jinja_template(open(template_path, encoding="utf-8").read())
-
 
 def items(content):
     if content is None:
@@ -45,7 +42,7 @@ def theirs(message):
     return made
 
 
-def render(case):
+def render(template, case):
     return template.render(
         messages=[theirs(m) for m in case["messages"]],
         tools=case.get("tools") or None,
@@ -56,13 +53,20 @@ def render(case):
     )
 
 
-fixtures = json.load(open(fixtures_path, encoding="utf-8"))
-for case in fixtures:
-    text = render(case)
-    if text != case["text"]:
-        sys.exit(f"{case['name']}: LiteRT-LM rendered\n{case['text']!r}\nand this\n{text!r}")
+def template_at(path):
+    return _compile_jinja_template(open(path, encoding="utf-8").read())
 
-cases = json.load(open(cases_path, encoding="utf-8")) + fixtures
-rendered = [{"name": case["name"], "text": render(case)} for case in cases]
-json.dump(cases, open(f"{out}/cases.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
-json.dump(rendered, open(f"{out}/expected.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+if __name__ == "__main__":
+    template_path, cases_path, fixtures_path, out = sys.argv[1:]
+    template = template_at(template_path)
+    fixtures = json.load(open(fixtures_path, encoding="utf-8"))
+    for case in fixtures:
+        text = render(template, case)
+        if text != case["text"]:
+            sys.exit(f"{case['name']}: LiteRT-LM rendered\n{case['text']!r}\nand this\n{text!r}")
+
+    cases = json.load(open(cases_path, encoding="utf-8")) + fixtures
+    rendered = [{"name": case["name"], "text": render(template, case)} for case in cases]
+    json.dump(cases, open(f"{out}/cases.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    json.dump(rendered, open(f"{out}/expected.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)

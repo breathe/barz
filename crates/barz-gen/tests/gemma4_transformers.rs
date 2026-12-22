@@ -147,7 +147,9 @@ fn the_live_model_is_the_reference_and_measures_the_bundle() {
         model: path("BARZ_GEMMA4_HF"),
         model_class: "Gemma4ForConditionalGeneration".into(),
         max_positions: 1024,
-        threads: None,
+        // Not torch's default: on the Linux machine that is two to a core, and with anything
+        // else running they wait for each other (1.5 s a token, against 0.2 with 12 or 16).
+        threads: Some(12),
     })
     .unwrap();
     eprintln!("{:?}, loaded in {:.1} s", live.info(), start.elapsed().as_secs_f64());

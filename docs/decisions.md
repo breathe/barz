@@ -309,7 +309,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   - The per-layer n-gram table (41 GB) is mapped from its files and its 16 rows a token read
     on the CPU, not put on the GPU, which would hold 111 GB.
   - Transformers' indexer selects every earlier position up to 2,048, so the decoder holds
-    2,048 and has no indexer; beyond it is not written.
+    2,048 and has no indexer; beyond it is not written. (Written 2026-12-22, below.)
 
   Against transformers in float32, with MLX's float32 true (MLX, 2026-12-21): every layer's
   four streams within 3.3e-6 of the reference's (cosine 1.00000000), over the first 16
@@ -322,6 +322,33 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   -- docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_mlx`, and
   `cargo run --release -p barz-gen --features mlx --example qwen4_mlx_bench -- $(nix build
   --no-link --print-out-paths .#qwen4-35b-a3b-hf) stored`.
+- **2026-12-22 — Qwen4's indexer is written on MLX, and past it "the same as the reference"
+  has a floor.** The decoder holds as many positions as the model takes. The selection is a
+  mask over every key, not a gathering of the 2,048 selected. Against transformers in float32
+  over the long conversation (25,543 tokens, 1,549 the model writes), by depth (to 1k, 4k,
+  16k, the end):
+
+  | weights | top-1 | mean KL | calls opened, the same, of 14 | s in all | GiB |
+  |---|---|---|---|---|---|
+  | 32-bit floats | 1.000, 1.000, 0.980, 0.992 | 0.0000, 0.0010, 0.0033, 0.0031 | 14, 13 | 304 | 76 |
+  | the same, no indexer | 1.000, 0.983, 0.956, 0.955 | 0.0000, 0.0024, 0.0141, 0.0216 | 14, 13 | 326 | 76 |
+  | 8 bits, groups of 64 | 0.963, 0.948, 0.964, 0.983 | 0.030, 0.013, 0.014, 0.009 | 14, 11 | 100 | 44 |
+
+  Gemma 4 in float32 is its reference to the end; Qwen4 is not, and transformers is no closer
+  to itself. With its embeddings moved by three parts in ten million, over the first 7,000
+  tokens, its own distributions where the model writes move by a mean KL of 0.0013 (1k to 4k)
+  and 0.0029 (4k to 7k), top-1 1.000 and 0.979. What moves them is choices: at the third layer
+  2 tokens of the 7,000 have their eighth and ninth experts so near that they change places,
+  and the 512th and 513th groups are 2e-4 of the best score apart at the median. The gap of
+  barz's streams at the first full layer past 2,051 tokens is 1.1e-5 at the median, that of
+  transformers from itself 1.0e-5. So the bound in float32 is set between that floor and what
+  a decoder with no indexer measures, and not at sameness.
+  Attending to everything costs little on this text and at 8 bits took no longer (90 s), so the
+  indexer is there to be the model as trained, not for speed as written.
+  Measured at the commit adding this entry (`git log -S 'has a floor' -- docs/decisions.md`)
+  on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_long`; no indexer: `selected` made to
+  return none; transformers against itself: `hf_qwen4_reference.py` over the first 7,000
+  tokens with the embeddings multiplied by one plus 3e-7 of normal noise.
 - **2026-12-21 — Qwen4 on MLX is rounded to 8 or 4 bits as it loads; there is no converted
   model.** Reading the published weights and rounding them takes 1.4 to 5.4 s, about what
   reading them alone does (5.9 s), and the n-gram table is read from the published files
@@ -488,6 +515,18 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   is worse than one said to be missing. An application whose tool results are never asked for
   again can take the measured ones from the example.
   Measured at `0aeb949` on the M5 Mac: `cargo run --release -p barz-agent --example history_bench -- HF_DIR 8` (`HF_DIR`: `BARZ_GEMMA4_HF`).
+- **2026-12-22 — A reading named by its site in every row is still given for another site's.** The
+  wrong readings above might have come of a report's site being said once, at its head. With it
+  in each of the 40 rows (12,615 inputs for a whole conversation, not 10,729) the scores by
+  where the answer was are the same, but for one question more of the eight about six reports at
+  once: 0 of 16 readings from a report that is gone are right, whether the turn in progress is
+  shortened too or not, and all 16 are the same unit's in the newest report. The tool is not
+  called again. So Gemma 4 E2B does not mistake whose reading it is for want of being told; it
+  answers out of the report it can see. No wording is tried further on it.
+  Measured at the commit adding this entry (`git log -S 'named by its site in every row' --
+  docs/decisions.md`) on the M5 Mac: `BARZ_NAMED_ROWS=1 BARZ_VERBOSE=1 cargo run --release -p
+  barz-agent --example history_bench -- HF_DIR 8 4096 error`, and `everything`,
+  `error-in-turn`.
 - **2026-12-22 — An image's rows are found by its pixels held weakly, not by their
   address.** Both families kept what the vision model made of an image under the address of
   its pixels, for good. Once the pixels were freed (a turn dropped, a tool's crop), another
@@ -915,12 +954,24 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 - **2026-12-22 — A commit lands only once x86_64-linux has passed too, and the gate pushes
   it.** Linux was checked by hand, so `main` could move for days without it, and a person or
   an agent pushed what the gate had admitted. The gate now asks max-framework, takes passes
-  only if that machine's key signed them, and pushes. It waits up to 75 minutes: five
+  only if that machine's key signed them, and pushes. It waits up to two hours: five
   whole runs there took 6 (most of it reused), 37, 38, 48 and 66. The pre-push hook judges with
   `--no-channel`: `--only-judge` alone also publishes and lands, so inside the gate's own push
   it would have pushed again, without end (read in provable's code at `55b909d`).
   Measured on max-framework, the last at `ae8ac3d` (an id from before the repository was
   made public): `provable prove`, from each run's start to its last file in `.provable/runs`.
+  Its first refusal, of `202a027`, was sound: 87 passes of Linux's 88 came back signed in 64
+  minutes, and the long conversation on the CPU, measured until then on the Mac alone, made 4
+  of 14 calls token for token where its test asked for 5. It is as near the reference there
+  as on the Mac (top-1 0.821 over all, 11 calls opened), so that count, which one other token
+  changes, is bounded at 3; the bounds that tell a collapse stay.
+- **2026-12-22 — The live transformers runs on 12 threads.** Its test took 32 to 35 minutes in
+  six of seven Linux runs (13 in the other) and 2.3 on the Mac. torch takes 32 threads there,
+  two to a core. One token of Gemma 4 E2B in float32, with the machine at a load of 26: 1,495
+  ms with 32 threads, 181 to 216 with 16, 204 with 12, 277 with 8, 402 with 4. 12 leaves cores to
+  what else runs, on either machine.
+  Measured at `202a027` on max-framework: 12 tokens after a prefill of 300 at each
+  `torch.set_num_threads`, transformers' eager attention.
 
 ## Generation and sampling
 
@@ -937,9 +988,9 @@ Undecided; each becomes a design change (and a status entry while unbuilt) once 
 is dropped. None is a gap in status.md until then.
 
 - **Which history strategies barz should offer.** Shortening old tool results is the one worth
-  having, if the model can be kept from answering out of another result (2026-12-21, above).
-  To try: Qwen4, a stronger model, on the same conversations; a result's place said in every
-  row, not once at its head. Then old images replaced by a placeholder, and dropped turns
+  having, if the model can be kept from answering out of another result (2026-12-21 and
+  2026-12-22, above: neither the note's wording nor naming the place in every row does it for
+  Gemma 4 E2B). To try: Qwen4, a stronger model, on the same conversations. Then old images replaced by a placeholder, and dropped turns
   summarised by the model. A strategy in the configuration or through C waits for an
   application.
 - **Stopping a turn midway.** `Session::generate_with` can stop at any token; `barz_send` gives

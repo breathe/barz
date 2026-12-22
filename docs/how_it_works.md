@@ -457,16 +457,24 @@ only:
   queries, keys and values, then the gated delta rule, a 128 × 128 state a head, run by a
   Metal kernel of barz's (`DELTA_RULE`, after `mlx-lm`'s) over every position in turn, the
   state in 32-bit floats; the output RMS-normed by head and gated.
-- **The full layers** (every fourth): attention over every position before, a quarter of
-  each key rotated, the output gated by a sigmoid. What transformers' indexer selects is
-  every position up to 2,048, and the decoder holds no more (`MAX_POSITIONS`).
+- **The full layers** (every fourth): attention, a quarter of each key rotated, the output
+  gated by a sigmoid, over the positions the layer's own indexer selects (`selected`). The
+  positions are taken in groups of 4. A complete group has one compressed key: the mean of
+  its positions' indexer keys, RMS-normed, rotated as its first position. A token scores
+  each complete group by its four query heads, what is above 0 added up, and attends to the
+  512 best and to its own unfinished group. That is every position before up to 2,051, and no
+  mask is made until then. Past it the selection is a mask over all the keys: the positions
+  not selected are held and skipped, not dropped.
+- **A long prefill** runs in parts of 2,048 tokens (`RUN_AT_ONCE`), so that the scores and
+  masks, of a size of a part times the positions held, stay small.
 - **The experts**: a softmax router picks 8 of 256, their weights renormalized; MLX's
   `gather_mm` runs only those, beside the shared expert, gated.
 - **The per-layer embedding**, before the second layer: each token with the one and two
   before it hashed (as transformers' `Qwen4MoeTextNGramEmbedding`) to 16 rows of a table of
   160 million (41 GB in bfloat16). The table is not put on the GPU: its files are mapped
   into memory and the rows read on the CPU (`Table`), the hashing done there in integers.
-- **The cache**: the full layers' keys and values, grown a token at a time; each linear
+- **The cache**: the full layers' keys and values, grown a token at a time, with their
+  indexers' compressed keys and the keys of the group not finished; each linear
   layer's last three positions before its convolution and its state; the per-layer
   embedding's last nine positions and two tokens. The state is overwritten by every token,
   so the cache is not cut back (`rewindable` is false; `truncate` goes to the start only):
@@ -476,7 +484,8 @@ only:
   Its tests set `MLX_ENABLE_TF32=0` first: MLX otherwise multiplies float32 matrices of
   more than one row in TF32 on the M5, and a prefill then departs from decoding.
 - `Weights::Quantized` rounds the matrices to 8 or 4 bits as they load (`mlx_quantize`),
-  the routers, gates and mixings and the n-gram table excepted: there is no converted model.
+  the routers, gates, mixings and indexers and the n-gram table excepted: there is no
+  converted model.
 
 ### Choosing the token
 
@@ -768,7 +777,9 @@ model's spans decoded token by token, the cache growing through it all; each pos
 model writes is measured against the reference by depth (`reference::BANDS`: 0-1k, 1-4k,
 4-16k, 16k on), and at each tool call, whether barz's likeliest token opens it where the
 reference's does and is the reference's at every token of the call. Every band is bounded,
-not only the whole, so a model that falls apart deep is caught.
+not only the whole, so a model that falls apart deep is caught. Qwen4 on MLX is measured the
+same way on the same conversation, rendered with its own template (25,543 tokens;
+`nix/testdata/qwen4-long-reference.nix`, `tests/qwen4_long.rs`).
 
 The image reference (`nix/testdata/gemma4-vision-reference.nix`) does the same for
 preprocessing (byte-exact), the vision models (cosine) and image prompts (top-1, KL), and

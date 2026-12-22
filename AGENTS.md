@@ -37,7 +37,7 @@
   `.provable/`.
 - To land a commit: `cargo fmt`, `git add`, `provable prove --brief --staged`, commit, then
   `provable admit --brief main`. It asks max-framework for x86_64-linux's part, waits for it
-  (up to 75 minutes when nothing can be reused) and pushes the commit to `origin` itself: do
+  (up to two hours; about one when nothing can be reused) and pushes the commit to `origin` itself: do
   not push `main` there by hand. `--brief` says only what did not pass, and the exit
   status the rest: do not cut the output with `tail` or `grep`, which hide a failure and give
   their own status for provable's.
