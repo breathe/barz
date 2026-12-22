@@ -96,9 +96,9 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
   is only added to; what the model is shown of it is a window, and once not all fits, one
   strategy says what the window holds, before each round. An application may give its own;
   the default drops the oldest turns, with hysteresis so the turns after are incremental
-  again. The system prompt, the tools and the turn in progress are always shown, and a
-  window that breaks this, parts a tool's call from its result, or does not fit is refused,
-  whoever made it.
+  again, and another shortens old tool results first, for models that call the tool again. The
+  system prompt, the tools and the turn in progress are always shown, and a window that breaks
+  this, parts a tool's call from its result, or does not fit is refused, whoever made it.
 - **Retrieval (RAG), with ephemeral parts**: retrieved context is a transcript part marked
   ephemeral and rendered last, next to the message it serves, so dropping it next turn
   rebuilds only the tail of the cache.

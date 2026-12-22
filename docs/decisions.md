@@ -555,6 +555,32 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Measured at the commit adding this entry (`git log -S 'mostly calls again for a report' --
   docs/decisions.md`) on the M5 Mac: `BARZ_VERBOSE=1 cargo run --release -p barz-agent --example
   history_bench -- HF_DIR 8` (`HF_DIR`: `BARZ_QWEN4_HF`).
+- **2026-12-22 — barz offers a second history, `ShortenResults`, for Qwen4 while it thinks.**
+  The same eight conversations, thinking for at most 256 tokens before each answer or call,
+  with those added to the context (4,352 positions) so that a history has the room it had:
+
+  | history | said early | result seen once | long report, could be had again | wrong, not owned | turns failed | inputs run |
+  |---|---|---|---|---|---|---|
+  | everything shown | 32/32 | 16/16 | 16/16 | 0 | 0 | 128,554 |
+  | oldest turns dropped to 65% (the default) | 0/32 | 0/16 | 16/16 | 0 | 8 | 104,219 |
+  | old reports cut to a note (`ShortenResults`) | 24/32 | 8/16 | 16/16 | 0 | 8 | 124,697 |
+  | cut to an error saying it expired | 23/32 | 8/16 | 16/16 | 0 | 8 | 125,189 |
+
+  Thinking, it calls again for every report that is gone, and says it does not know what it
+  cannot get back; what made the note worse than the default without thinking (7 wrong answers
+  given as right) is gone. What is still lost went with whole turns, once no report was left to
+  shorten: it may then say that a visit was never booked. The default stays the one that is
+  safe on every model and setting. The note's wording is the measured one and not a setting.
+  Measured at the commit adding this entry (`git log -S 'a second history, ' --
+  docs/decisions.md`) on the M5 Mac: `BARZ_THINKING=256 cargo run --release -p barz-agent
+  --example history_bench -- HF_DIR 8 4352 note`, and `everything`, `drop-65`, `error`
+  (`HF_DIR`: `BARZ_QWEN4_HF`).
+- **2026-12-22 — A history's window is held to the photos and the calls themselves.** The check of
+  what a history leaves counted a message's images, so an application's own could show another
+  photo in the turn in progress; and it passed over a tool call without an id, or two under
+  one. The turn in progress now keeps the very images it was given (their pixels shared, not
+  alike), every message's images and videos are those its parts name, in order, and every call
+  has an id of its own. Found in review; barz's own histories did none of it.
 - **2026-12-22 — An image's rows are found by its pixels held weakly, not by their
   address.** Both families kept what the vision model made of an image under the address of
   its pixels, for good. Once the pixels were freed (a turn dropped, a tool's crop), another
@@ -1017,10 +1043,9 @@ is dropped. None is a gap in status.md until then.
 
 - **Which history strategies barz should offer.** Shortening old tool results is the one worth
   having, if the model can be kept from answering without the result (2026-12-21 and
-  2026-12-22, above). Qwen4 mostly calls the tool again; Gemma 4 E2B never does. To try: Qwen4
-  thinking, which may see that it does not know. Then old images replaced by a placeholder,
-  and dropped turns summarised by the model. A strategy in the configuration or through C
-  waits for an application.
+  2026-12-22, above). Qwen4 does while it thinks (`ShortenResults`); Gemma 4 E2B never does.
+  To try: old images replaced by a placeholder, and dropped turns summarised by the model. A
+  strategy in the configuration or through C waits for an application.
 - **Stopping a turn midway.** `Session::generate_with` can stop at any token; `barz_send` gives
   a C caller no way to ask it to. Wanted if so: something another thread may use without
   touching the assistant's handle, checked at each token and between rounds, and a rule for

@@ -321,6 +321,21 @@ impl Media {
             Media::Video(_) => Part::Video,
         }
     }
+
+    /// Whether it is `other`, sharing its pixels, and not one that looks like it.
+    fn is(&self, other: &Media) -> bool {
+        let same =
+            |a: &Image, b: &Image| (a.width, a.height) == (b.width, b.height) && Arc::ptr_eq(&a.pixels, &b.pixels);
+        match (self, other) {
+            (Media::Image(a), Media::Image(b)) => same(a, b),
+            (Media::Video(a), Media::Video(b)) => {
+                a.seconds == b.seconds
+                    && a.frames.len() == b.frames.len()
+                    && a.frames.iter().zip(&b.frames).all(|(a, b)| same(a, b))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// An agent's model and format, lent to a tool while it runs.
@@ -686,14 +701,14 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     /// that changed it. On an error the window is as it was.
     fn fit(&mut self) -> Result<(Vec<Input>, bool), Error> {
         let before = self.window.clone();
-        let fitted = self.fitted();
+        let fitted = self.fitted(&before);
         if fitted.is_err() {
             self.window = before;
         }
         fitted
     }
 
-    fn fitted(&mut self) -> Result<(Vec<Input>, bool), Error> {
+    fn fitted(&mut self, before: &[Entry]) -> Result<(Vec<Input>, bool), Error> {
         let max = self.session.lm().max_positions();
         let answer = self.options.max_tokens;
         let (system, settings, format) = (&self.system, &self.settings, &mut self.format);
@@ -710,7 +725,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 needed: &mut |window| Ok(prompt(window)?.len() + answer),
             },
         )?;
-        history::check(&self.window, &self.transcript)?;
+        history::check(&self.window, before, &self.transcript)?;
         let prompt = prompt(&self.window)?;
         let needed = prompt.len() + answer;
         match needed <= max {

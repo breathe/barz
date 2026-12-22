@@ -247,7 +247,9 @@ The history is kept once, in `barz-agent`.
    when it drops them. Before each round, in the middle of a turn too, the agent's `History`
    may change the window in place; it is told the positions there are, what any window would
    need, and whether the cache can be cut back. `DropOldest` is the default: nothing while
-   the round fits, then the oldest turns, down to 65% of the context. What a `History`
+   the round fits, then the oldest turns, down to 65% of the context. `ShortenResults` first
+   puts a note for the long tool results of turns that are over, for a model that calls the
+   tool again (Qwen4, thinking). What a `History`
    leaves is checked (`history::check`) and must fit, or the turn fails and the window is
    put back. The system prompt and the tools are in neither, and always shown.
 4. **The KV rule**: the cache holds exactly the inputs it was given. Each turn renders and

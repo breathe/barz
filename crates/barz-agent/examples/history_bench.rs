@@ -18,7 +18,9 @@
 //! as not owned: most often another reading in sight, given for the one asked for. Beside
 //! them is what the history cost: the inputs run, the times the cache was rebuilt, the calls
 //! made, the turns that failed. `BARZ_VERBOSE` prints the conversations; `BARZ_NAMED_ROWS` has
-//! every row of a report name its site, and not the report alone. macOS only.
+//! every row of a report name its site, and not the report alone; `BARZ_THINKING` has the model
+//! think before each answer or call, for at most that many tokens, which are taken from the
+//! positions. macOS only.
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 fn main() {
@@ -361,6 +363,7 @@ fn main() {
     let only = args.next();
     let verbose = std::env::var_os("BARZ_VERBOSE").is_some();
     let named_rows = std::env::var_os("BARZ_NAMED_ROWS").is_some();
+    let thinking: Option<usize> = std::env::var("BARZ_THINKING").ok().map(|n| n.parse().expect("tokens"));
     let tokenizer = ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
         .iter()
         .find_map(|name| std::fs::read(dir.join(name)).ok())
@@ -390,8 +393,9 @@ fn main() {
     };
 
     let rows = if named_rows { ", the site in every row" } else { "" };
+    let thinks = thinking.map_or(String::new(), |n| format!(", thinking for at most {n} tokens"));
     println!(
-        "{}: {conversations} conversations, {positions} positions{rows}\n",
+        "{}: {conversations} conversations, {positions} positions{rows}{thinks}\n",
         family.name()
     );
     println!(
@@ -405,16 +409,17 @@ fn main() {
         let mut score = Score::default();
         for c in 0..conversations {
             let format: Box<dyn Format> = match family {
-                Family::Gemma4 => Box::new(Gemma4::new(tokenizer(), None, 280)),
-                Family::Qwen4 => Box::new(Qwen4::new(tokenizer()).unwrap()),
+                Family::Gemma4 => Box::new(Gemma4::new(tokenizer(), None, 280).thinking_tokens(thinking)),
+                Family::Qwen4 => Box::new(Qwen4::new(tokenizer()).unwrap().thinking_tokens(thinking)),
             };
             let options = AgentOptions {
-                max_tokens: 256,
+                max_tokens: 256 + thinking.unwrap_or(0),
                 max_rounds: 12,
                 ..AgentOptions::default()
             };
             let mut agent = Agent::new(Within { lm: &mut lm, max }, format, options).unwrap();
             agent.history(Chosen(history()));
+            agent.thinking(thinking.is_some());
             agent.system(
                 "You are the assistant of a maintenance team. Answer in one or two short sentences. \
                  What you do not know, look up with the tools if they have it; otherwise say that you do not know.",
@@ -474,9 +479,14 @@ fn main() {
                 if verbose {
                     println!("[{name} {c}] user: {text}");
                 }
+                let mut thought = String::new();
                 let reply = agent.send(&text, &[], |event| match event {
+                    Event::Thinking(delta) => thought.push_str(delta),
                     Event::ToolCall { name: tool, arguments } => {
                         score.calls += 1;
+                        if verbose && !thought.is_empty() {
+                            println!("[{name} {c}]   thought: {:?}", std::mem::take(&mut thought));
+                        }
                         if verbose {
                             println!("[{name} {c}]   {tool} {arguments}");
                         }
@@ -521,6 +531,9 @@ fn main() {
                     if verbose && !right {
                         println!("[{name} {c}]   wanted {from:?}: {words:?}");
                     }
+                }
+                if verbose && !thought.is_empty() {
+                    println!("[{name} {c}]   thought: {thought:?}");
                 }
                 if verbose {
                     println!("[{name} {c}] model: {said:?} {mark}");
