@@ -723,12 +723,12 @@
         {
           checks.aarch64-darwin = everywhere ++ [ "ios-build" ];
           checks.x86_64-linux = everywhere;
-          channelAuthority = "barz-channel";
-          channelCosigner = "barz-channel-pq";
+          channelAuthority = "this-machine";
+          channelCosigner = "this-machine-pq";
           channelKeys = import ./nix/channel-keys.nix;
           # Where the gate asks for x86_64-linux's part, and max-framework looks.
           channelRemote = "origin";
-          passAuthority = "barz-passes";
+          passAuthority = "this-machine-pq";
           passKeys = import ./nix/pass-keys.nix;
           # Seconds. x86_64-linux with nothing to reuse has taken 37 to 66 minutes, and
           # max-framework proves for other repositories at the same time.
