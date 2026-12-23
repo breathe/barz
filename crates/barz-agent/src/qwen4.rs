@@ -32,8 +32,9 @@ pub struct Qwen4 {
     image_tokens: usize,
     /// Images encoded, each once for as long as its pixels are shared.
     encoded: Encoded<ImageRows>,
-    /// Videos encoded, likewise by their frames.
-    videos: Encoded<VideoRows>,
+    /// Videos encoded, likewise by their frames' pixels and dimensions (without their times,
+    /// which are validated and attached from each call's [`Video`]).
+    videos: Encoded<Vec<ImageRows>>,
     /// The tokens a video takes over all its pairs of frames.
     video_tokens: usize,
     stop: Vec<TokenId>,
@@ -94,6 +95,8 @@ impl Qwen4 {
         }
         self.vision = Some(Box::new(vision));
         self.image_tokens = image_tokens;
+        self.encoded = Encoded::new();
+        self.videos = Encoded::new();
         Ok(self)
     }
 
@@ -125,15 +128,18 @@ impl Qwen4 {
     }
 
     /// A video's pairs of frames, each as its time and its rows. Encoded once, for as long
-    /// as its frames' pixels are shared.
+    /// as its frames' pixels and dimensions are shared; times are checked and paired on
+    /// every call.
     fn encode_video(&mut self, video: &Video) -> Result<VideoRows, Error> {
-        if let Some(rows) = self.videos.get(&video.frames) {
-            return Ok(rows);
+        if self.vision.is_none() {
+            return Err(Error::Format("a video, but no vision models were given".into()));
         }
-        let vision = self
-            .vision
-            .as_mut()
-            .ok_or_else(|| Error::Format("a video, but no vision models were given".into()))?;
+        let format = |e: image::Error| Error::Format(e.to_string());
+        let times = video::pair_times(video.frames.len(), &video.seconds).map_err(format)?;
+        if let Some(encoded) = self.videos.get(&video.frames) {
+            return Ok(times.into_iter().zip(encoded).collect());
+        }
+        let vision = self.vision.as_mut().expect("checked above");
         let frames: Vec<barz_gen::image::Rgb8> = video
             .frames
             .iter()
@@ -143,20 +149,18 @@ impl Qwen4 {
                 pixels: &f.pixels,
             })
             .collect();
-        let format = |e: image::Error| Error::Format(e.to_string());
         let pairs = video::preprocess(&frames, &video.seconds, self.video_tokens, self.image_tokens).map_err(format)?;
-        let mut rows = VideoRows::with_capacity(pairs.len());
+        let mut encoded = Vec::with_capacity(pairs.len());
         for pair in pairs {
-            let encoded = ImageRows {
+            encoded.push(ImageRows {
                 embeddings: vision
                     .encode([&pair.first.squares, &pair.second], &pair.first.positions)
                     .map_err(|e| Error::Format(e.to_string()))?,
                 across: pair.first.width / image::SIDE,
-            };
-            rows.push((pair.seconds, encoded));
+            });
         }
-        self.videos.insert(&video.frames, rows.clone());
-        Ok(rows)
+        self.videos.insert(&video.frames, encoded.clone());
+        Ok(times.into_iter().zip(encoded).collect())
     }
 
     /// What the model wrote in `tokens`, up to where it stopped, as (its thinking, what
@@ -289,5 +293,133 @@ impl Format for Qwen4 {
                 y1: found.y1,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[derive(Debug)]
+    struct CountingVision {
+        calls: Rc<Cell<usize>>,
+    }
+
+    impl Vision for CountingVision {
+        fn capacity(&self) -> usize {
+            576
+        }
+
+        fn encode(&mut self, _: [&[f32]; 2], positions: &[i32]) -> barz_gen::causal_lm::Result<Vec<Arc<[f32]>>> {
+            self.calls.set(self.calls.get() + 1);
+            let tokens = positions.len() / 2;
+            Ok(vec![Arc::from([0.0f32; 4]); tokens])
+        }
+    }
+
+    fn minimal_tokenizer() -> Tokenizer {
+        let json = r#"{
+            "model": {
+                "type": "BPE",
+                "vocab": {"<|im_end|>": 0, "<|endoftext|>": 1},
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 0, "content": "<|im_end|>", "special": true},
+                {"id": 1, "content": "<|endoftext|>", "special": true}
+            ],
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "."}, "behavior": "Isolated", "invert": false},
+                    {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
+                ]
+            },
+            "decoder": {"type": "ByteLevel"}
+        }"#;
+        Tokenizer::from_hf_json(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn video_cache_reuses_rows_across_times_validates_every_call_and_checks_dimensions() {
+        let calls = Rc::new(Cell::new(0));
+        let mut qwen = Qwen4::new(minimal_tokenizer())
+            .unwrap()
+            .vision(CountingVision { calls: calls.clone() }, 256)
+            .unwrap();
+        let f0 = Image::from_rgb(&vec![10u8; 64 * 32 * 3], 64, 32).unwrap();
+        let f1 = Image::from_rgb(&vec![20u8; 64 * 32 * 3], 64, 32).unwrap();
+
+        let first = qwen
+            .encode_video(&Video {
+                frames: vec![f0.clone(), f1.clone()],
+                seconds: vec![0.0, 0.5],
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, 0.25);
+
+        // Warm cache hit with changed times: encoded rows are reused, pair time updates.
+        let second = qwen
+            .encode_video(&Video {
+                frames: vec![f0.clone(), f1.clone()],
+                seconds: vec![2.0, 4.0],
+            })
+            .unwrap();
+        assert_eq!(calls.get(), 1, "same frames must reuse encoded rows");
+        assert_eq!(second[0].0, 3.0);
+
+        // Warm cache hit with invalid or wrong-length times must still fail.
+        for bad in [vec![0.0], vec![-1.0, 0.0], vec![2.0, 1.0], vec![f64::NAN, 0.0]] {
+            assert!(
+                qwen.encode_video(&Video {
+                    frames: vec![f0.clone(), f1.clone()],
+                    seconds: bad.clone(),
+                })
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(calls.get(), 1);
+
+        // Reshaped clones sharing the same pixel Arc must miss and re-encode.
+        let reshaped = Video {
+            frames: vec![
+                Image {
+                    width: 32,
+                    height: 64,
+                    pixels: f0.pixels.clone(),
+                },
+                Image {
+                    width: 32,
+                    height: 64,
+                    pixels: f1.pixels.clone(),
+                },
+            ],
+            seconds: vec![0.0, 0.5],
+        };
+        let third = qwen.encode_video(&reshaped).unwrap();
+        assert_eq!(calls.get(), 2, "reshaped frames must not hit the cache");
+        assert_eq!(third[0].0, 0.25);
+
+        // Replacing the vision encoder/budget clears cached rows so stale embeddings are not reused.
+        let new_calls = Rc::new(Cell::new(0));
+        let mut qwen = qwen
+            .vision(
+                CountingVision {
+                    calls: new_calls.clone(),
+                },
+                128,
+            )
+            .unwrap();
+        qwen.encode_video(&Video {
+            frames: vec![f0, f1],
+            seconds: vec![0.0, 0.5],
+        })
+        .unwrap();
+        assert_eq!(new_calls.get(), 1, "reinstalling vision must clear video cache");
     }
 }

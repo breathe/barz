@@ -45,7 +45,8 @@ pub fn times(frames: usize, a_second: f64) -> Vec<f64> {
 /// for each pair, at least one token's and at most `most` tokens' (what the encoder takes).
 pub fn frame_patches(frames: usize, tokens: usize, most: usize) -> usize {
     let pairs = frames.div_ceil(2).max(1);
-    (tokens * PATCHES_A_SQUARE / pairs).clamp(PATCHES_A_SQUARE, most * PATCHES_A_SQUARE)
+    (tokens.saturating_mul(PATCHES_A_SQUARE) / pairs)
+        .clamp(PATCHES_A_SQUARE, most.max(1).saturating_mul(PATCHES_A_SQUARE))
 }
 
 /// What a pair of frames at `seconds` is marked with in the prompt, before its rows.
@@ -53,16 +54,41 @@ pub fn mark(seconds: f64) -> String {
     format!("<{seconds:.1} seconds>")
 }
 
+/// Validates `seconds` (one finite, non-negative, non-decreasing time per frame, for at
+/// least one frame) and returns each pair's time: the mean of its frames' times, an odd last
+/// frame paired with itself.
+pub fn pair_times(frames: usize, seconds: &[f64]) -> Result<Vec<f64>, Error> {
+    if frames == 0 || frames != seconds.len() {
+        return Err(Error(format!("a video of {frames} frames and {} times", seconds.len())));
+    }
+    let mut prev: Option<f64> = None;
+    for &t in seconds {
+        if !t.is_finite() || t < 0.0 {
+            return Err(Error(format!("a video frame at {t} seconds")));
+        }
+        if let Some(p) = prev
+            && t < p
+        {
+            return Err(Error(format!("a video's frame times go backwards ({p} to {t})")));
+        }
+        prev = Some(t);
+    }
+    let mut out = Vec::with_capacity(frames.div_ceil(2));
+    let mut at = 0;
+    while at < frames {
+        let a = seconds[at];
+        let b = seconds.get(at + 1).copied().unwrap_or(a);
+        // 0 <= a <= b < inf, so b - a cannot overflow and the mean stays in [a, b].
+        out.push(a + (b - a) * 0.5);
+        at += 2;
+    }
+    Ok(out)
+}
+
 /// `frames`, taken at `seconds`, as the pairs the encoder takes, the video allowed `tokens`
 /// tokens in all and a pair at most `most`.
 pub fn preprocess(frames: &[Rgb8], seconds: &[f64], tokens: usize, most: usize) -> Result<Vec<Pair>, Error> {
-    if frames.is_empty() || frames.len() != seconds.len() {
-        return Err(Error(format!(
-            "a video of {} frames and {} times",
-            frames.len(),
-            seconds.len()
-        )));
-    }
+    let pair_seconds = pair_times(frames.len(), seconds)?;
     if tokens == 0 || most == 0 {
         return Err(Error("a video of no tokens".into()));
     }
@@ -75,20 +101,15 @@ pub fn preprocess(frames: &[Rgb8], seconds: &[f64], tokens: usize, most: usize) 
         }
         cuts.push(cut(*frame, size.0, size.1)?);
     }
-    let mut pairs = Vec::with_capacity(frames.len().div_ceil(2));
+    let mut pairs = Vec::with_capacity(pair_seconds.len());
     let mut cuts = cuts.into_iter();
-    let mut at = 0;
-    while let Some(first) = cuts.next() {
-        let (second, then) = match cuts.next() {
-            Some(second) => (second.squares, seconds[at + 1]),
-            None => (first.squares.clone(), seconds[at]),
+    for seconds in pair_seconds {
+        let first = cuts.next().expect("a pair has a first frame");
+        let second = match cuts.next() {
+            Some(second) => second.squares,
+            None => first.squares.clone(),
         };
-        pairs.push(Pair {
-            seconds: (seconds[at] + then) / 2.0,
-            first,
-            second,
-        });
-        at += 2;
+        pairs.push(Pair { seconds, first, second });
     }
     Ok(pairs)
 }
@@ -158,5 +179,26 @@ mod tests {
         assert!(preprocess(&frames, &[0.0, 0.5], 4, 576).is_err());
         assert!(preprocess(&frames[..1], &[0.0, 0.5], 4, 576).is_err());
         assert!(preprocess(&[], &[], 4, 576).is_err());
+    }
+
+    #[test]
+    fn bad_times_are_refused_and_extreme_times_do_not_overflow() {
+        for bad in [
+            vec![f64::NAN, 1.0],
+            vec![0.0, f64::INFINITY],
+            vec![f64::NEG_INFINITY, 0.0],
+            vec![-0.1, 0.5],
+            vec![1.0, 0.5],
+        ] {
+            assert!(pair_times(2, &bad).is_err(), "{bad:?}");
+        }
+        // Equal times are allowed, and large finite times do not overflow their mean.
+        assert_eq!(pair_times(2, &[0.5, 0.5]).unwrap(), [0.5]);
+        assert_eq!(pair_times(2, &[f64::MAX, f64::MAX]).unwrap(), [f64::MAX]);
+        let half = pair_times(2, &[0.0, f64::MAX]).unwrap();
+        assert!(half[0].is_finite() && half[0] > 0.0);
+        // Huge budgets saturate instead of overflowing.
+        assert_eq!(frame_patches(4, usize::MAX, 576), 576 * PATCHES_A_SQUARE);
+        assert_eq!(frame_patches(4, TOKENS, usize::MAX), TOKENS * PATCHES_A_SQUARE / 2);
     }
 }
