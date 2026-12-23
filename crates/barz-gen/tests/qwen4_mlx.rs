@@ -248,3 +248,178 @@ fn a_cache_carried_on_put_back_and_filled_on_the_gpu_is_one_filled_at_once() {
     ));
     assert!(lm.layer_streams(&[]).is_err());
 }
+
+/// A model whose tokens are chosen here, on the CPU, from its logits: every `CausalLm`'s
+/// default, which `Qwen4Mlx` replaces with a choice on the GPU.
+struct ChosenHere(Qwen4Mlx);
+
+impl CausalLm for ChosenHere {
+    fn max_positions(&self) -> usize {
+        self.0.max_positions()
+    }
+    fn vocab_size(&self) -> usize {
+        self.0.vocab_size()
+    }
+    fn position(&self) -> usize {
+        self.0.position()
+    }
+    fn truncate(&mut self, position: usize) -> barz_gen::causal_lm::Result<()> {
+        self.0.truncate(position)
+    }
+    fn rewindable(&self) -> bool {
+        self.0.rewindable()
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> barz_gen::causal_lm::Result<()> {
+        self.0.prefill(tokens)
+    }
+    fn decode(&mut self, token: u32) -> barz_gen::causal_lm::Result<&[f32]> {
+        self.0.decode(token)
+    }
+}
+
+/// Allows any token, then all but a few, then only a few, then one alone, in turn: every
+/// kind of choice a grammar asks for.
+struct EachKind {
+    step: usize,
+    few: Vec<u32>,
+}
+
+impl barz_gen::constraint::Constraint for EachKind {
+    fn allowed(&self) -> barz_gen::constraint::Allowed<'_> {
+        use barz_gen::constraint::Allowed;
+        match self.step % 4 {
+            0 => Allowed::Any,
+            1 => Allowed::AllBut(&self.few),
+            2 => Allowed::Only(&self.few),
+            _ => Allowed::Only(&self.few[..1]),
+        }
+    }
+    fn advance(&mut self, _token: u32) {
+        self.step += 1;
+    }
+}
+
+/// A generation whose tokens Qwen4 chooses on the GPU is the one whose tokens are chosen
+/// here from its logits: greedily, and sampled with a seed, free and under a grammar's every
+/// kind of mask. And a failing `decode_choosing` leaves the cache as it was.
+#[test]
+fn a_generation_chosen_on_the_gpu_is_the_one_chosen_from_its_logits() {
+    use barz_gen::causal_lm::Choice;
+    use barz_gen::constraint::Allowed;
+    use barz_gen::sampler::{Sampler, SamplerState};
+    use barz_gen::session::Session;
+    if absent("BARZ_QWEN4_HF") {
+        return;
+    }
+    let dir = barz_testing::data_path("BARZ_QWEN4_HF");
+    let tokenizer =
+        Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer-compat/tokenizer.json")).unwrap()).unwrap();
+    let lm = Qwen4Mlx::load(
+        &dir,
+        Options {
+            device: Device::Gpu,
+            weights: Weights::Quantized {
+                bits: 8,
+                group_size: 64,
+            },
+            max_positions: 64,
+        },
+    )
+    .unwrap();
+    let prompt = Input::tokens(&tokenizer.encode("The three primary colours are"));
+    let few: Vec<u32> = tokenizer.encode(" red green blue yellow and the");
+    let samplers = [
+        Sampler::Greedy,
+        Sampler::Random {
+            temperature: 1.0,
+            top_k: 64,
+            top_p: 0.95,
+            seed: 7,
+        },
+        Sampler::Random {
+            temperature: 0.7,
+            top_k: 0,
+            top_p: 1.0,
+            seed: 11,
+        },
+    ];
+    let cases: Vec<(Sampler, bool)> = samplers
+        .into_iter()
+        .flat_map(|s| [(s.clone(), false), (s, true)])
+        .collect();
+
+    // Run GPU-chosen first, then wrap the same loaded model in ChosenHere so only one
+    // 36 GiB copy sits on the GPU.
+    let mut on_gpu = Session::new(lm).unwrap();
+    let mut gpu_outputs = Vec::with_capacity(cases.len());
+    for (sampler, constrained) in &cases {
+        let mut state = SamplerState::new(sampler.clone());
+        let mut constraint = EachKind {
+            step: 0,
+            few: few.clone(),
+        };
+        let written = if *constrained {
+            on_gpu
+                .generate_with(&prompt, 24, &[], &mut state, &mut constraint, |_| true)
+                .unwrap()
+                .0
+        } else {
+            on_gpu.generate(&prompt, 24, &[], &mut state, |_| true).unwrap().0
+        };
+        gpu_outputs.push(written);
+    }
+
+    let mut here = Session::new(ChosenHere(on_gpu.into_lm())).unwrap();
+    for ((sampler, constrained), chosen_on_gpu) in cases.iter().zip(gpu_outputs) {
+        let mut state = SamplerState::new(sampler.clone());
+        let mut constraint = EachKind {
+            step: 0,
+            few: few.clone(),
+        };
+        let chosen_here = if *constrained {
+            here.generate_with(&prompt, 24, &[], &mut state, &mut constraint, |_| true)
+                .unwrap()
+                .0
+        } else {
+            here.generate(&prompt, 24, &[], &mut state, |_| true).unwrap().0
+        };
+        assert_eq!(
+            chosen_on_gpu,
+            chosen_here,
+            "{sampler:?}, constrained {constrained}: {:?} against {:?}",
+            tokenizer.decode(&chosen_on_gpu),
+            tokenizer.decode(&chosen_here)
+        );
+    }
+
+    // Failure atomicity: an invalid token or full context leaves position and cache intact.
+    let mut lm = here.into_lm().0;
+    let prompt_ids: Vec<u32> = prompt.iter().filter_map(Input::token).collect();
+    lm.truncate(0).unwrap();
+    lm.prefill(&prompt_ids).unwrap();
+    let before_pos = lm.position();
+    let greedy = Choice {
+        sampler: &Sampler::Greedy,
+        draw: 0.0,
+        allowed: Allowed::Any,
+    };
+    let bad_token = lm.vocab_size() as u32;
+    assert!(matches!(lm.decode_choosing(bad_token, &greedy), Err(Error::Invalid(_))));
+    assert_eq!(lm.position(), before_pos);
+    let after_err = lm.decode(prompt_ids[0]).unwrap().to_vec();
+
+    lm.truncate(0).unwrap();
+    lm.prefill(&prompt_ids).unwrap();
+    let clean = lm.decode(prompt_ids[0]).unwrap().to_vec();
+    assert_eq!(after_err, clean, "failed decode_choosing changed the cache");
+
+    let remaining = lm.max_positions() - lm.position();
+    let filler: Vec<u32> = prompt_ids.iter().cycle().take(remaining).copied().collect();
+    lm.prefill(&filler).unwrap();
+    assert_eq!(lm.position(), lm.max_positions());
+    assert!(matches!(
+        lm.decode_choosing(prompt_ids[0], &greedy),
+        Err(Error::ContextFull { .. })
+    ));
+    assert_eq!(lm.position(), lm.max_positions());
+}

@@ -503,15 +503,19 @@ only:
 - `Weights::Quantized` rounds the matrices to 8 or 4 bits as they load (`mlx_quantize`),
   the routers, gates, mixings and indexers and the n-gram table excepted: there is no
   converted model.
+- `decode_choosing` chooses the next token on the GPU (`models::mlx::chosen`) without
+  decoding ahead: the per-layer embedding hashes the chosen token id on the CPU, so the next
+  pass waits on reading it back either way.
 
 ### Choosing the token
 
 `decode_choosing` decodes a token and chooses the next with a `Choice`: the sampler's
 settings, one uniform number from barz's own seeded generator, and the grammar's allowed
 set. The default reads the logits and chooses as `Choice::of` does; a backend may choose
-where the logits are, and must choose the same token. Gemma 4 on MLX chooses in MLX's
-operations: the top k by partition, sorted, softmax, running sum, the draw placed in it; a
-grammar's few allowed tokens gathered, its banned ones set to minus infinity.
+where the logits are, and must choose the same token. Both decoders on MLX
+(`models::mlx::chosen`) choose in MLX's operations: the top k by partition, sorted, softmax,
+running sum, the draw placed in it; a grammar's few allowed tokens gathered, its banned ones
+set to minus infinity.
 
 ### Holding a call to its syntax
 
