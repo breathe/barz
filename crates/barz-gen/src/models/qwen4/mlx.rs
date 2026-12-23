@@ -42,7 +42,8 @@
 
 pub mod vision;
 
-use crate::causal_lm::{CausalLm, Error, Input, Place, Result, Saved};
+use crate::causal_lm::{CausalLm, Choice, Error, Input, Place, Result, Saved};
+use crate::models::mlx;
 use crate::tokenizer::TokenId;
 pub use barz_mlx::Device;
 use barz_mlx::{Array, Dtype, Kernel, Mask, Quantized, Stream, Template, dtype};
@@ -1629,6 +1630,29 @@ impl CausalLm for Qwen4Mlx {
     fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
         self.run(&[Input::Token(token)], true)?;
         Ok(&self.logits)
+    }
+
+    /// The token after `token` chosen on the GPU, sparing the logits' way back to the host.
+    /// Does not decode ahead: the per-layer embedding hashes the chosen token id on the CPU,
+    /// so starting the next pass still waits on reading it back.
+    fn decode_choosing(&mut self, token: TokenId, choice: &Choice<'_>) -> Result<TokenId> {
+        self.check(self.position, &[Input::Token(token)])?;
+        let cache = match &self.cache {
+            Some(cache) => cache.clone(),
+            None => self.empty().map_err(runtime)?,
+        };
+        let (cache, logits) = self
+            .forward(&[Input::Token(token)], cache, true, None)
+            .map_err(runtime)?;
+        let logits = logits.expect("asked for");
+        let next = mlx::chosen(&self.s, &logits, choice).map_err(runtime)?;
+        let mut evals = cache.arrays();
+        evals.push(&next);
+        barz_mlx::eval(&evals).map_err(runtime)?;
+        let next = next.item_u32().map_err(runtime)?;
+        self.position = cache.position;
+        self.cache = Some(cache);
+        Ok(next)
     }
 
     fn prefill_inputs(&mut self, inputs: &[Input]) -> Result<()> {

@@ -1096,6 +1096,34 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Measured at the commit adding this entry on the M5 Mac: `provable run
   tests-gpu.barz-gen.qwen4_mlx`, and with `MLX_ENABLE_TF32` left alone (by editing the test)
   for the figures before.
+- **2026-12-23 — Qwen4 on MLX chooses tokens on the GPU, and does not decode ahead.** Both
+  MLX decoders now share `models::mlx::chosen`. Unlike Gemma 4, Qwen4's per-layer embedding
+  hashes the token id on the CPU, so building the next pass still waits on `item_u32()`
+  either way: graph build and PLE lookup (1.8 to 2.5 ms median of a 16 ms step at 8 bits)
+  stay in the gap, leaving only ~20 µs of choice-graph build and grammar stepping (with a
+  trivial callback) for decoding ahead to overlap. Measured on Qwen4 at 8 bits, five
+  alternated rounds of 200 tokens through `Session` (including the final `decode`), every
+  round producing the same tokens across all three variants:
+
+  | case | chosen on CPU | chosen on GPU | GPU + decode ahead |
+  |---|---|---|---|
+  | greedy | 63.1 (60.7–64.0) tok/s | 65.8 (64.4–67.4) (+4.3%) | 65.9 (64.8–66.9) (+0.1% vs GPU) |
+  | sampled (top 64, 0.95) | 63.0 (54.5–63.6) tok/s | 64.6 (64.1–64.8) (+2.6%) | 64.4 (64.0–65.0) (−0.3% vs GPU) |
+  | sampled + tool grammar | 58.6 (53.7–59.9) tok/s | 58.7 (57.2–61.6) (+0.1%) | 58.9 (54.9–62.4) (+0.3% vs GPU) |
+
+  At 16,384 positions with a saved prefix alive, decoding ahead held 0.44 GiB more active
+  memory while pending (36.21 against 35.77 GiB; peak 36.22 GiB for all three). Decoding
+  ahead adds nothing above noise and was dropped; GPU choice alone keeps the +2.6% to +4.3%
+  gain on the two unconstrained cases (with no clear gain under `ToolGrammar`) and adds no
+  extra cache state.
+  Measured at the commit adding this entry (`git log -S 'and does not decode ahead' --
+  docs/decisions.md`) on the M5 Mac, idle: the 5-round table (including `ToolGrammar` and
+  the dropped decode-ahead variant) and the 16,384-position memory check are historical
+  measurements from a temporary benchmark over `f186b9a` that was not kept. A related
+  two-way comparison (CPU against GPU-only, 3 rounds, greedy, sampled top-64/0.95, and
+  sampled with 4 banned tokens) is kept in `cargo run --release -p barz-gen --example
+  qwen4_mlx_bench -- HF_DIR q8`; `provable run tests-gpu.barz-gen.qwen4_mlx` checks token
+  parity and failure atomicity.
 
 ## Quantization and conversion
 

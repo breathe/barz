@@ -144,6 +144,97 @@ fn main() {
         );
         memory(&format!("round {round}"));
     }
+
+    // A generation through a session, as an application runs one: its tokens chosen on the
+    // GPU (`Qwen4Mlx::decode_choosing`) and chosen here from its logits (every model's
+    // default), alternated over three rounds.
+    use barz_gen::causal_lm::Input;
+    use barz_gen::constraint::{Allowed, Constraint};
+    use barz_gen::sampler::{Sampler, SamplerState};
+    use barz_gen::session::Session;
+    struct ChosenHere(Qwen4Mlx);
+    impl CausalLm for ChosenHere {
+        fn max_positions(&self) -> usize {
+            self.0.max_positions()
+        }
+        fn vocab_size(&self) -> usize {
+            self.0.vocab_size()
+        }
+        fn position(&self) -> usize {
+            self.0.position()
+        }
+        fn truncate(&mut self, position: usize) -> barz_gen::causal_lm::Result<()> {
+            self.0.truncate(position)
+        }
+        fn rewindable(&self) -> bool {
+            self.0.rewindable()
+        }
+        fn prefill(&mut self, tokens: &[u32]) -> barz_gen::causal_lm::Result<()> {
+            self.0.prefill(tokens)
+        }
+        fn decode(&mut self, token: u32) -> barz_gen::causal_lm::Result<&[f32]> {
+            self.0.decode(token)
+        }
+    }
+    struct AllBut(Vec<u32>);
+    impl Constraint for AllBut {
+        fn allowed(&self) -> Allowed<'_> {
+            Allowed::AllBut(&self.0)
+        }
+        fn advance(&mut self, _token: u32) {}
+    }
+    fn session_rate<M: CausalLm>(
+        session: &mut Session<M>,
+        prompt: &[Input],
+        sampler: &Sampler,
+        banned: Option<&[u32]>,
+    ) -> (Vec<u32>, f64) {
+        session.feed(prompt).unwrap();
+        let mut state = SamplerState::new(sampler.clone());
+        let start = Instant::now();
+        let (written, _) = match banned {
+            Some(banned) => session
+                .generate_with(prompt, 200, &[], &mut state, &mut AllBut(banned.to_vec()), |_| true)
+                .unwrap(),
+            None => session.generate(prompt, 200, &[], &mut state, |_| true).unwrap(),
+        };
+        let elapsed = start.elapsed().as_secs_f64();
+        let count = written.len();
+        (written, count as f64 / elapsed)
+    }
+    let question = Input::tokens(&render("Explain in detail how a bicycle stays upright while moving."));
+    let sampled = Sampler::Random {
+        temperature: 1.0,
+        top_k: 64,
+        top_p: 0.95,
+        seed: 7,
+    };
+    let banned = [0u32, 1, 2, 3];
+    for (name, sampler, banned) in [
+        ("greedy", &Sampler::Greedy, None),
+        ("sampled (top 64, 0.95)", &sampled, None),
+        ("sampled, 4 tokens banned", &sampled, Some(&banned[..])),
+    ] {
+        let mut gpu_rates = Vec::new();
+        let mut cpu_rates = Vec::new();
+        for _ in 0..3 {
+            let mut on_gpu = Session::new(lm).unwrap();
+            let (g_toks, g_rate) = session_rate(&mut on_gpu, &question, sampler, banned);
+            let mut here = Session::new(ChosenHere(on_gpu.into_lm())).unwrap();
+            let (c_toks, c_rate) = session_rate(&mut here, &question, sampler, banned);
+            assert_eq!(g_toks, c_toks, "{name}: GPU and CPU choices parted");
+            lm = here.into_lm().0;
+            gpu_rates.push(g_rate);
+            cpu_rates.push(c_rate);
+        }
+        gpu_rates.sort_by(f64::total_cmp);
+        cpu_rates.sort_by(f64::total_cmp);
+        println!(
+            "a session's 200 tokens, {name}: chosen on the GPU {:.1} ({:.1}..{:.1}) tokens/s, \
+             chosen here {:.1} ({:.1}..{:.1})",
+            gpu_rates[1], gpu_rates[0], gpu_rates[2], cpu_rates[1], cpu_rates[0], cpu_rates[2],
+        );
+    }
 }
 
 #[cfg(not(all(feature = "mlx", target_os = "macos")))]
