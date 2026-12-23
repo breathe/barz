@@ -561,7 +561,19 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
         let mut usage = Usage::default();
         let mut calls = 0;
         for round in 0..self.options.max_rounds {
-            let (prompt, trimmed) = self.fit()?;
+            let (prompt, trimmed) = match self.fit() {
+                Ok(fitted) => fitted,
+                Err(error) => {
+                    // A turn the format refuses (such as a video on a family that takes
+                    // none, or malformed frames) cannot stay in the window or every later
+                    // turn will fail trying to render it.
+                    if round == 0 && matches!(error, Error::Format(_)) {
+                        self.transcript.pop();
+                        self.window.pop();
+                    }
+                    return Err(error);
+                }
+            };
             on_event(&Event::Prompt {
                 round,
                 inputs: prompt.len(),
@@ -1044,5 +1056,65 @@ mod tests {
         assert_eq!(agent.conversation().messages.len(), 4);
         agent.send("hello", &[], |_| ()).unwrap();
         assert_eq!(agent.transcript().len(), 6);
+    }
+
+    /// A toy format that refuses video, as Gemma 4 does.
+    #[derive(Debug)]
+    struct NoVideo;
+
+    impl Format for NoVideo {
+        fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error> {
+            if media.iter().any(|m| matches!(m, Media::Video(_))) {
+                return Err(Error::Format("this family takes no video".into()));
+            }
+            Bytes.prompt(conversation, media)
+        }
+        fn stop(&self) -> &[TokenId] {
+            Bytes.stop()
+        }
+        fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+            Bytes.grammar(tools)
+        }
+        fn text(&self, tokens: &[TokenId]) -> String {
+            Bytes.text(tokens)
+        }
+        fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+            Bytes.read(tokens)
+        }
+    }
+
+    #[test]
+    fn a_format_refusal_does_not_keep_the_turn_and_the_conversation_goes_on() {
+        let lm = Echo {
+            cache: Vec::new(),
+            max: 60,
+            script: vec![2, 3, 4],
+            logits: Vec::new(),
+        };
+        let mut agent = Agent::new(
+            lm,
+            NoVideo,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        agent.send("hello", &[], |_| ()).unwrap();
+        assert_eq!(agent.transcript().len(), 2);
+        let frame = Image::from_rgb(&[0u8; 12], 2, 2).unwrap();
+        let video = Media::Video(Video {
+            frames: vec![frame],
+            seconds: vec![0.0],
+        });
+        assert!(matches!(
+            agent.send_with("watch", &[video], |_| ()),
+            Err(Error::Format(_))
+        ));
+        assert_eq!(agent.transcript().len(), 2, "refused turn is not kept");
+        assert_eq!(agent.conversation().messages.len(), 2);
+        let reply = agent.send("still here", &[], |_| ()).unwrap();
+        assert_eq!(reply.text, "cde");
+        assert_eq!(agent.transcript().len(), 4);
     }
 }
