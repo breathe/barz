@@ -61,6 +61,119 @@ fn matches_are_mutual_and_alike() {
     assert_eq!(matches(&a, &b, 2, 0.5), [(0, 0), (1, 1)]);
     assert_eq!(matches(&a, &b, 2, 0.99), [(0, 0)]);
     assert!(matches(&a, &[], 2, 0.5).is_empty());
+    assert!(matches(&[], &b, 2, 0.5).is_empty());
+}
+
+/// The plain scalar matching loop `matches` must agree with pair for pair.
+fn scalar_matches(a: &[f64], b: &[f64], channels: usize, min_similarity: f64) -> Vec<(usize, usize)> {
+    let (na, nb) = (a.len() / channels, b.len() / channels);
+    if na == 0 || nb == 0 {
+        return vec![];
+    }
+    let mut best_a = vec![(0usize, f64::NEG_INFINITY); na];
+    let mut best_b = vec![(0usize, f64::NEG_INFINITY); nb];
+    for i in 0..na {
+        let da = &a[i * channels..(i + 1) * channels];
+        for j in 0..nb {
+            let db = &b[j * channels..(j + 1) * channels];
+            let similarity: f64 = da.iter().zip(db).map(|(x, y)| x * y).sum();
+            if similarity > best_a[i].1 {
+                best_a[i] = (j, similarity);
+            }
+            if similarity > best_b[j].1 {
+                best_b[j] = (i, similarity);
+            }
+        }
+    }
+    (0..na)
+        .filter_map(|i| {
+            let (j, similarity) = best_a[i];
+            (best_b[j].0 == i && similarity > min_similarity).then_some((i, j))
+        })
+        .collect()
+}
+
+/// Packed matching matches the scalar loop across arbitrary tile/tail shapes, duplicate
+/// descriptors straddling panel and row boundaries, near-ties with cancellation, and strict
+/// `>` at the threshold.
+#[test]
+fn matches_agrees_with_scalar_across_tiles_ties_and_thresholds() {
+    // 1. Shapes covering full panels (8), partial tails, odd row counts, and non-multiple channels.
+    let make = |n: usize, channels: usize, seed: u64| -> Vec<f64> {
+        let mut s = seed;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 33) as f64) / ((1u64 << 31) as f64) * 2.0 - 1.0
+        };
+        let mut out = Vec::with_capacity(n * channels);
+        for _ in 0..n {
+            let start = out.len();
+            let mut sq = 0.0;
+            for _ in 0..channels {
+                let v = next();
+                sq += v * v;
+                out.push(v);
+            }
+            let len = sq.sqrt().max(1e-12);
+            for v in &mut out[start..] {
+                *v /= len;
+            }
+        }
+        out
+    };
+    for (na, nb, channels) in [
+        (0, 5, 64),
+        (5, 0, 64),
+        (1, 1, 1),
+        (1, 9, 3),
+        (3, 17, 7),
+        (9, 17, 63),
+        (17, 9, 64),
+        (19, 25, 65),
+        (35, 131, 64), // crosses PANEL_BLOCK (16 * 8 = 128)
+    ] {
+        let a = make(na, channels, 11);
+        let b = make(nb, channels, 29);
+        assert_eq!(
+            matches(&a, &b, channels, 0.0),
+            scalar_matches(&a, &b, channels, 0.0),
+            "shape ({na}, {nb}, {channels})"
+        );
+    }
+
+    // 2. Duplicate descriptors straddling panel (7 vs 8) and 2-row tile (1 vs 2, 16 vs 17) edges:
+    //    the earliest index in each direction must win.
+    let c = 16;
+    let mut a = make(19, c, 3);
+    let mut b = make(19, c, 5);
+    let dup: Vec<f64> = (0..c).map(|k| if k == 0 { 1.0 } else { 0.0 }).collect();
+    for idx in [1usize, 2, 16, 17] {
+        a[idx * c..(idx + 1) * c].copy_from_slice(&dup);
+    }
+    for idx in [7usize, 8, 17, 18] {
+        b[idx * c..(idx + 1) * c].copy_from_slice(&dup);
+    }
+    let got = matches(&a, &b, c, 0.5);
+    assert_eq!(got, scalar_matches(&a, &b, c, 0.5));
+    assert!(got.contains(&(1, 7)), "earliest duplicate pair must win: {got:?}");
+    assert!(
+        !got.iter()
+            .any(|&(i, j)| (i == 2 || i == 16 || i == 17) && (j == 7 || j == 8 || j == 17 || j == 18))
+    );
+
+    // 3. Cancellation and strict `>` at the exact scalar score: a 4-lane horizontal sum would
+    //    order `(1e16 + -1e16) + 1.0` differently from `((1e16 + 1.0) + -1e16)` since 1.0 is
+    //    below 1 ULP of 1e16; channel-major accumulation preserves the exact scalar sum.
+    let da = [1e16, 1.0, -1e16, 0.5, 0.25, 0.0, 0.0, 0.0];
+    let db = [1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    let scalar_score: f64 = da.iter().zip(db).map(|(x, y)| x * y).sum();
+    // Exact equality at min_similarity must NOT match (strict `>`).
+    assert_eq!(matches(&da, &db, 8, scalar_score), vec![]);
+    assert_eq!(scalar_matches(&da, &db, 8, scalar_score), vec![]);
+    // One ULP below must match.
+    let just_below = f64::from_bits(scalar_score.to_bits() - 1);
+    assert_eq!(matches(&da, &db, 8, just_below), vec![(0, 0)]);
+    assert_eq!(scalar_matches(&da, &db, 8, just_below), vec![(0, 0)]);
 }
 
 /// A box is followed by the transform its own matches agree on, whatever a minority of wrong

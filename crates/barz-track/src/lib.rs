@@ -156,29 +156,97 @@ pub fn describe(grid: &[f32], channels: usize, height: usize, width: usize, at: 
     out
 }
 
+/// Scores `R` rows of `a` (`i0..i0 + R`) against panels `panels` of channel-major
+/// `packed_b`, updating `best_of_a` and `best_of_b` in exact increasing `i` and `j` order.
+fn score_rows<const R: usize, const PANEL: usize>(
+    rows: [&[f64]; R],
+    packed_b: &[[f64; PANEL]],
+    i0: usize,
+    panels: std::ops::Range<usize>,
+    best_of_a: &mut [(usize, f64)],
+    best_of_b: &mut [(usize, f64)],
+) {
+    let channels = rows[0].len();
+    let nb = best_of_b.len();
+    let mut best: [(usize, f64); R] = std::array::from_fn(|r| best_of_a[r]);
+    for p in panels {
+        let j0 = p * PANEL;
+        let len = (nb - j0).min(PANEL);
+        let panel = &packed_b[p * channels..(p + 1) * channels];
+        let mut acc = [[0.0f64; PANEL]; R];
+        for (k, &bk) in panel.iter().enumerate() {
+            for r in 0..R {
+                let ak = rows[r][k];
+                for lane in 0..PANEL {
+                    acc[r][lane] += ak * bk[lane];
+                }
+            }
+        }
+        for (lane, best_b) in best_of_b[j0..j0 + len].iter_mut().enumerate() {
+            let j = j0 + lane;
+            let (mut bj_i, mut bj_s) = *best_b;
+            for r in 0..R {
+                let sim = acc[r][lane];
+                if sim > best[r].1 {
+                    best[r] = (j, sim);
+                }
+                if sim > bj_s {
+                    bj_s = sim;
+                    bj_i = i0 + r;
+                }
+            }
+            *best_b = (bj_i, bj_s);
+        }
+    }
+    best_of_a.copy_from_slice(&best);
+}
+
 /// The pairs `(i, j)` of two images' descriptors that are each other's nearest neighbour and
-/// at least `min_similarity` alike, by `i`. Each of `a` and `b` is `channels` values a
+/// above `min_similarity` alike, by `i`. Each of `a` and `b` is `channels` values a
 /// keypoint, unit length.
 pub fn matches(a: &[f64], b: &[f64], channels: usize, min_similarity: f64) -> Vec<(usize, usize)> {
     let (na, nb) = (a.len() / channels, b.len() / channels);
     if na == 0 || nb == 0 {
         return vec![];
     }
+    // Pack `b` channel-major in panels of 8 descriptors so SIMD runs across independent
+    // pairs while each dot product still sums `0..channels` in its original scalar order
+    // (bit-identical to the scalar loop, full tiles and tails alike).
+    const PANEL: usize = 8;
+    const PANEL_BLOCK: usize = 16; // 16 * 64 * 8 * 8 B = 64 KiB at 64 channels.
+    let panels = nb.div_ceil(PANEL);
+    let mut packed = vec![[0.0f64; PANEL]; panels * channels];
+    for p in 0..panels {
+        let j0 = p * PANEL;
+        let len = (nb - j0).min(PANEL);
+        let dst = &mut packed[p * channels..(p + 1) * channels];
+        for lane in 0..len {
+            let src = &b[(j0 + lane) * channels..(j0 + lane + 1) * channels];
+            for k in 0..channels {
+                dst[k][lane] = src[k];
+            }
+        }
+    }
     // For each of a its best of b, and for each of b its best of a: the first of equals.
     let mut best_of_a = vec![(0usize, f64::NEG_INFINITY); na];
     let mut best_of_b = vec![(0usize, f64::NEG_INFINITY); nb];
-    for i in 0..na {
-        let da = &a[i * channels..(i + 1) * channels];
-        for j in 0..nb {
-            let db = &b[j * channels..(j + 1) * channels];
-            let similarity: f64 = da.iter().zip(db).map(|(x, y)| x * y).sum();
-            if similarity > best_of_a[i].1 {
-                best_of_a[i] = (j, similarity);
-            }
-            if similarity > best_of_b[j].1 {
-                best_of_b[j] = (i, similarity);
-            }
+    let mut p0 = 0;
+    while p0 < panels {
+        let p_end = (p0 + PANEL_BLOCK).min(panels);
+        let mut i = 0;
+        while i + 2 <= na {
+            let rows = [
+                &a[i * channels..(i + 1) * channels],
+                &a[(i + 1) * channels..(i + 2) * channels],
+            ];
+            score_rows::<2, PANEL>(rows, &packed, i, p0..p_end, &mut best_of_a[i..i + 2], &mut best_of_b);
+            i += 2;
         }
+        if i < na {
+            let rows = [&a[i * channels..(i + 1) * channels]];
+            score_rows::<1, PANEL>(rows, &packed, i, p0..p_end, &mut best_of_a[i..i + 1], &mut best_of_b);
+        }
+        p0 = p_end;
     }
     (0..na)
         .filter_map(|i| {

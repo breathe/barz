@@ -637,7 +637,10 @@ published network in PyTorch. It runs on the GPU in full precision.
 - `keypoints`: the heatmap's local maxima over 5 x 5 above 0.1, the strongest 1024, ties in
   row order;
 - `describe`: the grid read bilinearly at each keypoint, unit length;
-- `matches`: mutual nearest neighbours above 0.8;
+- `matches`: mutual nearest neighbours above 0.8, the second image's descriptors packed
+  channel-major in panels of 8 and scored two rows of the first at a time in 16-panel
+  blocks (64 KiB at 64 channels) so SIMD runs across independent pairs while each dot
+  product sums channels in order;
 - `Tracker::follow`: each box drawn on the reference is placed in another image by the
   similarity (scale, turn, shift) most matches inside it agree on, fitted to two matches at a
   time from a fixed generator 200 times, then refitted to all within 6 pixels; with fewer

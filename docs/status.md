@@ -36,8 +36,9 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Local features and tracking
 
-- **LiftFeat's matching is one thread in f64**, the larger part of a GPU frame on the
-  iPhone; several threads or f32 wanted.
+- **LiftFeat's matching on the iPhone is not yet measured after vectorizing**, so whether
+  single-thread f64 keeps it a small part of a GPU frame there is unconfirmed
+  (decisions.md, 2026-12-23).
 
 ## Correctness
 

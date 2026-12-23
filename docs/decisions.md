@@ -845,6 +845,43 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   the pinned commit (the repository has no LICENSE file). It runs on the GPU in full
   precision: in fp16 the heatmap was 0.13 from PyTorch's and one box landed 7 pixels off.
   Measured at `96e394b` on the M5 Mac; command unknown.
+- **2026-12-23 — LiftFeat's matching stays single-threaded in f64, packed channel-major in
+  2 × 8 panels.** On `BARZ_LIFTFEAT_TESTDATA` (480 × 640, 1,024 × 1,024 × 64) on the idle
+  M5, `matches` was 97% of `Tracker::follow` (12.30 of 12.67 ms; `keypoints` 0.25 ms,
+  `describe` 0.11 ms, RANSAC 0.37 ms). Packing the second image's descriptors channel-major
+  in panels of 8 (512 KiB at 1,024 × 64) and scoring two rows of the first at a time in
+  16-panel blocks (64 KiB at 64 channels) lets SIMD run across independent pairs while every
+  dot product still accumulates `0..channels` in its original scalar order with plain `*`
+  and `+` — preserving the scalar reduction order and tie-breaking across tiles and tails
+  (verified against the scalar loop on cancellation, threshold-equality, and
+  straddling-duplicate tests, and emitting NEON `fmul.2d`/`fadd.2d` with no register spills
+  on the M5). Thirty runs of `matches` after three warm-up runs on the idle M5 (including
+  packing; every variant gave all 279 reference pairs):
+
+  | variant | median (min–max) | speedup |
+  |---|---|---|
+  | scalar f64 (before) | 12.29 ms (12.23–12.40) | 1.00× |
+  | horizontal 4-lane f64 (1 thread) | 17.01 ms (16.93–17.07) | 0.72× |
+  | channel-major 1 × 8 f64 (1 thread) | 5.11 ms (5.08–5.17) | 2.41× |
+  | channel-major 2 × 8 f64 (1 thread) | 4.43 ms (4.41–4.47) | 2.77× |
+  | channel-major 4 × 8 f64 (1 thread) | 4.72 ms (4.69–4.76) | 2.60× |
+  | channel-major 4 × 8 f64 (2 threads) | 2.42 ms (2.41–2.44) | 5.08× |
+  | channel-major 4 × 8 f64 (4 threads) | 1.26 ms (1.25–1.27) | 9.78× |
+  | channel-major 4 × 8 f32 (1 thread) | 2.43 ms (2.42–2.47) | 5.05× |
+
+  On the test pair the closest best-against-second-best margin is 1.17e-5 (and 2.87e-4 to
+  `min_similarity`), where `f32` shifts scores by up to 3.85e-7; keeping `f64` in exact
+  channel order avoids any borderline drift. Both 2-row pairs and an odd tail row share one
+  generic kernel (`score_rows::<R, 8>`), so 2 × 8 adds no second kernel over 1 × 8 while
+  saving 0.67 ms. The iPhone 16 Pro's time is unknown until measured on the phone, and
+  threads are held in reserve until then so matching does not compete with camera, encoder
+  and UI cores unless needed (`status.md`).
+  Measured at the commit adding this entry (`git log -S 'packed channel-major in' --
+  docs/decisions.md`) on the M5 Mac, idle: the variant table and margins are historical
+  measurements from a temporary benchmark over `907b467` that was not kept; end-to-end
+  `Tracker::follow` is measured by `BARZ_LIFTFEAT_TESTDATA=$(nix build --no-link
+  --print-out-paths .#liftfeat-litert) cargo run --release -p barz-track --example
+  liftfeat_bench -- cpu` and reference parity by `provable run tests.barz-track`.
 
 ## Correctness and references
 
