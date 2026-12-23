@@ -381,17 +381,28 @@
         );
 
       # Only what the crates read, so editing docs or Nix files builds nothing.
+      cargoFiles = nixpkgs.lib.fileset.unions [
+        ./Cargo.toml
+        ./Cargo.lock
+        ./rustfmt.toml
+        ./.config/nextest.toml
+        ./crates
+        ./apps/camera/core
+      ];
       cargoSrc = nixpkgs.lib.fileset.toSource {
         root = ./.;
-        fileset = nixpkgs.lib.fileset.unions [
-          ./Cargo.toml
-          ./Cargo.lock
-          ./rustfmt.toml
-          ./.config/nextest.toml
-          ./crates
-          ./apps/camera/core
-        ];
+        fileset = cargoFiles;
       };
+
+      # Cargo's configuration for the vendored dependencies, for a check with no network.
+      cargoSources =
+        pkgs:
+        let
+          vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
+        in
+        pkgs.runCommand "barz-cargo-sources.toml" { } ''
+          sed 's|directory = "cargo-vendor-dir"|directory = "${vendor}"|' ${vendor}/.cargo/config.toml > $out
+        '';
 
       # What barz for iOS is built from: the crates, the applications with their Swift, and
       # the scripts that build and run them.
@@ -565,10 +576,7 @@
         // pkgs.lib.optionalAttrs (android pkgs != { }) {
           android-build =
             let
-              vendor = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
-              crates = pkgs.runCommand "barz-cargo-sources.toml" { } ''
-                sed 's|directory = "cargo-vendor-dir"|directory = "${vendor}"|' ${vendor}/.cargo/config.toml > $out
-              '';
+              crates = cargoSources pkgs;
             in
             provable.lib.check {
               shell = self.devShells.${system pkgs}.android;
@@ -586,6 +594,76 @@
               timeout = 3600;
             };
         }
+        # Qwen4's conversations under each history, written down on the GPU by one check and
+        # scored by another from what the first wrote: about half an hour, then a moment. Run
+        # when named: `provable prove history-score` records only if what the recording is made
+        # from changed. The scorer and the tests are no part of that.
+        // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.isDarwin && converters pkgs ? litert-torch-tiny) (
+          let
+            crates = cargoSources pkgs;
+            history =
+              script: more:
+              provable.lib.check (
+                {
+                  shell = self.devShells.${system pkgs}.checks;
+                  command = [
+                    (pkgs.writeShellScript "barz-history" ''
+                      set -euo pipefail
+                      example() {
+                        cargo build --release --config ${crates} --offline -p barz-agent --example "$1"
+                      }
+                      ${script}
+                    '')
+                  ];
+                  cache = [ "CARGO_TARGET_DIR" ];
+                  on.named = true;
+                }
+                // more
+              );
+          in
+          {
+            history-recording =
+              history
+                ''
+                  example history_bench
+                  record() {
+                    "$CARGO_TARGET_DIR/release/examples/history_bench" "$BARZ_QWEN4_HF" "$OUT/$1.jsonl" 4 "$2" \
+                      everything,drop-65,note
+                  }
+                  export BARZ_LEAK_TESTS=1
+                  record plain 8192
+                  BARZ_THINKING=256 record think 8448
+                ''
+                {
+                  inputs = nixpkgs.lib.fileset.toSource {
+                    root = ./.;
+                    fileset = nixpkgs.lib.fileset.difference cargoFiles (
+                      nixpkgs.lib.fileset.unions [
+                        ./crates/barz-agent/examples/history_score
+                        ./crates/barz-agent/tests
+                      ]
+                    );
+                  };
+                  env.BARZ_QWEN4_HF = (testEnv pkgs).BARZ_QWEN4_HF;
+                  gpu = true;
+                  exclusive = [ "gpu" ];
+                  outputs = "OUT";
+                  timeout = 7200;
+                };
+            history-score =
+              history
+                ''
+                  example history_score
+                  "$CARGO_TARGET_DIR/release/examples/history_score" "$RECORDING"/*.jsonl | tee "$TABLES/history.md"
+                ''
+                {
+                  inputs = cargoSrc;
+                  consumes.RECORDING = "history-recording";
+                  outputs = "TABLES";
+                  timeout = 3600;
+                };
+          }
+        )
         # barz for iOS, on the Mac. Host checks: Xcode's compiler, linker and SDKs are the
         # machine's, and so is the phone.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {

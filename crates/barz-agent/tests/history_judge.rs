@@ -4,6 +4,8 @@
 
 #[path = "../examples/history_score/judge.rs"]
 mod judge;
+#[path = "../examples/history_score/table.rs"]
+mod table;
 
 use judge::Verdict::{Abstained, Contradicted, Fabricated, Failed, Right, Unclear};
 use judge::{Question, judge, verdict};
@@ -215,4 +217,48 @@ fn a_denial_of_what_did_not_happen_is_no_contradiction() {
         Some(Contradicted),
         "it was said, and no tool is asked"
     );
+}
+
+/// One conversation of Qwen4's under three histories, not thinking and thinking, as
+/// `history_bench` wrote it without what the scorer does not read (the windows, what the tools
+/// returned and what the cache was given).
+const KEPT: [(&str, &str); 2] = [
+    (
+        include_str!("history/plain.jsonl"),
+        include_str!("history/plain.table.md"),
+    ),
+    (
+        include_str!("history/think.jsonl"),
+        include_str!("history/think.table.md"),
+    ),
+];
+
+#[test]
+fn a_kept_transcript_scores_as_it_did() {
+    for (transcript, scored) in KEPT {
+        let transcript = table::Transcript::read(transcript).unwrap();
+        assert_eq!(transcript.settings["family"], "qwen4");
+        assert_eq!(transcript.table(), scored);
+    }
+}
+
+#[test]
+fn a_transcript_that_is_not_whole_is_refused() {
+    let refused = |text: &str| table::Transcript::read(text).err().expect("refused");
+    let whole = KEPT[0].0;
+    let lines: Vec<&str> = whole.lines().collect();
+    // Stopped between two turns, within one, before the first, and with one lost midway.
+    assert!(refused(&lines[..lines.len() - 1].join("\n")).starts_with("not whole"));
+    assert!(refused(&whole[..whole.len() - 20]).starts_with("line 76"));
+    assert!(refused(lines[0]).starts_with("not whole"));
+    assert!(refused("").starts_with("no settings"));
+    assert!(refused(&[&lines[..9], &lines[10..]].concat().join("\n")).starts_with("not whole"));
+    assert!(refused(&format!("{whole}{}\n", lines[1])).starts_with("1 turns more"));
+}
+
+#[test]
+fn the_answers_of_one_verdict_are_read_out() {
+    let answers = table::Transcript::read(KEPT[0].0).unwrap().answers("fabricated");
+    assert_eq!(answers.matches("fabricated [note 1 ").count(), 2, "{answers}");
+    assert_eq!(answers.lines().count(), 6, "{answers}");
 }

@@ -517,6 +517,13 @@ fn main() {
     if leak_tests {
         tools.push(leak_test.clone());
     }
+    let run: Vec<_> = histories(positions)
+        .into_iter()
+        .filter(|(name, ..)| {
+            only.as_deref()
+                .is_none_or(|only| only.split(',').any(|only| only == *name))
+        })
+        .collect();
     let mut write = |line: Value| writeln!(transcript, "{line}").unwrap();
     write(json!({
         "settings": {
@@ -531,18 +538,15 @@ fn main() {
             "named_rows": named_rows,
             "longer": longer,
             "leak_tests": leak_tests,
+            // The turns' lines that follow, by which one cut short is known.
+            "histories": run.iter().map(|(name, ..)| *name).collect::<Vec<_>>(),
+            "turns": turns(0, longer, leak_tests).len(),
         },
         "system": system,
         "tools": tools,
     }));
 
-    for (name, max, history) in histories(positions) {
-        if only
-            .as_deref()
-            .is_some_and(|only| only.split(',').all(|only| only != name))
-        {
-            continue;
-        }
+    for (name, max, history) in run {
         for c in conversations.clone() {
             let format: Box<dyn Format> = match family {
                 Family::Gemma4 => Box::new(Gemma4::new(tokenizer(), None, 280).thinking_tokens(thinking)),

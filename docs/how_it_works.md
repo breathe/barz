@@ -871,6 +871,14 @@ test host above; on Android they are built for a device.
   the XCFrameworks, the camera app built from them with `xcodebuild` (unsigned, so it needs
   no team), and every test binary built for a device. A commit that no longer builds for
   iOS, in Rust or in Swift, does not land.
+- **`history-recording` and `history-score`**, run when named (`provable prove
+  history-score`), on the Mac: what each history costs Qwen4's answers. The first has the model
+  talk through four conversations under each, not thinking and thinking, and its output is the
+  transcripts; the second reads them and runs no model. So a change to the scorer scores the
+  same transcripts again, and only one to what they are made from (the crates, but not the
+  scorer or `barz-agent`'s tests) takes the half hour. The scorer refuses a transcript cut
+  short: its first line says which turns follow. Two of one conversation each are kept in
+  `crates/barz-agent/tests/history`, with their tables, and scored in every run of the tests.
 - **`ios-tests`**, run when named (`provable prove ios-tests`), a host check: the tests on
   the phone. It holds the machine's `iphone` lock, and without a phone attached and unlocked
   it says "not now" and fails nothing. The gate does not require it: a commit would

@@ -694,6 +694,11 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   HF_DIR TRANSCRIPT 8 8192 drop-65,note`, and `16384`; with `BARZ_LONGER=14` over `4`; with
   `BARZ_LEAK_TESTS=1`; `everything` for the last column; thinking, `BARZ_THINKING=256` and 256
   positions more. Then `history_score`.
+- **2026-12-23 — The recording and the scoring are two checks, neither required to land.** The
+  recording holds the GPU for half an hour and changes with nearly any change to the crates, so
+  `main` does not wait for it; what `main` does require is that the scorer still says of two
+  kept transcripts what it said. The transcripts are kept without the windows and the tools'
+  results, which the scorer does not read: 60 KB where the recordings are megabytes.
 - **2026-12-22 — A history's window is held to the photos and the calls themselves.** The check of
   what a history leaves counted a message's images, so an application's own could show another
   photo in the turn in progress; and it passed over a tool call without an id, or two under
