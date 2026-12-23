@@ -878,7 +878,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   and UI cores unless needed (`status.md`).
   Measured at the commit adding this entry (`git log -S 'packed channel-major in' --
   docs/decisions.md`) on the M5 Mac, idle: the variant table and margins are historical
-  measurements from a temporary benchmark over `907b467` that was not kept; end-to-end
+  measurements from a temporary benchmark over `dc609e0` that was not kept; end-to-end
   `Tracker::follow` is measured by `BARZ_LIFTFEAT_TESTDATA=$(nix build --no-link
   --print-out-paths .#liftfeat-litert) cargo run --release -p barz-track --example
   liftfeat_bench -- cpu` and reference parity by `provable run tests.barz-track`.
@@ -1153,10 +1153,13 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   ahead adds nothing above noise and was dropped; GPU choice alone keeps the +2.6% to +4.3%
   gain on the two unconstrained cases (with no clear gain under `ToolGrammar`) and adds no
   extra cache state.
+  A second run, by the bench that is kept (three rounds, after its long prompts), has the
+  medians the same way round and does not confirm the size: greedy 61.9 (58.8–62.3) against
+  60.3 (59.7–62.1), sampled 58.7 (55.9–60.1) against 58.2 (58.1–58.6), the ranges overlapping.
   Measured at the commit adding this entry (`git log -S 'and does not decode ahead' --
   docs/decisions.md`) on the M5 Mac, idle: the 5-round table (including `ToolGrammar` and
   the dropped decode-ahead variant) and the 16,384-position memory check are historical
-  measurements from a temporary benchmark over `f186b9a` that was not kept. A related
+  measurements from a temporary benchmark over `352a88c` that was not kept. A related
   two-way comparison (CPU against GPU-only, 3 rounds, greedy, sampled top-64/0.95, and
   sampled with 4 banned tokens) is kept in `cargo run --release -p barz-gen --example
   qwen4_mlx_bench -- HF_DIR q8`; `provable run tests-gpu.barz-gen.qwen4_mlx` checks token
