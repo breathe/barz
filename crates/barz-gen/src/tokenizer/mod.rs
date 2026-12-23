@@ -116,4 +116,44 @@ impl Tokenizer {
             Format::Hf(t) => t.decode(ids),
         }
     }
+
+    /// Control and added special pieces this tokenizer recognises directly in text.
+    pub fn special_pieces(&self) -> Vec<&str> {
+        match &self.0 {
+            Format::SentencePiece(t) => t.special_pieces(),
+            Format::Hf(t) => t.special_pieces(),
+        }
+    }
+
+    /// The first reserved (control or media) piece that appears in `text`, if any: every
+    /// [`special_pieces`](Self::special_pieces) entry plus any piece in `extra` that is in
+    /// the vocabulary (needed for SentencePiece models that mark structural tokens as
+    /// user-defined alongside ordinary whitespace/HTML). At the leftmost match, prefers the
+    /// longest piece.
+    pub fn special_in<'a>(&'a self, text: &str, extra: &[&'a str]) -> Option<&'a str> {
+        let mut best: Option<(usize, &'a str)> = None;
+        let consider = |best: &mut Option<(usize, &'a str)>, piece: &'a str| {
+            if piece.is_empty() {
+                return;
+            }
+            if let Some(at) = text.find(piece) {
+                let better = match *best {
+                    None => true,
+                    Some((best_at, best_piece)) => at < best_at || (at == best_at && piece.len() > best_piece.len()),
+                };
+                if better {
+                    *best = Some((at, piece));
+                }
+            }
+        };
+        for piece in self.special_pieces() {
+            consider(&mut best, piece);
+        }
+        for &piece in extra {
+            if self.piece_to_id(piece).is_some() {
+                consider(&mut best, piece);
+            }
+        }
+        best.map(|(_, piece)| piece)
+    }
 }

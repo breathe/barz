@@ -115,6 +115,15 @@ impl SentencePiece {
         self.piece(id).map(|p| p.piece.as_str())
     }
 
+    /// Control pieces of this model (matched whole when `with_control_pieces_in_text` is on).
+    pub(crate) fn special_pieces(&self) -> Vec<&str> {
+        self.pieces
+            .iter()
+            .filter(|p| p.kind == PieceType::Control)
+            .map(|p| p.piece.as_str())
+            .collect()
+    }
+
     /// Encodes `text`, adding no beginning or end of sequence.
     pub fn encode(&self, text: &str) -> Vec<TokenId> {
         let normalized = self.normalize(text);

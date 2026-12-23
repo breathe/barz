@@ -60,6 +60,45 @@ impl std::error::Error for Error {}
 /// The pieces a turn stops at: the end of a turn, and the end of text.
 pub const STOP: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
 
+/// Qwen4's control, media and structural token pieces, used with [`Tokenizer::special_in`]
+/// beside the tokenizer's own special/added pieces so SentencePiece bundles catch the same
+/// tokens as Hugging Face `tokenizer.json`.
+pub const CONTROL_PIECES: &[&str] = &[
+    "<|endoftext|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|object_ref_start|>",
+    "<|object_ref_end|>",
+    "<|box_start|>",
+    "<|box_end|>",
+    "<|quad_start|>",
+    "<|quad_end|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|vision_pad|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<tool_call>",
+    "</tool_call>",
+    "<tool_response>",
+    "</tool_response>",
+    "<think>",
+    "</think>",
+    "<|audio_start|>",
+    "<|audio_end|>",
+    "<tts_pad>",
+    "<tts_text_bos>",
+    "<tts_text_eod>",
+    "<tts_text_bos_single>",
+    "<|audio_pad|>",
+    "<|fim_prefix|>",
+    "<|fim_middle|>",
+    "<|fim_suffix|>",
+    "<|fim_pad|>",
+    "<|repo_name|>",
+    "<|file_sep|>",
+];
+
 /// How the model's system turn tells it to call a tool.
 const HOW_TO_CALL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n\
                            <function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n\
@@ -71,12 +110,24 @@ fn format_content(content: &Content, out: &mut String) {
         Content::None => {}
         Content::Text(text) => out.push_str(text),
         Content::Parts(parts) => {
+            let start = out.len();
             for part in parts {
                 match part {
                     Part::Text(text) => out.push_str(text),
+                    Part::Ephemeral(_) => {}
                     Part::Image => out.push_str("<|vision_start|><|image_pad|><|vision_end|>"),
                     Part::Video => out.push_str("<|vision_start|><|video_pad|><|vision_end|>"),
                     Part::Audio => out.push_str("<|audio_start|><|audio_pad|><|audio_end|>"),
+                }
+            }
+            for part in parts {
+                if let Part::Ephemeral(text) = part
+                    && !text.is_empty()
+                {
+                    if out.len() > start {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(text);
                 }
             }
         }
@@ -500,5 +551,87 @@ mod tests {
         assert_eq!(tool_result("[1,2]"), "[1, 2]");
         assert_eq!(tool_result("21"), "21");
         assert_eq!(tool_result("12:00"), "12:00");
+    }
+
+    #[test]
+    fn ephemeral_parts_render_last_and_match_plain_messages_once_dropped() {
+        let with_parts = |parts: Vec<Part>| Conversation {
+            messages: vec![Message {
+                content: Content::Parts(parts),
+                ..Message::text(Role::User, "")
+            }],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        };
+        // Ephemeral renders last even when placed before media and text.
+        let ordered = render(&with_parts(vec![
+            Part::Ephemeral("Passage A".into()),
+            Part::Image,
+            Part::Text("What is this?".into()),
+            Part::Ephemeral("Passage B".into()),
+        ]))
+        .unwrap();
+        assert!(
+            ordered.contains(
+                "<|vision_start|><|image_pad|><|vision_end|>What is this?\n\nPassage A\n\nPassage B<|im_end|>"
+            ),
+            "{ordered}"
+        );
+        // Photo with empty text and an ephemeral passage.
+        let photo_only = render(&with_parts(vec![
+            Part::Image,
+            Part::Text(String::new()),
+            Part::Ephemeral("Passage A".into()),
+        ]))
+        .unwrap();
+        assert!(
+            photo_only.contains("<|vision_start|><|image_pad|><|vision_end|>\n\nPassage A<|im_end|>"),
+            "{photo_only}"
+        );
+        // Dropped ephemeral renders byte-for-byte like a message that never had any.
+        let dropped = render(&with_parts(vec![Part::Text("Hello".into())])).unwrap();
+        let plain = render(&Conversation {
+            messages: vec![Message::text(Role::User, "Hello")],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        })
+        .unwrap();
+        assert_eq!(dropped, plain);
+        let photo_dropped = render(&with_parts(vec![Part::Image, Part::Text(String::new())])).unwrap();
+        let photo_plain = render(&with_parts(vec![Part::Image])).unwrap();
+        assert_eq!(photo_dropped, photo_plain);
+
+        // Literal VIDEO_MARK in an ephemeral passage is refused by prompt_with_images when
+        // no video was provided.
+        let tok_json = r#"{
+            "model": {
+                "type": "BPE",
+                "vocab": {"<|im_end|>": 0, "<|endoftext|>": 1, "<|image_pad|>": 2, "<|video_pad|>": 3},
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 0, "content": "<|im_end|>", "special": true},
+                {"id": 1, "content": "<|endoftext|>", "special": true},
+                {"id": 2, "content": "<|image_pad|>", "special": true},
+                {"id": 3, "content": "<|video_pad|>", "special": true}
+            ],
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "."}, "behavior": "Isolated", "invert": false},
+                    {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
+                ]
+            },
+            "decoder": {"type": "ByteLevel"}
+        }"#;
+        let tokenizer = Tokenizer::from_hf_json(tok_json.as_bytes()).unwrap();
+        let err = prompt_with_images(
+            &with_parts(vec![Part::Text("q".into()), Part::Ephemeral(VIDEO_MARK.into())]),
+            &tokenizer,
+            &[],
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.0.contains("1 video parts"), "{err}");
     }
 }

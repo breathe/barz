@@ -319,6 +319,10 @@ impl HfBpe {
             .ok_or(Error::UnknownId(id))
     }
 
+    pub(crate) fn special_pieces(&self) -> Vec<&str> {
+        self.added.iter().map(|(s, _)| s.as_str()).collect()
+    }
+
     pub(crate) fn encode(&self, text: &str) -> Vec<TokenId> {
         let mut ids = Vec::new();
         let mut rest = text;

@@ -225,3 +225,33 @@ fn a_cache_cut_back_keeps_no_trace_of_what_went_on_the_gpu() {
     let (mut lm, tokenizer) = barz_testing::on_gpu_hardware(|| load(Device::Gpu));
     cut_back::assert_cut_back_leaves_no_trace(&mut lm, &tokenizer, 1e-6);
 }
+
+#[test]
+fn bundle_tokenizer_catches_all_gemma4_control_pieces_and_allows_ordinary_html() {
+    if absent("BARZ_GEMMA4_BUNDLE") {
+        return;
+    }
+    let bundle = Bundle::open(barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
+    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
+    let mut checked = 0;
+    for &piece in gemma4::CONTROL_PIECES {
+        if tokenizer.piece_to_id(piece).is_some() {
+            assert_eq!(
+                tokenizer.special_in(&format!("before {piece} after"), gemma4::CONTROL_PIECES),
+                Some(piece)
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 20,
+        "expected Gemma 4 control pieces in bundle, got {checked}"
+    );
+    assert_eq!(
+        tokenizer.special_in(
+            "ordinary text\n<table><tr><td>1</td></tr></table>",
+            gemma4::CONTROL_PIECES
+        ),
+        None
+    );
+}

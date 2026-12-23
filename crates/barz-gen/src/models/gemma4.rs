@@ -63,6 +63,36 @@ pub const IMAGE: TokenId = 258_880;
 /// `<image|>`: where an image's soft tokens end.
 pub const END_IMAGE: TokenId = 258_882;
 
+/// Gemma 4's control and media token pieces, used with [`Tokenizer::special_in`] so
+/// SentencePiece bundles (which mark most of these `UserDefined` alongside ordinary HTML and
+/// whitespace) reject the same structural markers as Hugging Face `tokenizer.json`.
+pub const CONTROL_PIECES: &[&str] = &[
+    "<pad>",
+    "<eos>",
+    "<bos>",
+    "<unk>",
+    "<mask>",
+    "<|tool>",
+    "<tool|>",
+    "<|tool_call>",
+    "<tool_call|>",
+    "<|tool_response>",
+    "<tool_response|>",
+    "<|\"|>",
+    "<|think|>",
+    "<|channel>",
+    "<channel|>",
+    "<|turn>",
+    "<turn|>",
+    "<|image>",
+    "<|audio>",
+    "<|image|>",
+    "<|audio|>",
+    "<image|>",
+    "<audio|>",
+    "<|video|>",
+];
+
 /// A rendered and tokenized prompt with each `<|image|>` (one per image part, as [`render`]
 /// writes them) expanded as transformers' `Gemma4Processor` does: `<|image>`, the image's soft
 /// tokens, `<image|>`, with nothing around them. `images` gives each image's soft-token
@@ -119,13 +149,19 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
             match &messages[0].content {
                 Content::Text(t) => out.push_str(py::strip(t)),
                 Content::Parts(parts) => {
-                    for part in parts {
+                    for part in parts.iter().filter(|p| !matches!(p, Part::Ephemeral(_))) {
                         let text = match part {
                             Part::Text(t) => t.as_str(),
                             _ => "",
                         };
                         out.push_str(py::strip(text));
                         out.push(' ');
+                    }
+                    for part in parts {
+                        if let Part::Ephemeral(t) = part {
+                            out.push_str(py::strip(t));
+                            out.push(' ');
+                        }
                     }
                 }
                 Content::None => {}
@@ -209,13 +245,23 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
                 match &follow.content {
                     Content::Text(t) => out.push_str(&tool_response(&name, &Value::String(t.clone()))?),
                     Content::Parts(parts) => {
-                        let text: String = parts
+                        let mut text: String = parts
                             .iter()
                             .filter_map(|p| match p {
                                 Part::Text(t) => Some(t.as_str()),
                                 _ => None,
                             })
                             .collect();
+                        for part in parts {
+                            if let Part::Ephemeral(t) = part
+                                && !t.is_empty()
+                            {
+                                if !text.is_empty() {
+                                    text.push_str("\n\n");
+                                }
+                                text.push_str(t);
+                            }
+                        }
                         out.push_str(&tool_response(&name, &Value::String(text))?);
                         for part in parts {
                             out.push_str(placeholder(part));
@@ -230,13 +276,28 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
 
         let content = match &message.content {
             Content::Text(t) => text_of(role, t),
-            Content::Parts(parts) => parts
-                .iter()
-                .map(|p| match p {
-                    Part::Text(t) => text_of(role, t),
-                    media => placeholder(media).to_string(),
-                })
-                .collect(),
+            Content::Parts(parts) => {
+                let mut rendered = String::new();
+                for part in parts {
+                    match part {
+                        Part::Text(t) => rendered.push_str(&text_of(role, t)),
+                        Part::Ephemeral(_) => {}
+                        media => rendered.push_str(placeholder(media)),
+                    }
+                }
+                for part in parts {
+                    if let Part::Ephemeral(t) = part {
+                        let piece = text_of(role, t);
+                        if !piece.is_empty() {
+                            if !rendered.is_empty() {
+                                rendered.push_str("\n\n");
+                            }
+                            rendered.push_str(&piece);
+                        }
+                    }
+                }
+                rendered
+            }
             Content::None => String::new(),
         };
         out.push_str(&content);
@@ -270,7 +331,7 @@ fn placeholder(part: &Part) -> &'static str {
         Part::Image => "<|image|>",
         Part::Audio => "<|audio|>",
         Part::Video => "<|video|>",
-        Part::Text(_) => "",
+        Part::Text(_) | Part::Ephemeral(_) => "",
     }
 }
 
@@ -775,5 +836,74 @@ mod tests {
         let r = parse_response("<|tool_call>call:f{x:1}<tool_call|><|tool_response>").unwrap();
         assert_eq!(r.tool_calls[0].arguments.as_ref().unwrap()["x"], json!(1));
         assert!(parse_response("<|tool_call>call:f{x:1}").is_err());
+    }
+
+    #[test]
+    fn ephemeral_parts_render_last_and_match_plain_messages_once_dropped() {
+        let with_parts = |parts: Vec<Part>| Conversation {
+            messages: vec![Message {
+                content: Content::Parts(parts),
+                ..Message::text(Role::User, "")
+            }],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        };
+        // Ephemeral renders last even when placed before text or image, separated by \n\n.
+        let ordered = render(&with_parts(vec![
+            Part::Ephemeral("Passage A".into()),
+            Part::Image,
+            Part::Text("What is this?".into()),
+            Part::Ephemeral("Passage B".into()),
+        ]))
+        .unwrap();
+        assert_eq!(
+            ordered,
+            "<bos><|turn>user\n<|image|>What is this?\n\nPassage A\n\nPassage B<turn|>\n<|turn>model\n"
+        );
+        // Photo with empty text and an ephemeral passage.
+        let photo_only = render(&with_parts(vec![
+            Part::Image,
+            Part::Text(String::new()),
+            Part::Ephemeral("Passage A".into()),
+        ]))
+        .unwrap();
+        assert_eq!(
+            photo_only,
+            "<bos><|turn>user\n<|image|>\n\nPassage A<turn|>\n<|turn>model\n"
+        );
+        // Whitespace-only ephemeral adds no separator.
+        let blank_ephemeral = render(&with_parts(vec![
+            Part::Text("Hello".into()),
+            Part::Ephemeral("   ".into()),
+        ]))
+        .unwrap();
+        // Dropped ephemeral (Parts([Text])) renders byte-for-byte like Content::Text.
+        let dropped = render(&with_parts(vec![Part::Text("Hello".into())])).unwrap();
+        let plain = render(&Conversation {
+            messages: vec![Message::text(Role::User, "Hello")],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        })
+        .unwrap();
+        assert_eq!(dropped, plain);
+        assert_eq!(blank_ephemeral, plain);
+        // Dropped ephemeral on a photo + empty text matches a photo that never had any.
+        let photo_dropped = render(&with_parts(vec![Part::Image, Part::Text(String::new())])).unwrap();
+        let photo_plain = render(&with_parts(vec![Part::Image])).unwrap();
+        assert_eq!(photo_dropped, photo_plain);
+
+        // System turn and tool results also render Part::Ephemeral last.
+        let mut system = Message::text(Role::System, "");
+        system.content = Content::Parts(vec![Part::Ephemeral("extra".into()), Part::Text("base".into())]);
+        let sys_rendered = render(&Conversation {
+            messages: vec![system],
+            ..Conversation::default()
+        })
+        .unwrap();
+        assert_eq!(sys_rendered, "<bos><|turn>system\nbase extra <turn|>\n");
+
+        // A literal image placeholder inside an ephemeral passage produces an unmatched
+        // IMAGE token, which expand_images refuses.
+        assert!(expand_images(&[IMAGE], &[]).is_err());
     }
 }

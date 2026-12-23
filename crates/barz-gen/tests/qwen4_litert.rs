@@ -183,3 +183,30 @@ fn answers_and_runs_again((lm, tokenizer): (BundleLm, Tokenizer)) {
     let resumed = lm.decode_input(&next).unwrap().to_vec();
     assert!(resumed == uninterrupted, "a cache put back is the cache saved");
 }
+
+#[test]
+fn bundle_tokenizer_catches_all_qwen4_control_pieces_and_allows_ordinary_html() {
+    if absent("BARZ_QWEN4_BUNDLE") {
+        return;
+    }
+    let bundle = Bundle::open(barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm")).unwrap();
+    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
+    let mut checked = 0;
+    for &piece in qwen4::CONTROL_PIECES {
+        if tokenizer.piece_to_id(piece).is_some() {
+            assert_eq!(
+                tokenizer.special_in(&format!("before {piece} after"), qwen4::CONTROL_PIECES),
+                Some(piece)
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 27, "expected Qwen4 control pieces in bundle, got {checked}");
+    assert_eq!(
+        tokenizer.special_in(
+            "ordinary text\n<table><tr><td>1</td></tr></table>",
+            qwen4::CONTROL_PIECES
+        ),
+        None
+    );
+}

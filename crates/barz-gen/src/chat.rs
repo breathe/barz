@@ -44,6 +44,10 @@ pub enum Content {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
     Text(String),
+    /// Context attached to a message for its turn (such as retrieved passages), rendered
+    /// last in the message after its other parts and dropped from the window once no longer
+    /// needed (while kept verbatim in the transcript).
+    Ephemeral(String),
     Image,
     Audio,
     Video,

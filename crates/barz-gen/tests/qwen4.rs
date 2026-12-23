@@ -475,3 +475,26 @@ fn a_prompts_images_and_videos_stand_where_their_parts_were() {
     assert!(qwen4::prompt_with_images(&conversation, t, std::slice::from_ref(&image), &[]).is_err());
     assert!(qwen4::prompt_with_images(&conversation, t, &[image], &[video.clone(), video]).is_err());
 }
+
+#[test]
+fn special_in_catches_qwen4_control_and_media_tokens_but_allows_ordinary_text() {
+    use barz_gen::models::qwen4;
+    if absent("BARZ_QWEN4_TOKENIZER_TESTDATA") {
+        return;
+    }
+    let t = &*TOKENIZER;
+    for &piece in qwen4::CONTROL_PIECES {
+        assert!(t.piece_to_id(piece).is_some(), "{piece:?} missing from Qwen4 vocab");
+        assert_eq!(
+            t.special_in(&format!("before {piece} after"), qwen4::CONTROL_PIECES),
+            Some(piece)
+        );
+    }
+    assert_eq!(
+        t.special_in(
+            "ordinary text\n<table><tr><td>1</td></tr></table>",
+            qwen4::CONTROL_PIECES
+        ),
+        None
+    );
+}

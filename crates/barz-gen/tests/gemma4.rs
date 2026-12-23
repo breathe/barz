@@ -306,3 +306,23 @@ fn the_tool_grammar_refuses_schemas_it_cannot_constrain_fully() {
         assert!(ToolGrammar::new(&tools, &TOKENIZER).is_err(), "{what} was accepted");
     }
 }
+
+#[test]
+fn special_in_catches_gemma4_control_and_media_tokens_but_allows_ordinary_text() {
+    use barz_gen::models::gemma4::CONTROL_PIECES;
+    if absent("BARZ_GEMMA4_TOKENIZER_TESTDATA") {
+        return;
+    }
+    let t = &*TOKENIZER;
+    for &piece in CONTROL_PIECES {
+        assert!(t.piece_to_id(piece).is_some(), "{piece:?} missing from Gemma 4 vocab");
+        assert_eq!(
+            t.special_in(&format!("before {piece} after"), CONTROL_PIECES),
+            Some(piece)
+        );
+    }
+    assert_eq!(
+        t.special_in("ordinary text\n<table><tr><td>1</td></tr></table>", CONTROL_PIECES),
+        None
+    );
+}
