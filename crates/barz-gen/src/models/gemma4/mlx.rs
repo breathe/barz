@@ -25,8 +25,7 @@
 pub mod vision;
 
 use crate::causal_lm::{CausalLm, Choice, Error, Input, Result, Saved};
-use crate::constraint::Allowed;
-use crate::sampler::Sampler;
+use crate::models::mlx;
 use crate::tokenizer::TokenId;
 pub use barz_mlx::Device;
 use barz_mlx::{Array, Function, Mask, Quantized, Stream, dtype};
@@ -586,76 +585,6 @@ impl Gemma4Mlx {
         Ok(())
     }
 
-    /// The token `choice` chooses from `logits` (`[1, 1, vocabulary]`), as an array not yet
-    /// computed: `Choice::of` in MLX's operations, in 32-bit floats.
-    fn chosen(&self, logits: &Array, choice: &Choice<'_>) -> barz_mlx::Result<Array> {
-        let s = &self.s;
-        let logits = s.astype(&s.reshape(logits, &[-1])?, dtype::MLX_FLOAT32)?;
-        let ids = |tokens: &[TokenId]| {
-            // In id order, so equals resolve to the lowest id.
-            let mut ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-            ids.sort_unstable();
-            Array::from_i32(&ids, &[ids.len() as i32])
-        };
-        match choice.allowed {
-            Allowed::Any => self.picked(&logits, choice),
-            Allowed::Only([only]) => Ok(Array::from_i32(&[*only as i32], &[])),
-            Allowed::Only(allowed) => {
-                let allowed = ids(allowed);
-                let among = self.picked(&s.take(&logits, &allowed, 0)?, choice)?;
-                s.take(&allowed, &among, 0)
-            }
-            Allowed::AllBut([]) => self.picked(&logits, choice),
-            Allowed::AllBut(banned) => {
-                let never = Array::from_f32(&vec![f32::NEG_INFINITY; banned.len()], &[banned.len() as i32]);
-                self.picked(&s.put(&logits, &ids(banned), &never, 0)?, choice)
-            }
-        }
-    }
-
-    /// The index `choice`'s sampler picks among `logits`, a vector of 32-bit floats.
-    fn picked(&self, logits: &Array, choice: &Choice<'_>) -> barz_mlx::Result<Array> {
-        let s = &self.s;
-        let (temperature, top_k, top_p) = match *choice.sampler {
-            Sampler::Random {
-                temperature,
-                top_k,
-                top_p,
-                ..
-            } if temperature > 0.0 => (temperature, top_k, top_p),
-            _ => return s.argmax(logits, 0),
-        };
-        // The `top_k` largest, if there are more than that, then all of them from the
-        // largest down.
-        let count = logits.shape()[0];
-        let (among, logits) = if top_k > 0 && (top_k as i32) < count {
-            let largest = s.argpartition(&s.negative(logits)?, top_k as i32 - 1, 0)?;
-            let largest = s.slice(&largest, &[0], &[top_k as i32])?;
-            let logits = s.take(logits, &largest, 0)?;
-            (Some(largest), logits)
-        } else {
-            (None, logits.clone())
-        };
-        let order = s.argsort(&s.negative(&logits)?, 0)?;
-        let sorted = s.take(&logits, &order, 0)?;
-        let probabilities = s.softmax(&s.divide(&sorted, &Array::scalar(temperature))?, 0)?;
-        // The fewest whose probability reaches `top_p`: those before which it had not.
-        let reached = s.cumsum(&probabilities)?;
-        let kept = s.less(&s.subtract(&reached, &probabilities)?, &Array::scalar(top_p))?;
-        let zero = Array::scalar(0.0);
-        let mass = s.sum(&s.select(&kept, &probabilities, &zero)?)?;
-        // The first of them the draw, scaled to their probability, falls short of.
-        let target = s.multiply(&Array::scalar(choice.draw as f32), &mass)?;
-        let count_of = |condition: &Array| s.sum(&s.astype(condition, dtype::MLX_INT32)?);
-        let passed = count_of(&s.logical_and(&kept, &s.less_equal(&reached, &target)?)?)?;
-        let last = s.subtract(&count_of(&kept)?, &Array::from_i32(&[1], &[]))?;
-        let position = s.take(&order, &s.minimum(&passed, &last)?, 0)?;
-        match among {
-            Some(among) => s.take(&among, &position, 0),
-            None => Ok(position),
-        }
-    }
-
     /// `cached` with `new` (`[1, 1, count, width]`) written at positions `start..`, grown
     /// first if there is not room. The cache it replaces must be let go before it is
     /// computed, for MLX to write into that and not copy it.
@@ -898,10 +827,9 @@ impl CausalLm for Gemma4Mlx {
                 logits.expect("asked for")
             }
         };
-        // As the integers it is read back in, now: an operation made after the decoder
-        // ahead is started would wait behind it.
-        let next = self.chosen(&logits, choice).map_err(runtime)?;
-        let next = self.s.astype(&next, dtype::MLX_UINT32).map_err(runtime)?;
+        // Chosen as uint32 before the decoder ahead is started: any operation made after
+        // that would wait behind it.
+        let next = mlx::chosen(&self.s, &logits, choice).map_err(runtime)?;
         self.position = start + 1;
         // The choice started by itself, before the decoder ahead is: started with it, it
         // is read back only when a good part of that has been handed to the GPU too.
