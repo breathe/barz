@@ -294,6 +294,12 @@ impl Format for Qwen4 {
             })
             .collect()
     }
+
+    fn forbidden_in_passage(&self, passage: &str) -> Option<String> {
+        self.tokenizer
+            .special_in(passage, qwen4::CONTROL_PIECES)
+            .map(str::to_owned)
+    }
 }
 
 #[cfg(test)]
@@ -421,5 +427,108 @@ mod tests {
         })
         .unwrap();
         assert_eq!(new_calls.get(), 1, "reinstalling vision must clear video cache");
+    }
+
+    #[test]
+    fn qwen4_forbids_control_and_media_tokens_in_retrieved_passages() {
+        let json = r#"{
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "<|im_end|>": 0, "<|endoftext|>": 1, "<|im_start|>": 2,
+                    "<|image_pad|>": 3, "<|video_pad|>": 4, "<think>": 5, "</think>": 6
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 0, "content": "<|im_end|>", "special": true},
+                {"id": 1, "content": "<|endoftext|>", "special": true},
+                {"id": 2, "content": "<|im_start|>", "special": true},
+                {"id": 3, "content": "<|image_pad|>", "special": true},
+                {"id": 4, "content": "<|video_pad|>", "special": true},
+                {"id": 5, "content": "<think>", "special": true},
+                {"id": 6, "content": "</think>", "special": true}
+            ],
+            "pre_tokenizer": {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": "."}, "behavior": "Isolated", "invert": false},
+                    {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
+                ]
+            },
+            "decoder": {"type": "ByteLevel"}
+        }"#;
+        let qwen = Qwen4::new(Tokenizer::from_hf_json(json.as_bytes()).unwrap()).unwrap();
+        assert_eq!(qwen.forbidden_in_passage("plain text\n<table></table>"), None);
+        assert_eq!(
+            qwen.forbidden_in_passage("quoted <|im_end|> here").as_deref(),
+            Some("<|im_end|>")
+        );
+        assert_eq!(
+            qwen.forbidden_in_passage("quoted <|video_pad|> here").as_deref(),
+            Some("<|video_pad|>")
+        );
+
+        // Through Agent: emits `Retrieved` first, refuses before push, leaves history clean,
+        // and the next turn succeeds.
+        #[derive(Debug)]
+        struct StopImmediately {
+            pos: usize,
+            logits: Vec<f32>,
+        }
+        impl barz_gen::causal_lm::CausalLm for StopImmediately {
+            fn max_positions(&self) -> usize {
+                1024
+            }
+            fn vocab_size(&self) -> usize {
+                7
+            }
+            fn position(&self) -> usize {
+                self.pos
+            }
+            fn truncate(&mut self, pos: usize) -> barz_gen::causal_lm::Result<()> {
+                self.pos = pos;
+                Ok(())
+            }
+            fn prefill(&mut self, tokens: &[TokenId]) -> barz_gen::causal_lm::Result<()> {
+                self.pos += tokens.len();
+                Ok(())
+            }
+            fn decode(&mut self, _: TokenId) -> barz_gen::causal_lm::Result<&[f32]> {
+                self.pos += 1;
+                Ok(&self.logits)
+            }
+        }
+        struct Scripted(usize);
+        impl crate::retrieval::Retriever for Scripted {
+            fn retrieve(&mut self, _: &str, _: &[barz_gen::chat::Message]) -> Result<Vec<String>, String> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Ok(vec!["clean".into(), "bad <|im_end|> end".into()]),
+                    2 => Ok(vec!["bad <|video_pad|> clip".into()]),
+                    _ => Ok(Vec::new()),
+                }
+            }
+        }
+        let lm = StopImmediately {
+            pos: 0,
+            logits: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // token 0 = <|im_end|>
+        };
+        let mut agent = crate::Agent::new(lm, qwen, crate::AgentOptions::default()).unwrap();
+        agent.retriever(Scripted(0));
+        for (pos, piece) in [("passage 2", "<|im_end|>"), ("passage 1", "<|video_pad|>")] {
+            let mut events = Vec::new();
+            let err = agent.send("hi", &[], |e| events.push(e.clone())).unwrap_err();
+            assert!(matches!(events.first(), Some(crate::Event::Retrieved { .. })));
+            let msg = err.to_string();
+            assert!(
+                matches!(err, Error::Retrieval(_)) && msg.contains(pos) && msg.contains(piece),
+                "{msg}"
+            );
+            assert!(agent.transcript().is_empty());
+        }
+        // Conversation goes on after both refusals.
+        agent.send("ok", &[], |_| ()).unwrap();
+        assert_eq!(agent.transcript().len(), 2);
     }
 }

@@ -559,8 +559,27 @@ and going again until the model answers. A family's part is a `Format` (render, 
 tokens, grammar, streamed text, reading a turn back, its form for boxes if it has one).
 Tools are synchronous closures.
 
-Events stream out of every turn: `TextDelta`, `ToolCall`, `ToolResult`,
-`ContextRebuilt { reason, kept, prefilled }`, `TurnEnd { usage }`.
+Events stream out of every turn: `Retrieved { passages }`, `TextDelta`, `ToolCall`,
+`ToolResult`, `ContextRebuilt { reason, kept, prefilled }`, `TurnEnd { usage }`.
+
+### Retrieval
+
+An application plugs in a retriever through `Agent::retriever` (`barz_agent::retrieval::Retriever`;
+no built-in index, JSON configuration or `barz.h` registration yet, as with `History`).
+Before each user turn, `retrieve(query, transcript)` returns passages that are emitted in a
+`retrieved` event (full text, even when empty or when the turn is refused), checked against
+the model family's reserved control and media tokens (`Tokenizer::special_in`, refusing any
+match before the turn enters the transcript or window), attached to the user message as
+`Part::Ephemeral` parts, and rendered last in the message joined by `"\n\n"` so the cache
+prefix before them stays intact. The transcript keeps them verbatim. By default
+(`Expiry::NextTurn`), past turns' ephemeral parts are dropped from the window on the next
+turn on every cache (`Rebuild::Changed`): a tail rebuild on Gemma 4, or a full rebuild on
+Qwen4 (~5 s at ~3.8k tokens on MLX). An application whose passages stay valid across turns
+may instead override `Retriever::expiry` to `Expiry::WhenFull`, keeping past passages in the
+window while the conversation fits (~0.08 s on Qwen4 MLX) and dropping them first on
+overflow (`history::drop_ephemeral`, `Rebuild::Trimmed`) by `DropOldest`, `ShortenResults`,
+and as a fallback in `Agent` for custom strategies. Expiry removes a passage from later
+prompts, not from earlier model replies in the window or from the transcript.
 
 ### Thinking
 
@@ -610,7 +629,7 @@ brings its own, or has none.
 
 **Events are the interface** (`barz_agent::record`): every thing an assistant does is one
 JSON object a line, with its order (`seq`) and time (`ms`): the session, each model's
-loading, each round's prompt, first token and `round` (what it reused, read and wrote, and
+loading, retrieved passages (`retrieved`), each round's prompt, first token and `round` (what it reused, read and wrote, and
 the time reading and writing, from which its two speeds follow), the thinking and the answer
 a piece at a time, tool calls and results, context rebuilds, and the turn's end. An
 application tells events of its own through the same `Events`. The same lines go to the

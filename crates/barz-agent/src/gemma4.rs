@@ -234,4 +234,10 @@ impl Format for Gemma4 {
             })
             .collect()
     }
+
+    fn forbidden_in_passage(&self, passage: &str) -> Option<String> {
+        self.tokenizer
+            .special_in(passage, gemma4::CONTROL_PIECES)
+            .map(str::to_owned)
+    }
 }

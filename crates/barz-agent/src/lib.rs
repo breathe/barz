@@ -25,6 +25,7 @@ pub mod history;
 #[cfg(feature = "litert")]
 pub mod qwen4;
 pub mod record;
+pub mod retrieval;
 
 use barz_gen::causal_lm::{self, CausalLm, Input};
 use barz_gen::chat::{Content, Conversation, Effort, Message, Part, Role, Tool, ToolCall};
@@ -33,6 +34,7 @@ use barz_gen::sampler::{Sampler, SamplerState};
 use barz_gen::session::{Session, Stop};
 use barz_gen::tokenizer::TokenId;
 use history::{DropOldest, Entry, History, Room};
+use retrieval::{Expiry, Retriever};
 use serde_json::{Map, Value};
 use std::fmt;
 use std::sync::Arc;
@@ -141,6 +143,11 @@ pub trait Format: fmt::Debug {
     fn detected(&self, _answer: &str) -> Vec<LabelledBox> {
         Vec::new()
     }
+    /// The first reserved control or media token piece appearing in a retrieved `passage`, if
+    /// any, so retrieved documents cannot end a turn or inject media placeholders.
+    fn forbidden_in_passage(&self, _passage: &str) -> Option<String> {
+        None
+    }
 }
 
 /// A format behind a pointer is that format: what an agent whose family is chosen as it
@@ -176,11 +183,16 @@ impl<F: Format + ?Sized> Format for Box<F> {
     fn detected(&self, answer: &str) -> Vec<LabelledBox> {
         (**self).detected(answer)
     }
+    fn forbidden_in_passage(&self, passage: &str) -> Option<String> {
+        (**self).forbidden_in_passage(passage)
+    }
 }
 
 /// What happens in a turn, as it happens.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Passages returned by the retriever for this turn (empty if none were found).
+    Retrieved { passages: Vec<String> },
     /// A round's prompt is made, of `inputs` positions: the conversation rendered and
     /// tokenized, any new image encoded. The model runs what of it the cache lacks next.
     Prompt { round: usize, inputs: usize },
@@ -264,6 +276,8 @@ pub enum Error {
     },
     /// The history left a window the model cannot be shown, or failed.
     History(String),
+    /// The retriever failed to supply context for a turn.
+    Retrieval(String),
 }
 
 impl fmt::Display for Error {
@@ -277,6 +291,7 @@ impl fmt::Display for Error {
                 write!(f, "the conversation needs {needed} positions; the context has {max}")
             }
             Error::History(what) => write!(f, "history: {what}"),
+            Error::Retrieval(what) => write!(f, "retrieval: {what}"),
         }
     }
 }
@@ -455,6 +470,8 @@ pub struct Agent<M, F> {
     window: Vec<Entry>,
     /// The application's; without one the family's, as the model thinks or not that round.
     history: Option<Box<dyn History>>,
+    /// Supplies ephemeral context passages for each user turn, if registered.
+    retriever: Option<Box<dyn Retriever>>,
     tools: Vec<RegisteredTool>,
     options: AgentOptions,
     sampler: SamplerState,
@@ -467,6 +484,7 @@ impl<M: fmt::Debug, F: fmt::Debug> fmt::Debug for Agent<M, F> {
             .field("format", &self.format)
             .field("messages", &self.transcript.len())
             .field("shown", &self.window.len())
+            .field("retriever", &self.retriever.is_some())
             .field("tools", &self.tools.iter().map(|t| &t.name).collect::<Vec<_>>())
             .finish()
     }
@@ -482,6 +500,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             transcript: Vec::new(),
             window: Vec::new(),
             history: None,
+            retriever: None,
             tools: Vec::new(),
             sampler: SamplerState::new(options.sampler.clone()),
             options,
@@ -497,6 +516,12 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     /// thinks or not. Without it the family's own way is taken ([`Format::history`]).
     pub fn history(&mut self, history: impl History + 'static) {
         self.history = Some(Box::new(history));
+    }
+
+    /// Sets the retriever that supplies ephemeral context passages for each user turn
+    /// ([`retrieval`]).
+    pub fn retriever(&mut self, retriever: impl Retriever + 'static) {
+        self.retriever = Some(Box::new(retriever));
     }
 
     /// Registers a tool: its declaration (an OpenAI-style function, as the model sees it) and
@@ -560,13 +585,40 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     /// [`send`](Self::send), the turn showing `media`: images and videos, in that order
     /// before the text. A model family that takes no video refuses one.
     pub fn send_with(&mut self, text: &str, media: &[Media], mut on_event: impl FnMut(&Event)) -> Result<Reply, Error> {
+        let (passages, expiry): (Vec<String>, Expiry) = match &mut self.retriever {
+            Some(retriever) => {
+                // Capture expiry once for the supplying turn; tool rounds and later retriever
+                // replacements must not retroactively change this turn's retention policy.
+                let found: Vec<String> = retriever
+                    .retrieve(text, &self.transcript)
+                    .map_err(Error::Retrieval)?
+                    .into_iter()
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let expiry = retriever.expiry();
+                on_event(&Event::Retrieved {
+                    passages: found.clone(),
+                });
+                for (i, passage) in found.iter().enumerate() {
+                    if let Some(piece) = self.format.forbidden_in_passage(passage) {
+                        return Err(Error::Retrieval(format!(
+                            "passage {} contains reserved token {piece:?}",
+                            i + 1
+                        )));
+                    }
+                }
+                (found, expiry)
+            }
+            None => (Vec::new(), Expiry::NextTurn),
+        };
         let mut message = Message::text(Role::User, text);
-        if !media.is_empty() {
+        if !media.is_empty() || !passages.is_empty() {
             let mut parts: Vec<Part> = media.iter().map(Media::part).collect();
             parts.push(Part::Text(text.into()));
+            parts.extend(passages.into_iter().map(Part::Ephemeral));
             message.content = Content::Parts(parts);
         }
-        self.push(message, media.to_vec());
+        self.push_with_expiry(message, media.to_vec(), expiry);
 
         let mut usage = Usage::default();
         let mut calls = 0;
@@ -726,8 +778,12 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     }
 
     fn push(&mut self, message: Message, media: Vec<Media>) {
+        self.push_with_expiry(message, media, Expiry::NextTurn);
+    }
+
+    fn push_with_expiry(&mut self, message: Message, media: Vec<Media>, expiry: Expiry) {
         self.transcript.push(message.clone());
-        self.window.push(Entry { message, media });
+        self.window.push(Entry { message, media, expiry });
     }
 
     /// The next round's prompt, the window fitted to the context by the history, and whether
@@ -744,6 +800,11 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     fn fitted(&mut self, before: &[Entry]) -> Result<(Vec<Input>, bool), Error> {
         let max = self.session.lm().max_positions();
         let answer = self.options.max_tokens;
+        let rewindable = self.session.lm().rewindable();
+        // Drop past turns' ephemeral passages whose supplying turn chose Expiry::NextTurn;
+        // the prefix change reports Rebuild::Changed, not Trimmed. Past Expiry::WhenFull
+        // passages stay until overflow.
+        history::drop_next_turn_ephemeral(&mut self.window);
         let mut familys = self.format.history(self.settings.enable_thinking);
         let history = self.history.as_mut().unwrap_or(&mut familys);
         let (system, settings, format) = (&self.system, &self.settings, &mut self.format);
@@ -751,20 +812,25 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             let media: Vec<Media> = window.iter().flat_map(|e| &e.media).cloned().collect();
             format.prompt(&shown(system, settings, window), &media)
         };
-        let changed = history.fit(
+        let mut changed = history.fit(
             &mut self.window,
             &mut Room {
                 transcript: &self.transcript,
                 positions: max,
-                rewindable: self.session.lm().rewindable(),
+                rewindable,
                 needed: &mut |window| Ok(prompt(window)?.len() + answer),
             },
         )?;
         history::check(&self.window, before, &self.transcript)?;
-        let prompt = prompt(&self.window)?;
-        let needed = prompt.len() + answer;
+        let mut inputs = prompt(&self.window)?;
+        if inputs.len() + answer > max && history::drop_ephemeral(&mut self.window) {
+            changed = true;
+            history::check(&self.window, before, &self.transcript)?;
+            inputs = prompt(&self.window)?;
+        }
+        let needed = inputs.len() + answer;
         match needed <= max {
-            true => Ok((prompt, changed)),
+            true => Ok((inputs, changed)),
             false => Err(Error::DoesNotFit { needed, max }),
         }
     }
@@ -793,6 +859,19 @@ mod tests {
         max: usize,
         script: Vec<TokenId>,
         logits: Vec<f32>,
+        rewindable: bool,
+    }
+
+    impl Echo {
+        fn new(max: usize, script: Vec<TokenId>) -> Self {
+            Echo {
+                cache: Vec::new(),
+                max,
+                script,
+                logits: Vec::new(),
+                rewindable: true,
+            }
+        }
     }
 
     impl CausalLm for Echo {
@@ -805,7 +884,13 @@ mod tests {
         fn position(&self) -> usize {
             self.cache.len()
         }
+        fn rewindable(&self) -> bool {
+            self.rewindable
+        }
         fn truncate(&mut self, position: usize) -> LmResult<()> {
+            if !self.rewindable && position > 0 && position < self.cache.len() {
+                return Err(causal_lm::Error::Invalid("cache cannot be cut back".into()));
+            }
             self.cache.truncate(position);
             Ok(())
         }
@@ -823,18 +908,40 @@ mod tests {
         }
     }
 
-    /// A toy format: each message is `1` then its text's bytes mod 8, plus 8; the model's
-    /// turn opens with `1`; 15 stops.
+    /// A toy format: each message is `1` then its text's bytes mod 7, plus 8 (ephemeral parts
+    /// rendered last after a `7` separator); the model's turn opens with `1`; 15 stops.
     #[derive(Debug)]
     struct Bytes;
 
     impl Format for Bytes {
         fn prompt(&mut self, conversation: &Conversation, _: &[Media]) -> Result<Vec<Input>, Error> {
             let mut out = Vec::new();
+            let push_bytes = |out: &mut Vec<Input>, text: &str| {
+                out.extend(text.bytes().map(|b| Input::Token(8 + (b % 7) as u32)));
+            };
             for m in &conversation.messages {
                 out.push(Input::Token(1));
-                if let Content::Text(t) = &m.content {
-                    out.extend(t.bytes().map(|b| Input::Token(8 + (b % 7) as u32)));
+                match &m.content {
+                    Content::Text(t) => push_bytes(&mut out, t),
+                    Content::Parts(parts) => {
+                        let start = out.len();
+                        for p in parts {
+                            if let Part::Text(t) = p {
+                                push_bytes(&mut out, t);
+                            }
+                        }
+                        for p in parts {
+                            if let Part::Ephemeral(t) = p
+                                && !t.is_empty()
+                            {
+                                if out.len() > start {
+                                    out.push(Input::Token(7));
+                                }
+                                push_bytes(&mut out, t);
+                            }
+                        }
+                    }
+                    Content::None => {}
                 }
             }
             out.push(Input::Token(1));
@@ -863,12 +970,7 @@ mod tests {
 
     #[test]
     fn streams_answers_and_trims_the_oldest_turns_to_fit() {
-        let lm = Echo {
-            cache: Vec::new(),
-            max: 40,
-            script: vec![2, 3, 4],
-            logits: Vec::new(),
-        };
+        let lm = Echo::new(40, vec![2, 3, 4]);
         let options = AgentOptions {
             max_tokens: 8,
             ..AgentOptions::default()
@@ -914,12 +1016,7 @@ mod tests {
     }
 
     fn toy(max: usize) -> Agent<Echo, Bytes> {
-        let lm = Echo {
-            cache: Vec::new(),
-            max,
-            script: vec![2, 3, 4],
-            logits: Vec::new(),
-        };
+        let lm = Echo::new(max, vec![2, 3, 4]);
         let options = AgentOptions {
             max_tokens: 8,
             ..AgentOptions::default()
@@ -956,12 +1053,7 @@ mod tests {
     fn qwen4s_old_results_are_shortened_while_it_thinks_unless_the_application_says() {
         // Behind a pointer, as the assistant holds it.
         let format: Box<dyn Format> = Box::new(AsQwen4);
-        let lm = Echo {
-            cache: Vec::new(),
-            max: 600,
-            script: vec![2, 3, 4],
-            logits: Vec::new(),
-        };
+        let lm = Echo::new(600, vec![2, 3, 4]);
         let mut agent = Agent::new(
             lm,
             format,
@@ -1095,12 +1187,7 @@ mod tests {
 
     #[test]
     fn a_format_refusal_does_not_keep_the_turn_and_the_conversation_goes_on() {
-        let lm = Echo {
-            cache: Vec::new(),
-            max: 60,
-            script: vec![2, 3, 4],
-            logits: Vec::new(),
-        };
+        let lm = Echo::new(60, vec![2, 3, 4]);
         let mut agent = Agent::new(
             lm,
             NoVideo,
@@ -1155,5 +1242,547 @@ mod tests {
         };
         let found = aside.last_image().expect("the earlier photo");
         assert!(Arc::ptr_eq(&found.pixels, &photo.pixels));
+    }
+
+    struct FnRetriever<F>(F);
+    fn retriever_fn<F: FnMut(&str, &[Message]) -> Result<Vec<String>, String>>(f: F) -> FnRetriever<F> {
+        FnRetriever(f)
+    }
+    impl<F: FnMut(&str, &[Message]) -> Result<Vec<String>, String>> Retriever for FnRetriever<F> {
+        fn retrieve(&mut self, query: &str, transcript: &[Message]) -> Result<Vec<String>, String> {
+            (self.0)(query, transcript)
+        }
+    }
+
+    /// Toy format like `Bytes` that also puts past assistant messages back as the exact
+    /// tokens `Echo` wrote (`Format::written`), as Qwen4 does on a non-rewindable cache.
+    #[derive(Debug)]
+    struct WrittenBytes;
+
+    impl Format for WrittenBytes {
+        fn prompt(&mut self, conversation: &Conversation, _: &[Media]) -> Result<Vec<Input>, Error> {
+            let mut out = Vec::new();
+            let push_bytes = |out: &mut Vec<Input>, text: &str| {
+                out.extend(text.bytes().map(|b| Input::Token(8 + (b % 7) as u32)));
+            };
+            for m in &conversation.messages {
+                out.push(Input::Token(1));
+                if let Some(written) = &m.written {
+                    out.extend(written.iter().copied().map(Input::Token));
+                    continue;
+                }
+                match &m.content {
+                    Content::Text(t) => push_bytes(&mut out, t),
+                    Content::Parts(parts) => {
+                        let start = out.len();
+                        for p in parts {
+                            if let Part::Text(t) = p {
+                                push_bytes(&mut out, t);
+                            }
+                        }
+                        for p in parts {
+                            if let Part::Ephemeral(t) = p
+                                && !t.is_empty()
+                            {
+                                if out.len() > start {
+                                    out.push(Input::Token(7));
+                                }
+                                push_bytes(&mut out, t);
+                            }
+                        }
+                    }
+                    Content::None => {}
+                }
+            }
+            out.push(Input::Token(1));
+            Ok(out)
+        }
+        fn written(&self, tokens: &[TokenId]) -> Result<Option<Vec<TokenId>>, Error> {
+            Ok(Some(tokens.to_vec()))
+        }
+        fn stop(&self) -> &[TokenId] {
+            Bytes.stop()
+        }
+        fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+            Bytes.grammar(tools)
+        }
+        fn text(&self, tokens: &[TokenId]) -> String {
+            Bytes.text(tokens)
+        }
+        fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+            Bytes.read(tokens)
+        }
+    }
+
+    #[test]
+    fn rewindable_retrieval_rebuilds_only_the_tail_and_preserves_transcript() {
+        let mut agent = Agent::new(
+            Echo::new(200, vec![2, 3, 4]),
+            WrittenBytes,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        agent.system("system prompt");
+        let mut turn_idx = 0usize;
+        agent.retriever(retriever_fn(move |_query, transcript| {
+            turn_idx += 1;
+            if turn_idx == 1 {
+                assert!(transcript.is_empty());
+                Ok(vec!["retrieved passage one".into(), String::new(), "passage two".into()])
+            } else {
+                // Transcript keeps past ephemeral parts verbatim.
+                assert!(
+                    matches!(&transcript[0].content, Content::Parts(parts) if parts.iter().any(|p| matches!(p, Part::Ephemeral(_)))),
+                    "{:?}",
+                    transcript[0]
+                );
+                Ok(Vec::new())
+            }
+        }));
+
+        // Turn 1: retrieved passages emitted and present in prompt.
+        let mut t1_events = Vec::new();
+        agent
+            .send("first question", &[], |e| t1_events.push(e.clone()))
+            .unwrap();
+        assert_eq!(
+            t1_events[0],
+            Event::Retrieved {
+                passages: vec!["retrieved passage one".into(), "passage two".into()]
+            }
+        );
+        // Compute exact expected common prefix before the ephemeral separator `7`:
+        // system ("system prompt": 1 + 13 = 14) + user ("first question": 1 + 14 = 15) = 29 tokens.
+        let expected_prefix = Bytes
+            .prompt(
+                &Conversation {
+                    messages: vec![
+                        Message::text(Role::System, "system prompt"),
+                        Message::text(Role::User, "first question"),
+                    ],
+                    ..Conversation::default()
+                },
+                &[],
+            )
+            .unwrap();
+        // Exclude the trailing model-opening `1`.
+        let common_prefix_len = expected_prefix.len() - 1;
+
+        // Turn 2: empty retrieval; turn 1's ephemeral passages are dropped from window,
+        // kept in transcript, and cache rewinds only past the ephemeral tail.
+        let mut t2_events = Vec::new();
+        agent.send("second", &[], |e| t2_events.push(e.clone())).unwrap();
+        assert_eq!(t2_events[0], Event::Retrieved { passages: Vec::new() });
+        let rebuilt: Vec<_> = t2_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ContextRebuilt {
+                    reason,
+                    kept,
+                    prefilled,
+                } => Some((*reason, *kept, *prefilled)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rebuilt.len(), 1, "{rebuilt:?}");
+        assert_eq!(rebuilt[0].0, Rebuild::Changed);
+        assert_eq!(
+            rebuilt[0].1, common_prefix_len,
+            "cache must keep exact prefix through system + turn 1 user text"
+        );
+        assert!(rebuilt[0].2 < common_prefix_len, "only the tail is rebuilt");
+        // Window no longer holds turn 1's ephemeral passages, while transcript does.
+        assert!(
+            matches!(&agent.conversation().messages[1].content, Content::Parts(parts) if !parts.iter().any(|p| matches!(p, Part::Ephemeral(_))))
+        );
+        assert!(
+            matches!(&agent.transcript()[0].content, Content::Parts(parts) if parts.iter().any(|p| matches!(p, Part::Ephemeral(_))))
+        );
+        // Fresh-replay equivalence: cache equals a fresh prompt of the window (up to the
+        // model opening `1` of turn 3, which fresh adds at the end).
+        let fresh = WrittenBytes.prompt(&agent.conversation(), &[]).unwrap();
+        let cache = &agent.session().lm().cache;
+        assert_eq!(cache.as_slice(), &fresh[..fresh.len() - 1]);
+    }
+
+    struct WhenFullRetriever<F>(F);
+    fn when_full_retriever<F: FnMut(&str, &[Message]) -> Result<Vec<String>, String>>(f: F) -> WhenFullRetriever<F> {
+        WhenFullRetriever(f)
+    }
+    impl<F: FnMut(&str, &[Message]) -> Result<Vec<String>, String>> Retriever for WhenFullRetriever<F> {
+        fn retrieve(&mut self, query: &str, transcript: &[Message]) -> Result<Vec<String>, String> {
+            (self.0)(query, transcript)
+        }
+        fn expiry(&self) -> Expiry {
+            Expiry::WhenFull
+        }
+    }
+
+    #[test]
+    fn default_next_turn_expiry_drops_passages_on_non_rewindable_too() {
+        let mut lm = Echo::new(140, vec![2, 3, 4]);
+        lm.rewindable = false;
+        let mut agent = Agent::new(
+            lm,
+            WrittenBytes,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        let mut turn = 0;
+        agent.retriever(retriever_fn(move |_, _| {
+            turn += 1;
+            Ok(if turn == 1 {
+                vec!["secret fact".into()]
+            } else {
+                Vec::new()
+            })
+        }));
+        agent.send("first", &[], |_| ()).unwrap();
+        let mut rebuilt = None;
+        agent
+            .send("second", &[], |e| {
+                if let Event::ContextRebuilt { reason, kept, .. } = e {
+                    rebuilt = Some((*reason, *kept));
+                }
+            })
+            .unwrap();
+        // Default Expiry::NextTurn drops turn 1's passage on a non-rewindable cache too,
+        // triggering a full rebuild (kept = 0, Rebuild::Changed).
+        assert_eq!(rebuilt, Some((Rebuild::Changed, 0)));
+        assert!(
+            matches!(&agent.conversation().messages[0].content, Content::Parts(parts) if !parts.iter().any(|p| matches!(p, Part::Ephemeral(_))))
+        );
+    }
+
+    #[test]
+    fn when_full_retrieval_keeps_passages_until_overflow_without_oscillating() {
+        let mut lm = Echo::new(140, vec![2, 3, 4]);
+        lm.rewindable = false;
+        let mut agent = Agent::new(
+            lm,
+            WrittenBytes,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        agent.retriever(when_full_retriever(|q, _| Ok(vec![format!("ctx for {q}")])));
+
+        // First 3 turns fit comfortably: zero rebuilds, past passages stay in window.
+        let mut early_rebuilds = 0;
+        for i in 0..3 {
+            agent
+                .send(&format!("q{i}"), &[], |e| {
+                    if matches!(e, Event::ContextRebuilt { .. }) {
+                        early_rebuilds += 1;
+                    }
+                })
+                .unwrap();
+        }
+        assert_eq!(early_rebuilds, 0, "must not rebuild while conversation fits");
+        assert!(
+            matches!(&agent.conversation().messages[0].content, Content::Parts(parts) if parts.iter().any(|p| matches!(p, Part::Ephemeral(_)))),
+            "past passages stay in window under Expiry::WhenFull while fitting"
+        );
+
+        // Ten consecutive retrieval turns across the context limit: DropOldest drops past
+        // passages first against its 65% target, avoiding every-turn rebuild oscillation.
+        let mut trimmed_rebuilds = 0;
+        let mut other_rebuilds = 0;
+        for i in 3..13 {
+            agent
+                .send(&format!("question {i:02}"), &[], |e| match e {
+                    Event::ContextRebuilt {
+                        reason: Rebuild::Trimmed,
+                        ..
+                    } => trimmed_rebuilds += 1,
+                    Event::ContextRebuilt { .. } => other_rebuilds += 1,
+                    _ => {}
+                })
+                .unwrap();
+        }
+        assert_eq!(other_rebuilds, 0, "size-forced drops report Trimmed");
+        assert!(
+            (1..=4).contains(&trimmed_rebuilds),
+            "expected bounded hysteresis rebuilds over 10 turns, got {trimmed_rebuilds}"
+        );
+    }
+
+    #[test]
+    fn when_full_custom_history_fallback_and_check_before_prompt() {
+        // Custom history that does nothing: fitted's fallback drops past ephemeral passages
+        // on overflow under Expiry::WhenFull and reports Trimmed.
+        struct NoOpHistory;
+        impl History for NoOpHistory {
+            fn fit(&mut self, _: &mut Vec<Entry>, _: &mut Room<'_>) -> Result<bool, Error> {
+                Ok(false)
+            }
+        }
+        let mut lm = Echo::new(55, vec![2, 3, 4]);
+        lm.rewindable = false;
+        let mut agent = Agent::new(
+            lm,
+            WrittenBytes,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        agent.history(NoOpHistory);
+        let mut n = 0;
+        agent.retriever(when_full_retriever(move |_, _| {
+            n += 1;
+            Ok(if n == 1 { vec!["x".repeat(35)] } else { Vec::new() })
+        }));
+        agent.send("turn1", &[], |_| ()).unwrap();
+        let mut trimmed = false;
+        agent
+            .send("turn2", &[], |e| {
+                trimmed |= matches!(
+                    e,
+                    Event::ContextRebuilt {
+                        reason: Rebuild::Trimmed,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert!(trimmed, "fallback drop must report Trimmed");
+        assert!(
+            matches!(&agent.conversation().messages[0].content, Content::Parts(parts) if !parts.iter().any(|p| matches!(p, Part::Ephemeral(_))))
+        );
+
+        // Malformed custom history output must be rejected by history::check BEFORE prompt()
+        // is invoked on the broken window.
+        #[derive(Debug)]
+        struct PanicOnEmptyWindow;
+        impl Format for PanicOnEmptyWindow {
+            fn prompt(&mut self, c: &Conversation, m: &[Media]) -> Result<Vec<Input>, Error> {
+                assert!(!c.messages.is_empty(), "prompt called before history::check");
+                Bytes.prompt(c, m)
+            }
+            fn stop(&self) -> &[TokenId] {
+                Bytes.stop()
+            }
+            fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+                Bytes.grammar(tools)
+            }
+            fn text(&self, tokens: &[TokenId]) -> String {
+                Bytes.text(tokens)
+            }
+            fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+                Bytes.read(tokens)
+            }
+        }
+        let mut agent = Agent::new(
+            Echo::new(60, vec![2, 3, 4]),
+            PanicOnEmptyWindow,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        agent.history(ForgetAll);
+        assert!(matches!(agent.send("hello", &[], |_| ()), Err(Error::History(_))));
+    }
+
+    #[test]
+    fn retrieval_errors_control_token_refusal_and_oversized_passages_recover_cleanly() {
+        // 1. Retriever error leaves transcript and window untouched.
+        let mut agent = toy(60);
+        agent.retriever(retriever_fn(|_, _| Err("index offline".into())));
+        assert!(matches!(agent.send("hello", &[], |_| ()), Err(Error::Retrieval(_))));
+        assert!(agent.transcript().is_empty());
+        assert!(agent.conversation().messages.is_empty());
+
+        // 2. Passage with a reserved control/media token emits `Retrieved` first, then fails
+        // before push with an error naming the passage position and piece, leaving history clean.
+        #[derive(Debug)]
+        struct RefuseControl;
+        impl Format for RefuseControl {
+            fn prompt(&mut self, c: &Conversation, m: &[Media]) -> Result<Vec<Input>, Error> {
+                Bytes.prompt(c, m)
+            }
+            fn stop(&self) -> &[TokenId] {
+                Bytes.stop()
+            }
+            fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+                Bytes.grammar(tools)
+            }
+            fn text(&self, tokens: &[TokenId]) -> String {
+                Bytes.text(tokens)
+            }
+            fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+                Bytes.read(tokens)
+            }
+            fn forbidden_in_passage(&self, passage: &str) -> Option<String> {
+                ["<|im_end|>", "<|image|>"]
+                    .into_iter()
+                    .find(|m| passage.contains(m))
+                    .map(str::to_owned)
+            }
+        }
+        let mut agent = Agent::new(
+            Echo::new(80, vec![2, 3, 4]),
+            RefuseControl,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        let mut step = 0;
+        agent.retriever(retriever_fn(move |_, _| {
+            step += 1;
+            Ok(if step == 1 {
+                vec!["clean passage".into(), "doc quoting <|im_end|>".into()]
+            } else {
+                Vec::new()
+            })
+        }));
+        let mut seen = Vec::new();
+        let err = agent.send("first", &[], |e| seen.push(e.clone())).unwrap_err();
+        assert_eq!(
+            seen,
+            vec![Event::Retrieved {
+                passages: vec!["clean passage".into(), "doc quoting <|im_end|>".into()]
+            }],
+            "retrieved event must be emitted even on a refused turn"
+        );
+        let msg = err.to_string();
+        assert!(
+            matches!(err, Error::Retrieval(_)) && msg.contains("passage 2") && msg.contains("<|im_end|>"),
+            "{msg}"
+        );
+        assert!(agent.transcript().is_empty());
+        assert!(agent.conversation().messages.is_empty());
+        assert!(agent.send("second", &[], |_| ()).is_ok());
+
+        // 3. Oversized passages fail with DoesNotFit and the next ordinary turn succeeds
+        // under both NextTurn and WhenFull (and on both rewindable and non-rewindable caches).
+        for (rewindable, when_full) in [(true, false), (false, false), (false, true)] {
+            let mut lm = Echo::new(40, vec![2, 3, 4]);
+            lm.rewindable = rewindable;
+            let mut agent = Agent::new(
+                lm,
+                Bytes,
+                AgentOptions {
+                    max_tokens: 8,
+                    ..AgentOptions::default()
+                },
+            )
+            .unwrap();
+            let mut call = 0;
+            if when_full {
+                agent.retriever(when_full_retriever(move |_, _| {
+                    call += 1;
+                    Ok(if call == 1 { vec!["z".repeat(60)] } else { Vec::new() })
+                }));
+            } else {
+                agent.retriever(retriever_fn(move |_, _| {
+                    call += 1;
+                    Ok(if call == 1 { vec!["z".repeat(60)] } else { Vec::new() })
+                }));
+            }
+            assert!(
+                matches!(agent.send("big", &[], |_| ()), Err(Error::DoesNotFit { .. })),
+                "rewindable={rewindable} when_full={when_full}"
+            );
+            let reply = agent.send("ok", &[], |_| ()).unwrap();
+            assert_eq!(reply.text, "cde", "rewindable={rewindable} when_full={when_full}");
+            let messages = &agent.conversation().messages;
+            assert!(
+                !messages.iter().any(|m| matches!(&m.content, Content::Parts(parts) if parts.iter().any(|p| matches!(p, Part::Ephemeral(_))))),
+                "rewindable={rewindable} when_full={when_full}: {messages:?}"
+            );
+            assert_eq!(
+                messages[0].content,
+                Content::Parts(vec![Part::Text("big".into())]),
+                "prior user text stays without its oversized passage: {messages:?}"
+            );
+            assert_eq!(messages[1].content, Content::Text("ok".into()));
+            assert_eq!(messages[2].content, Content::Text("cde".into()));
+        }
+    }
+
+    #[test]
+    fn expiry_is_bound_to_the_supplying_turn_across_retriever_switches_and_stateful_changes() {
+        // 1. Turn 1 supplied with NextTurn; replacing the retriever with WhenFull (returning
+        // nothing) on turn 2 must still drop turn 1's passage (room to spare, no echo).
+        let mut lm = Echo::new(200, vec![2, 3, 4]);
+        lm.rewindable = false;
+        let mut agent = Agent::new(
+            lm,
+            WrittenBytes,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        agent.retriever(retriever_fn(|_, _| Ok(vec!["turn1 ephemeral".into()])));
+        agent.send("first", &[], |_| ()).unwrap();
+        // Switch to WhenFull returning nothing.
+        agent.retriever(when_full_retriever(|_, _| Ok(Vec::new())));
+        agent.send("second", &[], |_| ()).unwrap();
+        assert_eq!(
+            agent.conversation().messages[0].content,
+            Content::Parts(vec![Part::Text("first".into())]),
+            "turn 1's NextTurn passage must expire even after switching to WhenFull"
+        );
+
+        // 2. Turn 3 supplied with WhenFull; switching back to NextTurn on turn 4 must NOT
+        // drop turn 3's passage while room remains.
+        agent.retriever(when_full_retriever(|_, _| Ok(vec!["turn3 retained".into()])));
+        agent.send("third", &[], |_| ()).unwrap();
+        agent.retriever(retriever_fn(|_, _| Ok(Vec::new())));
+        agent.send("fourth", &[], |_| ()).unwrap();
+        assert!(
+            matches!(
+                &agent.conversation().messages[4].content,
+                Content::Parts(parts) if parts.iter().any(|p| matches!(p, Part::Ephemeral(t) if t == "turn3 retained"))
+            ),
+            "turn 3's WhenFull passage must stay even after switching back to NextTurn: {:?}",
+            agent.conversation().messages
+        );
+
+        // 3. Stateful retriever whose expiry() changes from NextTurn on turn 1 to WhenFull on
+        // turn 2: turn 1's passage must still expire on turn 2.
+        struct StatefulRetriever(usize);
+        impl Retriever for StatefulRetriever {
+            fn retrieve(&mut self, _: &str, _: &[Message]) -> Result<Vec<String>, String> {
+                self.0 += 1;
+                Ok(if self.0 == 1 {
+                    vec!["stateful secret".into()]
+                } else {
+                    Vec::new()
+                })
+            }
+            fn expiry(&self) -> Expiry {
+                if self.0 <= 1 {
+                    Expiry::NextTurn
+                } else {
+                    Expiry::WhenFull
+                }
+            }
+        }
+        let mut agent = toy(200);
+        agent.retriever(StatefulRetriever(0));
+        agent.send("one", &[], |_| ()).unwrap();
+        agent.send("two", &[], |_| ()).unwrap();
+        assert_eq!(
+            agent.conversation().messages[0].content,
+            Content::Parts(vec![Part::Text("one".into())]),
+            "stateful switch to WhenFull on turn 2 must not preserve turn 1's NextTurn passage"
+        );
     }
 }

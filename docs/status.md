@@ -19,10 +19,6 @@ measurements behind an item are in decisions.md; how the code works today is
 
 - **Qwen4 on MLX runs from the published weights alone.**
 
-## Conversation, tools and media
-
-- **Retrieval is not begun.**
-
 ## Applications and the C interface
 
 - **No Kotlin or Python over the C interface**, and no Swift wrapper of `barz.h` itself

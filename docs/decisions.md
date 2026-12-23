@@ -773,6 +773,44 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   its pixels, for good. Once the pixels were freed (a turn dropped, a tool's crop), another
   image of the same size could be put at that address and the model be shown the rows of the
   first. It was found by reading, not seen to happen.
+- **2026-12-23 — Ephemeral retrieval passages expire on the next turn by default on every
+  cache (`Expiry::NextTurn`), with `Expiry::WhenFull` as an explicit application choice.**
+  Keeping past passages until overflow on a non-rewindable cache (Qwen4) avoids a full
+  conversation rebuild on every retrieval turn, but causes the same application to behave
+  differently on Gemma 4 and Qwen4 solely because of how their caches work. Measured on
+  Qwen4-35B-A3B on **MLX only** (8-bit, M5 GPU, idle; LiteRT was not measured) across three
+  alternated rounds on a ~3,700–3,870-token prompt, comparing `WhenFull` against `NextTurn`:
+  - **Time to first token on the turn after retrieval (this ~3.8k-token prompt):**
+    `WhenFull` median **84.3 ms** (`81.5–95.1 ms`, `kept = 3870`, `prefilled = 27`, no
+    rebuild) against `NextTurn` median **5,086.8 ms** (`4,976.7–5,336.1 ms`, `kept = 0`,
+    `prefilled = 3672`, full rebuild) — **60.3× slower**.
+  - **Withdrawn / unasked-for facts** (small sample of 4 scenarios where turn 1's passage
+    held a second fact never echoed in turn 1's answer, and turn 2 retrieved nothing and
+    asked for it): under `WhenFull` the passage stayed in the window and Qwen4 returned the
+    fact **4 / 4**; under `NextTurn` it was absent from the window and Qwen4 answered
+    `"unknown"` **4 / 4**.
+  - **Contradictory updates** (small sample of 6 scenarios: 3 explicit updates, 3 neutral
+    replacements without update wording): `WhenFull` answered with the new value **6 / 6**
+    without thinking and **4 / 6** with thinking (`Effort::Low`, `max_tokens = 128`), tying
+    `NextTurn` (**6 / 6** and **4 / 6**), with no stale answer seen in these 6 scenarios
+    under either policy. Of the 2 misses with thinking on: `API port` hit the 128-token
+    limit inside `<think>` under `WhenFull` (empty answer) and refused to endorse an
+    unverified user claim under `NextTurn`; `team lead` refused to confirm an unverified
+    user claim identically under both policies.
+  Both halves of the measurement justify the split: `Expiry::NextTurn` is the default on
+  every cache (a tail rebuild on Gemma 4, e.g. `kept: 36, prefilled: 40` on a two-turn CPU
+  test; a full rebuild on Qwen4), so applications get uniform semantics across model
+  families, and an application whose passages remain valid across turns can knowingly opt
+  into `Expiry::WhenFull` (`DropOldest` and `ShortenResults` drop past passages first
+  against their 65% target, with a fallback in `Agent` for custom histories) to avoid the
+  ~5 s Qwen4 rebuild. Note that expiry removes a passage from later prompts and is not
+  access revocation: earlier answers in the window may repeat information from it, and the
+  transcript keeps every message verbatim.
+  Measured on the pre-amend snapshot of this branch (`e9b7b11`, same `Agent::fitted` and
+  `history::drop_ephemeral` mechanics as the commit adding this entry, `git log -S
+  'Expiry::WhenFull' -- docs/decisions.md`) on the M5 Mac, idle: historical measurements
+  from a temporary benchmark over `Qwen4Mlx` (8-bit, `BARZ_QWEN4_HF`, MLX only) that was not
+  kept; Gemma 4 tail-only reuse is checked by `provable run tests.barz-agent.gemma4_agent`.
 
 ## Applications and the C interface
 
@@ -1354,6 +1392,16 @@ is dropped. None is a gap in status.md until then.
   E2B never does.
   To try: old images replaced by a placeholder, and dropped turns summarised by the model. A
   strategy in the configuration or through C waits for an application.
+- **Control tokens and media placeholders inside user text and tool results.** Both Gemma 4
+  and Qwen4 tokenize the rendered chat text whole, so a literal control token (`<turn|>`,
+  `<|im_end|>`) in user text or a tool result becomes that real control token, and a literal
+  media placeholder (`<|image|>`, `<|image_pad|>`,
+  `<|vision_start|><|video_pad|><|vision_end|>`) causes `expand_images` or
+  `prompt_with_images` to refuse the turn (`1 image parts in the prompt, 0 images given`).
+  Retrieved passages are now checked and refused before entering the conversation
+  (`Tokenizer::special_in`); decide whether user text and tool results should also be
+  tokenized with special tokens disabled (or escaped) and how that interacts with
+  string-exact chat template rendering.
 - **Stopping a turn midway.** `Session::generate_with` can stop at any token; `barz_send` gives
   a C caller no way to ask it to. Wanted if so: something another thread may use without
   touching the assistant's handle, checked at each token and between rounds, and a rule for

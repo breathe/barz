@@ -17,6 +17,8 @@
 //! - `turn_start`: the user's text, and whether a new photo (`photo`: `{"width", "height"}`
 //!   or null) or video (`video`: `{"frames", "width", "height"}`, with `photo` null) came
 //!   with it;
+//! - `retrieved`: the full text of the passages the retriever returned for the turn
+//!   (`passages`, empty if none; recorded even if the turn is later refused);
 //! - `prompt`: a round's prompt is made (a new photo encoded by then), of how many inputs,
 //!   and `first_token`: the model has read it and begun to write; each with the
 //!   milliseconds since the turn started. A turn has a round more for each time it calls
@@ -116,6 +118,7 @@ impl Recorder {
     pub fn agent(&mut self, turn: u64, start: Instant, event: &Event) {
         let since = || (start.elapsed().as_secs_f64() * 1e3).round();
         match event {
+            Event::Retrieved { passages } => self.emit("retrieved", json!({"turn": turn, "passages": passages})),
             Event::Prompt { round, inputs } => self.emit(
                 "prompt",
                 json!({"turn": turn, "round": round, "inputs": inputs, "since_turn_ms": since()}),
@@ -284,5 +287,28 @@ mod tests {
         );
         assert_eq!(lines[1].as_object().unwrap().len(), 3, "no fields of its own");
         assert_eq!(lines[2]["value"], "bare");
+    }
+
+    #[test]
+    fn retrieved_event_records_passages_including_empty() {
+        let told = Rc::new(RefCell::new(Vec::new()));
+        let sink = told.clone();
+        let mut recorder = Recorder::new(move |line| sink.borrow_mut().push(line.to_string()), None).unwrap();
+        let now = Instant::now();
+        recorder.agent(
+            1,
+            now,
+            &Event::Retrieved {
+                passages: vec!["fact a".into(), "fact b".into()],
+            },
+        );
+        recorder.agent(2, now, &Event::Retrieved { passages: Vec::new() });
+        let lines: Vec<Value> = told.borrow().iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines[0]["event"], "retrieved");
+        assert_eq!(lines[0]["turn"], 1);
+        assert_eq!(lines[0]["passages"], json!(["fact a", "fact b"]));
+        assert_eq!(lines[1]["event"], "retrieved");
+        assert_eq!(lines[1]["turn"], 2);
+        assert_eq!(lines[1]["passages"], json!([]));
     }
 }
