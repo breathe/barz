@@ -14,7 +14,9 @@
 //! - `session`: the events' schema, barz's version, the model's name, its family and the
 //!   runtime it runs on, and how it was opened;
 //! - `loading`, `loaded`: each model, its device and the milliseconds it took;
-//! - `turn_start`: the user's text and whether a new photo came with it;
+//! - `turn_start`: the user's text, and whether a new photo (`photo`: `{"width", "height"}`
+//!   or null) or video (`video`: `{"frames", "width", "height"}`, with `photo` null) came
+//!   with it;
 //! - `prompt`: a round's prompt is made (a new photo encoded by then), of how many inputs,
 //!   and `first_token`: the model has read it and begun to write; each with the
 //!   milliseconds since the turn started. A turn has a round more for each time it calls

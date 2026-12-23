@@ -364,13 +364,17 @@ What an image becomes is what LiteRT-LM makes of it for its bundle, on both runt
 
 ### Video
 
-Qwen4's videos (`models::qwen4::video`, `Agent::send_with` with a `Media::Video`) are
+Qwen4's videos (`models::qwen4::video`, `Agent::send_with` with a `Media::Video`,
+`Assistant::send_video`, `barz_send_video`) are
 LiteRT-LM's too, which follows the family's Hugging Face processor: a video is frames and
-the time of each (two a second if nothing says); frames go to the encoder two at a time, as
+the time of each (two a second if nothing says; times must be finite, non-negative and
+non-decreasing, equal allowed); frames go to the encoder two at a time, as
 the two frames its patches span, an odd last one with itself; a video's 768 tokens are
 shared among its pairs, so more frames are smaller frames, all one size; and each pair is
 written `<1.5 seconds><|vision_start|>`, its rows, `<|vision_end|>`, the time the mean of its
-frames'. Gemma 4 refuses a video.
+frames'. Encoded frame-pair rows are cached by their frames' pixels and dimensions, with
+pair times validated and attached on every call. Gemma 4 refuses a video, and a turn the
+format refuses on round 0 is dropped from the transcript and window so later turns go on.
 
 ### Planning the cache
 
@@ -664,10 +668,17 @@ phone frame fills it. It needs no assistant.
 **The C interface** (`crates/barz-ffi/include/barz.h`, a static library) is the boundary and
 nothing else: `barz_open` (a JSON configuration, a callback and its context), `barz_system`,
 `barz_register_tool` and the calls of a `BarzCall`, `barz_send` (text, with or without a new
-photo as RGB bytes), `barz_set_thinking`, `barz_close`, the tracker's calls, and
-`barz_last_error` for the calls that tell no event. One thread at a time; each call returns
+photo as RGB bytes), `barz_send_video` (text with a contiguous RGB clip and optional
+per-frame times in seconds, emitting `turn_start` with `video` and a null `photo`),
+`barz_set_thinking`, `barz_close`, the tracker's calls, and
+`barz_last_error` for the calls that tell no event. Each turn of `Assistant` and `barz.h`
+takes at most one photo or one video (mixed or multiple media in a single turn go through
+`Agent::send_with`), and `barz_call_ask` / `barz_call_detect` ask about the conversation's
+newest photo (a video-only turn adds no image). One thread at a time; each call returns
 when its work is done, having told its events and run its tools from the calling thread; no
-panic crosses it; pixel sizes are checked, and a null callback drops the events.
+panic crosses it; pixel and timestamp sizes are checked against overflow and `isize::MAX`,
+a failed `barz_send` or `barz_send_video` always emits an `error` event when given a live
+handle, and a null callback drops the events.
 
 ### The camera app
 

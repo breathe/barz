@@ -316,6 +316,16 @@ pub struct Video {
     pub seconds: Vec<f64>,
 }
 
+impl Video {
+    /// `frames` taken evenly at the default rate (two a second, starting at 0), for callers
+    /// without per-frame times.
+    pub fn at_default_rate(frames: Vec<Image>) -> Self {
+        let seconds =
+            barz_gen::models::qwen4::video::times(frames.len(), barz_gen::models::qwen4::video::FRAMES_A_SECOND);
+        Video { frames, seconds }
+    }
+}
+
 /// What a message shows the model beside its text.
 #[derive(Debug, Clone)]
 pub enum Media {
@@ -1116,5 +1126,34 @@ mod tests {
         let reply = agent.send("still here", &[], |_| ()).unwrap();
         assert_eq!(reply.text, "cde");
         assert_eq!(agent.transcript().len(), 4);
+    }
+
+    #[test]
+    fn last_image_ignores_videos_and_returns_the_newest_photo() {
+        let mut agent = toy(60);
+        let frame = Image::from_rgb(&[1u8; 12], 2, 2).unwrap();
+        let photo = Image::from_rgb(&[2u8; 12], 2, 2).unwrap();
+        let video = Media::Video(Video {
+            frames: vec![frame],
+            seconds: vec![0.0],
+        });
+        // Video only: no image.
+        agent.push(Message::text(Role::User, "video"), vec![video.clone()]);
+        let aside = Aside {
+            session: &mut agent.session,
+            format: &mut agent.format,
+            window: &agent.window,
+        };
+        assert!(aside.last_image().is_none());
+        // Photo followed by another video: last_image still sees the photo.
+        agent.push(Message::text(Role::User, "photo"), vec![Media::Image(photo.clone())]);
+        agent.push(Message::text(Role::User, "video 2"), vec![video]);
+        let aside = Aside {
+            session: &mut agent.session,
+            format: &mut agent.format,
+            window: &agent.window,
+        };
+        let found = aside.last_image().expect("the earlier photo");
+        assert!(Arc::ptr_eq(&found.pixels, &photo.pixels));
     }
 }

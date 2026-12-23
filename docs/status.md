@@ -22,8 +22,6 @@ measurements behind an item are in decisions.md; how the code works today is
 ## Conversation, tools and media
 
 - **Retrieval is not begun.**
-- **Video only through the agent** (`Agent::send_with`): not the assistant's configuration,
-  the C interface, or the camera app.
 
 ## Applications and the C interface
 

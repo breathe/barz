@@ -8,8 +8,8 @@
 
 use barz_ffi::{
     BarzCall, BarzFollowed, barz_call_ask, barz_call_detect, barz_call_result, barz_close, barz_last_error, barz_open,
-    barz_register_tool, barz_send, barz_system, barz_tracker_close, barz_tracker_follow, barz_tracker_open,
-    barz_tracker_reference, barz_tracker_stop,
+    barz_register_tool, barz_send, barz_send_video, barz_system, barz_tracker_close, barz_tracker_follow,
+    barz_tracker_open, barz_tracker_reference, barz_tracker_stop,
 };
 use barz_testing::absent;
 use serde_json::{Value, json};
@@ -217,6 +217,40 @@ fn a_tool_of_the_applications(device: &str) {
         "{answer:?}"
     );
     assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
+
+    // A malformed photo or video emits an error event and returns false (barz.h).
+    let bad_rgb = [0u8; 3];
+    let bad_text = CString::new("ignored").unwrap();
+    assert!(!unsafe { barz_send(barz, bad_text.as_ptr(), bad_rgb.as_ptr(), 0, 0) });
+    assert_eq!(told.named("error").len(), 1, "{:?}", told.named("error"));
+    assert!(!unsafe { barz_send_video(barz, bad_text.as_ptr(), std::ptr::null(), 1, 32, 32, std::ptr::null()) });
+    assert_eq!(told.named("error").len(), 2, "{:?}", told.named("error"));
+
+    // Gemma 4 takes no video: it refuses one with an error event, does not keep it in the
+    // transcript, and the conversation goes on afterwards.
+    let clip = vec![0u8; 2 * 32 * 32 * 3];
+    let watch = CString::new("What is in this video?").unwrap();
+    assert!(!unsafe { barz_send_video(barz, watch.as_ptr(), clip.as_ptr(), 2, 32, 32, std::ptr::null()) });
+    let start = told.named("turn_start").pop().unwrap();
+    assert!(start["photo"].is_null(), "{start}");
+    assert_eq!(start["video"], json!({"frames": 2, "width": 32, "height": 32}));
+    let errors = told.named("error");
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(
+        errors[2]["message"].as_str().unwrap().contains("no video"),
+        "{}",
+        errors[2]
+    );
+    let before = told.named("text").len();
+    let follow_up = CString::new("What is 2 + 2? Answer with one digit.").unwrap();
+    assert!(unsafe { barz_send(barz, follow_up.as_ptr(), std::ptr::null(), 0, 0) });
+    assert_eq!(told.named("error").len(), 3, "{:?}", told.named("error"));
+    let reply: String = told.named("text")[before..]
+        .iter()
+        .map(|e| e["delta"].as_str().unwrap().to_string())
+        .collect();
+    assert!(reply.contains('4'), "{reply:?}");
+
     unsafe { barz_close(barz) };
 }
 
@@ -349,6 +383,205 @@ fn a_tool_of_the_applications_on_qwen4_on_mlx_on_the_gpu() {
         "model": barz_testing::data_path("BARZ_QWEN4_HF"), "bits": 8, "max_positions": 4096, "max_tokens": 300,
     });
     the_weather_and_a_photo(&config, "qwen4", "mlx");
+}
+
+/// Six frames of a red square crossing a white field (matching `qwen4_agent`'s video test),
+/// laid out end to end as one contiguous RGB buffer.
+fn crossing_rgb(leftward: bool) -> (usize, usize, usize, Vec<u8>) {
+    const FRAMES: usize = 6;
+    let (width, height, side) = (384, 256, 64);
+    let mut rgb = Vec::with_capacity(FRAMES * width * height * 3);
+    for i in 0..FRAMES {
+        let step = if leftward { FRAMES - 1 - i } else { i };
+        let left = step * (width - side) / (FRAMES - 1);
+        let mut frame = vec![255u8; width * height * 3];
+        for y in 96..96 + side {
+            for x in left..left + side {
+                frame[(y * width + x) * 3..][..3].copy_from_slice(&[220, 0, 0]);
+            }
+        }
+        rgb.extend_from_slice(&frame);
+    }
+    (FRAMES, width, height, rgb)
+}
+
+/// Tool callback that checks what `barz_call_ask(with_image=true)` and `barz_call_detect`
+/// see during a conversation with videos (and optionally an earlier photo).
+extern "C" fn check_side_image(context: *mut c_void, call: *mut BarzCall, _arguments: *const c_char, _len: usize) {
+    let told = unsafe { &mut *(context as *mut Told) };
+    let mut len = 0;
+    let question = CString::new("What is in this photo? One sentence.").unwrap();
+    let answer = unsafe { barz_call_ask(call, question.as_ptr(), true, 32, &raw mut len) };
+    let thing = CString::new("the cup").unwrap();
+    let result = if answer.is_null() {
+        let ask_err = last_error();
+        assert!(unsafe { barz_call_detect(call, thing.as_ptr(), &raw mut len) }.is_null());
+        let detect_err = last_error();
+        told.colours.push(format!("none:{ask_err}|{detect_err}"));
+        json!({"has_photo": false})
+    } else {
+        let answer = unsafe { lent(answer, len) };
+        told.colours.push(answer.clone());
+        let detection = unsafe { barz_call_detect(call, thing.as_ptr(), &raw mut len) };
+        let detection: Value = serde_json::from_str(&unsafe { lent(detection, len) }).unwrap();
+        let count = detection["boxes"].as_array().unwrap().len();
+        told.detections.push(detection);
+        json!({"has_photo": true, "count": count, "answer": answer.trim()})
+    };
+    let result = result.to_string();
+    assert!(unsafe { barz_call_result(call, result.as_ptr().cast(), result.len()) });
+}
+
+/// Video through C on Qwen4 in one load: explicit times, bad times refused without poisoning
+/// the conversation, default times (NULL), and `barz_call_ask`/`barz_call_detect` seeing no
+/// image after video-only turns and seeing an older photo after a photo then a video.
+#[test]
+fn a_video_through_c_on_qwen4_on_the_gpu() {
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") || !barz_testing::gpu_present() {
+        return;
+    }
+    barz_testing::on_gpu_hardware(|| {
+        let model = barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm");
+        let config = CString::new(
+            json!({"model": model, "device": "gpu", "max_positions": 4096, "max_tokens": 128}).to_string(),
+        )
+        .unwrap();
+        let mut told = Told::default();
+        let context = (&raw mut told).cast::<c_void>();
+        let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
+        assert!(!barz.is_null(), "{:?}", told.lines);
+
+        let declaration = CString::new(
+            json!({"type": "function", "function": {
+                "name": "check_photo",
+                "description": "Checks whether the conversation has a photo and reports its cup colour.",
+                "parameters": {"type": "object", "properties": {}}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(unsafe { barz_register_tool(barz, declaration.as_ptr(), Some(check_side_image), context) });
+
+        let question = CString::new(
+            "Which way does the red square move across the video: to the left or to the right? Answer with one word.",
+        )
+        .unwrap();
+
+        // 1. Rightward clip with explicit timestamps.
+        let (frames, width, height, right_rgb) = crossing_rgb(false);
+        let times = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5];
+        let before = told.named("text").len();
+        assert!(unsafe {
+            barz_send_video(
+                barz,
+                question.as_ptr(),
+                right_rgb.as_ptr(),
+                frames,
+                width,
+                height,
+                times.as_ptr(),
+            )
+        });
+        let start = told.named("turn_start").pop().unwrap();
+        assert!(start["photo"].is_null(), "{start}");
+        assert_eq!(
+            start["video"],
+            json!({"frames": frames, "width": width, "height": height})
+        );
+        let answer: String = told.named("text")[before..]
+            .iter()
+            .map(|e| e["delta"].as_str().unwrap().to_string())
+            .collect();
+        let lower = answer.to_lowercase();
+        assert!(lower.contains("right") && !lower.contains("left"), "{answer:?}");
+        assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
+
+        // 2. Backwards timestamps are refused with an error event and do not poison the conversation.
+        let bad_times = [0.0, 1.0, 0.5, 1.5, 2.0, 2.5];
+        assert!(!unsafe {
+            barz_send_video(
+                barz,
+                question.as_ptr(),
+                right_rgb.as_ptr(),
+                frames,
+                width,
+                height,
+                bad_times.as_ptr(),
+            )
+        });
+        assert_eq!(told.named("error").len(), 1, "{:?}", told.named("error"));
+
+        // 3. Leftward clip with NULL timestamps (default 2 fps).
+        let (frames, width, height, left_rgb) = crossing_rgb(true);
+        let before = told.named("text").len();
+        assert!(unsafe {
+            barz_send_video(
+                barz,
+                question.as_ptr(),
+                left_rgb.as_ptr(),
+                frames,
+                width,
+                height,
+                std::ptr::null(),
+            )
+        });
+        let start = told.named("turn_start").pop().unwrap();
+        assert!(start["photo"].is_null(), "{start}");
+        assert_eq!(
+            start["video"],
+            json!({"frames": frames, "width": width, "height": height})
+        );
+        let answer: String = told.named("text")[before..]
+            .iter()
+            .map(|e| e["delta"].as_str().unwrap().to_string())
+            .collect();
+        let lower = answer.to_lowercase();
+        assert!(lower.contains("left") && !lower.contains("right"), "{answer:?}");
+
+        // 4. In a conversation with only videos, a tool sees no image.
+        let call_tool = CString::new("Call check_photo now and report its result.").unwrap();
+        assert!(unsafe { barz_send(barz, call_tool.as_ptr(), std::ptr::null(), 0, 0) });
+        assert_eq!(told.colours.len(), 1, "{:?}", told.colours);
+        assert!(
+            told.colours[0].starts_with("none:") && told.colours[0].contains("no image"),
+            "{:?}",
+            told.colours
+        );
+
+        // 5. After a photo and then another video, the tool sees the older photo.
+        let (pw, ph, photo_rgb) = coffee();
+        let show_photo = CString::new("Look at this photo. Reply with one word.").unwrap();
+        assert!(unsafe { barz_send(barz, show_photo.as_ptr(), photo_rgb.as_ptr(), pw, ph) });
+        let two_frames = &right_rgb[..2 * width * height * 3];
+        let video_and_tool = CString::new("Call check_photo now and report its result.").unwrap();
+        assert!(unsafe {
+            barz_send_video(
+                barz,
+                video_and_tool.as_ptr(),
+                two_frames.as_ptr(),
+                2,
+                width,
+                height,
+                std::ptr::null(),
+            )
+        });
+        assert_eq!(told.colours.len(), 2, "{:?}", told.colours);
+        let side = told.colours[1].to_lowercase();
+        assert!(
+            (side.contains("cup") || side.contains("coffee")) && !side.contains("square"),
+            "{:?}",
+            told.colours
+        );
+        assert_eq!(told.detections.len(), 1, "{:?}", told.detections);
+        assert!(
+            !told.detections[0]["boxes"].as_array().unwrap().is_empty(),
+            "{}",
+            told.detections[0]
+        );
+        assert_eq!(told.named("error").len(), 1, "{:?}", told.named("error"));
+
+        unsafe { barz_close(barz) };
+    });
 }
 
 #[test]

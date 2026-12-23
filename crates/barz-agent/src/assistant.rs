@@ -12,7 +12,7 @@
 use crate::gemma4::Gemma4;
 use crate::qwen4::Qwen4;
 use crate::record::{Events, Recorder, SCHEMA};
-use crate::{Agent, AgentOptions, Format, Image};
+use crate::{Agent, AgentOptions, Format, Image, Media, Video};
 use barz_gen::bundle::VisionOptions;
 use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::CausalLm;
@@ -502,8 +502,9 @@ impl Assistant {
         &self.events
     }
 
-    /// The user's turn: `text`, and with `photo` a new photo. The answer streams as events,
-    /// from `turn_start` to `turn_end`.
+    /// The user's turn: `text`, and with `photo` a new photo (at most one per turn; mixed or
+    /// multiple media in one turn go through [`Agent::send_with`]). The answer streams as
+    /// events, from `turn_start` to `turn_end`.
     pub fn send(&mut self, text: &str, photo: Option<Image>) -> Result<(), String> {
         let turn = self.events.next_turn();
         self.events.emit(
@@ -518,6 +519,32 @@ impl Assistant {
         let events = self.events.clone();
         let images: Vec<Image> = photo.into_iter().collect();
         match self.agent.send(text, &images, |event| events.agent(start, event)) {
+            Ok(_) => Ok(()),
+            Err(e) => self.events.fail(format!("turn {turn}: {e}")),
+        }
+    }
+
+    /// The user's turn: `text`, and a `video` (one per turn; mixed or multiple media in one
+    /// turn go through [`Agent::send_with`]). The answer streams as events, from `turn_start`
+    /// to `turn_end`. A model family that takes no video refuses it.
+    pub fn send_video(&mut self, text: &str, video: Video) -> Result<(), String> {
+        let turn = self.events.next_turn();
+        let (width, height) = video.frames.first().map_or((0, 0), |f| (f.width, f.height));
+        self.events.emit(
+            "turn_start",
+            json!({
+                "turn": turn,
+                "text": text,
+                "photo": Value::Null,
+                "video": {"frames": video.frames.len(), "width": width, "height": height},
+            }),
+        );
+        let start = Instant::now();
+        let events = self.events.clone();
+        match self
+            .agent
+            .send_with(text, &[Media::Video(video)], |event| events.agent(start, event))
+        {
             Ok(_) => Ok(()),
             Err(e) => self.events.fail(format!("turn {turn}: {e}")),
         }
