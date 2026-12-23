@@ -687,13 +687,22 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   - Under the note, asked last who has the spare key, it often gives the box, which is right and
     not what was asked, or takes its own right answer back.
 
-  All the conversations are one script with other numbers. Whether Qwen4's default changes is an
-  open question; Gemma 4's does not, for the note gives it false values.
+  All the conversations are one script with other numbers. What follows for the defaults is the
+  next entry.
   Measured at the commit adding this entry (`git log -S 'has it make up readings' --
   docs/decisions.md`) on the M5 Mac: `cargo run --release -p barz-agent --example history_bench --
   HF_DIR TRANSCRIPT 8 8192 drop-65,note`, and `16384`; with `BARZ_LONGER=14` over `4`; with
   `BARZ_LEAK_TESTS=1`; `everything` for the last column; thinking, `BARZ_THINKING=256` and 256
   positions more. Then `history_score`.
+- **2026-12-23 — Qwen4 shortens old results by default while it thinks; otherwise the oldest turns
+  go, as before.** Thinking, over all the sets above and the first at 4,096 positions (864
+  questions), `ShortenResults` has 790 right where dropping turns has 652, one false value where
+  that has none, and 10 denials of what happened where that has 56. Not thinking it has more right
+  too (770 and 632), but as many false values (26 and 24), more or fewer by the set: there the
+  default stays the one that forgets the whole. Gemma 4 keeps it as well, for the note gives it
+  false values. The family says which (`Format::history`), each round, so turning thinking on or
+  off in a conversation changes it from then on, and what an application gives is always taken.
+  Measured with Qwen4 at 8 bits on MLX; on LiteRT it is taken to hold, and was not measured.
 - **2026-12-23 — The recording and the scoring are two checks, neither required to land.** The
   recording holds the GPU for half an hour and changes with nearly any change to the crates, so
   `main` does not wait for it; what `main` does require is that the scorer still says of two
@@ -1219,9 +1228,8 @@ is dropped. None is a gap in status.md until then.
 
 - **Which history strategies barz should offer.** Shortening old tool results is the one worth
   having, if the model can be kept from answering without the result (2026-12-21 and
-  2026-12-22, above). Qwen4 does while it thinks (`ShortenResults`); Gemma 4 E2B never does.
-  Whether Qwen4 should have it by default: it answers more in every set, and tells less that is
-  false while it thinks.
+  2026-12-22, above). Qwen4 does while it thinks (`ShortenResults`, its default then); Gemma 4
+  E2B never does.
   To try: old images replaced by a placeholder, and dropped turns summarised by the model. A
   strategy in the configuration or through C waits for an application.
 - **Stopping a turn midway.** `Session::generate_with` can stop at any token; `barz_send` gives

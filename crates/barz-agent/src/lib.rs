@@ -10,9 +10,9 @@
 //! the tool grammar, reading a turn back) is a [`Format`]: [`gemma4::Gemma4`] for Gemma 4.
 //!
 //! Every message is kept in the agent's transcript. What the model is shown of it, once not all
-//! fits, is a [`history::History`]'s to say: by default the oldest turns go, never the system
-//! prompt or the tools, down to about 65% of the context, so the turns after are incremental
-//! again. The rebuild is an event (docs/how_it_works.md, "From a conversation to model
+//! fits, is a [`history::History`]'s to say, by default the family's ([`Format::history`]): the
+//! oldest turns go, or old tool results are shortened first, never the system prompt or the
+//! tools, down to about 65% of the context, so the turns after are incremental again. The rebuild is an event (docs/how_it_works.md, "From a conversation to model
 //! inputs").
 
 #[cfg(feature = "litert")]
@@ -126,6 +126,12 @@ pub trait Format: fmt::Debug {
     fn written(&self, _tokens: &[TokenId]) -> Result<Option<Vec<TokenId>>, Error> {
         Ok(None)
     }
+    /// How a conversation is fitted to the context when the application has not said
+    /// ([`Agent::history`]), for a model that is `thinking` or not: what the family answers
+    /// best with, as measured. The oldest turns go, by default.
+    fn history(&self, _thinking: bool) -> Box<dyn History> {
+        Box::new(DropOldest::default())
+    }
     /// The question that has the model place boxes around `what` in an image, in the form
     /// the family was trained to answer; none (the default) for a family with no such form.
     fn detection_question(&self, _what: &str) -> Option<String> {
@@ -160,6 +166,9 @@ impl<F: Format + ?Sized> Format for Box<F> {
     }
     fn written(&self, tokens: &[TokenId]) -> Result<Option<Vec<TokenId>>, Error> {
         (**self).written(tokens)
+    }
+    fn history(&self, thinking: bool) -> Box<dyn History> {
+        (**self).history(thinking)
     }
     fn detection_question(&self, what: &str) -> Option<String> {
         (**self).detection_question(what)
@@ -211,7 +220,7 @@ pub enum Event {
 /// Why the cache was rebuilt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rebuild {
-    /// The history was changed to fit the context: by default, the oldest turns dropped.
+    /// The history was changed to fit the context: turns dropped, or old results shortened.
     Trimmed,
     /// The rendered conversation differs from what the cache holds (an earlier part changed).
     Changed,
@@ -434,7 +443,8 @@ pub struct Agent<M, F> {
     transcript: Vec<Message>,
     /// What the model is shown of them.
     window: Vec<Entry>,
-    history: Box<dyn History>,
+    /// The application's; without one the family's, as the model thinks or not that round.
+    history: Option<Box<dyn History>>,
     tools: Vec<RegisteredTool>,
     options: AgentOptions,
     sampler: SamplerState,
@@ -461,7 +471,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             settings: Conversation::default(),
             transcript: Vec::new(),
             window: Vec::new(),
-            history: Box::new(DropOldest::default()),
+            history: None,
             tools: Vec::new(),
             sampler: SamplerState::new(options.sampler.clone()),
             options,
@@ -473,9 +483,10 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
         self.system = Some(Message::text(Role::System, text));
     }
 
-    /// Sets how the conversation is fitted to the context ([`history`]).
+    /// Sets how the conversation is fitted to the context ([`history`]), whether the model
+    /// thinks or not. Without it the family's own way is taken ([`Format::history`]).
     pub fn history(&mut self, history: impl History + 'static) {
-        self.history = Box::new(history);
+        self.history = Some(Box::new(history));
     }
 
     /// Registers a tool: its declaration (an OpenAI-style function, as the model sees it) and
@@ -711,12 +722,14 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     fn fitted(&mut self, before: &[Entry]) -> Result<(Vec<Input>, bool), Error> {
         let max = self.session.lm().max_positions();
         let answer = self.options.max_tokens;
+        let mut familys = self.format.history(self.settings.enable_thinking);
+        let history = self.history.as_mut().unwrap_or(&mut familys);
         let (system, settings, format) = (&self.system, &self.settings, &mut self.format);
         let mut prompt = |window: &[Entry]| {
             let media: Vec<Media> = window.iter().flat_map(|e| &e.media).cloned().collect();
             format.prompt(&shown(system, settings, window), &media)
         };
-        let changed = self.history.fit(
+        let changed = history.fit(
             &mut self.window,
             &mut Room {
                 transcript: &self.transcript,
@@ -890,6 +903,88 @@ mod tests {
             ..AgentOptions::default()
         };
         Agent::new(lm, Bytes, options).unwrap()
+    }
+
+    /// The toy format with Qwen4's history.
+    #[derive(Debug)]
+    struct AsQwen4;
+
+    impl Format for AsQwen4 {
+        fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error> {
+            Bytes.prompt(conversation, media)
+        }
+        fn stop(&self) -> &[TokenId] {
+            &[15]
+        }
+        fn grammar(&self, _: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+            Ok(None)
+        }
+        fn text(&self, tokens: &[TokenId]) -> String {
+            Bytes.text(tokens)
+        }
+        fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+            Bytes.read(tokens)
+        }
+        fn history(&self, thinking: bool) -> Box<dyn History> {
+            qwen4::history(thinking)
+        }
+    }
+
+    #[test]
+    fn qwen4s_old_results_are_shortened_while_it_thinks_unless_the_application_says() {
+        // Behind a pointer, as the assistant holds it.
+        let format: Box<dyn Format> = Box::new(AsQwen4);
+        let lm = Echo {
+            cache: Vec::new(),
+            max: 600,
+            script: vec![2, 3, 4],
+            logits: Vec::new(),
+        };
+        let mut agent = Agent::new(
+            lm,
+            format,
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        agent.push(Message::text(Role::User, "a report"), Vec::new());
+        let call = ToolCall {
+            id: Some("1".into()),
+            name: "report".into(),
+            arguments: Some(Map::new()),
+        };
+        let mut called = Message::text(Role::Assistant, "");
+        called.tool_calls.push(call);
+        agent.push(called, Vec::new());
+        let mut result = Message::text(Role::Tool, "x".repeat(700));
+        result.tool_call_id = Some("1".into());
+        agent.push(result, Vec::new());
+        agent.push(Message::text(Role::Assistant, "so"), Vec::new());
+        agent.push(Message::text(Role::User, "and now?"), Vec::new());
+        let full = agent.window.clone();
+        let left = |agent: &mut Agent<_, _>| {
+            agent.window = full.clone();
+            assert!(agent.fit().unwrap().1, "it did not fit");
+            agent
+                .window
+                .iter()
+                .map(|e| e.message.content.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let dropped = vec![Content::Text("and now?".into())];
+        assert_eq!(left(&mut agent), dropped);
+        agent.thinking(true);
+        let shortened = left(&mut agent);
+        assert_eq!(shortened.len(), 5);
+        assert_eq!(shortened[2], Content::Text(history::REMOVED.into()));
+        agent.thinking(false);
+        assert_eq!(left(&mut agent), dropped, "turned off, it is the other again");
+        agent.thinking(true);
+        agent.history(DropOldest::default());
+        assert_eq!(left(&mut agent), dropped, "the application's own stays");
     }
 
     /// An application's history: the first turn is what matters, and stays.

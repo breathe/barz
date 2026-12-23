@@ -2,6 +2,7 @@
 //! encoded by the model's vision models, once each), its tool grammar, and reading its turns.
 
 use crate::encoded::Encoded;
+use crate::history::{DropOldest, History, ShortenResults};
 use crate::{Error, Format, Image, LabelledBox, Media, Response, Video};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
@@ -11,6 +12,16 @@ use barz_gen::models::qwen4::image::Vision;
 use barz_gen::models::qwen4::{self, ImageRows, ToolGrammar, VideoRows, detection, image, video};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
 use std::sync::{Arc, OnceLock};
+
+/// How Qwen4's conversations are fitted unless the application says. Thinking, it calls again
+/// for a result that is gone; without, it at times makes one up (docs/decisions.md,
+/// 2026-12-23).
+pub(crate) fn history(thinking: bool) -> Box<dyn History> {
+    match thinking {
+        true => Box::new(ShortenResults::default()),
+        false => Box::new(DropOldest::default()),
+    }
+}
 
 /// Qwen4's part of an agent.
 #[derive(Debug)]
@@ -257,6 +268,10 @@ impl Format for Qwen4 {
             reasoning: r.reasoning,
             tool_calls: r.tool_calls,
         })
+    }
+
+    fn history(&self, thinking: bool) -> Box<dyn History> {
+        history(thinking)
     }
 
     fn detection_question(&self, what: &str) -> Option<String> {

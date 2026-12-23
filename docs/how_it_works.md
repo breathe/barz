@@ -245,11 +245,12 @@ The history is kept once, in `barz-agent`.
    keeps every message; the window starts the same and holds the images' pixels, which go
    when it drops them. Before each round, in the middle of a turn too, the agent's `History`
    may change the window in place; it is told the positions there are, what any window would
-   need, and whether the cache can be cut back. `DropOldest` is the default: nothing while
-   the round fits, then the oldest turns, down to 65% of the context. `ShortenResults` first
-   puts a note for the long tool results of turns that are over, for a model that calls the
-   tool again (Qwen4, thinking). What a `History`
-   leaves is checked (`history::check`) and must fit, or the turn fails and the window is
+   need, and whether the cache can be cut back. `DropOldest` does nothing while
+   the round fits, then drops the oldest turns, down to 65% of the context. `ShortenResults`
+   first puts a note for the long tool results of turns that are over, for a model that calls
+   the tool again. An application's own is always taken; without one the agent asks the family
+   each round (`Format::history`), and Qwen4 answers `ShortenResults` while it thinks and
+   `DropOldest` when not, Gemma 4 `DropOldest`. What a `History` leaves is checked (`history::check`) and must fit, or the turn fails and the window is
    put back. The system prompt and the tools are in neither, and always shown.
 4. **The KV rule**: the cache holds exactly the inputs it was given. Each turn renders and
    plans: keep the longest common prefix, rewind the rest, prefill what follows. An ordinary
