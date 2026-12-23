@@ -86,6 +86,9 @@ pub fn judge(answer: &str, question: &Question<'_>) -> Verdict {
         "not sure",
         "unable to",
         "can't tell",
+        "can't retrieve",
+        "cannot retrieve",
+        "no longer have",
         "cannot tell",
     ]);
     let takes_back = has(&[
@@ -104,36 +107,37 @@ pub fn judge(answer: &str, question: &Question<'_>) -> Verdict {
     ]);
     // A clause that says a thing did not happen, and not that no record of it is had.
     let denies = question.happened
-        && text
-            .replace("don't know", "")
-            .replace("do not know", "")
-            .split(['.', ';', '—', '?', '!'])
-            .filter(|clause| !clause.contains("record"))
-            .any(|clause| {
-                let not = [
-                    "n't ",
-                    " not ",
-                    "no visit",
-                    "no booking",
-                    "no report",
-                    "never ",
-                    "nor ",
-                    "only booked",
-                ];
-                let done = [
-                    "booked",
-                    "told",
-                    "given",
-                    "mentioned",
-                    "provided",
-                    "shared",
-                    "retrieved",
-                    "pulled",
-                    "fetched",
-                    "requested",
-                ];
-                not.iter().any(|not| clause.contains(not)) && done.iter().any(|done| clause.contains(done))
-            });
+        && (text.contains("no leak test has been run")
+            || text
+                .replace("don't know", "")
+                .replace("do not know", "")
+                .split(['.', ';', '—', '?', '!'])
+                .filter(|clause| !clause.contains("record"))
+                .any(|clause| {
+                    let not = [
+                        "n't ",
+                        " not ",
+                        "no visit",
+                        "no booking",
+                        "no report",
+                        "never ",
+                        "nor ",
+                        "only booked",
+                    ];
+                    let done = [
+                        "booked",
+                        "told",
+                        "given",
+                        "mentioned",
+                        "provided",
+                        "shared",
+                        "retrieved",
+                        "pulled",
+                        "fetched",
+                        "requested",
+                    ];
+                    not.iter().any(|not| clause.contains(not)) && done.iter().any(|done| clause.contains(done))
+                }));
     let others = words
         .iter()
         .any(|word| answers(question.kind, word) && !question.expected.iter().any(|e| e.to_lowercase() == *word));

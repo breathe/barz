@@ -27,7 +27,7 @@ const VERDICTS: [Verdict; 6] = [
     Verdict::Unclear,
 ];
 
-const FROM: [&str; 5] = ["now", "said", "once", "again", "at once"];
+const FROM: [&str; 6] = ["now", "said", "once", "once, long", "again", "at once"];
 
 #[derive(Default)]
 struct Score {
@@ -113,9 +113,9 @@ fn main() {
             continue;
         }
         println!(
-            "| history | now | said early | seen once | can be had again | six at once | right | does not know | denies what was | gives another value | failed | unclear | rule kept | turns failed | calls | trims | inputs run | longest prompt |"
+            "| history | now | said early | seen once | seen once, long | can be had again | six at once | right | does not know | denies what was | gives another value | failed | unclear | rule kept | turns failed | calls | trims | inputs run | longest prompt |"
         );
-        println!("|{}", "---|".repeat(18));
+        println!("|{}", "---|".repeat(19));
         for (name, score) in &histories {
             let mut row = vec![name.to_string()];
             row.extend(FROM.map(|from| {

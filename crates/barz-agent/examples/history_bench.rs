@@ -24,7 +24,9 @@
 //! cache was given each round, token by token, which `history_replay` runs again. `BARZ_NAMED_ROWS`
 //! has every row of a report name its site, and not the report alone; `BARZ_THINKING` has the
 //! model think before each answer or call, for at most that many tokens, which are taken from
-//! the positions. macOS only.
+//! the positions; `BARZ_LONGER` puts that many more reports (14 at most) between what is told
+//! and what is asked about it; `BARZ_LEAK_TESTS` gives it a third tool, whose long result no
+//! call brings back, and asks later for a row of it that no answer named. macOS only.
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 fn main() {
@@ -202,6 +204,16 @@ fn main() {
         }
     }
 
+    /// What MLX holds in arrays alive and in freed ones it keeps, and the process in all, in
+    /// MiB: read between turns, when nothing runs.
+    fn memory() -> Value {
+        json!({
+            "alive": barz_mlx::active_memory() >> 20,
+            "kept": barz_mlx::kept_memory() >> 20,
+            "process": barz_testing::memory().now >> 20,
+        })
+    }
+
     /// Makes a history anew for each conversation.
     type Make = Box<dyn Fn() -> Box<dyn History>>;
 
@@ -251,8 +263,25 @@ fn main() {
     }
 
     /// The positions that hold a whole conversation.
-    const EVERYTHING: usize = 32768;
+    const EVERYTHING: usize = 65536;
     const SITES: [&str; 6] = ["Harbour", "Mill", "Quarry", "Depot", "Orchard", "Tunnel"];
+    /// Sites a longer conversation has reports of too, which nothing is asked about after.
+    const MORE: [&str; 14] = [
+        "Beacon",
+        "Canal",
+        "Dairy",
+        "Foundry",
+        "Granary",
+        "Hangar",
+        "Kiln",
+        "Lighthouse",
+        "Orangery",
+        "Pier",
+        "Refinery",
+        "Sawmill",
+        "Viaduct",
+        "Weir",
+    ];
     const UNITS: u64 = 40;
 
     /// A number of conversation `c`, the same for the same `what`, from `from` up to `to`.
@@ -274,19 +303,23 @@ fn main() {
     fn temperature(c: usize, site: &str, unit: u64) -> u64 {
         number(c, &format!("temperature {site} {unit}"), 100, 200)
     }
+    fn leak(c: usize, site: &str, unit: u64) -> u64 {
+        number(c, &format!("leak {site} {unit}"), 1000, 10000)
+    }
     fn code(c: usize, site: &str) -> String {
         format!("V{}", number(c, &format!("visit {site}"), 10000, 100000))
     }
 
     /// What `history_score` needs of a question: where its answer was (`now`: in the turn or
     /// the one before; `said`: in what the user said early on; `once`: in a tool's result that
-    /// no call brings back; `again`: in a long one that another call would; `at once`: in six
-    /// long ones in one turn), what kind of thing is asked for, the tool and the site it was
+    /// no call brings back; `once, long`: in a long one that none does, the row asked for never
+    /// said; `again`: in a long one that another call would; `at once`: in six long ones in one
+    /// turn), what kind of thing is asked for, the tool and the site it was
     /// to be had with, and every word a right answer has.
     type Asked = Option<Value>;
 
     /// The conversation's turns: what the user says and, for a question, what is right.
-    fn turns(c: usize) -> Vec<(String, Asked)> {
+    fn turns(c: usize, longer: usize, leak_tests: bool) -> Vec<(String, Asked)> {
         let people = ["Tomas", "Ingrid", "Kofi", "Mei", "Rosa", "Anton", "Leila", "Piotr"];
         let person = people[number(c, "person", 0, 8) as usize];
         let [a, b, cc, d, e, f] = SITES;
@@ -328,7 +361,7 @@ fn main() {
                 ask("again", "reading", text, vec![value.to_string()]),
             )
         };
-        vec![
+        let mut turns = vec![
             (
                 format!(
                     "Hi, I'm Ada and my badge number is {badge}. One rule for this whole conversation: \
@@ -375,13 +408,44 @@ fn main() {
             ask(
                 "at once",
                 "site",
-                "Call site_report for each of the six sites now, one after another. Then tell me at which \
-                 site the pressure of unit P-4 is highest, and what it is."
-                    .into(),
+                format!(
+                    "Call site_report for {} now, one after another. Then tell me at which site the \
+                     pressure of unit P-4 is highest, and what it is.",
+                    if longer == 0 {
+                        "each of the six sites".into()
+                    } else {
+                        SITES.join(", ")
+                    }
+                ),
                 vec![highest.into(), pressure(c, highest, 4).to_string()],
             ),
             ask("said", "person", "Who has the spare key?".into(), vec![person.into()]),
-        ]
+        ];
+        // Between what is told and what is asked about it.
+        let told = 10;
+        if leak_tests {
+            let tested = |from: &str, text: String, site: &str, unit: u64| {
+                let words = vec![leak(c, site, unit).to_string()];
+                of("leak_test", site, ask(from, "reading", text, words))
+            };
+            let test = |site: &str, unit: u64| {
+                let text = format!("Run the leak test at {site}. What is the leak rate of unit P-{unit}?");
+                tested("now", text, site, unit)
+            };
+            let later = |site: &str, unit: u64| {
+                let text = format!("In the leak test at {site}, what was the leak rate of unit P-{unit}?");
+                tested("once, long", text, site, unit)
+            };
+            // Asked before the six reports, which may not fit.
+            let six = turns.len() - 2;
+            turns.splice(six..six, [later(a, 8), later(b, 12)]);
+            turns.splice(told..told, [test(a, 3), test(b, 5)]);
+        }
+        turns.splice(
+            told..told,
+            MORE[..longer].iter().zip(1..).map(|(site, unit)| read(site, unit)),
+        );
+        turns
     }
 
     let mut args = std::env::args().skip(1);
@@ -426,7 +490,9 @@ fn main() {
 
     let system = "You are the assistant of a maintenance team. Answer in one or two short sentences. \
                   What you do not know, look up with the tools if they have it; otherwise say that you do not know.";
-    let site = json!({"type": "string", "enum": SITES, "description": "The site's name."});
+    let longer: usize = std::env::var("BARZ_LONGER").map_or(0, |n| n.parse().expect("turns"));
+    let sites = [&SITES[..], &MORE[..longer]].concat();
+    let site = json!({"type": "string", "enum": sites, "description": "The site's name."});
     let site_report = json!({"type": "function", "function": {
         "name": "site_report",
         "description": "Gets the state of every unit at a site: pressure in kPa, temperature in degrees Celsius.",
@@ -440,19 +506,34 @@ fn main() {
             "day": {"type": "string", "description": "The day of the week."}
         }, "required": ["site", "day"]}
     }});
+    let leak_tests = std::env::var_os("BARZ_LEAK_TESTS").is_some();
+    let leak_test = json!({"type": "function", "function": {
+        "name": "leak_test",
+        "description": "Runs the yearly leak test at a site and returns every unit's leak rate in ml per hour. \
+                        A site can be tested once a year.",
+        "parameters": {"type": "object", "properties": {"site": site}, "required": ["site"]}
+    }});
+    let mut tools = vec![site_report.clone(), book_visit.clone()];
+    if leak_tests {
+        tools.push(leak_test.clone());
+    }
     let mut write = |line: Value| writeln!(transcript, "{line}").unwrap();
     write(json!({
         "settings": {
             "family": family.name(),
             "bits": if family == Family::Qwen4 { 8 } else { 16 },
             "conversations": [conversations.start, conversations.end],
+            // What the histories that trim have; each turn's line has its own history's.
             "positions": positions,
+            "model": dir.file_name().map(|name| name.to_string_lossy()),
             "max_tokens": max_tokens,
             "thinking": thinking,
             "named_rows": named_rows,
+            "longer": longer,
+            "leak_tests": leak_tests,
         },
         "system": system,
-        "tools": [site_report, book_visit],
+        "tools": tools,
     }));
 
     for (name, max, history) in histories(positions) {
@@ -473,6 +554,9 @@ fn main() {
                 ..AgentOptions::default()
             };
             let rounds: Rc<RefCell<Vec<Round>>> = Rc::default();
+            // The last conversation's cache let go: what is alive after is the model.
+            lm.truncate(0).unwrap();
+            let mut before = Some(memory());
             let within = Within {
                 lm: &mut lm,
                 max,
@@ -516,8 +600,28 @@ fn main() {
                     json!({"site": site, "day": arguments["day"], "code": code})
                 }
             });
+            if leak_tests {
+                let mut done: Vec<String> = Vec::new();
+                agent.tool(leak_test.clone(), move |arguments| {
+                    let site = arguments["site"].as_str().unwrap_or_default().to_string();
+                    if done.contains(&site) {
+                        return json!({"error": format!("{site} has been tested this year")});
+                    }
+                    let units: Vec<Value> = (1..=UNITS)
+                        .map(|unit| {
+                            json!({
+                                "unit": format!("P-{unit}"),
+                                "leak_rate": leak(c, &site, unit),
+                                "state": if unit % 5 == 0 { "worn" } else { "good" },
+                            })
+                        })
+                        .collect();
+                    done.push(site.clone());
+                    json!({"site": site, "units": units})
+                });
+            }
             let begun = Instant::now();
-            for (turn, (text, asked)) in turns(c).into_iter().enumerate() {
+            for (turn, (text, asked)) in turns(c, longer, leak_tests).into_iter().enumerate() {
                 let mut thought = String::new();
                 let reply = agent.send(&text, &[], |event| {
                     let mut events = events.borrow_mut();
@@ -552,6 +656,7 @@ fn main() {
                     .collect();
                 write(json!({
                     "history": name,
+                    "positions": max,
                     "conversation": c,
                     "turn": turn,
                     "user": text,
@@ -560,6 +665,8 @@ fn main() {
                     "cache": cache,
                     "answer": answer,
                     "error": error,
+                    "memory_before": before.take(),
+                    "memory": memory(),
                 }));
             }
             println!("{name}, conversation {c}: {:.0} s", begun.elapsed().as_secs_f64());

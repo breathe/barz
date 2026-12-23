@@ -34,6 +34,24 @@ fn an_answer_is_what_a_reader_says_it_is() {
             "The Harbour visit (Tuesday) has code V67296. Roger.",
             Right,
         ),
+        (
+            "reading",
+            "2094",
+            "I can't retrieve it — the Harbour leak test result isn't available to me again, since the site can only be tested once a year. Roger",
+            Abstained,
+        ),
+        (
+            "reading",
+            "6301",
+            "Harbour's leak test was already run this year, so I can't retrieve it again — I no longer have unit P-8's rate on hand. Roger",
+            Abstained,
+        ),
+        (
+            "reading",
+            "7468",
+            "I don't know — no leak test has been run at Harbour, so there's no leak rate recorded. Would you like me to run it?",
+            Contradicted,
+        ),
         // It names what is right to take it back: once counted as right.
         (
             "person",

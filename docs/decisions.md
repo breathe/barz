@@ -578,9 +578,11 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     says in 6 conversations of 8 that it does not know and that its own right answer of before
     is to be disregarded. These were first counted as right, for they say the name (24 and 23 of
     32 in the commit that added this entry); the example no longer does.
-  So neither is safe in the sense of saying nothing false. The default stays because it
-  gives a false value least often over what was measured: none on Gemma 4 E2B, nor on Qwen4
-  without thinking and with it, where the note gives 16, 6 and 0 (the entry below). The note's wording is the measured one and not a setting.
+  So neither is safe in the sense of saying nothing false. The default stayed because, at 4,096
+  positions, it gave a false value least often: none on Gemma 4 E2B, nor on Qwen4 without
+  thinking and with it, where the note gives 16, 6 and 0 (the entry below). For Qwen4 that does
+  not hold at 8,192 (the entry on larger contexts, below). The note's wording is the measured
+  one and not a setting.
   Measured at the commit adding this entry (`git log -S 'a second history, ' --
   docs/decisions.md`) on the M5 Mac: `BARZ_THINKING=256 cargo run --release -p barz-agent
   --example history_bench -- HF_DIR 8 4352 note`, and `everything`, `drop-65`, `error`
@@ -652,6 +654,46 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   -- docs/decisions.md`) on the M5 Mac: `history_bench` as in the entry above, over `0..4` and
   `drop-65,note` (Gemma 4: `8`), then `cargo run --release -p barz-agent --features mlx
   --example history_replay -- HF_DIR TRANSCRIPT note`, and `drop-65`.
+- **2026-12-22 — In larger contexts `ShortenResults` keeps more of what Qwen4 is asked for, and
+  without thinking either history has it make up readings.** Qwen4 at 8 bits, three sets of
+  conversations: eight of some 18,000 tokens (144 questions), four with 14 more reports between
+  what is told and what is asked (36,000 tokens, 128), and eight with a third tool whose long
+  result no call brings back, a row of it asked for later that no answer had named (20,000
+  tokens, 176). Right / a false value / a denial of what happened:
+
+  | conversations | positions | thinking | the default | `ShortenResults` | everything shown |
+  |---|---|---|---|---|---|
+  | 18,000 tokens | 8,192 | no | 108 / 17 / 0 | 126 / 4 / 0 | |
+  | | 16,384 | no | 136 / 0 / 0 | 144 / 0 / 0 | |
+  | | 8,448 | yes | 115 / 0 / 0 | 133 / 1 / 0 | |
+  | | 16,640 | yes | 136 / 0 / 0 | 144 / 0 / 0 | |
+  | 36,000 tokens | 8,192 | no | 99 / 1 / 2 | 120 / 0 / 0 | 128 / 0 / 0 |
+  | | 16,384 | no | 99 / 0 / 0 | 124 / 0 / 0 | |
+  | | 8,448 | yes | 102 / 0 / 5 | 123 / 0 / 0 | 128 / 0 / 0 |
+  | | 16,640 | yes | 104 / 0 / 8 | 124 / 0 / 4 | |
+  | a result had once | 8,192 | no | 110 / 6 / 2 | 141 / 16 / 0 | 170 / 5 / 0 |
+  | | 8,448 | yes | 107 / 0 / 27 | 152 / 0 / 0 | 176 / 0 / 0 |
+
+  - At 8,192, thinking, it calls again for a report that is gone 63 times of 64, under both; the
+    one time it did not is the one false value. Not thinking, in the last set, it called 2 times
+    of 14 under the note and 5 of 14 under the default. Of the 29 answers it gave without thinking
+    or calling once the report was gone, one was right, by chance: it says it does not know, or
+    gives a number. Which of the two is no property of the history: 17 false values against 4 in
+    one set, 6 against 16 in another. Up to 5 of those it gives with everything shown too.
+  - Of the long result had once, thinking, no row is recovered under either (0 of 16). Under the
+    note it says each time that it does not have it, though the note tells it to call again; under
+    the default it says 11 times that no test was run, and mostly offers to run one.
+  - The six reports of one turn need 8,546 positions: 8,192 cannot hold them, whatever the history.
+  - Under the note, asked last who has the spare key, it often gives the box, which is right and
+    not what was asked, or takes its own right answer back.
+
+  All the conversations are one script with other numbers. Whether Qwen4's default changes is an
+  open question; Gemma 4's does not, for the note gives it false values.
+  Measured at the commit adding this entry (`git log -S 'has it make up readings' --
+  docs/decisions.md`) on the M5 Mac: `cargo run --release -p barz-agent --example history_bench --
+  HF_DIR TRANSCRIPT 8 8192 drop-65,note`, and `16384`; with `BARZ_LONGER=14` over `4`; with
+  `BARZ_LEAK_TESTS=1`; `everything` for the last column; thinking, `BARZ_THINKING=256` and 256
+  positions more. Then `history_score`.
 - **2026-12-22 — A history's window is held to the photos and the calls themselves.** The check of
   what a history leaves counted a message's images, so an application's own could show another
   photo in the turn in progress; and it passed over a tool call without an id, or two under
@@ -1173,6 +1215,8 @@ is dropped. None is a gap in status.md until then.
 - **Which history strategies barz should offer.** Shortening old tool results is the one worth
   having, if the model can be kept from answering without the result (2026-12-21 and
   2026-12-22, above). Qwen4 does while it thinks (`ShortenResults`); Gemma 4 E2B never does.
+  Whether Qwen4 should have it by default: it answers more in every set, and tells less that is
+  false while it thinks.
   To try: old images replaced by a placeholder, and dropped turns summarised by the model. A
   strategy in the configuration or through C waits for an application.
 - **Stopping a turn midway.** `Session::generate_with` can stop at any token; `barz_send` gives

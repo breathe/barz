@@ -24,6 +24,7 @@ dependencies = [
  "barz-gen",
  "barz-litert",
  "barz-litertlm",
+ "barz-mlx",
  "barz-testing",
  "png",
  "serde_json",
