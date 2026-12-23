@@ -444,6 +444,10 @@ a phone, where Gemma 4 is the model). The same driver takes it, by what its bund
 
 ### On MLX
 
+MLX keeps the memory of freed arrays to use again. barz lets it keep 2 GiB (`barz_mlx::KEPT`,
+set before MLX is first used, for the whole process; `set_kept_limit` changes it), where MLX's
+own limit is about all the memory there is.
+
 Gemma 4's decoder on MLX builds each token's computation lazily and evaluates it on the GPU.
 
 - **The cache**: each caching layer's keys and values in one buffer, grown 256 positions at

@@ -1,7 +1,7 @@
 //! Qwen4-35B-A3B's speed and memory in barz on MLX, in one fresh process:
 //!
 //! ```sh
-//! cargo run --release -p barz-gen --example qwen4_mlx_bench -- HF_DIR stored|float32|q8|q4
+//! cargo run --release -p barz-gen --example qwen4_mlx_bench -- HF_DIR stored|float32|q8|q4 [KEPT_GIB]
 //! ```
 //!
 //! `HF_DIR` holds the model as Alibaba publishes it (`BARZ_QWEN4_HF` in the checks). It
@@ -9,7 +9,9 @@
 //! used, or quantized by MLX at load to 8 or 4 bits in groups of 64, then measures: loading;
 //! a short chat prompt's time to first token; a long prompt's (about 1000 tokens) and its
 //! prefill rate; decoding 128 tokens after it, and 200 after the short question, the logits
-//! read back for each; and prints the short answer. macOS only.
+//! read back for each; and prints the short answer. Then a conversation's worth of rounds, each
+//! a longer prompt and 256 tokens after it: what MLX holds after each, in arrays and in freed
+//! memory kept to use again. `KEPT_GIB` limits the latter. macOS only.
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 fn main() {
@@ -28,9 +30,11 @@ fn main() {
         let m = barz_testing::memory();
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         println!(
-            "memory after {stage:<12} now {:>6.1} GiB, peak {:>6.1} GiB; MLX's peak {:>6.1} GiB",
+            "memory after {stage:<12} now {:>6.1} GiB, peak {:>6.1} GiB; MLX's arrays {:>6.1} GiB, kept {:>6.1} GiB, peak {:>6.1} GiB",
             gib(m.now),
             gib(m.peak),
+            gib(barz_mlx::active_memory() as u64),
+            gib(barz_mlx::kept_memory() as u64),
             gib(barz_mlx::peak_memory() as u64)
         );
     }
@@ -60,7 +64,7 @@ fn main() {
     }
 
     let mut args = std::env::args().skip(1);
-    let usage = "usage: qwen4_mlx_bench HF_DIR stored|float32|q8|q4";
+    let usage = "usage: qwen4_mlx_bench HF_DIR stored|float32|q8|q4 [KEPT_GIB]";
     let dir = PathBuf::from(args.next().expect(usage));
     let weights = match args.next().expect(usage).as_str() {
         "stored" => Weights::Stored,
@@ -75,6 +79,9 @@ fn main() {
         },
         other => panic!("{other}: {usage}"),
     };
+    if let Some(gib) = args.next() {
+        barz_mlx::set_kept_limit((gib.parse::<f64>().expect(usage) * (1u64 << 30) as f64) as usize);
+    }
     let tokenizer =
         Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer-compat/tokenizer.json")).unwrap()).unwrap();
     let render = |text: &str| {
@@ -125,6 +132,18 @@ fn main() {
     let (_, rate) = decode(&mut lm, first, 128);
     println!("decoding after it: {rate:.1} tokens/s");
     memory("the long");
+
+    for round in 1..=8 {
+        let prompt = render(&format!("{}\nSummarise this.", paragraph.repeat(30 * round + round)));
+        let (ttft, first) = first_token(&mut lm, &prompt);
+        let (_, rate) = decode(&mut lm, first, 256);
+        println!(
+            "round {round}: {} tokens, first token in {:.0} ms, then {rate:.1} tokens/s",
+            prompt.len(),
+            ms(ttft)
+        );
+        memory(&format!("round {round}"));
+    }
 }
 
 #[cfg(not(all(feature = "mlx", target_os = "macos")))]

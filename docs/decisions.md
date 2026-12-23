@@ -902,6 +902,26 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   change: 190 MB less after decoding, one cache alive and not two while a token is decoded
   ahead, and a cut back to a position that only moves the position.
   Measured at `55e89f4` on the M5 Mac, the runs alternated with its parent's: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- $(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored`.
+- **2026-12-22 — MLX keeps at most 2 GiB of freed memory.** A process holding long Qwen4
+  conversations had grown to 100 GB. Measured apart, what grows is not arrays still alive but
+  freed ones: Qwen4's cache is made anew, a token longer, at every token, MLX keeps what is freed
+  to use again, a size not seen before finds nothing to use, and MLX's own limit is about the
+  machine's memory. Eight prompts of 990 to 7,717 tokens with 256 decoded after each, at 8 bits:
+
+  | limit | arrays alive | freed and kept, after the 1st, 4th and 8th | the process at the end |
+  |---|---|---|---|
+  | MLX's own | 35.2 GiB | 3.5, 15.9, 37.3 GiB, still growing | 72.8 GiB |
+  | 2 GiB | 35.2 GiB | 2.0, 2.0, 2.0 GiB | 37.7 GiB |
+
+  Whether it costs speed is not settled: single runs, noisy, 46 to 53 tokens a second under the
+  limit and 23 to 59 without. No other limit was tried. It is one for the process, so an
+  application that uses MLX beside barz has it too, unless it sets its own. Growing Qwen4's cache
+  in place, as Gemma 4's is, would free less, but prompts of differing lengths would still each
+  leave their sizes behind; the limit holds for every model.
+  Measured at the commit adding this entry (`git log -S 'at most 2 GiB of freed memory' --
+  docs/decisions.md`) on the M5 Mac: `cargo run --release -p barz-gen --features mlx --example
+  qwen4_mlx_bench -- HF_DIR q8 2`. The first row was run before barz set a limit, with MLX's own;
+  `q8 1000`, a limit never reached, stands for it now.
 - **2026-12-20 — MLX stays beside LiteRT.** It reads a prompt three times as fast, generates
   25 to 30% faster and loads in a tenth of a second, on Macs only, each model's architecture
   ours to write. Then the weights: Google's quantization-aware trained ones, not the

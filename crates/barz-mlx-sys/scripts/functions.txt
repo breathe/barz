@@ -55,6 +55,8 @@ mlx_fast_rope
 mlx_fast_scaled_dot_product_attention
 mlx_gather_mm
 mlx_gather_qmm
+mlx_get_active_memory
+mlx_get_cache_memory
 mlx_get_peak_memory
 mlx_greater_equal
 mlx_less
@@ -81,6 +83,7 @@ mlx_quantized_matmul
 mlx_reset_peak_memory
 mlx_reshape
 mlx_rsqrt
+mlx_set_cache_limit
 mlx_set_error_handler
 mlx_set_wired_limit
 mlx_sigmoid

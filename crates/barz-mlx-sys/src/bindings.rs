@@ -359,8 +359,11 @@ unsafe extern "C" {
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
     pub fn mlx_clear_cache() -> ::core::ffi::c_int;
+    pub fn mlx_get_active_memory(res: *mut usize) -> ::core::ffi::c_int;
+    pub fn mlx_get_cache_memory(res: *mut usize) -> ::core::ffi::c_int;
     pub fn mlx_get_peak_memory(res: *mut usize) -> ::core::ffi::c_int;
     pub fn mlx_reset_peak_memory() -> ::core::ffi::c_int;
+    pub fn mlx_set_cache_limit(res: *mut usize, limit: usize) -> ::core::ffi::c_int;
     pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> ::core::ffi::c_int;
     pub fn mlx_abs(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_add(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;

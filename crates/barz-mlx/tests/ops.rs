@@ -119,3 +119,22 @@ fn a_compiled_function_computes_what_its_body_does_on_the_gpu() {
 fn a_compiled_function_computes_what_its_body_does_on_the_cpu() {
     a_compiled_function(Device::Cpu);
 }
+
+/// An array that grows a step at a time frees one of a new size at each, as Qwen4's cache
+/// does: 3 GiB in all here, of which MLX left to itself keeps nearly every byte.
+#[test]
+fn freed_memory_is_kept_only_up_to_the_limit() {
+    let s = Stream::new(Device::Cpu);
+    let step = || s.zeros(&[1 << 20], barz_mlx::dtype::MLX_FLOAT32).unwrap();
+    let mut grown = step();
+    grown.eval().unwrap();
+    for held in 1..=38 {
+        grown = s.concatenate(&[&grown, &step()], 0).unwrap();
+        grown.eval().unwrap();
+        // The array just freed, `held` steps of 4 MiB, may stand over the limit until the
+        // next is made.
+        assert!(barz_mlx::kept_memory() <= barz_mlx::KEPT + (held << 22));
+    }
+    assert!(barz_mlx::active_memory() >= 39 << 22);
+    assert_eq!(barz_mlx::set_kept_limit(1 << 20), barz_mlx::KEPT);
+}

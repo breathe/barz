@@ -50,11 +50,24 @@ unsafe extern "C" fn remember(message: *const c_char, _: *mut c_void) {
     LAST.with(|last| *last.borrow_mut() = Some(message));
 }
 
-/// MLX's own handler prints a failure and ends the process; barz's keeps the message for
-/// the call that failed, which runs on the thread that made it.
-fn handle_errors() {
-    static SET: Once = Once::new();
-    SET.call_once(|| unsafe { sys::mlx_set_error_handler(Some(remember), std::ptr::null_mut(), None) });
+/// The memory of freed arrays that MLX keeps to use again, at most, unless
+/// [`set_kept_limit`] says otherwise. The last array freed may stand over it until the next
+/// is made.
+pub const KEPT: usize = 2 << 30;
+
+/// Once, before MLX is first asked for anything.
+///
+/// MLX's own error handler prints a failure and ends the process; barz's keeps the message
+/// for the call that failed, which runs on the thread that made it. And MLX's own limit on
+/// the freed memory it keeps is about all there is: a cache that grows by a token frees an
+/// array of a new size each time, so a long conversation would take the whole machine.
+fn set_up() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        sys::mlx_set_error_handler(Some(remember), std::ptr::null_mut(), None);
+        let mut before = 0;
+        sys::mlx_set_cache_limit(&mut before, KEPT);
+    });
 }
 
 fn check(status: c_int) -> Result<()> {
@@ -99,7 +112,7 @@ fn or_none(array: Option<&Array>) -> sys::mlx_array {
 
 /// The array an operation writes, or its failure.
 fn made(operation: impl FnOnce(*mut sys::mlx_array) -> c_int) -> Result<Array> {
-    handle_errors();
+    set_up();
     let mut result = Array(unsafe { sys::mlx_array_new() });
     check(operation(&mut result.0))?;
     Ok(result)
@@ -169,7 +182,7 @@ impl Array {
     /// The one element of an array of unsigned 32-bit integers (what [`Stream::argmax`]
     /// gives), evaluated first.
     pub fn item_u32(&self) -> Result<u32> {
-        handle_errors();
+        set_up();
         let mut value = 0;
         check(unsafe { sys::mlx_array_item_uint32(&mut value, self.0) })?;
         Ok(value)
@@ -177,14 +190,14 @@ impl Array {
 
     /// Runs the computation this array names, if it has not run.
     pub fn eval(&self) -> Result<()> {
-        handle_errors();
+        set_up();
         check(unsafe { sys::mlx_array_eval(self.0) })
     }
 }
 
 /// Evaluates `arrays` together, as one computation.
 pub fn eval(arrays: &[&Array]) -> Result<()> {
-    handle_errors();
+    set_up();
     let list = List::of(arrays);
     check(unsafe { sys::mlx_eval(list.0) })
 }
@@ -192,7 +205,7 @@ pub fn eval(arrays: &[&Array]) -> Result<()> {
 /// Starts evaluating `arrays` and returns at once: what reads one of them later waits for
 /// it then. So the next computation can be built, and started, while this one runs.
 pub fn async_eval(arrays: &[&Array]) -> Result<()> {
-    handle_errors();
+    set_up();
     let list = List::of(arrays);
     check(unsafe { sys::mlx_async_eval(list.0) })
 }
@@ -214,6 +227,29 @@ pub fn peak_memory() -> usize {
 
 pub fn reset_peak_memory() {
     unsafe { sys::mlx_reset_peak_memory() };
+}
+
+/// The memory of the arrays now alive, in bytes.
+pub fn active_memory() -> usize {
+    let mut bytes = 0;
+    unsafe { sys::mlx_get_active_memory(&mut bytes) };
+    bytes
+}
+
+/// The memory of freed arrays that MLX keeps to use again, in bytes.
+pub fn kept_memory() -> usize {
+    let mut bytes = 0;
+    unsafe { sys::mlx_get_cache_memory(&mut bytes) };
+    bytes
+}
+
+/// Lets MLX keep at most `bytes` of freed arrays' memory to use again, for the whole
+/// process: [`KEPT`] until this is called. Returns what the limit was.
+pub fn set_kept_limit(bytes: usize) -> usize {
+    set_up();
+    let mut before = 0;
+    unsafe { sys::mlx_set_cache_limit(&mut before, bytes) };
+    before
 }
 
 /// Gives back the buffers MLX keeps to use again.
@@ -297,7 +333,7 @@ impl Function {
     /// is, run at every call: MLX compiles there by running the machine's C++ compiler, which
     /// an application's user has none of.
     pub fn compile(device: Device, body: impl Fn(&[Array]) -> Result<Vec<Array>> + 'static) -> Result<Function> {
-        handle_errors();
+        set_up();
         let body: *mut Body = Box::into_raw(Box::new(Box::new(body)));
         let plain = unsafe { sys::mlx_closure_new_func_payload(Some(call_body), body.cast(), Some(drop_body)) };
         if device == Device::Cpu {
@@ -404,7 +440,7 @@ impl Kernel {
     /// The kernel `name` of `source`, which reads `inputs` and writes `outputs` (the names
     /// it uses for them), the inputs made contiguous rows first.
     pub fn new(name: &str, inputs: &[&str], outputs: &[&str], source: &str) -> Result<Kernel> {
-        handle_errors();
+        set_up();
         let c = |text: &str| CString::new(text).map_err(|_| Error(format!("{name}: text with a NUL")));
         let (name, source, header) = (c(name)?, c(source)?, c("")?);
         let (inputs, outputs) = (Strings::of(inputs)?, Strings::of(outputs)?);
@@ -436,7 +472,7 @@ impl Kernel {
         group: [i32; 3],
         outputs: &[(&[i32], Dtype)],
     ) -> Result<Vec<Array>> {
-        handle_errors();
+        set_up();
         let config = KernelConfig(unsafe { sys::mlx_fast_metal_kernel_config_new() });
         for (shape, dtype) in outputs {
             check(unsafe {
@@ -498,7 +534,7 @@ macro_rules! binary {
 
 impl Stream {
     pub fn new(device: Device) -> Stream {
-        handle_errors();
+        set_up();
         Stream(match device {
             Device::Cpu => unsafe { sys::mlx_default_cpu_stream_new() },
             Device::Gpu => unsafe { sys::mlx_default_gpu_stream_new() },
@@ -781,7 +817,7 @@ impl Stream {
     /// `weights`, a matrix, rounded to `bits` bits in groups of `group_size` along its rows,
     /// each group with a scale and a bias (MLX's affine quantization).
     pub fn quantize(&self, weights: &Array, group_size: i32, bits: i32) -> Result<Quantized> {
-        handle_errors();
+        set_up();
         let mut list = List(unsafe { sys::mlx_vector_array_new() });
         check(unsafe {
             sys::mlx_quantize(
@@ -867,7 +903,7 @@ impl Stream {
     /// from them is computed on this stream.
     pub fn load_safetensors(&self, file: &Path) -> Result<BTreeMap<String, Array>> {
         let reader = Stream::new(Device::Cpu);
-        handle_errors();
+        set_up();
         let path = CString::new(file.as_os_str().as_encoded_bytes())
             .map_err(|_| Error(format!("{}: a path with a NUL", file.display())))?;
         let mut arrays = unsafe { sys::mlx_map_string_to_array_new() };
