@@ -10,11 +10,10 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Principles
 
-- **Google's Gemma 4 bundle on the GPU: its prefilled cache is not its decoded one.** The
-  GPU delegate's int8 cache quantizes the same keys and values differently in its batched
-  prefill and one-row decode kernels. The report for LiteRT is drafted
-  (`docs/upstream/litert-gpu-int8-cache.md`), not filed; barz's own bundle stays the
-  default until it is fixed.
+- **Google's Gemma 4 bundle on the GPU: its prefilled cache is not its decoded one.** A prefill
+  rounds its layers' inputs to 8 bits where a decode does not, and the model, trained with fixed
+  8-bit steps, answers to smaller differences still (decisions.md, 2026-12-23). No setting makes
+  the two agree; barz's own bundle, where they do, stays the default.
 
 ## Models and backends
 

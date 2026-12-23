@@ -10,7 +10,9 @@
 //! TARGET's tokens in turn: what LiteRT-LM's own `run_text_scoring` gives after a prefill of
 //! the same TEXT, to set beside it. With `BARZ_AGREE_DEFAULT_ARITHMETIC` set, the CPU runs
 //! with LiteRT's own arithmetic, not the consistent kind barz asks for; with
-//! `BARZ_AGREE_GPU`, the model runs on the GPU.
+//! `BARZ_AGREE_GPU`, the model runs on the GPU, and there `BARZ_SRC_QUANTIZED` (`0` or `1`)
+//! sets whether a prefill rounds its layers' inputs to 8 bits
+//! (`GpuOptions::allow_src_quantized_fc_conv_ops`).
 //!
 //! Prints, for each pair of ways, how far the logits for the token after TEXT part (the
 //! largest difference, beside the largest logit) and whether the likeliest token is the same.
@@ -49,6 +51,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // are not the same ones.
     if std::env::var_os("BARZ_AGREE_GPU").is_some() {
         options.device = barz_gen::bundle::Device::Gpu;
+    }
+    if let Ok(on) = std::env::var("BARZ_SRC_QUANTIZED") {
+        options.gpu.allow_src_quantized_fc_conv_ops = Some(on == "1");
     }
     let mut lm = BundleLm::load(&bundle, options)?;
     let inputs = Input::tokens(&tokenizer.encode(&text));

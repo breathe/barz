@@ -35,8 +35,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 - **2026-12-18 — barz's own Gemma 4 bundle stays the default; Google's is a second.**
   Google's has quantization-aware training and an int8 cache that takes less memory, but on
   the GPU its prefill and decode part (GPU and accelerators, below), and barz's own agrees
-  with the reference everywhere. Looked at again when LiteRT's int8 cache on the GPU is
-  fixed.
+  with the reference everywhere.
 - **2026-12-18 — One driver for every LiteRT-LM bundle, not one a family.** Qwen4's bundle
   has Gemma 4's parts and LiteRT-LM runs both with one executor, so `Gemma4LiteRt` became
   `bundle::BundleLm`, which reads what a bundle has (states, a window of tokens, the
@@ -82,15 +81,41 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   its output was unlike the CPU's.
 - **2026-12-18 — Google's bundle on the GPU: its prefill and decode part** by 0.12–0.20 of
   the largest logit, at any precision and either prefill signature, from a single prefilled
-  token on; its CPU and barz's bundle agree exactly. The cause is the GPU delegate's int8
-  cache: the batched prefill kernel and the one-row decode kernel quantize the same keys and
-  values differently (over three prefilled tokens, 403 of the bytes differ by a sign wrap,
-  127 against -128, 6,402 by one, 3,447 by more), so one of them wraps where the other
-  saturates. barz's f32 cache has no such step. Measured again on the LiteRT of 2026-12-17,
-  the two part by 3.2 of 24.7. A report for LiteRT, with the reproduction, is drafted
-  (`docs/upstream/litert-gpu-int8-cache.md`); until it is fixed, Google's bundle on the GPU
-  runs knowing a prefilled cache is not the decoded one.
-  Measured at `c5d3e5a` on the M5 Mac; command unknown. The 3.2 of 24.7: at `78e93de`, by the reproduction in `docs/upstream/litert-gpu-int8-cache.md`.
+  token on; its CPU and barz's bundle agree exactly. Measured again on the LiteRT of
+  2026-12-17, by 3.2 of 24.7. (This entry gave as the cause a cache quantized differently by
+  the two kernels, one of them wrapping. It is not so: 2026-12-23, below.)
+  Measured at `c5d3e5a` on the M5 Mac; command unknown. The 3.2 of 24.7: at `78e93de`, by `bundle_agree` as in the entry below.
+- **2026-12-23 — Why they part: a prefill rounds its layers' inputs to 8 bits and a decode does
+  not, and this model answers to the least difference. The rounding stays on, for the speed.**
+  - barz asks for `allow_src_quantized_fc_conv_ops`, by which the GPU's delegate rounds the
+    input of a large fully connected layer to 8 bits as it runs. What counts as large is decided
+    in the prebuilt delegate and was not read; that it takes in a prefill's layers and not a
+    decode's is inferred: the option changes the prefill's speed and not the decode's, and after
+    one prefilled token the two part by 4.05 of 27.4 with it and by nothing without. It is not all: after two they part by 7.4 with it and 6.2 without, and in
+    the prompt of the report by 3.2 and 2.4.
+  - What is left, by an investigation on the Radeon that was not repeated here: the bundle's
+    layers round their inputs to fixed 8-bit steps, as it was trained to, and there a difference
+    of 1e-5 in the input embedding, on the CPU, moves a logit by 8.7, where barz's bundle does
+    not move. The two kernels add up in different orders, which is enough.
+  - The cache is not at fault. The delegate keeps an int8 cache as unsigned bytes, 128 more than
+    the value, so a value of -1 for 0 reads as 127 for -128 to who takes the bytes for signed:
+    the "wraps" counted before were of one step.
+  - With it off, Google's bundle prefills at 6,200 tokens a second, not 11,600 (948 tokens; the
+    decode rate is the same, 165), and over the long conversation is no nearer the reference to
+    speak of: mean KL 0.235, not 0.241, top-1 0.837, not 0.834. barz's own bundle and Qwen4's
+    are the same either way, in agreement, and barz's in speed. So it stays on: the GPU is the
+    fast path, and turning it off does not make the two ways agree.
+  - ML Drift takes the range it rounds by to include the first position's first value, whatever
+    the position (a fault, still in its main branch): the steps are coarser than they need be.
+    How much of the above that is, was not measured. A report is drafted, not filed
+    (`docs/upstream/ml-drift-dynamic-range.md`).
+  Measured at the commit adding this entry (`git log -S 'answers to the least difference' --
+  docs/decisions.md`) on the M5 Mac: `BARZ_AGREE_GPU=1 BARZ_SRC_QUANTIZED=1 cargo run --release
+  -p barz-gen --example bundle_agree -- BUNDLE '<bos>Hello'`, `'<bos>Hello there'`, and `=0`;
+  `BARZ_SRC_QUANTIZED=1 cargo run --release -p barz-gen --example gemma4_bench -- BUNDLE_DIR gpu
+  IMAGE`, and `=0`, three times each in turn. Against the reference: `gemma4_long`'s
+  measurement of the bundle on the GPU with Google's bundle, 32,000 positions, and the option
+  changed in `Options::default`.
 - **2026-12-19 — On the Radeon barz is at about half the M5's speed, and the time is the
   GPU's.** Gemma 4 E2B writes 82 to 88 tokens a second there (170 on the M5) and Qwen4 40 to
   43 (78 to 84). LiteRT's WebGPU delegate returns from a run before the GPU has done it, so

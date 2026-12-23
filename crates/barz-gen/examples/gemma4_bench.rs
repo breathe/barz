@@ -12,7 +12,8 @@
 //! the resident set, which does not count a GPU driver's buffers). With
 //! `BARZ_BENCH_WEIGHT_CACHE` set to a file, the decoder's CPU weights go through XNNPACK's
 //! weight cache there; `BARZ_BENCH_THREADS` sets the decoder's CPU threads (else
-//! `CPU_THREADS`).
+//! `CPU_THREADS`), and `BARZ_SRC_QUANTIZED` (`0` or `1`) whether the GPU rounds large layers'
+//! inputs to 8 bits.
 
 use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::{CausalLm, Input};
@@ -93,6 +94,9 @@ fn main() {
         environment: environment.clone(),
         ..Options::default()
     };
+    if let Ok(on) = std::env::var("BARZ_SRC_QUANTIZED") {
+        options.gpu.allow_src_quantized_fc_conv_ops = Some(on == "1");
+    }
     let positions = options.max_positions;
     // XNNPACK's weight cache, a file it writes the packed weights to once and maps.
     options.cpu.xnnpack_weight_cache = std::env::var_os("BARZ_BENCH_WEIGHT_CACHE").map(PathBuf::from);

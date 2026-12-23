@@ -115,8 +115,9 @@ pub struct GpuOptions {
     /// Whether mapped (external) weights are converted to the GPU's layout on the GPU. The
     /// delegate accepts mapped weights only with it.
     pub convert_weights_on_gpu: Option<bool>,
-    /// Whether fully connected and convolution operators may take quantized weights as
-    /// they are.
+    /// Whether large fully connected and convolution operators over 8- or 4-bit weights round
+    /// their input to 8 bits as they run, by each position's own range, to multiply integers:
+    /// faster, and less exact. LiteRT's default is not to.
     pub allow_src_quantized_fc_conv_ops: Option<bool>,
     pub prefer_texture_weights: Option<bool>,
     pub use_metal_argument_buffers: Option<bool>,
