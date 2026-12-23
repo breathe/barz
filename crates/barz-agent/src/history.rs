@@ -67,8 +67,9 @@ impl Room<'_> {
 }
 
 /// How a conversation is fitted to the context. An application gives an agent its own with
-/// [`Agent::history`](crate::Agent::history); without one the oldest turns go
-/// ([`DropOldest`]).
+/// [`Agent::history`](crate::Agent::history); without one the model family's is taken
+/// ([`Format::history`](crate::Format::history)): [`ShortenResults`] for Qwen4 while it thinks,
+/// [`DropOldest`] otherwise.
 pub trait History {
     /// Changes `window` as the next round should see it, and says whether it did. Called
     /// before every round, in the middle of a turn too: a tool's result may be what no
@@ -127,7 +128,7 @@ pub const REMOVED: &str = "[The rest of this result was removed to save space. C
 /// round takes no more than `percent` of the context. What was said early is kept for longer.
 ///
 /// For tools that can be called again, and a model that does so when it should: Qwen4 while it
-/// thinks. Without thinking it at times makes up what it no longer sees, and Gemma 4 E2B
+/// thinks, whose default this is. Without thinking it at times makes up what it no longer sees, and Gemma 4 E2B
 /// answers from another result (docs/decisions.md, 2026-12-21 and 2026-12-22).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortenResults {

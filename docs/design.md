@@ -94,9 +94,10 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
   string-exact against the model's own.
 - **The history is the application's to shape.** Every message is kept in a transcript that
   is only added to; what the model is shown of it is a window, and once not all fits, one
-  strategy says what the window holds, before each round. An application may give its own;
-  the default drops the oldest turns, with hysteresis so the turns after are incremental
-  again, and another shortens old tool results first, for models that call the tool again. The
+  strategy says what the window holds, before each round. An application may give its own.
+  Without one it is the model family's: the oldest turns are dropped, with hysteresis so the
+  turns after are incremental again, or, for a model that calls the tool again when it needs
+  to, old tool results are shortened first. The
   system prompt, the tools and the turn in progress are always shown, and a window that breaks
   this, parts a tool's call from its result, or does not fit is refused, whoever made it.
 - **Retrieval (RAG), with ephemeral parts**: retrieved context is a transcript part marked
