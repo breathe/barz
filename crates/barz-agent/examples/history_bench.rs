@@ -1,15 +1,16 @@
-//! Has a model on MLX, Gemma 4 or Qwen4, talk through made-up conversations of 21 turns more
+//! Has a model on the GPU, Gemma 4 or Qwen4, talk through made-up conversations of 21 turns more
 //! than twice as long as the context, each under every history and with a context that holds it
 //! all, and writes down what happened. What it cost the answers `history_score` says, from what
 //! is written:
 //!
 //! ```sh
-//! cargo run --release -p barz-agent --example history_bench -- HF_DIR TRANSCRIPT [CONVERSATIONS] [POSITIONS] [HISTORIES]
+//! cargo run --release -p barz-agent --example history_bench -- MODEL TRANSCRIPT [CONVERSATIONS] [POSITIONS] [HISTORIES]
 //! cargo run -p barz-agent --example history_score -- TRANSCRIPT
 //! ```
 //!
-//! `HF_DIR` holds the model as it is published (`BARZ_GEMMA4_HF` or `BARZ_QWEN4_HF` in the
-//! checks); Qwen4 is rounded to 8 bits as it loads. `CONVERSATIONS` is how many (8), or which
+//! `MODEL` is a folder that holds the model as it is published (`BARZ_GEMMA4_HF` or
+//! `BARZ_QWEN4_HF` in the checks), which MLX runs, Qwen4 rounded to 8 bits as it loads; or a
+//! LiteRT-LM bundle, a file, which LiteRT runs as it is. `CONVERSATIONS` is how many (8), or which
 //! (`8..12`); `HISTORIES` those to run of the ones listed in `histories`, with commas.
 //!
 //! The user's words and what the tools return are fixed by the conversation's number; what the
@@ -28,18 +29,21 @@
 //! and what is asked about it; `BARZ_LEAK_TESTS` gives it a third tool, whose long result no
 //! call brings back, and asks later for a row of it that no answer named. macOS only.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
 fn main() {
     use barz_agent::assistant::Family;
     use barz_agent::gemma4::Gemma4;
     use barz_agent::history::{DropOldest, Entry, History, REMOVED, Room, ShortenResults};
     use barz_agent::qwen4::Qwen4;
     use barz_agent::{Agent, AgentOptions, Error, Event, Format};
+    use barz_gen::bundle::{self, BundleLm};
     use barz_gen::causal_lm::{CausalLm, Choice, Input, Result as LmResult, Saved};
     use barz_gen::chat::{Content, Role};
     use barz_gen::models::gemma4::mlx::{self as gemma4, Gemma4Mlx};
     use barz_gen::models::qwen4::mlx::{self as qwen4, Qwen4Mlx};
     use barz_gen::tokenizer::{TokenId, Tokenizer};
+    use barz_litert::{EnvironmentOptions, LogSeverity};
+    use barz_litertlm::Bundle;
     use serde_json::{Value, json};
     use std::cell::RefCell;
     use std::io::Write;
@@ -264,6 +268,9 @@ fn main() {
 
     /// The positions that hold a whole conversation.
     const EVERYTHING: usize = 65536;
+    /// Those LiteRT's cache is given, all of them at once where MLX's grows: the longest
+    /// conversation's 36,000 tokens do not fit, the others' 20,000 and their thoughts do.
+    const EVERYTHING_LITERT: usize = 32768;
     const SITES: [&str; 6] = ["Harbour", "Mill", "Quarry", "Depot", "Orchard", "Tunnel"];
     /// Sites a longer conversation has reports of too, which nothing is asked about after.
     const MORE: [&str; 14] = [
@@ -449,7 +456,7 @@ fn main() {
     }
 
     let mut args = std::env::args().skip(1);
-    let usage = "usage: history_bench HF_DIR TRANSCRIPT [CONVERSATIONS] [POSITIONS] [HISTORIES]";
+    let usage = "usage: history_bench MODEL TRANSCRIPT [CONVERSATIONS] [POSITIONS] [HISTORIES]";
     let dir = PathBuf::from(args.next().expect(usage));
     let mut transcript = std::fs::File::create(args.next().expect(usage)).unwrap();
     let conversations = args.next().unwrap_or("8".into());
@@ -460,14 +467,29 @@ fn main() {
     let named_rows = std::env::var_os("BARZ_NAMED_ROWS").is_some();
     let thinking: Option<usize> = std::env::var("BARZ_THINKING").ok().map(|n| n.parse().expect("tokens"));
     let max_tokens = 256 + thinking.unwrap_or(0);
-    let tokenizer = ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
+    let bundle = dir.is_file().then(|| Bundle::open(&dir).unwrap());
+    let tokenizer_json = ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
         .iter()
-        .find_map(|name| std::fs::read(dir.join(name)).ok())
-        .expect("a tokenizer.json");
-    let tokenizer = || Tokenizer::from_hf_json(&tokenizer).unwrap();
+        .find_map(|name| std::fs::read(dir.join(name)).ok());
+    let tokenizer = || match &bundle {
+        Some(bundle) => Tokenizer::from_bundle(bundle).unwrap(),
+        None => Tokenizer::from_hf_json(tokenizer_json.as_ref().expect("a tokenizer.json")).unwrap(),
+    };
     let family = Family::of(&tokenizer()).unwrap();
-    let mut lm: Box<dyn CausalLm> = match family {
-        Family::Gemma4 => {
+    let mut lm: Box<dyn CausalLm> = match (family, &bundle) {
+        (_, Some(bundle)) => {
+            let options = bundle::Options {
+                max_positions: EVERYTHING_LITERT,
+                device: bundle::Device::Gpu,
+                environment: EnvironmentOptions {
+                    min_log_severity: Some(LogSeverity::Error),
+                    ..EnvironmentOptions::default()
+                },
+                ..bundle::Options::default()
+            };
+            Box::new(BundleLm::load(bundle, options).unwrap())
+        }
+        (Family::Gemma4, None) => {
             let options = gemma4::Options {
                 device: gemma4::Device::Gpu,
                 weights: gemma4::Weights::Stored,
@@ -475,7 +497,7 @@ fn main() {
             };
             Box::new(Gemma4Mlx::load(&dir, options).unwrap())
         }
-        Family::Qwen4 => {
+        (Family::Qwen4, None) => {
             let options = qwen4::Options {
                 device: qwen4::Device::Gpu,
                 weights: qwen4::Weights::Quantized {
@@ -528,7 +550,13 @@ fn main() {
     write(json!({
         "settings": {
             "family": family.name(),
-            "bits": if family == Family::Qwen4 { 8 } else { 16 },
+            "runtime": if bundle.is_some() { "LiteRT" } else { "MLX" },
+            // A bundle's weights are as it has them.
+            "bits": match (family, &bundle) {
+                (_, Some(_)) => None,
+                (Family::Qwen4, None) => Some(8),
+                (Family::Gemma4, None) => Some(16),
+            },
             "conversations": [conversations.start, conversations.end],
             // What the histories that trim have; each turn's line has its own history's.
             "positions": positions,
@@ -547,6 +575,7 @@ fn main() {
     }));
 
     for (name, max, history) in run {
+        let max = max.min(lm.max_positions());
         for c in conversations.clone() {
             let format: Box<dyn Format> = match family {
                 Family::Gemma4 => Box::new(Gemma4::new(tokenizer(), None, 280).thinking_tokens(thinking)),
@@ -678,7 +707,7 @@ fn main() {
     }
 }
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(feature = "litert", feature = "mlx", target_os = "macos")))]
 fn main() {
-    eprintln!("history_bench runs a model on MLX, on macOS");
+    eprintln!("history_bench runs a model on LiteRT or MLX, on macOS");
 }

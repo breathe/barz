@@ -106,9 +106,11 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     are the same either way, in agreement, and barz's in speed. So it stays on: the GPU is the
     fast path, and turning it off does not make the two ways agree.
   - ML Drift takes the range it rounds by to include the first position's first value, whatever
-    the position (a fault, still in its main branch): the steps are coarser than they need be.
-    How much of the above that is, was not measured. A report is drafted, not filed
-    (`docs/upstream/ml-drift-dynamic-range.md`).
+    the position (a fault, still in its main branch): from the second position on, the steps are
+    coarser than they need be. It has no part in the 4.05 after one token. On the Radeon, by the
+    same investigation, a delegate built without it brought the two ways nearer in fp16 and not
+    over 49 tokens in fp32, the precision barz asks for; not repeated here. A fix is proposed
+    upstream (google-ai-edge/ml-drift, pull request 59).
   Measured at the commit adding this entry (`git log -S 'answers to the least difference' --
   docs/decisions.md`) on the M5 Mac: `BARZ_AGREE_GPU=1 BARZ_SRC_QUANTIZED=1 cargo run --release
   -p barz-gen --example bundle_agree -- BUNDLE '<bos>Hello'`, `'<bos>Hello there'`, and `=0`;
@@ -727,7 +729,34 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   default stays the one that forgets the whole. Gemma 4 keeps it as well, for the note gives it
   false values. The family says which (`Format::history`), each round, so turning thinking on or
   off in a conversation changes it from then on, and what an application gives is always taken.
-  Measured with Qwen4 at 8 bits on MLX; on LiteRT it is taken to hold, and was not measured.
+  Measured with Qwen4 at 8 bits on MLX; on LiteRT it holds too (the entry below).
+- **2026-12-23 — On LiteRT Qwen4's histories come out as on MLX, so its default is the same
+  there.** The eight conversations with a result had once, 176 questions a history, with
+  Google's bundle on the GPU, and the counts of MLX (8 bits, the entry on larger contexts)
+  beside. Right / a false value / a denial of what happened:
+
+  | thinking | positions | runtime | the default before | `ShortenResults` | everything shown |
+  |---|---|---|---|---|---|
+  | yes | 8,448 | LiteRT | 105 / 0 / 21 | 151 / 0 / 1 | 176 / 0 / 0 |
+  | | | MLX | 107 / 0 / 27 | 152 / 0 / 0 | 176 / 0 / 0 |
+  | no | 8,192 | LiteRT | 111 / 2 / 18 | 144 / 8 / 2 | 175 / 0 / 0 |
+  | | | MLX | 110 / 6 / 2 | 141 / 16 / 0 | 170 / 5 / 0 |
+
+  - Thinking, none of the 25 answers missed under `ShortenResults` gives a false value: 16 are
+    of the result no call brings back, 8 are turns of six reports that do not fit, and one says
+    it does not know who has the key. The scorer left four answers to a reader:
+    two under the default before are counted above as denials, two under `ShortenResults` say
+    it does not know. The one denial it counts there says that a result was not retained.
+  - Not thinking, the 8 false values under it are all of a report that is gone and that it did
+    not call for again; the 8 times it did call, it was right. So the default without thinking
+    stays.
+  - The weights differ (the bundle's are Google's), so a row says how the histories compare on
+    a runtime, not how the runtimes do. The rounding of a prefill's inputs (above) was on.
+  Measured at the commit adding this entry (`git log -S 'come out as on MLX' --
+  docs/decisions.md`) on the M5 Mac: `BARZ_LEAK_TESTS=1 cargo run --release -p barz-agent --example
+  history_bench -- BUNDLE TRANSCRIPT 8 8192 drop-65,note,everything` (`BUNDLE`: the
+  `model.litertlm` of `BARZ_QWEN4_BUNDLE`), and with `BARZ_THINKING=256` and 8448; then
+  `history_score`.
 - **2026-12-23 — The recording and the scoring are two checks, neither required to land.** The
   recording holds the GPU for half an hour and changes with nearly any change to the crates, so
   `main` does not wait for it; what `main` does require is that the scorer still says of two
