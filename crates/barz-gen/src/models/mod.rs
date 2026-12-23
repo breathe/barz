@@ -2,5 +2,7 @@
 //! checked against the model's own reference implementation.
 
 pub mod gemma4;
+#[cfg(all(feature = "mlx", target_os = "macos"))]
+pub(crate) mod mlx;
 pub(crate) mod py;
 pub mod qwen4;
