@@ -47,10 +47,8 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Platforms
 
-- **iOS**: the machine's own part of a build (Xcode and its SDK) is outside the
-  `ios-build` check's key, so a new Xcode is not noticed until something else changes; the
-  simulator's slices are built, not run; old test data is not removed from the phone; no
-  App Store packaging (LiteRT's libraries as frameworks).
+- **iOS**: the simulator's slices are built, not run; old test data is not removed from the
+  phone; no App Store packaging (LiteRT's libraries as frameworks).
 - **Android is built, not run**: no device yet. The tests on one as `ios-tests` runs them,
   then Kotlin over the C interface and an application. Whether libLiteRt built here and
   Google's accelerator work together on a device is not known until then.

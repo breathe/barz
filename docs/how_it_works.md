@@ -857,8 +857,9 @@ test host above; on Android they are built for a device.
 
 - **The flake**: the Rust toolchain for `aarch64-darwin`, `x86_64-linux` and
   `aarch64-linux`; provable's `fmt`, `clippy`, `compile`, `tests` and `tests-gpu` checks,
-  and the platforms' (`ios-build`, `android-build`, `ios-tests`). `main` requires
-  them of `aarch64-darwin` and, `ios-build` excepted, of `x86_64-linux`.
+  and the platforms' (`ios-build`, `xcode-version`, `android-build`, `ios-tests`). `main`
+  requires them of `aarch64-darwin`, the ones run when named excepted, and of `x86_64-linux`
+  those that are not iOS's.
 - **How a commit lands** (`provable admit main`, on the Mac): the gate proves the Mac's part,
   asks for x86_64-linux's by a signed ref on `origin` (`refs/provable/wanted/main`), and waits.
   max-framework finds the request, runs the checks in a checkout of its own and puts its
@@ -879,6 +880,10 @@ test host above; on Android they are built for a device.
   scorer or `barz-agent`'s tests) takes the half hour. The scorer refuses a transcript cut
   short: its first line says which turns follow. Two of one conversation each are kept in
   `crates/barz-agent/tests/history`, with their tables, and scored in every run of the tests.
+- **`xcode-version`**, which the gate requires, a host check that asks every time: this
+  machine's Xcode and iOS SDKs are those of `scripts/ios/xcode-version.txt`. `ios-build` reads
+  that file. So a new Xcode stops the next landing until `provable update xcode-version` writes
+  its version there, and barz is then built with it.
 - **`ios-tests`**, run when named (`provable prove ios-tests`), a host check: the tests on
   the phone. It holds the machine's `iphone` lock, and without a phone attached and unlocked
   it says "not now" and fails nothing. The gate does not require it: a commit would

@@ -667,6 +667,26 @@
         # barz for iOS, on the Mac. Host checks: Xcode's compiler, linker and SDKs are the
         # machine's, and so is the phone.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          # The machine's Xcode and iOS SDKs are those of the committed file, which `ios-build`
+          # reads: a new Xcode fails this until `provable update xcode-version` writes it
+          # there, and barz is then built with it before a commit lands. It asks each time.
+          xcode-version = provable.lib.check {
+            host = true;
+            command = [
+              "/bin/bash"
+              "scripts/ios/xcode-version.sh"
+            ];
+            inputs = nixpkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = nixpkgs.lib.fileset.unions [
+                ./scripts/ios/xcode-version.sh
+                ./scripts/ios/xcode-version.txt
+              ];
+            };
+            generates = "GENERATED";
+            always = true;
+            timeout = 300;
+          };
           # Everything of barz that is built for iOS, built: the libraries for a device and
           # the simulator as XCFrameworks, the camera app from them (unsigned), and every
           # test binary for a device. A commit that breaks any of it does not land.
@@ -680,6 +700,7 @@
               "check"
             ];
             inputs = iosSrc;
+            needs = [ "xcode-version" ];
             cache = [ "BARZ_IOS_OUT" ];
             timeout = 3600;
           };
@@ -799,7 +820,10 @@
           ];
         in
         {
-          checks.aarch64-darwin = everywhere ++ [ "ios-build" ];
+          checks.aarch64-darwin = everywhere ++ [
+            "ios-build"
+            "xcode-version"
+          ];
           checks.x86_64-linux = everywhere;
           channelAuthority = "this-machine";
           channelCosigner = "this-machine-pq";
