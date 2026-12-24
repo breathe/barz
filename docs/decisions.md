@@ -1337,6 +1337,65 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   sampled with 4 banned tokens) is kept in `cargo run --release -p barz-gen --example
   qwen4_mlx_bench -- HF_DIR q8`; `provable run tests-gpu.barz-gen.qwen4_mlx` checks token
   parity and failure atomicity.
+- **2026-12-24 — Experiment: one pre-passage cache snapshot on Qwen4 MLX cuts `NextTurn`
+  expiry from seconds to ~128–415 ms, with `f32::to_bits`-identical logits at T3 and T6
+  (`Session` untouched pending adoption).** `Expiry::NextTurn` (The agent, history and
+  thinking, 2026-12-23) rebuilds Qwen4's entire conversation from position 0 on the turn
+  after a retrieval. To test whether saving one zero-copy `Qwen4Mlx::save` checkpoint right
+  before ephemeral passages at common prefix `K` eliminates that rebuild without drift or
+  unbounded memory, `examples/qwen4_snapshot_bench.rs` runs five consecutive retrieval turns
+  (Turn 2 includes a multi-round tool exchange plus normal and simulated early-exit `aside`
+  saves), a Turn 6 restore-and-drop without new passages, and a Turn 7 prefix-mismatch
+  fallback (dropping turn 0 and flipping thinking). Replay, rebuild and `WhenFull` TTFT all
+  time a normal prefill through `n - 1` plus the final decode; 5-position logit probes run
+  in a separate untimed pass:
+  - **Next-turn TTFT (restore + replay vs full rebuild):** at **8-bit, ~4k prefix** (4,028
+    base tokens), restore+replay TTFT across Turns 2–6 is **127.5–312.2 ms** (`restore`
+    0.55–0.88 ms; 50–166 tokens replayed, Turn 3 multi-round tool turn slowest at 312.2 ms)
+    against **7,055.4–8,046.8 ms** full rebuild (**22.6×–63.1× faster**; `WhenFull`
+    comparator 168.5–227.2 ms). At **8-bit, ~16k prefix** (16,405 base tokens),
+    restore+replay TTFT across Turns 2–6 is **155.3–414.6 ms** (`restore` 1.23–2.46 ms;
+    Turn 3 slowest at 414.6 ms) against **34,487.2–36,128.5 ms** full rebuild
+    (**83.2×–225.2× faster**; `WhenFull` 252.1–262.7 ms). Turn 7's changed prefix drops the
+    stale checkpoint and takes the full rebuild (`kept = 0`).
+  - **Retrieval-turn `T` overhead (median of 3 runs):** splitting prefill at `K` plus the
+    extra passage-free render and `save()` adds **+59.5 ms** at 4k (`268.8` unsplit vs
+    `328.3 ms` split+save; extra render 1.60 ms, `save` 0.00 ms) and **+30.8 ms** at 16k
+    (`213.6` vs `244.4 ms`; extra render 4.72 ms, `save` 0.00 ms).
+  - **Memory (one persistent snapshot):** MLX active memory stays flat across all five
+    chained retrieval turns at `36,138.7–36,189.9 MiB` at 4k (**+145–196 MiB** over the
+    single-cache `35,993.8 MiB` reading after Turn 6's drop, which is at a slightly longer
+    sequence length; `aside` entry with two saved handles `36,195.7 MiB`, after side run
+    `36,257.9 MiB`, process peak unchanged at `40,928.3 MiB`) and `36,637.9–36,688.3 MiB`
+    at 16k (**+395–445 MiB** over the `36,242.9 MiB` post-T6 reading; `aside` entry
+    `36,694.6 MiB`, after side run `36,756.9 MiB`, peak unchanged at `41,288.1 MiB`).
+  - **Logit fidelity (untimed probes on the last 5 prompt positions):**
+    - At **T3** (after Turn 2's multi-round replay and both `aside` paths) and **T6** (after
+      all five chained checkpoints), `replay` matches an unsaved pass over the **exact same
+      prefill chunks** to **`f32::to_bits` equality** (`mean KL 0.000000`, `max |diff|
+      0.0000`, `5/5` top-1) at both `q8 4096` and `q8 16384`: `save`, `restore` and `aside`
+      introduce zero numerical difference.
+    - Against an unsplit full rebuild at 8-bit, **T1 (an ordinary append with no snapshot)**
+      already differs by mean KL `0.248` at 4k (`max 1.126`, `5/5`) and `0.242` at 16k
+      (`max 1.007`, `5/5`), beside single-split yardsticks at `K` of `0.164` (`3/5`) and
+      `0.120` (`5/5`; split at `2048` matches `RUN_AT_ONCE` to `0.000000`). Across Turns
+      2–6 (five positions a turn in this one conversation), restore+replay mean KL is
+      `0.067, 0.229, 0.093, 0.422, 0.172` at 4k (T5 above T1) and `0.217, 0.490, 0.121,
+      0.280, 0.302` at 16k (T3, T5, T6 above T1), of the same order as ordinary incremental
+      prefill with no upward trend over these five turns.
+    - In **float32** (`MLX_ENABLE_TF32=0`, 4k prefix, from the earlier run over the same
+      prompts; fits on the M5 Mac at 66.8 GiB loaded active / 76.9 GiB peak), T1 and T2
+      match unsplit rebuild to `0.000000`; T3 differs by mean KL **1.118**, max KL **5.565**,
+      max |diff| **9.534** (`4/5`), and T4–T6 (different prompts, five positions each) measure
+      mean KL `0.361`, `0.111`, `0.048` (`4/5`, `4/5`, `5/5`). Running the same T3 prefill
+      chunks without `save`/`restore`/`aside` reproduced the exact same `1.118034 / 5.564808 /
+      9.5340` divergence, showing the difference comes from chunking rather than
+      save/restore — with expert choice (or, past 2,051 tokens, the indexer's selection) as
+      the likely cause (2026-12-22, above).
+  Measured at the commit adding this entry (`git log -S 'pre-passage cache snapshot' --
+  docs/decisions.md`) on the M5 Mac, idle: `cargo run --release -p barz-gen --features mlx
+  --example qwen4_snapshot_bench -- BARZ_QWEN4_HF q8 4096` and `q8 16384` (and `f32 4096`
+  for the float32 check).
 
 ## Quantization and conversion
 
