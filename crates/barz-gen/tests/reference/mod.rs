@@ -357,6 +357,8 @@ pub struct Call {
     /// Whether barz's likeliest token is the reference's at every position of the call, to the
     /// token after which the tools answer: the same call, written the same way.
     pub same: bool,
+    /// Positions where barz's argmax differed from the reference's top-1: `(pos, ref_id, got_id)`.
+    pub diffs: Vec<(usize, u32, u32)>,
 }
 
 /// What [`measure_conversation`] found: each band's measures, over the positions where the
@@ -401,6 +403,7 @@ pub fn measure_conversation(
         }
         let is_call = text.ids[first] == open;
         let (mut starts, mut same) = (false, true);
+        let mut diffs = Vec::new();
         for p in first - 1..last {
             let logits = lm.decode(text.ids[p]).unwrap();
             let mut m = Measures::default();
@@ -410,13 +413,18 @@ pub fn measure_conversation(
                 *band += &m;
             }
             if is_call {
-                let agrees = argmax(logits) == text.top[p][0].0;
+                let got = argmax(logits);
+                let want = text.top[p][0].0;
+                let agrees = got == want;
                 if p == first - 1 {
                     starts = agrees;
                 }
                 // The call, to the token that hands over to the tools.
                 if text.ids[p] != handed {
                     same &= agrees;
+                    if !agrees {
+                        diffs.push((p, want, got));
+                    }
                 }
             }
         }
@@ -425,6 +433,7 @@ pub fn measure_conversation(
                 at: first,
                 starts,
                 same,
+                diffs,
             });
         }
         held = last;
@@ -456,6 +465,20 @@ pub fn measure_conversation(
     eprintln!("\ntool calls: at, opened as the reference does, the same call");
     for c in &calls {
         eprintln!("  {:>6} {:>6} {:>6}", c.at, c.starts, c.same);
+        if !c.diffs.is_empty() {
+            if let Some(&[first, last]) = text.spans.iter().find(|s| s[0] == c.at) {
+                let call_text = tokenizer.decode(&text.ids[first..=last]).unwrap_or_default();
+                eprintln!("    call: {call_text:?}");
+            }
+            for &(p, want, got) in &c.diffs {
+                let want_s = tokenizer.decode(&[want]).unwrap_or_else(|_| want.to_string());
+                let got_s = tokenizer.decode(&[got]).unwrap_or_else(|_| got.to_string());
+                let actual_s = tokenizer
+                    .decode(&[text.ids[p + 1]])
+                    .unwrap_or_else(|_| text.ids[p + 1].to_string());
+                eprintln!("    diff at {p} (actual {actual_s:?}): ref {want_s:?} ({want}) vs barz {got_s:?} ({got})");
+            }
+        }
     }
     Conversed { bands, all, calls }
 }

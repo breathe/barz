@@ -119,3 +119,16 @@ fn a_long_conversation_at_8_bits_on_the_gpu_holds_to_its_end() {
         assert_within(&c, 0.92, 0.05, 13, 9);
     }
 }
+
+// On the M5 (90 s, 27.0 GiB peak): top-1 by depth 0.926, 0.922, 0.914, 0.936, mean KL
+// 0.1059, 0.0550, 0.0725, 0.0553 (all: 0.923, 0.0650); 13 calls opened, 9 the same.
+#[test]
+fn a_long_conversation_at_4_bits_on_the_gpu_holds_to_its_end() {
+    let weights = Weights::Quantized {
+        bits: 4,
+        group_size: 32,
+    };
+    if let Some(c) = measured(weights) {
+        assert_within(&c, 0.88, 0.15, 12, 7);
+    }
+}

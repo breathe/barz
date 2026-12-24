@@ -28,11 +28,6 @@ measurements behind an item are in decisions.md; how the code works today is
   checked only by hand (the self-test runs without a person; the keyboard does not show
   while a UI test types).
 
-## Correctness
-
-- **Qwen4's bundle on LiteRT is not measured against its float reference**, only against
-  LiteRT-LM's own runs.
-
 ## Platforms
 
 - **iOS**: the simulator's slices are built, not run; old test data is not removed from the

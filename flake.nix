@@ -337,6 +337,14 @@
                 "BARZ_QWEN4_BUNDLE"
                 "BARZ_QWEN4_TOKENIZER_TESTDATA"
               ];
+              "barz-gen.qwen4_reference" = mac [
+                "BARZ_QWEN4_BUNDLE"
+                "BARZ_QWEN4_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.qwen4_litert_long" = mac [
+                "BARZ_QWEN4_BUNDLE"
+                "BARZ_QWEN4_LONG_REFERENCE_TESTDATA"
+              ];
               # The images are Gemma 4's here too.
               "barz-gen.qwen4_vision" = [
                 "BARZ_QWEN4_BUNDLE"

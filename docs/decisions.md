@@ -399,6 +399,72 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_mlx`, and the
   bench of the entry before with `stored`, `q8` and `q4`; groups of 64 at 4 bits by editing
   both.
+- **2026-12-23 — Google's Qwen4 LiteRT bundle reaches comparable top-1 to 4-bit MLX
+  against the float32 reference, on both short texts and the 25,543-token conversation.**
+  Measured on Google's published LiteRT-LM bundle (`BARZ_QWEN4_BUNDLE`,
+  `models/sources/qwen4-35b-a3b-litertlm-google.nix`, blockwise int4 weights and int8
+  attention cache) against transformers in float32 on Alibaba's published weights (KL
+  against the reference is over the reference's top 64 tokens plus one residual bucket;
+  within-bundle prefill against decode `Paths` is full-vocabulary KL over 28 cuts).
+  Short texts (3,074 decoded tokens across 7 texts, plus prefill paths separately), beside
+  MLX's 8-bit and 4-bit yardsticks on the same texts:
+
+  | runtime / weights | decoded top-1 | decoded KL | decoded ppl | prefill tail (64) | prefill 28 cuts | prefill vs decode (`Paths`) | time / peak |
+  |---|---|---|---|---|---|---|---|
+  | MLX 8-bit (g64) | 0.939 | 0.027 | 1.009 | — | — | mean KL 0.017–0.020 | — / 36 GiB |
+  | MLX 4-bit (g32) | 0.865 | 0.119 | 1.045 | — | — | mean KL 0.017–0.020 | — / 22 GiB |
+  | MLX 4-bit (g64) | 0.850 | 0.141 | 1.068 | — | — | mean KL 0.017–0.020 | — / 20 GiB |
+  | Google bundle, GPU (×2) | 0.850 | 0.1737 | 1.0526 | 0.875 / 0.1626 / 1.0120 | 0.893 / 0.1447 / 1.4308 | 0.964 / 0.0110 / max 0.1127 | 88–91 s / 18.1 GiB |
+  | Google bundle, CPU (8 thr) | 0.845 | 0.1753 | 1.0535 | 0.828 / 0.1614 / 1.0055 | 0.893 / 0.1324 / 1.4664 | 0.929 / 0.0076 / max 0.0816 | 778 s / 5.9 GiB |
+
+  Worst single text on GPU: `prose` top-1 `0.808` (CPU `0.784`), `chat` mean KL `0.2449`
+  (max `5.203` at position 22; CPU `0.2499`, max `4.789` at 22). Google's bundle reaches
+  comparable top-1 to MLX 4-bit g64 (`0.850` vs `0.850`) with higher short-text mean KL
+  than MLX 4-bit g32 (`0.1737` vs `0.119`, g64 `0.141`). CPU and GPU produce similar
+  aggregate scores against float32 (mean KL `0.1753` vs `0.1737`, perplexity ratio
+  `1.0535` vs `1.0526`), which weakens a Metal-delegate-only explanation (both paths share
+  Google's bundle, int8 cache and barz's driver).
+
+  Long agent conversation (25,543 tokens, 1,549 written, teacher-forced by feeding the
+  recorded token after each prediction across depth bands `0-1k`, `1-4k`, `4-16k`,
+  `16-32k`), beside MLX 8-bit and 4-bit:
+
+  | runtime / weights | top-1 by depth | mean KL by depth | calls opened, same (of 14) | time / peak |
+  |---|---|---|---|---|
+  | MLX 8-bit (g64) | 0.963, 0.948, 0.964, 0.983 | 0.030, 0.013, 0.014, 0.009 | 14, 11 | 100 s / 44 GiB |
+  | MLX 4-bit (g32) | 0.926, 0.922, 0.914, 0.936 | 0.1059, 0.0550, 0.0725, 0.0553 | 13, 9 | 90 s / 27.0 GiB |
+  | Google bundle, GPU (×2) | 0.926, 0.914, 0.910, 0.927 | 0.0692, 0.1008, 0.0924, 0.0937 | 13, 10 | 84–95 s / 18.5 GiB |
+
+  There is no sustained worsening across these depth bands (deepest band `16384-32768`,
+  606 positions: top-1 `0.927`, mean KL `0.0937`, max `2.201` at 18,507, ppl ratio
+  `1.0022`; worst KL overall `2.379` at 16,302). Under teacher forcing (no calls are parsed
+  or executed), 10 of 14 call spans agree in argmax with float32 at every token, and 4 have
+  local argmax disagreements:
+  - `at 454` (unopened, identical on MLX 4-bit): at `453` predicted `"bar"` (prose) instead
+    of `<tool_call>`, and at `457` (the tool name in `read_file`) predicted the recorded
+    `=read` where float32 predicted `=search` (a tool-name disagreement with float32);
+  - `at 4496` (`read_file`, `section="## Generating a token"`): at `4525` predicted
+    `"Generation"` instead of `"##"` (dropping the markdown heading prefix in `section`);
+  - `at 14222` (`search`, `pattern="256 positions"`): at `14253` predicted `" at"` instead
+    of `"|"` where the recorded conversation ended the parameter with `"\n"`;
+  - `at 21654` (`read_file`, `section="## How correctness is established"`): at `21687`
+    predicted `" checked"` instead of `" established"` (a wording substitution in
+    `section`).
+
+  Both GPU tests repeated identically to every printed digit across two clean runs on this
+  Mac; because single-machine repeats do not bound variance across macOS, Metal or LiteRT
+  versions, the gate bounds leave headroom above those readings. GPU tests run in `tests-gpu`
+  on macOS only (`BARZ_QWEN4_REFERENCE_TESTDATA` and `BARZ_QWEN4_LONG_REFERENCE_TESTDATA`
+  are Darwin-only), with `qwen4_litert_long` kept in its own binary so `provable` does not
+  couple `BARZ_QWEN4_BUNDLE` with `BARZ_QWEN4_HF`; the ~13 min CPU short run is kept as an
+  `#[ignore]` test in `qwen4_reference.rs`.
+  Measured at the commit adding this entry (`git log -S 'comparable top-1 to 4-bit MLX' --
+  docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_reference`,
+  `provable run tests-gpu.barz-gen.qwen4_litert_long`, `provable run
+  tests-gpu.barz-gen.qwen4_long`, and for the manual CPU run `provable run
+  tests.barz-gen.qwen4_reference -- bash -c 'bin=$(ls
+  ../item/barz-gen.qwen4_reference/target/*/deps/qwen4_reference-* | grep -v "\.d$");
+  "$bin" --ignored --nocapture next_token_distributions_on_the_cpu_match_the_reference'`.
 
 ## Tools and the grammar
 

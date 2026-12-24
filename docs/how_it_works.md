@@ -836,7 +836,9 @@ model writes is measured against the reference by depth (`reference::BANDS`: 0-1
 reference's does and is the reference's at every token of the call. Every band is bounded,
 not only the whole, so a model that falls apart deep is caught. Qwen4 on MLX is measured the
 same way on the same conversation, rendered with its own template (25,543 tokens;
-`nix/testdata/qwen4-long-reference.nix`, `tests/qwen4_long.rs`).
+`nix/testdata/qwen4-long-reference.nix`, `tests/qwen4_long.rs`), as is Google's LiteRT
+bundle on macOS GPU (`tests/qwen4_litert_long.rs`, kept separate so `provable` does not
+couple `BARZ_QWEN4_BUNDLE` with `BARZ_QWEN4_HF`).
 
 The image reference (`nix/testdata/gemma4-vision-reference.nix`) does the same for
 preprocessing (byte-exact), the vision models (cosine) and image prompts (top-1, KL), and
@@ -869,7 +871,9 @@ embedding's table is read only at the rows the texts hash to. The texts are Gemm
 chat one in Qwen4's template (`crates/barz-gen/testdata/qwen4-reference-texts.json`).
 Besides the distributions it keeps the residual streams after every layer for the first 16
 tokens of the chat text, so a port shows the layer where it first departs
-(`tests/qwen4_mlx.rs`). Qwen4's bundle on LiteRT is measured against LiteRT-LM's own runs.
+(`tests/qwen4_mlx.rs`). Google's Qwen4 bundle on LiteRT is measured against both
+LiteRT-LM's own runs and this float32 reference on macOS (`tests/qwen4_reference.rs` and
+`tests/qwen4_litert_long.rs`, GPU in `tests-gpu`, CPU short texts as an `#[ignore]` test).
 
 ### The seams above the trait
 
