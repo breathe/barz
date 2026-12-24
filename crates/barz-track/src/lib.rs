@@ -18,6 +18,7 @@
 //! boxes on every machine; the reference it is checked against is
 //! `models/converters/liftfeat/track.py`.
 
+pub mod dinov3;
 #[cfg(feature = "litert")]
 pub mod liftfeat;
 

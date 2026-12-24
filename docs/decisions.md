@@ -1095,6 +1095,76 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Measured at `dc609e0` (old) and `df82a25` (new) on the iPhone 16 Pro: `scripts/ios/app.sh
   build`, `install DEVICE`, `selftest DEVICE coffee.png` (`match_ms` and `network_ms` of its
   `track_frame` events).
+- **2026-12-24 — DINOv3 ViT-S/16 on Barz MLX (`barz-track::dinov3`) matches Hugging Face
+  float32 to ~1e-5 and runs in ~5.5 ms/image at 512×512 FP16 on the idle M5 Max.**
+  Implemented in `barz-track` (gated behind the opt-in `mlx` feature — no default runtime
+  features on `barz-track` so LiteRT-only consumers such as `barz-camera`, `barz-ffi`, iOS,
+  Linux, and Android do not pull in MLX, while macOS `dev-dependencies` enable `mlx` for
+  `barz-track`'s own workspace GPU test) from Apache-2.0 Hugging Face `transformers`
+  (`modeling_dinov3_vit.py` and `image_processing_dinov3_vit.py`; nothing copied from Meta's
+  repo). Validated against Meta AI's DINOv3 ViT-S/16 pretrained on LVD-1689M
+  (`facebook/dinov3-vits16-pretrain-lvd1689m`, revision
+  `114c1379950215c8b35dfcd4e90a5c251dde0d32`, Meta DINOv3 License; Built with DINO). The
+  gated weights (`models/sources/dinov3-vits16.nix`, `requireFile` with `LICENSE.md` linked
+  beside them) and float32 CPU reference (`nix/testdata/dinov3-reference.nix`, pinned
+  `transformers 5.27.1` / `torch 2.15.0` / `torchvision 0.29.2`, `DINOv3ViTImageProcessor`
+  `torchvision` backend, eager attention) stay strictly in `packages.*` and never enter Git,
+  `provable.builds`, `testEnv`, `devShells`, or the binary cache. All `#[test]` cases in
+  `barz-track` use synthetic weights only.
+
+  - **Correctness (`examples/dinov3_check.rs`, pre-committed limits checked on first run,
+    `MLX_ENABLE_TF32=0`, 11 cases: `coffee`, `tall`, `tiny` at `224×224`, `512×512`,
+    `480×640` plus `shift_a`/`shift_b` at `480×640`):**
+    - Preprocessing (`rescale → f32 antialiased bilinear → normalize`) vs HF
+      `DINOv3ViTImageProcessor`: `max|d| = 0.000000–0.000083` (limit `1e-4`).
+    - MLX FP32 (`MLX_ENABLE_TF32=0`) on HF `pixel_values` vs HF float32 eager CPU:
+      `min_cos = 1.000000` on all 11 cases, `max|d| = 0.00001–0.00008` (limit `5e-3`).
+    - MLX FP32 end-to-end (our preprocessing) vs HF float32: `min_cos = 1.000000` on all 11
+      cases, `max|d| = 0.00001–0.00013` (limit `2e-2`).
+    - MLX FP16 end-to-end vs both HF float32 and MLX FP32: `mean_cos = 0.999996–0.999998`
+      (limit `0.999`), `min_cos = 0.999961–0.999996` (limit `0.995`).
+    - Translated `480×640` (`30×40` patches, 2-patch border excluded, 792 interior patches,
+      exact `(dy=2, dx=3)`-patch shift): `ref(f32)`, `mlx(f32)`, and `mlx(f16)` all matched
+      **762/792 (96.2%) exact** and **791/792 (99.9%) within 1 patch**; `mlx(f32)` agreed
+      with `ref(f32)` on **311/311 (100.0%)** unambiguous (`margin ≥ 0.01`) and **481/481**
+      ambiguous patches; `mlx(f16)` agreed with both `mlx(f32)` and `ref(f32)` on
+      **310/310 (100.0%)** unambiguous and **482/482** ambiguous patches.
+  - **Model timing (`examples/dinov3_bench.rs`, idle M5 Max GPU, 5 changing real images
+    `coffee`, `tall`, `tiny`, `shift_a`, `shift_b`, 10 warmup + 50 timed frames, all sizes
+    `height×width`, ms/image):**
+    The headline full-path figure runs `preprocess → forward → GPU 3-channel projection →
+    single RGB readback` without downloading full `[N, 384]` features; it **leaves out image
+    decoding and camera capture**, and its output is **one colour per patch (`32×32` at
+    `512×512`)**, not a full-size picture. Note also that the `224×224` "cold" timing runs
+    after the basis-fit forward pass has already executed at `224×224` (so it captures
+    first-time compilation of the projection/readback path, not the encoder's first
+    `224×224` run).
+
+    | dtype | `H×W` | patches | cold ms | full e2e med / p95 (ms/image) | preproc med / p95 (ms) | infer med / p95 (ms) | proj+rb med / p95 (ms) |
+    |---|---|---|---:|---:|---:|---:|---:|
+    | FP16 | `224×224` | `14×14` | 155.50 | 3.29 / 4.46 | 0.93 / 1.06 | 1.99 / 2.12 | 0.17 / 0.20 |
+    | FP16 | `512×512` | `32×32` | 111.10 | **5.46 / 5.77** | 1.47 / 1.57 | 3.93 / 4.15 | 0.18 / 0.28 |
+    | FP16 | `480×640` | `30×40` | 9.07 | 4.54 / 6.04 | 0.51 / 1.52 | 4.05 / 4.53 | 0.24 / 0.27 |
+    | FP32 | `224×224` | `14×14` | 28.83 | 3.65 / 3.84 | 0.89 / 1.08 | 2.64 / 2.69 | 0.17 / 0.21 |
+    | FP32 | `512×512` | `32×32` | 38.70 | 10.05 / 10.18 | 1.51 / 1.61 | 8.35 / 8.53 | 0.22 / 0.26 |
+    | FP32 | `480×640` | `30×40` | 11.93 | 9.59 / 11.16 | 0.49 / 1.49 | 9.03 / 9.56 | 0.21 / 0.25 |
+
+    (`480×640` preprocess median `0.51 ms` reflects `shift_a`/`shift_b` already being
+    `480×640` with no resize; p95 `1.52 ms` / `6.04 ms/image` full e2e reflects resizing.)
+  - **Short stability check (`300` frames ≈ `1.65 s`, `512×512` FP16, changing frames,
+    single-sync full path):** **5.50 ms/image median, 5.77 ms/image p95**; memory stayed
+    flat across all 300 frames: frame 1 MLX `active 53.3` / `peak 221.7` / `kept 506.7 MiB`,
+    process `now 721.3` / `peak 721.3 MiB`; frame 150 `47.2 / 221.7 / 512.1`, process
+    `721.2 / 721.3 MiB`; frame 300 `53.3 / 221.7 / 506.0`, process `721.2 / 721.3 MiB`.
+    (For the mirror app, sustained capture-to-display lag and memory will be measured over
+    minutes.)
+
+  Measured at the commit adding this entry (`git log -S 'DINOv3 ViT-S/16 on Barz MLX' --
+  docs/decisions.md`) on the M5 Max Mac, idle:
+  `NIXPKGS_ALLOW_UNFREE=1 nix build --impure --no-link --print-out-paths .#dinov3-vits16 .#dinov3-vits16-reference`,
+  then `BARZ_DINOV3_VITS16=... BARZ_DINOV3_REFERENCE_TESTDATA=... cargo run --release -p
+  barz-track --features mlx --example dinov3_check` and `cargo run --release -p barz-track
+  --features mlx --example dinov3_bench -- MODEL_DIR IMAGES...`.
 
 ## Correctness and references
 

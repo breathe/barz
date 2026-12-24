@@ -518,6 +518,14 @@
           qwen4-35b-a3b-litertlm-google =
             pkgs.callPackage ./models/sources/qwen4-35b-a3b-litertlm-google.nix
               { };
+          # DINOv3 ViT-S/16 (gated on Hugging Face, Meta DINOv3 License): requireFile source
+          # and float32 transformers reference, kept strictly in packages (never in
+          # provable.builds, testEnv, devShells, or any gate target).
+          dinov3-vits16 = pkgs.callPackage ./models/sources/dinov3-vits16.nix { };
+          dinov3-vits16-reference = pkgs.callPackage ./nix/testdata/dinov3-reference.nix {
+            qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
+            dinov3-vits16 = self.packages.${system pkgs}.dinov3-vits16;
+          };
         }
         // converters pkgs
         // android pkgs

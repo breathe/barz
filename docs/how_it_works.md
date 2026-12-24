@@ -720,6 +720,23 @@ LiteRT, a reference image, and where boxes drawn on it are in later frames, in f
 the image. A tall frame is turned over its diagonal into LiftFeat's wide one, so an upright
 phone frame fills it. It needs no assistant.
 
+### DINOv3 ViT dense patch features on MLX
+
+`barz_track::dinov3` provides dense patch features from DINOv3 ViT models: pure-Rust
+configuration validation, preprocessing (`DINOv3ViTImageProcessor`'s overridden order:
+rescale in float32, antialiased bilinear resize, ImageNet mean/std normalize), 2D RoPE
+table generation, cosine similarity maps, and a deterministic fixed-basis 3-channel PCA
+projection for stable cross-frame visualization. With the opt-in `mlx` feature on macOS
+(`barz-track` enables no runtime by default, keeping LiteRT-only consumers free of MLX;
+`barz_track::dinov3::mlx::Dinov3Mlx`, written from Hugging Face `transformers`'
+Apache-2.0 `DINOv3ViTModel`), the encoder runs in FP32 or FP16 over safetensors weights
+with a bounded `(height_patches, width_patches)` RoPE cache and a single-sync GPU
+projection path (`encode_projected_rgb`). Validated against Meta AI's DINOv3 ViT-S/16
+pretrained on LVD-1689M (`facebook/dinov3-vits16-pretrain-lvd1689m`, licensed under the
+Meta DINOv3 License; gated weights pinned via `requireFile` in `packages.dinov3-vits16`
+with `LICENSE.md` linked beside them and kept out of the repository and default gate
+closure). Built with DINO.
+
 ## How applications use barz
 
 ### The C interface

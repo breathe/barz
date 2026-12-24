@@ -135,7 +135,11 @@ version = "0.0.1"
 dependencies = [
  "barz-infer",
  "barz-litert",
+ "barz-mlx",
  "barz-testing",
+ "barz-track",
+ "png",
+ "serde_json",
 ]
 
 [[package]]
