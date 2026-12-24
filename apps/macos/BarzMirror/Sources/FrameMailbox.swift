@@ -31,6 +31,8 @@ struct OverlaySnapshot {
     let hasQuery: Bool
     let selectedPy: Int
     let selectedPx: Int
+    let selectedU: Float
+    let selectedV: Float
     let peakPy: Int
     let peakPx: Int
     let modelMs: Double

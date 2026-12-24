@@ -97,6 +97,8 @@ func copyOverlay(_ raw: BarzMirrorOverlay, revision: UInt64) -> OverlaySnapshot 
         hasQuery: raw.has_query,
         selectedPy: raw.selected_py,
         selectedPx: raw.selected_px,
+        selectedU: raw.selected_u,
+        selectedV: raw.selected_v,
         peakPy: raw.peak_py,
         peakPx: raw.peak_px,
         modelMs: raw.model_ms,

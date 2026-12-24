@@ -79,6 +79,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     let overlayAgeMsStats = RollingStats(capacity: 2000)
     private var _submittedDrawCount: UInt64 = 0
     private var _completedRenderCount: UInt64 = 0
+    private var _completedByGrid: [String: UInt64] = [:]
     private var _renderErrorCount: UInt64 = 0
     private var _lastRenderError: String?
     private let inFlightDraws = DispatchGroup()
@@ -163,10 +164,16 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         inFlightDraws.wait()
     }
 
-    func renderStatus() -> (submitted: UInt64, completed: UInt64, errors: UInt64, lastError: String?) {
+    func renderStatus() -> (
+        submitted: UInt64,
+        completed: UInt64,
+        completedByGrid: [String: UInt64],
+        errors: UInt64,
+        lastError: String?
+    ) {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return (_submittedDrawCount, _completedRenderCount, _renderErrorCount, _lastRenderError)
+        return (_submittedDrawCount, _completedRenderCount, _completedByGrid, _renderErrorCount, _lastRenderError)
     }
 
     func resetRenderStats() {
@@ -177,6 +184,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         stateLock.lock()
         _submittedDrawCount = 0
         _completedRenderCount = 0
+        _completedByGrid.removeAll()
         _renderErrorCount = 0
         _lastRenderError = nil
         stateLock.unlock()
@@ -436,8 +444,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
 
         let wp = Float(max(1, overlay?.widthPatches ?? 1))
         let hp = Float(max(1, overlay?.heightPatches ?? 1))
-        let selU: Float = overlay.map { (Float($0.selectedPx) + 0.5) / wp } ?? 0.5
-        let selV: Float = overlay.map { (Float($0.selectedPy) + 0.5) / hp } ?? 0.5
+        // Use the clicked grid's normalized UV directly so a mixed-grid click never divides an
+        // old patch index by a newer, narrower grid's width.
+        let selU: Float = overlay?.selectedU ?? 0.5
+        let selV: Float = overlay?.selectedV ?? 0.5
+        let gridKey: String? = overlay.map { "\($0.heightPatches)x\($0.widthPatches)" }
 
         var uniforms = MirrorUniforms(
             drawRect: drawRect,
@@ -484,6 +495,9 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                 self.stateLock.lock()
                 if buffer.status == .completed {
                     self._completedRenderCount &+= 1
+                    if let key = gridKey {
+                        self._completedByGrid[key, default: 0] &+= 1
+                    }
                 } else {
                     self._renderErrorCount &+= 1
                     self._lastRenderError = buffer.error?.localizedDescription

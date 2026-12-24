@@ -39,6 +39,8 @@ pub struct BarzMirrorOverlay {
     pub has_query: bool,
     pub selected_py: usize,
     pub selected_px: usize,
+    pub selected_u: f32,
+    pub selected_v: f32,
     pub peak_py: usize,
     pub peak_px: usize,
     pub model_ms: f64,
@@ -74,6 +76,7 @@ fn fill_overlay(ov: &Overlay, out: *mut BarzMirrorOverlay) {
         return;
     }
     let (selected_py, selected_px) = ov.selected_patch.unwrap_or((0, 0));
+    let (selected_u, selected_v) = ov.selected_uv.unwrap_or((0.5, 0.5));
     let (peak_py, peak_px) = ov.peak_patch.unwrap_or((0, 0));
     let (sim_ptr, sim_len) = if ov.similarity.is_empty() {
         (ptr::null(), 0)
@@ -92,6 +95,8 @@ fn fill_overlay(ov: &Overlay, out: *mut BarzMirrorOverlay) {
         has_query: ov.has_query,
         selected_py,
         selected_px,
+        selected_u,
+        selected_v,
         peak_py,
         peak_px,
         model_ms: ov.model_ms,

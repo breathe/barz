@@ -244,7 +244,8 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     }
 
     // Alternating-grid async render stress (24x43 <-> 28x37) verifying immutable per-revision
-    // textures and CVMetalTexture completion retention with zero command-buffer errors.
+    // textures, CVMetalTexture completion retention, and that BOTH grid sizes actually complete
+    // GPU renders with zero command-buffer errors.
     var altSubmitted: UInt64 = 0
     for k in 0..<40 {
         let useAlt = (k % 2 == 1)
@@ -261,6 +262,11 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             srcHeight: h,
             mirrored: false
         ))
+        // Sync every 4th frame on each polarity so both 24x43 and 28x37 overlays are guaranteed
+        // to publish and be drawn alongside async bursts.
+        if k % 4 == 0 || k % 4 == 1 {
+            controller.flushWorkerSync()
+        }
         if let ov = controller.latestOverlaySlot.get() {
             let (ok, _) = renderer.renderOffscreen(
                 cameraBuffer: pb,
@@ -281,18 +287,25 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     controller.flushWorkerSync()
     renderer.waitForInFlightDraws()
     let altStatus = renderer.renderStatus()
+    let grid169 = altStatus.completedByGrid["24x43"] ?? 0
+    let grid43 = altStatus.completedByGrid["28x37"] ?? 0
     guard altStatus.errors == 0 && altStatus.completed == altStatus.submitted && altSubmitted > 0 else {
         return fail("alternating-grid async draws failed: submitted=\(altStatus.submitted) completed=\(altStatus.completed) errors=\(altStatus.errors) last=\(altStatus.lastError ?? "nil")")
     }
+    guard grid169 > 0 && grid43 > 0 else {
+        return fail("alternating-grid check did not complete renders for both grids: byGrid=\(altStatus.completedByGrid)")
+    }
     print(String(
-        format: "overload_burst: 40 frames -> dropped %llu, processed %llu (maxQueue=%d, withClick=%d), click_after_resume %.2f ms (APPLIED), alt_grid_renders %llu/%llu completed (0 errors)",
+        format: "overload_burst: 40 frames -> dropped %llu, processed %llu (maxQueue=%d, withClick=%d), click_after_resume %.2f ms (APPLIED), alt_grid_renders %llu/%llu completed (24x43=%llu, 28x37=%llu, 0 errors)",
         burstDropped,
         burstTel.processed,
         maxPendingDuringBurst,
         pendingWithClick,
         clickLatencyMs,
         altStatus.completed,
-        altStatus.submitted
+        altStatus.submitted,
+        grid169,
+        grid43
     ))
 
     // Optional vImage vs CPU resize check (`--check-resizes`).

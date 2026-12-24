@@ -139,6 +139,15 @@ pub fn uv_to_patch(u: f32, v: f32, height_patches: usize, width_patches: usize) 
     Some((py.min(height_patches - 1), px.min(width_patches - 1)))
 }
 
+/// Normalized `(u, v)` in `(0, 1)^2` for the center of patch `(py, px)` on a grid of
+/// `height_patches` × `width_patches`. Kept independent of later frames' grid dimensions so a
+/// fading click ring stays in bounds even if a subsequent frame has a different aspect ratio.
+pub fn patch_center_uv(py: usize, px: usize, height_patches: usize, width_patches: usize) -> (f32, f32) {
+    let u = ((px.min(width_patches.saturating_sub(1)) as f32) + 0.5) / (width_patches.max(1) as f32);
+    let v = ((py.min(height_patches.saturating_sub(1)) as f32) + 0.5) / (height_patches.max(1) as f32);
+    (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+}
+
 /// Returns true if spatial patch features `[n_patches * width]` have enough non-degenerate
 /// variance to lock a meaningful 3-channel PCA colour basis.
 pub fn has_usable_basis_variance(patches: &[f32], width: usize) -> bool {
@@ -267,6 +276,9 @@ pub struct Overlay {
     pub basis_ready: bool,
     pub has_query: bool,
     pub selected_patch: Option<(usize, usize)>,
+    /// Normalized `(u, v)` in `[0, 1]^2` of the clicked patch center on its source grid, so
+    /// display rings remain in-bounds even when applied to a newer frame with another grid size.
+    pub selected_uv: Option<(f32, f32)>,
     pub peak_patch: Option<(usize, usize)>,
     pub model_ms: f64,
     pub rgb: Vec<u8>,
@@ -395,5 +407,15 @@ mod tests {
         assert_eq!(ema.apply(&[1.0, 2.0, 3.0]), vec![1.0, 2.0, 3.0]);
         ema.set_enabled(true);
         assert_eq!(ema.apply(&[9.0, 8.0, 7.0]), vec![9.0, 8.0, 7.0]);
+    }
+
+    #[test]
+    fn patch_center_uv_stays_in_bounds_for_edge_clicks() {
+        // Right-bottom edge of a 24x43 (16:9) grid stays strictly inside (0, 1)^2 even when
+        // later displayed over a narrower 28x37 (4:3) grid.
+        let (u, v) = patch_center_uv(23, 42, 24, 43);
+        assert!((u - (42.5 / 43.0)).abs() < 1e-6);
+        assert!((v - (23.5 / 24.0)).abs() < 1e-6);
+        assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v));
     }
 }
