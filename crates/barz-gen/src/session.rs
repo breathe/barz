@@ -18,6 +18,9 @@ pub struct Session<M> {
     logits: Option<Vec<f32>>,
     /// What the last feed did: the inputs it kept, rewound and ran.
     last_plan: Option<Plan>,
+    /// Set when a cache reset after an error failed; no feed or aside proceeds until a
+    /// subsequent `truncate(0)` succeeds.
+    poisoned: bool,
 }
 
 /// Why generation stopped.
@@ -40,7 +43,31 @@ impl<M: CausalLm> Session<M> {
             inputs: Vec::new(),
             logits: None,
             last_plan: None,
+            poisoned: false,
         })
+    }
+
+    /// Ensures the cache is healthy before any fast path or save: if an earlier reset failed,
+    /// clears all session metadata and retries `truncate(0)` until it succeeds.
+    fn ensure_healthy(&mut self) -> Result<()> {
+        if self.poisoned {
+            self.inputs.clear();
+            self.logits = None;
+            self.last_plan = None;
+            self.lm.truncate(0)?;
+            self.poisoned = false;
+        }
+        Ok(())
+    }
+
+    /// Clears session metadata and empties the cache after an error past the first mutation.
+    /// If `truncate(0)` fails too, marks the session poisoned so the next call retries it
+    /// before reusing the model.
+    fn reset_after_error(&mut self) {
+        self.inputs.clear();
+        self.logits = None;
+        self.last_plan = None;
+        self.poisoned = self.lm.truncate(0).is_err();
     }
 
     /// The inputs the cache holds.
@@ -67,6 +94,7 @@ impl<M: CausalLm> Session<M> {
     /// with it, and returns the logits for the token after `wanted`. `wanted` must not be
     /// empty.
     pub fn feed(&mut self, wanted: &[Input]) -> Result<&[f32]> {
+        self.ensure_healthy()?;
         if wanted.is_empty() {
             return Err(Error::Invalid("nothing to feed".into()));
         }
@@ -85,20 +113,32 @@ impl<M: CausalLm> Session<M> {
             p = plan(&[], wanted);
             p.rewind = self.inputs.len();
         }
-        self.last_plan = Some(p);
+        self.last_plan = None;
         self.logits = None;
-        self.lm.truncate(p.keep)?;
-        self.inputs.truncate(p.keep);
-        // Prefill all but the last new input; decode the last for its logits.
-        let new = &wanted[p.keep..];
-        let (body, last) = new.split_at(new.len() - 1);
-        if !body.is_empty() {
-            self.lm.prefill_inputs(body)?;
-            self.inputs.extend_from_slice(body);
+        let run = (|| -> Result<Vec<f32>> {
+            self.lm.truncate(p.keep)?;
+            self.inputs.truncate(p.keep);
+            // Prefill all but the last new input; decode the last for its logits.
+            let new = &wanted[p.keep..];
+            let (body, last) = new.split_at(new.len() - 1);
+            if !body.is_empty() {
+                self.lm.prefill_inputs(body)?;
+                self.inputs.extend_from_slice(body);
+            }
+            let logits = self.lm.decode_input(&last[0])?.to_vec();
+            self.inputs.push(last[0].clone());
+            Ok(logits)
+        })();
+        match run {
+            Ok(logits) => {
+                self.last_plan = Some(p);
+                Ok(self.logits.insert(logits))
+            }
+            Err(e) => {
+                self.reset_after_error();
+                Err(e)
+            }
         }
-        let logits = self.lm.decode_input(&last[0])?.to_vec();
-        self.inputs.push(last[0].clone());
-        Ok(self.logits.insert(logits))
     }
 
     /// Runs `aside` with the session, for a sequence apart from the one it holds (a question
@@ -107,14 +147,19 @@ impl<M: CausalLm> Session<M> {
     /// come between; one that cannot is left holding what `aside` ran, and the next feed
     /// runs what the two do not share.
     pub fn aside<T>(&mut self, aside: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.ensure_healthy()?;
         let Some(saved) = self.lm.save()? else {
             return aside(self);
         };
         let held = (self.inputs.clone(), self.logits.clone(), self.last_plan);
         let result = aside(self);
         // Put back whether or not it failed: the sequence is not the side question's to lose.
-        self.lm.restore(&saved)?;
+        if let Err(e) = self.lm.restore(&saved) {
+            self.reset_after_error();
+            return Err(e);
+        }
         (self.inputs, self.logits, self.last_plan) = held;
+        self.poisoned = false;
         result
     }
 
@@ -181,7 +226,13 @@ impl<M: CausalLm> Session<M> {
                 None
             };
             if let Some(stop) = stop {
-                let logits = self.lm.decode(token)?.to_vec();
+                let logits = match self.lm.decode(token) {
+                    Ok(logits) => logits.to_vec(),
+                    Err(e) => {
+                        self.reset_after_error();
+                        return Err(e);
+                    }
+                };
                 self.inputs.push(Input::Token(token));
                 self.logits = Some(logits);
                 return Ok((out, stop));
@@ -193,7 +244,13 @@ impl<M: CausalLm> Session<M> {
                 allowed,
             };
             self.logits = None;
-            let next = self.lm.decode_choosing(token, &choice)?;
+            let next = match self.lm.decode_choosing(token, &choice) {
+                Ok(next) => next,
+                Err(e) => {
+                    self.reset_after_error();
+                    return Err(e);
+                }
+            };
             self.inputs.push(Input::Token(token));
             token = next;
         }

@@ -247,6 +247,10 @@ pub struct BundleLm {
     timings: Timings,
     /// Whether the last input was given by a decode, whose buffers then hold its embeddings.
     decoded: bool,
+    /// Whether a cache buffer or state may have been partly written by a failed run or restore.
+    /// While set, every operation except `truncate(0)` (which resets the states) and a
+    /// succeeding `restore` is refused.
+    dirty: bool,
 }
 
 /// Where a [`BundleLm`]'s time has gone since it loaded: writing each run's inputs (the
@@ -741,6 +745,7 @@ impl BundleLm {
             logits: vec![0.0; vocab_size],
             timings: Timings::default(),
             decoded: false,
+            dirty: false,
         })
     }
 
@@ -782,6 +787,11 @@ impl BundleLm {
     }
 
     fn check(&self, inputs: &[Input]) -> Result<()> {
+        if self.dirty {
+            return Err(invalid(
+                "the cache was left partly updated after an error; truncate to 0 before running again",
+            ));
+        }
         if self.position + inputs.len() > self.max_positions {
             return Err(Error::ContextFull {
                 needed: self.position + inputs.len(),
@@ -823,6 +833,7 @@ impl BundleLm {
     fn decode_step(&mut self, input: &Input) -> Result<()> {
         let (position, length) = (self.position, self.max_positions);
         let start = std::time::Instant::now();
+        self.decoded = false;
         self.decode.fill(
             &mut self.embedder,
             &mut self.per_layer_embedder,
@@ -833,6 +844,7 @@ impl BundleLm {
             length,
         )?;
         let filled = std::time::Instant::now();
+        self.dirty = true;
         self.decode.run(&self.decoder, &self.cache)?;
         self.ran(std::slice::from_ref(input));
         self.timings.inputs += filled - start;
@@ -841,6 +853,7 @@ impl BundleLm {
         self.timings.runs += 1;
         self.position += 1;
         self.decoded = true;
+        self.dirty = false;
         Ok(())
     }
 }
@@ -920,28 +933,20 @@ impl CausalLm for BundleLm {
     }
 
     fn truncate(&mut self, position: usize) -> Result<()> {
-        if position > self.position {
-            return Err(invalid(format!(
-                "truncating to {position}, past the cache's {}",
-                self.position
-            )));
-        }
-        if position == self.position {
-            return Ok(());
-        }
-        if !self.cache.rewindable() {
-            if position != 0 {
-                return Err(invalid(format!(
-                    "truncating to {position}: this model's cache keeps states that cannot be cut back, \
-                     only emptied"
-                )));
+        match truncate_action(position, self.position, self.dirty, self.cache.rewindable())? {
+            TruncateAction::NoOp => return Ok(()),
+            TruncateAction::ResetStates => {
+                self.dirty = true;
+                self.decoded = false;
+                self.cache.reset_states()?;
             }
-            self.cache.reset_states()?;
+            TruncateAction::MoveOnly => {}
         }
         // The slots past it stay as they are, hidden by the mask until rewritten.
         self.position = position;
         self.recent.clear();
         self.decoded = false;
+        self.dirty = false;
         Ok(())
     }
 
@@ -950,6 +955,11 @@ impl CausalLm for BundleLm {
     }
 
     fn save(&mut self) -> Result<Option<Saved>> {
+        if self.dirty {
+            return Err(invalid(
+                "the cache was left partly updated after an error; truncate to 0 before saving",
+            ));
+        }
         // One that can be cut back is saved too: a question on the side shares nothing with
         // the conversation but its first token, and putting the cache back costs a copy
         // where running the conversation again costs the conversation.
@@ -973,6 +983,17 @@ impl CausalLm for BundleLm {
             .downcast_ref::<SavedCache>()
             .filter(|s| s.buffers.len() == self.cache.buffers.len() && s.states.len() == self.cache.states.len())
             .ok_or_else(|| invalid("a saved cache that is not this model's"))?;
+        // Check every buffer's byte length before mutating any of them.
+        for (held, buffer) in saved.buffers.iter().zip(&self.cache.buffers) {
+            if buffer.size().map_err(runtime)? != held.len() {
+                return Err(invalid("a saved cache of another size"));
+            }
+        }
+        for (held, (read, _)) in saved.states.iter().zip(&self.cache.states) {
+            if read.size().map_err(runtime)? != held.len() {
+                return Err(invalid("a saved cache of another size"));
+            }
+        }
         let put = |held: &Held, buffer: &mut TensorBuffer| -> Result<()> {
             let mut into = buffer.bytes_mut().map_err(runtime)?;
             if into.len() != held.len() {
@@ -981,6 +1002,10 @@ impl CausalLm for BundleLm {
             into.copy_from_slice(held);
             Ok(())
         };
+        // A runtime failure partway through copying leaves earlier buffers overwritten even if
+        // `self.position` is still 0, so mark dirty until every buffer and state is restored.
+        self.dirty = true;
+        self.decoded = false;
         for (held, buffer) in saved.buffers.iter().zip(&mut self.cache.buffers) {
             put(held, buffer)?;
         }
@@ -989,7 +1014,7 @@ impl CausalLm for BundleLm {
         }
         self.position = saved.position;
         self.recent = saved.recent.clone();
-        self.decoded = false;
+        self.dirty = false;
         Ok(())
     }
 
@@ -1029,6 +1054,7 @@ impl CausalLm for BundleLm {
             let step = &mut self.prefills[i];
             let (now, later) = rest.split_at(rest.len().min(step.rows));
             let start = std::time::Instant::now();
+            self.decoded = false;
             step.fill(
                 &mut self.embedder,
                 &mut self.per_layer_embedder,
@@ -1039,6 +1065,7 @@ impl CausalLm for BundleLm {
                 length,
             )?;
             let filled = std::time::Instant::now();
+            self.dirty = true;
             step.run(&self.decoder, &self.cache)?;
             self.ran(now);
             self.timings.inputs += filled - start;
@@ -1046,7 +1073,7 @@ impl CausalLm for BundleLm {
             self.timings.positions += now.len();
             self.timings.runs += 1;
             self.position += now.len();
-            self.decoded = false;
+            self.dirty = false;
             rest = later;
         }
         Ok(())
@@ -1104,5 +1131,69 @@ impl Default for VisionOptions {
                 ..GpuOptions::default()
             },
         }
+    }
+}
+
+/// What [`BundleLm::truncate`] must do with the cache buffers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TruncateAction {
+    /// Clean cache already at `position`: nothing to touch.
+    NoOp,
+    /// Non-rewindable cache emptied (or dirty at position 0): zero every state buffer.
+    ResetStates,
+    /// Rewindable cache cut back (or emptied while dirty): move position and clear `dirty`.
+    MoveOnly,
+}
+
+fn truncate_action(position: usize, current: usize, dirty: bool, rewindable: bool) -> Result<TruncateAction> {
+    if position > current {
+        return Err(invalid(format!("truncating to {position}, past the cache's {current}")));
+    }
+    if dirty && position != 0 {
+        return Err(invalid(
+            "the cache was left partly updated after an error; truncate to 0 to reset it",
+        ));
+    }
+    if position == current && !dirty {
+        return Ok(TruncateAction::NoOp);
+    }
+    if !rewindable {
+        if position != 0 {
+            return Err(invalid(format!(
+                "truncating to {position}: this model's cache keeps states that cannot be cut back, \
+                 only emptied"
+            )));
+        }
+        return Ok(TruncateAction::ResetStates);
+    }
+    Ok(TruncateAction::MoveOnly)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_non_rewindable_cache_at_position_zero_still_resets_states() {
+        // Clean truncate(0) at position 0 is a no-op.
+        assert_eq!(truncate_action(0, 0, false, false).unwrap(), TruncateAction::NoOp);
+        assert_eq!(truncate_action(0, 0, false, true).unwrap(), TruncateAction::NoOp);
+
+        // After a failed run or partial restore while position is still 0, truncate(0) must
+        // genuinely reset states on a non-rewindable cache rather than short-circuiting.
+        assert_eq!(truncate_action(0, 0, true, false).unwrap(), TruncateAction::ResetStates);
+        assert_eq!(truncate_action(0, 5, true, false).unwrap(), TruncateAction::ResetStates);
+
+        // A dirty rewindable cache clears at 0, and refuses keeping a non-zero prefix.
+        assert_eq!(truncate_action(0, 0, true, true).unwrap(), TruncateAction::MoveOnly);
+        assert_eq!(truncate_action(0, 5, true, true).unwrap(), TruncateAction::MoveOnly);
+        assert!(truncate_action(3, 5, true, true).is_err());
+        assert!(truncate_action(5, 5, true, true).is_err());
+
+        // Normal clean transitions stay unchanged.
+        assert_eq!(truncate_action(3, 5, false, true).unwrap(), TruncateAction::MoveOnly);
+        assert_eq!(truncate_action(5, 5, false, true).unwrap(), TruncateAction::NoOp);
+        assert!(truncate_action(3, 5, false, false).is_err());
+        assert!(truncate_action(6, 5, false, true).is_err());
     }
 }

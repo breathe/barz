@@ -382,7 +382,13 @@ format refuses on round 0 is dropped from the transcript and window so later tur
 hold: given the whole sequence wanted, it keeps the shared prefix (`context::plan`),
 truncates the rest (or, for a cache that cannot be cut back, runs the sequence again from
 its start), prefills all new inputs but the last and decodes the last for its logits.
-`Session::aside` runs a sequence apart, the cache saved before and put back after.
+`Session::aside` runs a sequence apart, the cache saved before and put back after. If an
+error happens past the first cache mutation (a failed prefill, decode, logits read, or
+`aside` restore), `Session` clears its metadata and empties the cache with `truncate(0)` on
+every runtime — costing one full re-read on the next turn (including on rewindable caches
+such as the phone) rather than risking a half-written cache; if `truncate(0)` itself fails,
+the session refuses reuse until a subsequent `truncate(0)` succeeds. Errors raised before
+any mutation (such as `ContextFull`) leave the cache as it was.
 
 ## Generating a token
 

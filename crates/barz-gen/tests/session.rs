@@ -229,3 +229,282 @@ fn refuses_more_than_the_context_holds() {
     assert!(matches!(err, Error::ContextFull { .. }), "{err}");
     assert!(s.feed(&[]).is_err());
 }
+
+/// Fault-injecting mock with `Cell` triggers so tests can inject errors through `&Flaky`
+/// (`Session::lm()`) on either a rewindable or non-rewindable cache.
+#[derive(Debug, Default)]
+struct Flaky {
+    cache: Vec<TokenId>,
+    max: usize,
+    fixed: bool,
+    saveable: bool,
+    dirty: bool,
+    computed: usize,
+    logits: Vec<f32>,
+    fail_prefill: std::cell::Cell<Option<bool>>, // Some(advance_first)
+    fail_decode: std::cell::Cell<Option<bool>>,  // Some(advance_first)
+    fail_truncate_zero: std::cell::Cell<usize>,
+    fail_restore: std::cell::Cell<usize>,
+}
+
+impl Flaky {
+    fn new(max: usize, fixed: bool, saveable: bool) -> Self {
+        Flaky {
+            max,
+            fixed,
+            saveable,
+            ..Default::default()
+        }
+    }
+}
+
+impl CausalLm for Flaky {
+    fn max_positions(&self) -> usize {
+        self.max
+    }
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+    fn position(&self) -> usize {
+        self.cache.len()
+    }
+    fn truncate(&mut self, position: usize) -> Result<()> {
+        if position == 0 && self.fail_truncate_zero.get() > 0 {
+            self.fail_truncate_zero.set(self.fail_truncate_zero.get() - 1);
+            return Err(Error::Invalid("injected truncate(0) failure".into()));
+        }
+        if position > self.cache.len() {
+            return Err(Error::Invalid("past position".into()));
+        }
+        if self.dirty && position != 0 {
+            return Err(Error::Invalid("dirty cache requires truncate(0)".into()));
+        }
+        if self.fixed && position != 0 && position != self.cache.len() {
+            return Err(Error::Invalid("fixed cache only empties".into()));
+        }
+        self.cache.truncate(position);
+        self.dirty = false;
+        Ok(())
+    }
+    fn rewindable(&self) -> bool {
+        !self.fixed
+    }
+    fn save(&mut self) -> Result<Option<barz_gen::causal_lm::Saved>> {
+        if self.dirty {
+            return Err(Error::Invalid("cannot save dirty cache".into()));
+        }
+        Ok(self
+            .saveable
+            .then(|| barz_gen::causal_lm::Saved(Box::new(self.cache.clone()))))
+    }
+    fn restore(&mut self, saved: &barz_gen::causal_lm::Saved) -> Result<()> {
+        if self.fail_restore.get() > 0 {
+            self.fail_restore.set(self.fail_restore.get() - 1);
+            self.dirty = true;
+            if let Some(first) = self.cache.first_mut() {
+                *first ^= 0xff;
+            }
+            return Err(Error::Invalid("injected restore failure".into()));
+        }
+        self.cache = saved.0.downcast_ref::<Vec<TokenId>>().expect("its own").clone();
+        self.dirty = false;
+        Ok(())
+    }
+    fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
+        if self.dirty {
+            return Err(Error::Invalid("dirty cache".into()));
+        }
+        if let Some(advance) = self.fail_prefill.take() {
+            self.dirty = true;
+            if advance && let Some(&first) = tokens.first() {
+                self.cache.push(first);
+                self.computed += 1;
+            }
+            return Err(Error::Invalid("injected prefill failure".into()));
+        }
+        for &t in tokens {
+            self.cache.push(t);
+            self.computed += 1;
+        }
+        Ok(())
+    }
+    fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
+        if self.dirty {
+            return Err(Error::Invalid("dirty cache".into()));
+        }
+        if let Some(advance) = self.fail_decode.take() {
+            self.dirty = true;
+            if advance {
+                // Simulates a logits-read failure after decode_step already advanced position.
+                self.cache.push(token);
+                self.computed += 1;
+            }
+            return Err(Error::Invalid("injected decode failure".into()));
+        }
+        self.cache.push(token);
+        self.computed += 1;
+        self.logits = Toy::logits_for(&self.cache);
+        Ok(&self.logits)
+    }
+}
+
+#[test]
+fn pre_mutation_errors_leave_cache_untouched_and_run_failures_reset_both_cache_kinds() {
+    for fixed in [false, true] {
+        let mut s = Session::new(Flaky::new(16, fixed, true)).unwrap();
+        let prefix = [1, 2, 3, 4];
+        let next = [1, 2, 3, 4, 5, 6, 7];
+
+        // Failure at position 0 that marks cache dirty without advancing position -> truncate(0)
+        // resets it so the retry succeeds cleanly.
+        s.lm().fail_prefill.set(Some(false));
+        assert!(s.feed(&Input::tokens(&prefix)).is_err());
+        assert!(!s.lm().dirty, "truncate(0) cleared dirty state at position 0");
+        assert_eq!(s.feed(&Input::tokens(&prefix)).unwrap(), Toy::logits_for(&prefix));
+
+        // Pre-mutation errors (ContextFull, empty feed) leave cache and logits intact.
+        let before = s.lm().computed;
+        let too_long: Vec<TokenId> = (0..17).collect();
+        assert!(matches!(
+            s.feed(&Input::tokens(&too_long)),
+            Err(Error::ContextFull { needed: 17, max: 16 })
+        ));
+        assert!(s.feed(&[]).is_err());
+        assert_eq!(s.inputs(), Input::tokens(&prefix));
+        assert_eq!(
+            s.feed(&Input::tokens(&prefix)).unwrap(),
+            Toy::logits_for(&prefix),
+            "cached logits survived pre-mutation errors"
+        );
+        assert_eq!(s.lm().computed, before);
+
+        // Failed prefill (advancing position + dirtying cache) on a nonzero shared prefix
+        // triggers reset; retry matches a fresh session.
+        s.lm().fail_prefill.set(Some(true));
+        assert!(s.feed(&Input::tokens(&next)).is_err());
+        assert!(s.inputs().is_empty());
+        assert_eq!(s.lm().position(), 0);
+        let logits = s.feed(&Input::tokens(&next)).unwrap().to_vec();
+        assert_eq!(logits, Toy::logits_for(&next), "fixed={fixed}");
+
+        // Failed decode (advancing position before failing, like a logits read error) during
+        // feed resets and recovers cleanly on retry.
+        let more = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        s.lm().fail_decode.set(Some(true));
+        assert!(s.feed(&Input::tokens(&more)).is_err());
+        let logits = s.feed(&Input::tokens(&more)).unwrap().to_vec();
+        assert_eq!(logits, Toy::logits_for(&more), "fixed={fixed}");
+
+        // Failed decode inside generate_with resets and recovers cleanly on retry.
+        let mut greedy = SamplerState::new(Sampler::Greedy);
+        s.lm().fail_decode.set(Some(true));
+        assert!(
+            s.generate(&Input::tokens(&more), 3, &[], &mut greedy, |_| true)
+                .is_err()
+        );
+        assert!(s.inputs().is_empty());
+        let (out, _) = s
+            .generate(&Input::tokens(&more), 3, &[], &mut greedy, |_| true)
+            .unwrap();
+        let mut fresh = Session::new(Toy::new(16)).unwrap();
+        let (want, _) = fresh
+            .generate(
+                &Input::tokens(&more),
+                3,
+                &[],
+                &mut SamplerState::new(Sampler::Greedy),
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(out, want, "fixed={fixed}");
+    }
+}
+
+#[test]
+fn failed_reset_poisons_session_until_truncate_zero_succeeds() {
+    for fixed in [false, true] {
+        let mut s = Session::new(Flaky::new(32, fixed, true)).unwrap();
+        let seq = [1, 2, 3, 4];
+        let next = [1, 2, 3, 4, 5, 6];
+        s.feed(&Input::tokens(&seq)).unwrap();
+
+        // Fail decode AND fail the immediate reset truncate(0) AND one subsequent retry.
+        s.lm().fail_decode.set(Some(true));
+        s.lm().fail_truncate_zero.set(2);
+        assert!(s.feed(&Input::tokens(&next)).is_err());
+
+        // While poisoned and truncate(0) still fails, both feed and aside are refused without
+        // reusing the dirty cache.
+        assert!(s.feed(&Input::tokens(&seq)).is_err());
+        let mut ran = false;
+        s.lm().fail_truncate_zero.set(1);
+        assert!(
+            s.aside(|_| {
+                ran = true;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!ran, "aside must not run while session is poisoned");
+
+        // Now truncate(0) succeeds: session clears metadata, resets cache, and matches fresh.
+        let logits = s.feed(&Input::tokens(&next)).unwrap().to_vec();
+        assert_eq!(logits, Toy::logits_for(&next), "fixed={fixed}");
+        assert_eq!(s.inputs(), Input::tokens(&next));
+    }
+}
+
+#[test]
+fn nested_aside_clears_inner_poison_on_outer_restore_and_poisons_on_outer_restore_failure() {
+    for fixed in [false, true] {
+        let mut s = Session::new(Flaky::new(32, fixed, true)).unwrap();
+        let outer = [1, 2, 3, 4];
+        s.feed(&Input::tokens(&outer)).unwrap();
+
+        // Nested aside: inner append fails in prefill AND its reset truncate(0) fails (marking
+        // poisoned), then outer restore succeeds -> session is healthy again, retaining outer
+        // inputs and logits.
+        let inner_res: Result<()> = s.aside(|s| {
+            let _: Result<()> = s.aside(|s| {
+                s.lm().fail_prefill.set(Some(true));
+                s.lm().fail_truncate_zero.set(1);
+                s.feed(&Input::tokens(&[1, 2, 3, 4, 9, 9]))?;
+                Ok(())
+            });
+            assert_eq!(s.lm().fail_prefill.get(), None, "inner prefill fault fired");
+            assert_eq!(s.lm().fail_truncate_zero.get(), 0, "inner reset fault fired");
+            // Middle aside's restore already succeeded, so outer cache is healthy here too.
+            s.lm().fail_decode.set(Some(true));
+            s.lm().fail_truncate_zero.set(1);
+            s.feed(&Input::tokens(&[1, 2, 3, 4, 8]))?;
+            Ok(())
+        });
+        assert!(inner_res.is_err());
+        assert_eq!(s.lm().fail_decode.get(), None, "middle decode fault fired");
+        assert_eq!(s.lm().fail_truncate_zero.get(), 0, "middle reset fault fired");
+
+        // Immediate same-prompt hits cached logits (0 compute) and immediate append reuses outer!
+        let before = s.lm().computed;
+        assert_eq!(s.feed(&Input::tokens(&outer)).unwrap(), Toy::logits_for(&outer));
+        assert_eq!(s.lm().computed, before, "same-prompt must reuse restored logits");
+        let appended = [1, 2, 3, 4, 5, 6];
+        let logits = s.feed(&Input::tokens(&appended)).unwrap().to_vec();
+        assert_eq!(logits, Toy::logits_for(&appended), "fixed={fixed}");
+        assert_eq!(s.lm().computed - before, 2, "append must reuse restored outer prefix");
+
+        // Now fail the outer restore itself AND fail its reset truncate(0) twice -> session
+        // stays poisoned until truncate(0) succeeds, then rebuilds cleanly to match fresh logits.
+        assert!(
+            s.aside(|s| {
+                s.feed(&Input::tokens(&[7, 7]))?;
+                s.lm().fail_restore.set(1);
+                s.lm().fail_truncate_zero.set(2);
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(s.feed(&Input::tokens(&appended)).is_err(), "still poisoned");
+        let logits = s.feed(&Input::tokens(&appended)).unwrap().to_vec();
+        assert_eq!(logits, Toy::logits_for(&appended), "fixed={fixed}");
+    }
+}
