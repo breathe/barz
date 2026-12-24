@@ -1,0 +1,626 @@
+import AppKit
+import CoreGraphics
+import CoreVideo
+import Foundation
+import ImageIO
+import Metal
+import MetalKit
+import SwiftUI
+import UniformTypeIdentifiers
+import simd
+
+enum MirrorViewMode: UInt32, CaseIterable, Identifiable {
+    case overlay = 0
+    case semantic = 1
+    case camera = 2
+
+    var id: UInt32 { rawValue }
+
+    var label: String {
+        switch self {
+        case .overlay: return "Overlay"
+        case .semantic: return "Semantic"
+        case .camera: return "Camera"
+        }
+    }
+}
+
+/// Layout-matched to `MirrorUniforms` in `MirrorShaders.metal` (64 bytes, 16-byte aligned).
+struct MirrorUniforms {
+    var drawRect: SIMD4<Float>
+    var patchGrid: SIMD2<Float>
+    var selectedUV: SIMD2<Float>
+    var blend: Float
+    var viewMode: UInt32
+    var mirrored: UInt32
+    var hasOverlay: UInt32
+    var hasQuery: UInt32
+    var ringAlpha: Float
+    var _pad1: UInt32 = 0
+    var _pad2: UInt32 = 0
+}
+
+struct DisplayedOverlayMeta {
+    let frameId: UInt64
+    let srcWidth: Int
+    let srcHeight: Int
+    let mirrored: Bool
+}
+
+/// Metal renderer driving both live `MTKView` display and offscreen `--selftest` rendering
+/// through the exact same Catmull-Rom fragment shader.
+final class MirrorRenderer: NSObject, MTKViewDelegate {
+    let device: MTLDevice
+    private let commandQueue: MTLCommandQueue
+    private let pipeline: MTLRenderPipelineState
+    private var textureCache: CVMetalTextureCache?
+
+    private let displayedFrameSlot: LatestSlot<CapturedFrame>
+    private let latestOverlaySlot: LatestSlot<OverlaySnapshot>
+
+    private var semanticTex: MTLTexture?
+    private var simTex: MTLTexture?
+    private var offscreenTarget: MTLTexture?
+    private let fallbackRGBA: MTLTexture
+    private let fallbackR8: MTLTexture
+    private var rgbaScratch: [UInt8] = []
+    private var lastUploadedRevision: UInt64 = 0
+
+    // Render parameters updated from the main thread.
+    private let stateLock = NSLock()
+    private var _viewMode: MirrorViewMode = .overlay
+    private var _blend: Float = 0.55
+    private var _displayedMeta: DisplayedOverlayMeta?
+    private var _clickTimeNs: UInt64 = 0
+
+    // Telemetry: display rate, overlay age at draw start, and completed GPU renders.
+    private var lastDrawNs: UInt64 = 0
+    let displayFrameMsStats = RollingStats(capacity: 2000)
+    let overlayAgeMsStats = RollingStats(capacity: 2000)
+    private var _submittedDrawCount: UInt64 = 0
+    private var _completedRenderCount: UInt64 = 0
+    private var _renderErrorCount: UInt64 = 0
+    private var _lastRenderError: String?
+    private let inFlightDraws = DispatchGroup()
+
+    init?(
+        displayedFrameSlot: LatestSlot<CapturedFrame>,
+        latestOverlaySlot: LatestSlot<OverlaySnapshot>
+    ) {
+        guard let device = MTLCreateSystemDefaultDevice(),
+              let queue = device.makeCommandQueue(),
+              let library = device.makeDefaultLibrary(),
+              let vertexFn = library.makeFunction(name: "mirrorVertex"),
+              let fragmentFn = library.makeFunction(name: "mirrorFragment")
+        else { return nil }
+
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vertexFn
+        desc.fragmentFunction = fragmentFn
+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc) else {
+            return nil
+        }
+
+        // 1x1 fallback textures so Metal bindings are always valid before the first frame.
+        let rgbaDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: 1, height: 1, mipmapped: false
+        )
+        rgbaDesc.usage = [.shaderRead]
+        let r8Desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false
+        )
+        r8Desc.usage = [.shaderRead]
+        guard let fallbackRGBA = device.makeTexture(descriptor: rgbaDesc),
+              let fallbackR8 = device.makeTexture(descriptor: r8Desc)
+        else { return nil }
+        let zeroRGBA: [UInt8] = [0, 0, 0, 255]
+        let zeroR8: [UInt8] = [0]
+        fallbackRGBA.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: zeroRGBA, bytesPerRow: 4
+        )
+        fallbackR8.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: zeroR8, bytesPerRow: 1
+        )
+
+        var cache: CVMetalTextureCache?
+        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
+
+        self.device = device
+        self.commandQueue = queue
+        self.pipeline = pipeline
+        self.textureCache = cache
+        self.displayedFrameSlot = displayedFrameSlot
+        self.latestOverlaySlot = latestOverlaySlot
+        self.fallbackRGBA = fallbackRGBA
+        self.fallbackR8 = fallbackR8
+        super.init()
+    }
+
+    var viewMode: MirrorViewMode {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _viewMode }
+        set { stateLock.lock(); _viewMode = newValue; stateLock.unlock() }
+    }
+
+    var blend: Float {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _blend }
+        set { stateLock.lock(); _blend = newValue; stateLock.unlock() }
+    }
+
+    var displayedOverlayMeta: DisplayedOverlayMeta? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _displayedMeta
+    }
+
+    var drawCount: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _submittedDrawCount
+    }
+
+    func waitForInFlightDraws() {
+        inFlightDraws.wait()
+    }
+
+    func renderStatus() -> (submitted: UInt64, completed: UInt64, errors: UInt64, lastError: String?) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (_submittedDrawCount, _completedRenderCount, _renderErrorCount, _lastRenderError)
+    }
+
+    func resetRenderStats() {
+        waitForInFlightDraws()
+        displayFrameMsStats.reset()
+        overlayAgeMsStats.reset()
+        lastDrawNs = 0
+        stateLock.lock()
+        _submittedDrawCount = 0
+        _completedRenderCount = 0
+        _renderErrorCount = 0
+        _lastRenderError = nil
+        stateLock.unlock()
+    }
+
+    /// Marks the moment a click selection was applied so the white click ring fades out ~1 s later.
+    func noteClick(at ns: UInt64 = monotonicNowNs()) {
+        stateLock.lock()
+        _clickTimeNs = ns
+        stateLock.unlock()
+    }
+
+    func clearClick() {
+        stateLock.lock()
+        _clickTimeNs = 0
+        stateLock.unlock()
+    }
+
+    private func currentRingAlpha(nowNs: UInt64) -> Float {
+        stateLock.lock()
+        let clickNs = _clickTimeNs
+        stateLock.unlock()
+        guard clickNs != 0, nowNs >= clickNs else { return 0.0 }
+        let elapsed = Double(nowNs - clickNs) / 1_000_000_000.0
+        // Hold full brightness for 0.25 s, then fade smoothly to 0 by 1.1 s.
+        if elapsed <= 0.25 { return 1.0 }
+        if elapsed >= 1.10 { return 0.0 }
+        return Float(1.0 - (elapsed - 0.25) / 0.85)
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        let nowNs = monotonicNowNs()
+        if lastDrawNs != 0 && nowNs > lastDrawNs {
+            let dtMs = Double(nowNs - lastDrawNs) / 1_000_000.0
+            displayFrameMsStats.add(dtMs)
+        }
+        lastDrawNs = nowNs
+
+        guard let drawable = view.currentDrawable,
+              let rpd = view.currentRenderPassDescriptor
+        else { return }
+
+        let viewW = max(1.0, Double(view.drawableSize.width))
+        let viewH = max(1.0, Double(view.drawableSize.height))
+        let frame = displayedFrameSlot.get()
+        let overlay = latestOverlaySlot.get()
+
+        if let overlay = overlay {
+            if nowNs >= overlay.captureNs {
+                overlayAgeMsStats.add(Double(nowNs - overlay.captureNs) / 1_000_000.0)
+            }
+            stateLock.lock()
+            _displayedMeta = DisplayedOverlayMeta(
+                frameId: overlay.frameId,
+                srcWidth: overlay.srcWidth,
+                srcHeight: overlay.srcHeight,
+                mirrored: overlay.mirrored
+            )
+            stateLock.unlock()
+        }
+
+        var camTexture: MTLTexture = fallbackRGBA
+        var cvMetalTex: CVMetalTexture?
+        if let frame = frame, let cache = textureCache {
+            let w = CVPixelBufferGetWidth(frame.pixelBuffer)
+            let h = CVPixelBufferGetHeight(frame.pixelBuffer)
+            var outTex: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                cache,
+                frame.pixelBuffer,
+                nil,
+                .bgra8Unorm,
+                w,
+                h,
+                0,
+                &outTex
+            )
+            if status == kCVReturnSuccess, let t = outTex, let mtl = CVMetalTextureGetTexture(t) {
+                cvMetalTex = t
+                camTexture = mtl
+            }
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+        // `cvMetalTex` is retained inside `cmd.addCompletedHandler` until GPU completion.
+        _ = encodeDraw(
+            renderPassDescriptor: rpd,
+            drawable: drawable,
+            viewWidth: viewW,
+            viewHeight: viewH,
+            cameraTexture: camTexture,
+            retainedCameraTexture: cvMetalTex,
+            cameraWidth: frame?.srcWidth ?? overlay?.srcWidth ?? 1,
+            cameraHeight: frame?.srcHeight ?? overlay?.srcHeight ?? 1,
+            mirrored: frame?.mirrored ?? overlay?.mirrored ?? true,
+            overlay: overlay,
+            viewMode: self.viewMode,
+            blend: self.blend,
+            ringAlpha: currentRingAlpha(nowNs: nowNs),
+            waitUntilCompleted: false
+        )
+    }
+
+    /// Runs the exact same Metal Catmull-Rom shader offscreen into a `bgra8Unorm` texture and
+    /// optionally reads back a `CGImage` (for `--selftest --snapshot`).
+    /// Returns `(submitted, image)` so callers never count aborted draws.
+    @discardableResult
+    func renderOffscreen(
+        cameraBuffer: CVPixelBuffer,
+        overlay: OverlaySnapshot,
+        viewMode: MirrorViewMode,
+        blend: Float,
+        outputWidth: Int,
+        outputHeight: Int,
+        readbackImage: Bool,
+        ringAlpha: Float = 1.0
+    ) -> (submitted: Bool, image: CGImage?) {
+        let nowNs = monotonicNowNs()
+        if lastDrawNs != 0 && nowNs > lastDrawNs {
+            let dtMs = Double(nowNs - lastDrawNs) / 1_000_000.0
+            displayFrameMsStats.add(dtMs)
+        }
+        lastDrawNs = nowNs
+        if nowNs >= overlay.captureNs {
+            overlayAgeMsStats.add(Double(nowNs - overlay.captureNs) / 1_000_000.0)
+        }
+        stateLock.lock()
+        _displayedMeta = DisplayedOverlayMeta(
+            frameId: overlay.frameId,
+            srcWidth: overlay.srcWidth,
+            srcHeight: overlay.srcHeight,
+            mirrored: overlay.mirrored
+        )
+        stateLock.unlock()
+
+        if offscreenTarget == nil
+            || offscreenTarget!.width != outputWidth
+            || offscreenTarget!.height != outputHeight
+        {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .bgra8Unorm,
+                width: outputWidth,
+                height: outputHeight,
+                mipmapped: false
+            )
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .shared
+            offscreenTarget = device.makeTexture(descriptor: desc)
+        }
+        guard let target = offscreenTarget else { return (false, nil) }
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = target
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.06, 0.06, 0.07, 1.0)
+        rpd.colorAttachments[0].storeAction = .store
+
+        var camTexture: MTLTexture = fallbackRGBA
+        var cvMetalTex: CVMetalTexture?
+        if let cache = textureCache {
+            let w = CVPixelBufferGetWidth(cameraBuffer)
+            let h = CVPixelBufferGetHeight(cameraBuffer)
+            var outTex: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                cache,
+                cameraBuffer,
+                nil,
+                .bgra8Unorm,
+                w,
+                h,
+                0,
+                &outTex
+            )
+            if status == kCVReturnSuccess, let t = outTex, let mtl = CVMetalTextureGetTexture(t) {
+                cvMetalTex = t
+                camTexture = mtl
+            }
+            CVMetalTextureCacheFlush(cache, 0)
+        }
+
+        let submitted = encodeDraw(
+            renderPassDescriptor: rpd,
+            drawable: nil,
+            viewWidth: Double(outputWidth),
+            viewHeight: Double(outputHeight),
+            cameraTexture: camTexture,
+            retainedCameraTexture: cvMetalTex,
+            cameraWidth: overlay.srcWidth,
+            cameraHeight: overlay.srcHeight,
+            mirrored: overlay.mirrored,
+            overlay: overlay,
+            viewMode: viewMode,
+            blend: blend,
+            ringAlpha: ringAlpha,
+            waitUntilCompleted: readbackImage
+        )
+        guard submitted else { return (false, nil) }
+        guard readbackImage else { return (true, nil) }
+
+        let bytesPerRow = outputWidth * 4
+        var bytes = [UInt8](repeating: 0, count: bytesPerRow * outputHeight)
+        target.getBytes(
+            &bytes,
+            bytesPerRow: bytesPerRow,
+            from: MTLRegionMake2D(0, 0, outputWidth, outputHeight),
+            mipmapLevel: 0
+        )
+        let data = Data(bytes)
+        guard let provider = CGDataProvider(data: data as CFData) else { return (true, nil) }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let cg = CGImage(
+            width: outputWidth,
+            height: outputHeight,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
+        return (true, cg)
+    }
+
+    private func encodeDraw(
+        renderPassDescriptor: MTLRenderPassDescriptor,
+        drawable: CAMetalDrawable?,
+        viewWidth: Double,
+        viewHeight: Double,
+        cameraTexture: MTLTexture,
+        retainedCameraTexture: CVMetalTexture?,
+        cameraWidth: Int,
+        cameraHeight: Int,
+        mirrored: Bool,
+        overlay: OverlaySnapshot?,
+        viewMode: MirrorViewMode,
+        blend: Float,
+        ringAlpha: Float,
+        waitUntilCompleted: Bool
+    ) -> Bool {
+        if let overlay = overlay {
+            uploadOverlayIfNeeded(overlay)
+        }
+
+        let drawRect = computeFitDrawRect(
+            viewWidth: viewWidth,
+            viewHeight: viewHeight,
+            imgWidth: Double(max(1, cameraWidth)),
+            imgHeight: Double(max(1, cameraHeight))
+        )
+
+        let wp = Float(max(1, overlay?.widthPatches ?? 1))
+        let hp = Float(max(1, overlay?.heightPatches ?? 1))
+        let selU: Float = overlay.map { (Float($0.selectedPx) + 0.5) / wp } ?? 0.5
+        let selV: Float = overlay.map { (Float($0.selectedPy) + 0.5) / hp } ?? 0.5
+
+        var uniforms = MirrorUniforms(
+            drawRect: drawRect,
+            patchGrid: SIMD2<Float>(wp, hp),
+            selectedUV: SIMD2<Float>(selU, selV),
+            blend: blend,
+            viewMode: viewMode.rawValue,
+            mirrored: mirrored ? 1 : 0,
+            hasOverlay: (overlay != nil && semanticTex != nil) ? 1 : 0,
+            hasQuery: (overlay?.hasQuery == true && simTex != nil) ? 1 : 0,
+            ringAlpha: ringAlpha
+        )
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let enc = cmd.makeRenderCommandEncoder(descriptor: renderPassDescriptor)
+        else {
+            stateLock.lock()
+            _renderErrorCount &+= 1
+            _lastRenderError = "failed to create Metal command buffer or render encoder"
+            stateLock.unlock()
+            return false
+        }
+        enc.setRenderPipelineState(pipeline)
+        enc.setFragmentBytes(&uniforms, length: MemoryLayout<MirrorUniforms>.stride, index: 0)
+        enc.setFragmentTexture(cameraTexture, index: 0)
+        enc.setFragmentTexture(semanticTex ?? fallbackRGBA, index: 1)
+        enc.setFragmentTexture(simTex ?? fallbackR8, index: 2)
+        enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        enc.endEncoding()
+
+        if let drawable = drawable {
+            cmd.present(drawable)
+        }
+        let group = inFlightDraws
+        let keepCV = retainedCameraTexture
+        stateLock.lock()
+        _submittedDrawCount &+= 1
+        stateLock.unlock()
+        group.enter()
+        cmd.addCompletedHandler { [weak self] buffer in
+            // Keep CVMetalTexture (and its backing IOSurface) alive until GPU execution finishes.
+            _ = keepCV
+            if let self = self {
+                self.stateLock.lock()
+                if buffer.status == .completed {
+                    self._completedRenderCount &+= 1
+                } else {
+                    self._renderErrorCount &+= 1
+                    self._lastRenderError = buffer.error?.localizedDescription
+                        ?? "MTLCommandBuffer failed with status \(buffer.status.rawValue)"
+                }
+                self.stateLock.unlock()
+            }
+            group.leave()
+        }
+        cmd.commit()
+        if waitUntilCompleted {
+            cmd.waitUntilCompleted()
+        }
+        return true
+    }
+
+    /// Allocates fresh immutable tiny textures (`wp × hp`, ~4 KB RGBA8 + ~1 KB R8) on each new
+    /// overlay revision so earlier in-flight GPU draws never race with CPU `.replace(...)` calls.
+    private func uploadOverlayIfNeeded(_ overlay: OverlaySnapshot) {
+        guard overlay.revision != lastUploadedRevision else { return }
+        let wp = overlay.widthPatches
+        let hp = overlay.heightPatches
+        guard wp > 0, hp > 0, overlay.rgb.count == wp * hp * 3 else { return }
+
+        let n = wp * hp
+        if rgbaScratch.count != n * 4 {
+            rgbaScratch = [UInt8](repeating: 255, count: n * 4)
+        }
+        overlay.rgb.withUnsafeBufferPointer { src in
+            rgbaScratch.withUnsafeMutableBufferPointer { dst in
+                for i in 0..<n {
+                    dst[i * 4] = src[i * 3]
+                    dst[i * 4 + 1] = src[i * 3 + 1]
+                    dst[i * 4 + 2] = src[i * 3 + 2]
+                    dst[i * 4 + 3] = 255
+                }
+            }
+        }
+
+        let semDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: wp, height: hp, mipmapped: false
+        )
+        semDesc.usage = [.shaderRead]
+        guard let newSem = device.makeTexture(descriptor: semDesc) else { return }
+        newSem.replace(
+            region: MTLRegionMake2D(0, 0, wp, hp),
+            mipmapLevel: 0,
+            withBytes: rgbaScratch,
+            bytesPerRow: wp * 4
+        )
+        semanticTex = newSem
+
+        if overlay.hasQuery && overlay.similarity.count == n {
+            let simDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r8Unorm, width: wp, height: hp, mipmapped: false
+            )
+            simDesc.usage = [.shaderRead]
+            if let newSim = device.makeTexture(descriptor: simDesc) {
+                newSim.replace(
+                    region: MTLRegionMake2D(0, 0, wp, hp),
+                    mipmapLevel: 0,
+                    withBytes: overlay.similarity,
+                    bytesPerRow: wp
+                )
+                simTex = newSim
+            }
+        } else {
+            simTex = nil
+        }
+        lastUploadedRevision = overlay.revision
+    }
+
+    /// Exact aspect-fit rectangle in normalized view coordinates `[0, 1]^2`, matching
+    /// `DisplayTransform::view_to_uv` (`BARZ_MIRROR_FIT`) in `apps/mirror/core/src/state.rs`.
+    private func computeFitDrawRect(
+        viewWidth: Double,
+        viewHeight: Double,
+        imgWidth: Double,
+        imgHeight: Double
+    ) -> SIMD4<Float> {
+        let sx = viewWidth / imgWidth
+        let sy = viewHeight / imgHeight
+        let scale = min(sx, sy)
+        let drawnW = imgWidth * scale
+        let drawnH = imgHeight * scale
+        let ox = (viewWidth - drawnW) * 0.5
+        let oy = (viewHeight - drawnH) * 0.5
+        return SIMD4<Float>(
+            Float(ox / viewWidth),
+            Float(oy / viewHeight),
+            Float(drawnW / viewWidth),
+            Float(drawnH / viewHeight)
+        )
+    }
+}
+
+/// Writes a `CGImage` to disk as PNG (used only by CLI `--selftest --snapshot`).
+func writePNG(_ image: CGImage, to url: URL) -> Bool {
+    guard let dest = CGImageDestinationCreateWithURL(
+        url as CFURL, UTType.png.identifier as CFString, 1, nil
+    ) else { return false }
+    CGImageDestinationAddImage(dest, image, nil)
+    return CGImageDestinationFinalize(dest)
+}
+
+/// `MTKView` subclass forwarding mouse clicks in top-left view coordinates.
+final class ClickableMTKView: MTKView {
+    var onClick: ((Double, Double, Double, Double) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        let w = Double(bounds.width)
+        let h = Double(bounds.height)
+        guard w > 0, h > 0 else { return }
+        // Convert AppKit bottom-left origin to top-left origin matching DisplayTransform.
+        let topLeftY = h - Double(p.y)
+        onClick?(Double(p.x), topLeftY, w, h)
+    }
+}
+
+struct MirrorMetalView: NSViewRepresentable {
+    let renderer: MirrorRenderer
+    let onClick: (Double, Double, Double, Double) -> Void
+
+    func makeNSView(context: Context) -> ClickableMTKView {
+        let view = ClickableMTKView(frame: .zero, device: renderer.device)
+        view.colorPixelFormat = .bgra8Unorm
+        view.clearColor = MTLClearColorMake(0.06, 0.06, 0.07, 1.0)
+        view.preferredFramesPerSecond = 60
+        view.isPaused = false
+        view.enableSetNeedsDisplay = false
+        view.delegate = renderer
+        view.onClick = onClick
+        return view
+    }
+
+    func updateNSView(_ nsView: ClickableMTKView, context: Context) {
+        nsView.onClick = onClick
+    }
+}

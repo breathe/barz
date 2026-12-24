@@ -112,6 +112,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "barz-mirror"
+version = "0.0.1"
+dependencies = [
+ "barz-mlx",
+ "barz-track",
+ "libc",
+]
+
+[[package]]
 name = "barz-mlx"
 version = "0.0.1"
 dependencies = [

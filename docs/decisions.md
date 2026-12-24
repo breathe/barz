@@ -1165,6 +1165,94 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   then `BARZ_DINOV3_VITS16=... BARZ_DINOV3_REFERENCE_TESTDATA=... cargo run --release -p
   barz-track --features mlx --example dinov3_check` and `cargo run --release -p barz-track
   --features mlx --example dinov3_bench -- MODEL_DIR IMAGES...`.
+- **2026-12-24 — Mac DINOv3 visual mirror v1 (`apps/mirror/core` + `apps/macos/BarzMirror`):
+  aspect-preserving `384×688` (`24×43` patches) runs in ~9–10 ms/image paced at 30 Hz
+  (~4.3–4.5 ms/image warmed back-to-back) via Accelerate `vImage`, holds flat memory across
+  1- and 5-minute file-fed runs, and stays bounded under overload.**
+  Built as a workspace member (`barz-mirror`, MLX enabled only under `cfg(target_os = "macos")`
+  so iOS, Android, and Linux stay MLX-free — checked with `cargo check --tests --target
+  aarch64-apple-ios -p barz-mirror` — with Swift/shaders and gated weights outside `cargoSrc`
+  and the gate closure) paired with a minimal native SwiftUI + AVFoundation + Metal app
+  (`scripts/macos/mirror.sh`, Built with DINO / Meta DINOv3 License). Key design choices
+  verified by measurement:
+  - **Paced 30 Hz vs warmed back-to-back timing (`384×688`, `24×43` patches, FP16):**
+    At a live 30 Hz pace (33.3 ms ticks), the Apple Silicon GPU clocks down between frames,
+    so what a user actually sees is **9.0–10.4 ms/img median (11.5–14.4 ms/img p95)** for
+    model + readback (~10–11.3 ms/img including `vImage` shrink), still under a third of a
+    30 Hz frame. Back-to-back warmed runs (`n = 25`) show the peak throughput ceiling:
+    **4.26 / 4.33 ms/img** from `1280×720` and **4.50 / 4.58 ms/img** from `1920×1080`.
+  - **Aspect-preserving patch grid & fast `vImage` downscaling:** Instead of squashing 16:9
+    camera frames to `512×512`, `target_grid` picks the aspect-preserving patch grid near
+    1,024 patches (`16:9 → 24×43 = 384×688`, `4:3 → 28×37 = 448×592`, `1:1 → 32×32 = 512×512`).
+    Shrinking camera BGRA buffers directly to `688×384` with Accelerate `vImageScale_ARGB8888`
+    + `vImageConvert_BGRA8888toRGB888` before handing RGB8 to `barz-track` (which skips its
+    CPU resize when dimensions match) is 9–10× faster than CPU `dinov3::preprocess` while
+    preserving DINOv3 FP16 patch features closely (idle M5 Max, real `coffee.png` scaled to
+    720p/1080p):
+
+    | input → target (`H×W`, patches) | `vImage` shrink (ms) | CPU `preprocess` (ms) | FP16 feature `mean_cos` / `min_cos` | warmed back-to-back p50 / p95 (ms/img, n=25) | breakdown (`vImage` + model) |
+    |---|---:|---:|---:|---:|---|
+    | `1280×720 → 384×688` (`24×43`) | 0.37 | 3.25 | 0.999635 / 0.998640 | 4.26 / 4.33 | 0.36/0.37 + 3.90/3.97 |
+    | `1920×1080 → 384×688` (`24×43`) | 0.58 | 5.51 | 0.999714 / 0.998805 | 4.50 / 4.58 | 0.63/0.65 + 3.86/3.94 |
+
+  - **One dedicated OS thread (`DedicatedWorkerThread`) & coalesced scheduling:** MLX binds
+    its GPU stream (`Stream(gpu, 0)`) per OS pthread; a libdispatch serial `DispatchQueue`
+    can hop across pool pthreads between async blocks and threw
+    `There is no Stream(gpu, 0) in current thread` during async testing. Owning
+    `barz_mirror_open`, all step/click/reset calls, and `barz_mirror_close` (through a
+    `HandleBox` so `deinit` never forms a weak reference to `self`) on one persistent
+    `DedicatedWorkerThread` fixes it completely. `MirrorController.enqueueFrame` schedules a
+    drain closure only on the `empty → occupied` mailbox transition (`!mailbox.put(frame)`),
+    keeping at most one pending drain under overload so clicks and stop stay prompt.
+  - **4-frame GPU feature ring, visual polish, and race-free Metal textures:** `MirrorEngine`
+    retains the last 4 frames' L2-normalized `[N, hidden]` patch grids (~6 MiB total on GPU)
+    so a click on the currently displayed frame succeeds even when the worker is 1–3 frames
+    ahead (extracting the query from the clicked frame and applying it immediately to the
+    newest overlay), refusing only frames older than the ring. Metal composites with 16-tap
+    Catmull-Rom bicubic upsampling (clamped edges, `[0, 1]` output, `0.70` background dimming
+    on selection, click ring fading out over ~1 s). Each new overlay revision allocates fresh
+    immutable tiny textures (`wp × hp`), and each camera `CVMetalTexture` is retained inside
+    `MTLCommandBuffer.addCompletedHandler` until GPU completion. Temporal EMA (`α = 0.4`)
+    defaults **off** with a live toggle, clearing history on toggle, basis reset, query
+    change, or shape change. Live capture prefers `.builtInWideAngleCamera` (avoiding waking
+    Continuity Camera on an iPhone while a built-in camera exists) and converts
+    `CMSampleBuffer` presentation timestamps onto `CMClockGetHostTimeClock()` for true
+    capture-to-draw overlay age.
+  - **Self-test & overload results (`--selftest`, idle M5 Max, signed `BarzMirror.app`,
+    non-person PNGs at `1280×720 → 384×688`, `24×43` — file-fed, not live camera capture
+    latency):**
+    - **1-minute paced run + overload burst through production `MirrorController` (`60.0 s`,
+      `coffee`, `wide`, `tall`, `text`):**
+      - 4-frame ring check: clicks 1 and 2 frames behind applied to newest overlay; click 4
+        frames behind refused (`STALE_FRAME`).
+      - Coalesced overload burst (40 alternating-grid frames while worker stalled):
+        **39 dropped, 1 processed (`maxQueue = 1`, `withClick = 2`)**, pre-burst click
+        applied in **7.20 ms** after resume, alternating-grid (`24×43 ↔ 28×37`) async draws
+        **40/40 completed (0 errors)**, and `stopSync()` under a 25-frame burst finished in
+        **0.14 ms**.
+      - Paced 30 Hz loop (`60.0 s`): **30.0 Hz** (**1,800/1,800 completed** Metal Catmull-Rom
+        renders, **0 errors**), `pushed 1800 / dropped 0`, paced model **10.38 / 14.36 ms/img**
+        (`vImage` `0.87 / 1.44 ms`, full worker `11.32 / 15.31 ms/img`), file-fed overlay age
+        (file push to draw start) `p50 33.34 / p95 41.53 ms`, memory `after_open 272.3 MiB`,
+        **`loop_start 763.7 → mid 759.4 → end 760.1 MiB`** (flat; ~38 MiB above the earlier
+        1-frame cache because of the 4-frame ring and immutable per-revision textures).
+    - **Earlier 5-minute run (`300.0 s`, `coffee`, `shift_a`, `shift_b`, `tall`, pre-ring
+      1-frame cache):** **30.0 Hz** (`8,999` draw submissions), `pushed 9000 / dropped 0`,
+      paced model **9.03 / 11.49 ms/img** (`vImage` `0.71 / 0.85 ms`, full worker
+      `9.73 / 12.18 ms/img`), file-fed overlay age (file push to draw start)
+      `p50 33.33 / p95 42.04 ms`, memory `after_open 271.2 MiB`,
+      **`loop_start 724.3 → mid 721.3 → end 722.0 MiB`**.
+    - Rendered composite snapshots verified visually on `coffee.png` (`1280×720`, `24×43`,
+      `clicked=(11,21)`, `peak=(11,21)`), both before (`0.42` dimming) and after (`0.70`).
+
+  Measured at the commit adding this entry (`git log -S 'Mac DINOv3 visual mirror v1' --
+  docs/decisions.md`) on the M5 Max Mac, idle:
+  `BARZ_GPU_REQUIRED=1 cargo nextest run -p barz-mirror`,
+  `scripts/macos/mirror.sh build` (signed), and
+  `scripts/macos/mirror.sh selftest --weights MODEL_DIR --images
+  coffee.png,wide.png,tall.png,text.png --scale 1280x720 --duration 60 --hz 30 --click
+  0.50,0.48 --snapshot mirror-selftest-snapshot-bright.png` (and `--check-resizes` for the
+  720p/1080p `vImage` vs CPU resize table).
 
 ## Correctness and references
 

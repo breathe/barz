@@ -1,0 +1,94 @@
+import Foundation
+import SwiftUI
+
+struct LaunchArgs {
+    var selftest = false
+    var weightsDir: String?
+    var imagePaths: [String] = []
+    var durationSec: Double = 10.0
+    var targetHz: Double = 30.0
+    var snapshotPath: String?
+    var clickU: Float = 0.50
+    var clickV: Float = 0.50
+    var enableClick = true
+    var checkResizes = false
+    var scaleWidth: Int?
+    var scaleHeight: Int?
+
+    static func parse(_ args: [String] = CommandLine.arguments) -> LaunchArgs {
+        var out = LaunchArgs()
+        var i = 1
+        while i < args.count {
+            let a = args[i]
+            switch a {
+            case "--selftest":
+                out.selftest = true
+            case "--weights":
+                if i + 1 < args.count { i += 1; out.weightsDir = args[i] }
+            case "--images":
+                if i + 1 < args.count {
+                    i += 1
+                    out.imagePaths = args[i].split(separator: ",").map(String.init)
+                }
+            case "--duration":
+                if i + 1 < args.count { i += 1; out.durationSec = Double(args[i]) ?? out.durationSec }
+            case "--hz":
+                if i + 1 < args.count { i += 1; out.targetHz = Double(args[i]) ?? out.targetHz }
+            case "--snapshot":
+                if i + 1 < args.count { i += 1; out.snapshotPath = args[i] }
+            case "--scale":
+                if i + 1 < args.count {
+                    i += 1
+                    let parts = args[i].lowercased().split(separator: "x").compactMap { Int($0) }
+                    if parts.count == 2 && parts[0] > 0 && parts[1] > 0 {
+                        out.scaleWidth = parts[0]
+                        out.scaleHeight = parts[1]
+                    }
+                }
+            case "--click":
+                if i + 1 < args.count {
+                    i += 1
+                    let parts = args[i].split(separator: ",").compactMap { Float($0) }
+                    if parts.count == 2 {
+                        out.clickU = parts[0]
+                        out.clickV = parts[1]
+                        out.enableClick = true
+                    }
+                }
+            case "--no-click":
+                out.enableClick = false
+            case "--check-resizes":
+                out.checkResizes = true
+            default:
+                break
+            }
+            i += 1
+        }
+        return out
+    }
+}
+
+@main
+struct BarzMirrorApp: App {
+    private let args: LaunchArgs
+    @StateObject private var controller: MirrorController
+
+    init() {
+        let parsed = LaunchArgs.parse()
+        if parsed.selftest {
+            let code = runSelfTest(args: parsed)
+            exit(code)
+        }
+        self.args = parsed
+        _controller = StateObject(
+            wrappedValue: MirrorController(explicitWeightsArg: parsed.weightsDir)
+        )
+    }
+
+    var body: some Scene {
+        WindowGroup("Barz Mirror") {
+            ContentView(controller: controller)
+        }
+        .windowStyle(.titleBar)
+    }
+}

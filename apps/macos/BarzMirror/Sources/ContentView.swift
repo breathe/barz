@@ -1,0 +1,234 @@
+import SwiftUI
+
+struct ContentView: View {
+    @ObservedObject var controller: MirrorController
+    @State private var showAbout = false
+
+    var body: some View {
+        ZStack {
+            Color(red: 0.06, green: 0.06, blue: 0.07).ignoresSafeArea()
+
+            switch controller.phase {
+            case .running:
+                liveMirrorView
+            case .loadingWeights:
+                statusCard(
+                    title: "Loading DINOv3 ViT-S/16…",
+                    detail: controller.weightsPath ?? "Preparing MLX weights locally."
+                ) {
+                    ProgressView().controlSize(.large)
+                }
+            case .missingWeights(let searched):
+                missingWeightsCard(searched: searched)
+            case .weightsError(let message):
+                statusCard(title: "Could Not Load Weights", detail: message) {
+                    Button("Choose Weights Folder…") {
+                        controller.chooseWeightsFolder()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            case .requestingCamera:
+                statusCard(
+                    title: "Requesting Camera Access",
+                    detail: "Barz Mirror processes live frames locally on this Mac and never records or uploads anything."
+                ) {
+                    ProgressView()
+                }
+            case .cameraDenied:
+                statusCard(
+                    title: "Camera Permission Needed",
+                    detail: "Allow camera access for Barz Mirror in System Settings → Privacy & Security → Camera. Processing stays completely local and nothing is recorded."
+                ) {
+                    HStack(spacing: 12) {
+                        Button("Open System Settings") {
+                            controller.openCameraSettings()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("Retry") {
+                            controller.requestCameraAndStart()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            case .cameraError(let message):
+                statusCard(title: "Camera Unavailable", detail: message) {
+                    Button("Retry") {
+                        controller.requestCameraAndStart()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+        }
+        .frame(minWidth: 760, minHeight: 520)
+        .onAppear {
+            controller.start()
+        }
+        .onDisappear {
+            controller.stop()
+        }
+    }
+
+    private var liveMirrorView: some View {
+        ZStack(alignment: .topLeading) {
+            if let renderer = controller.renderer {
+                MirrorMetalView(renderer: renderer) { x, y, w, h in
+                    controller.handleClick(viewX: x, viewY: y, viewWidth: w, viewHeight: h)
+                }
+                .ignoresSafeArea()
+            }
+
+            // Unobtrusive HUD separating display rate, model time, overlay age, and memory.
+            VStack(alignment: .leading, spacing: 3) {
+                Text(String(format: "Display %.0f Hz", controller.hud.displayHz))
+                Text(
+                    String(
+                        format: "Model %.1f / %.1f ms/img  (%@)",
+                        controller.hud.modelP50Ms,
+                        controller.hud.modelP95Ms,
+                        controller.hud.patchGrid
+                    )
+                )
+                Text(
+                    String(
+                        format: "Overlay age %.1f / %.1f ms  ·  dropped %llu",
+                        controller.hud.overlayAgeP50Ms,
+                        controller.hud.overlayAgeP95Ms,
+                        controller.hud.droppedFrames
+                    )
+                )
+                Text(
+                    String(
+                        format: "Memory %.0f MiB%@",
+                        controller.hud.memoryMiB,
+                        controller.hud.hasQuery ? "  ·  click active" : ""
+                    )
+                )
+                Text("Built with DINO (Meta DINOv3 License)")
+                    .font(.system(size: 10, weight: .regular, design: .default))
+                    .foregroundColor(.white.opacity(0.65))
+            }
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundColor(.white.opacity(0.92))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+            .padding(14)
+
+            VStack {
+                Spacer()
+                toolbar
+                    .padding(.bottom, 14)
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 12) {
+            Picker("Mode", selection: $controller.viewMode) {
+                ForEach(MirrorViewMode.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 220)
+
+            if controller.viewMode == .overlay {
+                HStack(spacing: 6) {
+                    Text("Blend")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Slider(value: $controller.blend, in: 0...1)
+                        .frame(width: 90)
+                }
+            }
+
+            Toggle("Smooth (0.4)", isOn: $controller.smoothingEnabled)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .help("Temporal EMA smoothing (off by default for lowest lag).")
+
+            Button("Reset Colours") {
+                controller.resetColours()
+            }
+            .keyboardShortcut("r", modifiers: [])
+            .controlSize(.small)
+
+            Button("Clear Click") {
+                controller.clearSelection()
+            }
+            .keyboardShortcut(.escape, modifiers: [])
+            .disabled(!controller.hud.hasQuery)
+            .controlSize(.small)
+
+            Button {
+                showAbout.toggle()
+            } label: {
+                Image(systemName: "info.circle")
+            }
+            .buttonStyle(.borderless)
+            .popover(isPresented: $showAbout) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Barz Mirror")
+                        .font(.headline)
+                    Text("Built with DINO (DINOv3 ViT-S/16, Meta DINOv3 License).")
+                        .font(.caption)
+                    Text("Click any point in the picture to highlight patches with similar visual features as you move. Press R to refit colours, Esc to clear.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text("All inference runs locally on this Mac. No video or images are recorded or sent anywhere.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(14)
+                .frame(width: 300)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+    }
+
+    private func missingWeightsCard(searched: [String]) -> some View {
+        statusCard(
+            title: "DINOv3 ViT-S/16 Weights Required",
+            detail: "Barz Mirror runs facebook/dinov3-vits16-pretrain-lvd1689m locally (subject to Meta's DINOv3 License; Built with DINO). Place config.json, preprocessor_config.json, and model.safetensors in ~/Library/Application Support/BarzMirror/dinov3-vits16 or choose a local folder."
+        ) {
+            VStack(spacing: 10) {
+                Button("Choose Weights Folder…") {
+                    controller.chooseWeightsFolder()
+                }
+                .buttonStyle(.borderedProminent)
+
+                if !searched.isEmpty {
+                    Text("Checked: " + searched.joined(separator: ", "))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+        }
+    }
+
+    private func statusCard<Actions: View>(
+        title: String,
+        detail: String,
+        @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        VStack(spacing: 14) {
+            Text(title)
+                .font(.title2.weight(.semibold))
+                .foregroundColor(.white)
+            Text(detail)
+                .font(.body)
+                .foregroundColor(.white.opacity(0.78))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 480)
+            actions()
+        }
+        .padding(28)
+        .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 16))
+        .padding(24)
+    }
+}

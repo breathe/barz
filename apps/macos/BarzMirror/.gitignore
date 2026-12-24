@@ -1,0 +1,6 @@
+# Made by scripts/macos/mirror.sh.
+Vendor/
+Generated/
+
+*.xcodeproj/
+/build/

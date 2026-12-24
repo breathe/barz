@@ -23,7 +23,7 @@ barz-agent      transcript, history policy, tools, the agent loop; the assistant
 barz-track      boxes followed between images by a local feature model's matches, and
                 the model itself run on images
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
-apps/           applications: each one's own logic as a crate (apps/camera/core) and its
+apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
 barz-cli        development harness
 barz-testing    test helpers (dev only): GPU proof, memory, test data paths
@@ -795,6 +795,57 @@ sends each request given, and keeps a picture of the screen at each step for som
 at; it asserts only that each step could be taken. With `BARZ_PHOTO` an image file stands in
 for the camera's frames (the app's `--photo`), so the pictures are of a known scene wherever
 the phone points.
+
+### The Mac mirror app
+
+**Its logic** (`apps/mirror/core`, the crate `barz-mirror`) lives in Rust behind a single-
+threaded C interface (`include/barz_mirror.h`): aspect-preserving target patch sizing near
+1,024 patches (`16:9` → `24×43` patches / `384×688`, `4:3` → `28×37` / `448×592`, `1:1` →
+`32×32` / `512×512`), view-to-image coordinate mapping accounting for aspect fit/fill and
+horizontal mirroring (`barz_mirror_view_to_uv`), variance gating so the fixed 3-channel
+semantic colour basis locks on the first non-degenerate frame (`has_usable_basis_variance`),
+optional temporal EMA smoothing (`α = 0.4`, off by default, cleared on toggle, basis reset,
+query change or shape change), and process memory sampling (`barz_mirror_memory_bytes`).
+On macOS only (`cfg(target_os = "macos")`), `MirrorEngine` runs `barz_track::dinov3::mlx`
+in FP16 on the GPU, strips `config.prefix_tokens()` before indexing spatial patches, keeps
+a bounded 4-frame ring (~6 MiB GPU total) of L2-normalized `[N, hidden]` patch arrays so a
+click on the displayed overlay selects from that exact frame's features even when the worker
+is 1–3 frames ahead and applies the new query immediately to the newest overlay, evaluates
+`[N, 3]` colours and optional `[N, 1]` click cosine similarity in one compact readback, and
+refuses clicks (`BARZ_MIRROR_SELECT_STALE_FRAME`) only when their `frame_id` has aged out
+of the 4-frame ring. Non-macOS targets build `barz-mirror` without MLX so iOS, Android and
+Linux workspace checks stay MLX-free.
+
+**The app** (`apps/macos/BarzMirror`, SwiftUI + AVFoundation + Metal, generated via pinned
+XcodeGen and built/run by `scripts/macos/mirror.sh`): prefers the Mac's built-in front
+camera (falling back to an external camera, and only last to Continuity Camera / default),
+captures `32BGRA` frames (`hd1280x720`, `alwaysDiscardsLateVideoFrames = true`), converts
+each `CMSampleBuffer`'s presentation timestamp onto `CMClockGetHostTimeClock()` for true
+capture-to-draw overlay age, holds at most three `CVPixelBuffer`s at once (displayed slot,
+capacity-1 `FrameMailbox` overwriting unconsumed frames, and active conversion), coalesces
+worker scheduling so only an `empty → occupied` mailbox transition enqueues a drain (at most
+one pending drain under overload, keeping clicks and stop prompt), runs `barz_mirror_open`,
+every step/click/reset call and `barz_mirror_close` on one dedicated OS thread
+(`DedicatedWorkerThread`, not a GCD serial queue whose backing pthread can change, because
+MLX binds its GPU stream per OS thread), shrinks frames via Accelerate `vImage` before
+releasing the pixel buffer and calling `barz_mirror_step`, and composites the live camera
+with a 16-tap Catmull-Rom bicubic Metal shader (clamped edges, `[0, 1]` output, `0.70`
+background dimming on click selection, and a click ring that fades out over ~1 s). Each new
+overlay revision allocates fresh immutable small Metal textures (`wp × hp`), and each camera
+`CVMetalTexture` is retained until command-buffer completion so earlier GPU draws never race
+with uploads or buffer recycling. It discovers local DINOv3 ViT-S/16 weights (`--weights`,
+`BARZ_DINOV3_VITS16`, saved folder or `~/Library/Application Support/BarzMirror/dinov3-vits16`),
+shows an onboarding screen with Meta's DINOv3 License acknowledgement ("Built with DINO")
+when missing, requests camera permission only after weights load, records nothing, and
+displays display Hz, model ms/img, overlay age, memory and "Built with DINO" in the HUD.
+Because this is a local demo linking Nix's `libmlxc.dylib`/`libmlx.dylib` (where `libmlx`
+locates `mlx.metallib` beside it), `scripts/macos/mirror.sh build` writes
+`Vendor/mlx.xcconfig` with the local Nix store path. `scripts/macos/mirror.sh selftest` runs
+a camera-free, person-free end-to-end check driving the production `MirrorController` and
+`MirrorRenderer` over image files, verifying the 4-frame feature ring, coalesced overload
+scheduling with alternating grids, prompt click and stop under overload, command-buffer
+completion with zero errors, sustained memory, and an optional rendered PNG snapshot
+(`--snapshot`).
 
 ### iOS
 

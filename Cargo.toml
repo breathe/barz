@@ -14,6 +14,7 @@ members = [
   "crates/barz-track",
   "crates/barz-ffi",
   "apps/camera/core",
+  "apps/mirror/core",
 ]
 
 [workspace.package]

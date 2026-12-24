@@ -403,6 +403,7 @@
         ./.config/nextest.toml
         ./crates
         ./apps/camera/core
+        ./apps/mirror/core
       ];
       cargoSrc = nixpkgs.lib.fileset.toSource {
         root = ./.;
