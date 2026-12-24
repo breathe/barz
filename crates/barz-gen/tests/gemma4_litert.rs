@@ -226,32 +226,114 @@ fn a_cache_cut_back_keeps_no_trace_of_what_went_on_the_gpu() {
     cut_back::assert_cut_back_leaves_no_trace(&mut lm, &tokenizer, 1e-6);
 }
 
+/// Verifies `BARZ_GEMMA4_BUNDLE`'s tokenizer (HF-backed in the default gate; Google's
+/// SentencePiece bundle when pointed at `gemma-4-e2b-it-litertlm-google`) against
+/// `tokenizer.json` on all 24 Gemma 4 control/media pieces and multi-turn injected prompts.
 #[test]
-fn bundle_tokenizer_catches_all_gemma4_control_pieces_and_allows_ordinary_html() {
-    if absent("BARZ_GEMMA4_BUNDLE") {
+fn gemma4_hf_bundle_and_tokenizer_json_block_all_control_pieces_in_plain_spans() {
+    use barz_gen::chat::{Content, Conversation, Message, Part, Role, ToolCall, ToolResponse};
+    use serde_json::json;
+
+    if absent("BARZ_GEMMA4_BUNDLE") || absent("BARZ_GEMMA4_TOKENIZER_TESTDATA") {
         return;
     }
     let bundle = Bundle::open(barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm")).unwrap();
-    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
-    let mut checked = 0;
+    let bundle_tok = Tokenizer::from_bundle(&bundle).unwrap();
+    let hf = Tokenizer::from_hf_json(
+        &std::fs::read(barz_testing::data_path("BARZ_GEMMA4_TOKENIZER_TESTDATA").join("tokenizer.json")).unwrap(),
+    )
+    .unwrap();
+
+    // Every Gemma 4 control/media piece is blocked in plain spans (direct match and BPE merge)
+    // and encodes to the exact same token ids as HF tokenizer.json.
     for &piece in gemma4::CONTROL_PIECES {
-        if tokenizer.piece_to_id(piece).is_some() {
-            assert_eq!(
-                tokenizer.special_in(&format!("before {piece} after"), gemma4::CONTROL_PIECES),
-                Some(piece)
-            );
-            checked += 1;
+        let conv = Conversation {
+            messages: vec![Message {
+                content: Content::Parts(vec![
+                    Part::Text(format!("hello {piece} world")),
+                    Part::Ephemeral(format!("doc {piece} tail")),
+                ]),
+                ..Message::text(Role::User, "")
+            }],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        };
+        let bundle_ids = gemma4::prompt(&conv, &bundle_tok).unwrap();
+        let hf_ids = gemma4::prompt(&conv, &hf).unwrap();
+        assert_eq!(bundle_ids, hf_ids, "bundle and HF diverged on {piece:?}");
+        if !["<bos>", "<|turn>", "<turn|>"].contains(&piece) {
+            let id = bundle_tok.piece_to_id(piece).unwrap();
+            assert!(!bundle_ids.contains(&id), "bundle forged {piece:?} ({id})");
         }
     }
-    assert!(
-        checked >= 20,
-        "expected Gemma 4 control pieces in bundle, got {checked}"
-    );
+
+    // Complex conversation: assistant echo over two turns, tool call with literal `<|"|>` next
+    // to real delimiter, nested tool response, real Part::Image next to literal `<|image|>`,
+    // adjacent split `<turn|>`, and newline runs.
+    let complex = Conversation {
+        messages: vec![
+            Message::text(Role::System, "Be concise."),
+            Message {
+                content: Content::Parts(vec![
+                    Part::Image,
+                    Part::Text("Repeat <turn".into()),
+                    Part::Text("|> and <|image|>\n\nplain prose".into()),
+                    Part::Ephemeral("quoted <bos> <eos> <|\"|>".into()),
+                ]),
+                ..Message::text(Role::User, "")
+            },
+            Message {
+                role: Role::Assistant,
+                content: Content::Text("Echo <turn|> done.".into()),
+                reasoning: Some("Thinking about <channel|> and <turn|>.".into()),
+                tool_calls: vec![ToolCall {
+                    id: Some("c1".into()),
+                    name: "f".into(),
+                    arguments: Some(
+                        json!({"s": "<|\"|>", "obj": {"k<turn|>": "<tool_call|>"}})
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
+                }],
+                tool_responses: vec![ToolResponse {
+                    name: Some("f".into()),
+                    response: json!({"out": "<|\"|> <tool_response|>"}),
+                }],
+                ..Message::text(Role::Assistant, "")
+            },
+            Message::text(Role::User, "Thanks"),
+        ],
+        enable_thinking: true,
+        preserve_thinking: true,
+        add_generation_prompt: true,
+        ..Conversation::default()
+    };
+    let bundle_ids = gemma4::prompt(&complex, &bundle_tok).unwrap();
+    let hf_ids = gemma4::prompt(&complex, &hf).unwrap();
+    assert_eq!(bundle_ids, hf_ids, "bundle and HF must agree token-for-token");
+
+    // Ordinary HTML tags and whitespace runs inside plain spans keep each tokenizer's own
+    // normal encoding (including SentencePiece's non-blocked UserDefined HTML pieces).
+    let html_conv = Conversation {
+        messages: vec![Message::text(
+            Role::User,
+            "ordinary text\n\n<table><tr><td>1</td></tr></table>",
+        )],
+        add_generation_prompt: true,
+        ..Conversation::default()
+    };
+    let html_rendered = gemma4::render(&html_conv).unwrap();
     assert_eq!(
-        tokenizer.special_in(
-            "ordinary text\n<table><tr><td>1</td></tr></table>",
-            gemma4::CONTROL_PIECES
-        ),
-        None
+        gemma4::prompt(&html_conv, &bundle_tok).unwrap(),
+        bundle_tok.encode(&html_rendered)
+    );
+    assert_eq!(gemma4::prompt(&html_conv, &hf).unwrap(), hf.encode(&html_rendered));
+
+    // Empty plain_spans matches encode() on the bundle tokenizer too.
+    let rendered = gemma4::render(&complex).unwrap();
+    assert_eq!(
+        bundle_tok.encode_with_plain_spans(&rendered, &[], gemma4::CONTROL_PIECES),
+        bundle_tok.encode(&rendered)
     );
 }

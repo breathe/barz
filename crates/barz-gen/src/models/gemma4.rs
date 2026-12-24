@@ -35,8 +35,9 @@ pub use grammar::ToolGrammar;
 use crate::causal_lm::Input;
 use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
 use crate::models::py;
-use crate::tokenizer::TokenId;
+use crate::tokenizer::{TokenId, Tokenizer};
 use serde_json::{Map, Value};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The string quote of Gemma 4's tool syntax.
@@ -63,9 +64,8 @@ pub const IMAGE: TokenId = 258_880;
 /// `<image|>`: where an image's soft tokens end.
 pub const END_IMAGE: TokenId = 258_882;
 
-/// Gemma 4's control and media token pieces, used with [`Tokenizer::special_in`] so
-/// SentencePiece bundles (which mark most of these `UserDefined` alongside ordinary HTML and
-/// whitespace) reject the same structural markers as Hugging Face `tokenizer.json`.
+/// Gemma 4's control and media token pieces, shared by both Hugging Face and SentencePiece
+/// tokenizers when encoding plain spans ([`Tokenizer::encode_with_plain_spans`]).
 pub const CONTROL_PIECES: &[&str] = &[
     "<pad>",
     "<eos>",
@@ -120,8 +120,70 @@ pub fn expand_images(tokens: &[TokenId], images: &[Vec<Arc<[f32]>>]) -> Result<V
     Ok(out)
 }
 
+/// A rendered Gemma 4 prompt together with the byte ranges in [`text`](Self::text) that came
+/// from untrusted content (user text, retrieved passages, tool results, and text-rendered
+/// assistant turns, thinking, and tool-call arguments).
+///
+/// System/developer text and tool declarations stay outside `plain_spans` (trusted): an
+/// application that pastes untrusted text into its system prompt gets no protection there.
+/// Tokenizing with [`Tokenizer::encode_with_plain_spans`] prevents untrusted text from
+/// forging control or media token ids; it does not prevent plain text from persuading the
+/// model, nor does it alter canonical template string checks such as stripping
+/// `<|channel>…<channel|>` spans from past model text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    pub text: String,
+    pub plain_spans: Vec<Range<usize>>,
+}
+
+impl Rendered {
+    fn new(prefix: &str) -> Self {
+        Rendered {
+            text: String::from(prefix),
+            plain_spans: Vec::new(),
+        }
+    }
+
+    fn push_trusted(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+
+    fn push_plain(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(s);
+        let end = self.text.len();
+        if let Some(last) = self.plain_spans.last_mut()
+            && last.end == start
+        {
+            last.end = end;
+        } else {
+            self.plain_spans.push(start..end);
+        }
+    }
+
+    fn push(&mut self, s: &str, plain: bool) {
+        if plain {
+            self.push_plain(s);
+        } else {
+            self.push_trusted(s);
+        }
+    }
+}
+
 /// Writes `conversation` in Gemma 4's chat format, `<bos>` first.
 pub fn render(conversation: &Conversation) -> Result<String, Error> {
+    render_with_spans(conversation).map(|r| r.text)
+}
+
+/// Writes `conversation` in Gemma 4's chat format together with the byte spans of untrusted
+/// content for [`Tokenizer::encode_with_plain_spans`].
+///
+/// System/developer prose and tool declarations remain outside `plain_spans` (trusted); an
+/// application that pastes untrusted text into its system prompt gets no protection there.
+pub fn render_with_spans(conversation: &Conversation) -> Result<Rendered, Error> {
     let Conversation {
         messages,
         tools,
@@ -131,7 +193,7 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
         // Gemma 4 thinks or does not: it has no degrees.
         effort: _,
     } = conversation;
-    let mut out = String::from("<bos>");
+    let mut out = Rendered::new("<bos>");
     let mut prev_type: Option<&str> = None;
     let mut prev_non_tool_role: Option<&Role> = None;
 
@@ -140,27 +202,27 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
         .is_some_and(|m| matches!(m.role, Role::System | Role::Developer));
     let mut rest: &[Message] = messages;
     if *enable_thinking || !tools.is_empty() || first_is_system {
-        out.push_str("<|turn>system\n");
+        out.push_trusted("<|turn>system\n");
         if *enable_thinking {
-            out.push_str("<|think|>\n");
+            out.push_trusted("<|think|>\n");
             prev_type = Some("think");
         }
         if first_is_system {
             match &messages[0].content {
-                Content::Text(t) => out.push_str(py::strip(t)),
+                Content::Text(t) => out.push_trusted(py::strip(t)),
                 Content::Parts(parts) => {
                     for part in parts.iter().filter(|p| !matches!(p, Part::Ephemeral(_))) {
                         let text = match part {
                             Part::Text(t) => t.as_str(),
                             _ => "",
                         };
-                        out.push_str(py::strip(text));
-                        out.push(' ');
+                        out.push_trusted(py::strip(text));
+                        out.push_trusted(" ");
                     }
                     for part in parts {
                         if let Part::Ephemeral(t) = part {
-                            out.push_str(py::strip(t));
-                            out.push(' ');
+                            out.push_plain(py::strip(t));
+                            out.push_trusted(" ");
                         }
                     }
                 }
@@ -170,13 +232,13 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
         }
         if !tools.is_empty() {
             for tool in tools {
-                out.push_str("<|tool>");
-                out.push_str(py::strip(&declaration(tool)?));
-                out.push_str("<tool|>");
+                out.push_trusted("<|tool>");
+                out.push_trusted(py::strip(&declaration(tool)?));
+                out.push_trusted("<tool|>");
             }
             prev_type = Some("tool");
         }
-        out.push_str("<turn|>\n");
+        out.push_trusted("<turn|>\n");
     }
 
     let last_user = rest.iter().rposition(|m| m.role == Role::User);
@@ -189,11 +251,12 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
             Role::Assistant => "model",
             ref other => other.as_str(),
         };
+        let plain_content = !matches!(message.role, Role::System | Role::Developer);
         let continues_model_turn = role == "model" && prev_non_tool_role == Some(&Role::Assistant);
         if !continues_model_turn {
-            out.push_str("<|turn>");
-            out.push_str(role);
-            out.push('\n');
+            out.push_trusted("<|turn>");
+            out.push_trusted(role);
+            out.push_trusted("\n");
         }
 
         let after_last_user = last_user.is_none_or(|u| i > u);
@@ -201,19 +264,19 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
         if let Some(thinking) = message.reasoning.as_deref().filter(|t| !t.is_empty())
             && thinking_gate
         {
-            out.push_str("<|channel>thought\n");
-            out.push_str(thinking);
-            out.push_str("\n<channel|>");
+            out.push_trusted("<|channel>thought\n");
+            out.push_plain(thinking);
+            out.push_trusted("\n<channel|>");
         }
 
         for call in &message.tool_calls {
-            out.push_str("<|tool_call>call:");
-            out.push_str(&call.name);
-            out.push('{');
+            out.push_trusted("<|tool_call>call:");
+            out.push_plain(&call.name);
+            out.push_trusted("{");
             if let Some(arguments) = &call.arguments {
-                out.push_str(&arguments_of(arguments, false)?);
+                write_arguments(&mut out, arguments, false);
             }
-            out.push_str("}<tool_call|>");
+            out.push_trusted("}<tool_call|>");
         }
         if !message.tool_calls.is_empty() {
             prev_type = Some("tool_call");
@@ -223,7 +286,7 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
         if !message.tool_responses.is_empty() {
             for r in &message.tool_responses {
                 let name = r.name.as_deref().filter(|n| !n.is_empty()).unwrap_or("unknown");
-                out.push_str(&tool_response(name, &r.response)?);
+                write_tool_response(&mut out, name, &r.response);
                 wrote_responses = true;
                 prev_type = Some("tool_response");
             }
@@ -243,7 +306,7 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
                     }
                 }
                 match &follow.content {
-                    Content::Text(t) => out.push_str(&tool_response(&name, &Value::String(t.clone()))?),
+                    Content::Text(t) => write_tool_response(&mut out, &name, &Value::String(t.clone())),
                     Content::Parts(parts) => {
                         let mut text: String = parts
                             .iter()
@@ -262,68 +325,75 @@ pub fn render(conversation: &Conversation) -> Result<String, Error> {
                                 text.push_str(t);
                             }
                         }
-                        out.push_str(&tool_response(&name, &Value::String(text))?);
+                        write_tool_response(&mut out, &name, &Value::String(text));
                         for part in parts {
-                            out.push_str(placeholder(part));
+                            out.push_trusted(placeholder(part));
                         }
                     }
-                    Content::None => out.push_str(&tool_response(&name, &Value::Null)?),
+                    Content::None => write_tool_response(&mut out, &name, &Value::Null),
                 }
                 wrote_responses = true;
                 prev_type = Some("tool_response");
             }
         }
 
-        let content = match &message.content {
-            Content::Text(t) => text_of(role, t),
+        let content_start = out.text.len();
+        match &message.content {
+            Content::Text(t) => out.push(&text_of(role, t), plain_content),
             Content::Parts(parts) => {
-                let mut rendered = String::new();
                 for part in parts {
                     match part {
-                        Part::Text(t) => rendered.push_str(&text_of(role, t)),
+                        Part::Text(t) => out.push(&text_of(role, t), plain_content),
                         Part::Ephemeral(_) => {}
-                        media => rendered.push_str(placeholder(media)),
+                        media => out.push_trusted(placeholder(media)),
                     }
                 }
                 for part in parts {
                     if let Part::Ephemeral(t) = part {
                         let piece = text_of(role, t);
                         if !piece.is_empty() {
-                            if !rendered.is_empty() {
-                                rendered.push_str("\n\n");
+                            if out.text.len() > content_start {
+                                out.push_trusted("\n\n");
                             }
-                            rendered.push_str(&piece);
+                            out.push_plain(&piece);
                         }
                     }
                 }
-                rendered
             }
-            Content::None => String::new(),
-        };
-        out.push_str(&content);
-        let has_content = !py::strip(&content).is_empty();
+            Content::None => {}
+        }
+        let has_content = !py::strip(&out.text[content_start..]).is_empty();
 
         let next_non_tool = rest[i + 1..].iter().find(|m| m.role != Role::Tool);
         let continues_into_next = role == "model"
             && next_non_tool.is_some_and(|m| m.role == Role::Assistant)
             && (message.tool_calls.is_empty() || wrote_responses);
         if prev_type == Some("tool_call") && !wrote_responses {
-            out.push_str("<|tool_response>");
+            out.push_trusted("<|tool_response>");
         } else if continues_into_next {
         } else if !(wrote_responses && !has_content && next_non_tool.is_none()) {
-            out.push_str("<turn|>\n");
+            out.push_trusted("<turn|>\n");
         }
         prev_non_tool_role = Some(&message.role);
     }
 
     if *add_generation_prompt {
         match prev_type {
-            Some("tool_response") if *enable_thinking => out.push_str("<|channel>thought\n"),
+            Some("tool_response") if *enable_thinking => out.push_trusted("<|channel>thought\n"),
             Some("tool_response" | "tool_call") => {}
-            _ => out.push_str("<|turn>model\n"),
+            _ => out.push_trusted("<|turn>model\n"),
         }
     }
     Ok(out)
+}
+
+/// Renders and tokenizes `conversation` with Gemma 4's control and media pieces blocked
+/// inside untrusted content spans ([`render_with_spans`]).
+///
+/// System/developer text and tool declarations stay outside `plain_spans` (trusted).
+pub fn prompt(conversation: &Conversation, tokenizer: &Tokenizer) -> Result<Vec<TokenId>, Error> {
+    let rendered = render_with_spans(conversation)?;
+    Ok(tokenizer.encode_with_plain_spans(&rendered.text, &rendered.plain_spans, CONTROL_PIECES))
 }
 
 fn placeholder(part: &Part) -> &'static str {
@@ -356,55 +426,84 @@ fn strip_thinking(text: &str) -> String {
     py::strip(&result).to_string()
 }
 
-/// `key:value,…` for a call's arguments: keys sorted, unquoted.
-fn arguments_of(arguments: &Map<String, Value>, escape_keys: bool) -> Result<String, Error> {
-    let mut out = String::new();
+/// `key:value,…` for a call's arguments or a response object: keys sorted, unquoted, with
+/// keys and string leaves marked plain while template punctuation and `<|"|>` delimiters stay
+/// trusted.
+fn write_arguments(out: &mut Rendered, arguments: &Map<String, Value>, escape_keys: bool) {
     for (n, (key, value)) in py::dictsort(arguments).into_iter().enumerate() {
         if n > 0 {
-            out.push(',');
+            out.push_trusted(",");
         }
-        out.push_str(key);
-        out.push(':');
-        out.push_str(&argument(value, escape_keys));
+        out.push_plain(key);
+        out.push_trusted(":");
+        write_argument(out, value, escape_keys);
     }
-    Ok(out)
 }
 
-/// The template's `format_argument`: a JSON value in Gemma 4's tool syntax.
-fn argument(value: &Value, escape_keys: bool) -> String {
+/// The template's `format_argument` writing into `out`, marking keys and string leaves plain
+/// while keeping `{`, `}`, `[`, `]`, `,`, `:` and `<|"|>` delimiters trusted.
+fn write_argument(out: &mut Rendered, value: &Value, escape_keys: bool) {
     match value {
-        Value::Null => "null".into(),
-        Value::String(s) => format!("{QUOTE}{s}{QUOTE}"),
-        Value::Bool(b) => b.to_string(),
+        Value::Null => out.push_trusted("null"),
+        Value::String(s) => {
+            out.push_trusted(QUOTE);
+            out.push_plain(s);
+            out.push_trusted(QUOTE);
+        }
+        Value::Bool(b) => out.push_trusted(if *b { "true" } else { "false" }),
         Value::Object(map) => {
-            let items: Vec<String> = py::dictsort(map)
-                .into_iter()
-                .map(|(k, v)| {
-                    let key = if escape_keys {
-                        format!("{QUOTE}{k}{QUOTE}")
-                    } else {
-                        k.clone()
-                    };
-                    format!("{key}:{}", argument(v, escape_keys))
-                })
-                .collect();
-            format!("{{{}}}", items.join(","))
+            out.push_trusted("{");
+            for (n, (k, v)) in py::dictsort(map).into_iter().enumerate() {
+                if n > 0 {
+                    out.push_trusted(",");
+                }
+                if escape_keys {
+                    out.push_trusted(QUOTE);
+                    out.push_plain(k);
+                    out.push_trusted(QUOTE);
+                } else {
+                    out.push_plain(k);
+                }
+                out.push_trusted(":");
+                write_argument(out, v, escape_keys);
+            }
+            out.push_trusted("}");
         }
         Value::Array(items) => {
-            let items: Vec<String> = items.iter().map(|v| argument(v, escape_keys)).collect();
-            format!("[{}]", items.join(","))
+            out.push_trusted("[");
+            for (n, v) in items.iter().enumerate() {
+                if n > 0 {
+                    out.push_trusted(",");
+                }
+                write_argument(out, v, escape_keys);
+            }
+            out.push_trusted("]");
         }
-        Value::Number(n) => py::number(n),
+        Value::Number(n) => out.push_trusted(&py::number(n)),
     }
 }
 
-/// `<|tool_response>response:{name}{…}<tool_response|>`.
-fn tool_response(name: &str, response: &Value) -> Result<String, Error> {
-    let body = match response {
-        Value::Object(map) => arguments_of(map, false)?,
-        other => format!("value:{}", argument(other, false)),
-    };
-    Ok(format!("<|tool_response>response:{name}{{{body}}}<tool_response|>"))
+/// The template's `format_argument` for trusted schema declarations.
+fn argument(value: &Value, escape_keys: bool) -> String {
+    let mut out = Rendered::new("");
+    write_argument(&mut out, value, escape_keys);
+    out.text
+}
+
+/// `<|tool_response>response:{name}{…}<tool_response|>`, marking `name` and payload keys /
+/// string leaves plain while keeping template syntax and `<|"|>` delimiters trusted.
+fn write_tool_response(out: &mut Rendered, name: &str, response: &Value) {
+    out.push_trusted("<|tool_response>response:");
+    out.push_plain(name);
+    out.push_trusted("{");
+    match response {
+        Value::Object(map) => write_arguments(out, map, false),
+        other => {
+            out.push_trusted("value:");
+            write_argument(out, other, false);
+        }
+    }
+    out.push_trusted("}<tool_response|>");
 }
 
 /// Jinja's truthiness of a JSON value.

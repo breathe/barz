@@ -15,6 +15,16 @@ pub(crate) fn strip(s: &str) -> &str {
     s.trim_matches(is_py_space)
 }
 
+/// Python's `str.lstrip()`.
+pub(crate) fn strip_start(s: &str) -> &str {
+    s.trim_start_matches(is_py_space)
+}
+
+/// Python's `str.rstrip()`.
+pub(crate) fn strip_end(s: &str) -> &str {
+    s.trim_end_matches(is_py_space)
+}
+
 /// Python's `str.upper()`. (Rust's agrees but for a few characters Python special-cases;
 /// type names in schemas are ASCII.)
 pub(crate) fn upper(s: &str) -> String {

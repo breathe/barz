@@ -897,6 +897,44 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   barz-agent --example history_bench -- HF_DIR think.jsonl 4 8448`, scored by `cargo run -p
   barz-agent --example history_score -- plain.jsonl think.jsonl` (and `--read other`);
   Gemma 4 tail-only reuse is checked by `provable run tests.barz-agent.gemma4_agent`.
+- **2026-12-24 — Control and media tokens in untrusted text are neutralized by plain-span
+  tokenization over an unbroken buffer, superseding retrieved-passage refusal.** Refusing
+  retrieved passages that quote a control token (`Format::forbidden_in_passage`, 2026-12-23)
+  broke legitimate documentation snippets and left user messages, tool results, and
+  text-rendered assistant echoes (Gemma 4, where `Format::written` is `None`) able to forge
+  control or media token ids. Splitting the rendered prompt into separately tokenized
+  segments was rejected because it would break BPE merges across template boundaries (such
+  as Qwen4's `}\n` at the end of a JSON tool result). Instead, both renderers keep one
+  unbroken buffer (so `render()` stays string-exact) and record `plain_spans` as untrusted
+  content is emitted — after trimming, thinking removal, and JSON formatting — for user
+  text, retrieved passages (`Part::Ephemeral`), tool results (keys and string leaves), and
+  text-rendered assistant content, thinking, and tool-call names/arguments.
+  `Tokenizer::encode_with_plain_spans` refuses any reserved piece in the family's shared
+  `CONTROL_PIECES` (24/24 Gemma 4 HF added tokens, all special; 33/33 Qwen4 HF added tokens,
+  27 special + 6 FIM/repo; on HF only `added_tokens` are blocked so trusted text never
+  reaches BPE holding a blocked piece) whenever a candidate match or BPE merge overlaps a
+  plain span, blocking direct matches, HF `ignore_merges` whole-piece lookups, and
+  SentencePiece `mergeable` merges (where `UserDefined` control pieces also live in
+  `mergeable`) while leaving ordinary non-blocked pieces (whitespace runs, HTML tags)
+  untouched. Qwen4 expands videos from typed `Part::Video` segments instead of
+  `text.split(VIDEO_MARK)`, and `Message::written` slices remain untouched.
+  `Format::forbidden_in_passage`, `Tokenizer::special_in`, and passage refusal are removed
+  once both HF and SentencePiece tokenizers pass the full `CONTROL_PIECES` injection and
+  agreement tests. System/developer prose and tool declarations stay trusted (outside plain
+  spans) to preserve the current public contract. Scope limit: this prevents forged
+  structural/media token ids, not semantic prompt injection via plain text; canonical
+  template string operations still apply (Gemma 4's `strip_thinking` strips
+  `<|channel>…<channel|>` in past assistant text; Qwen4's LiteRT-LM template has no
+  `<tool_response>` user-message check). The default gate's `gemma4_litert` check exercises
+  barz's HF-backed Gemma 4 bundle, while synthetic SentencePiece (including `UserDefined`
+  pieces in `mergeable`) is in `barz-gen`'s unit tests. Real SentencePiece parity against HF
+  `tokenizer.json` was verified manually on Google's published SentencePiece Gemma 4 bundle
+  (all 24 `CONTROL_PIECES` blocked and 100% token-for-token agreement on injected prompts,
+  with ordinary `<table>` HTML keeping each tokenizer's own `encode()` output) at the commit
+  adding this entry on the M5 Mac:
+  `BARZ_GEMMA4_BUNDLE=$(nix build --no-link --print-out-paths .#gemma-4-e2b-it-litertlm-google)
+  BARZ_GEMMA4_TOKENIZER_TESTDATA=<gemma4-tokenizer-testdata> cargo nextest run -p barz-gen
+  --test gemma4_litert -E 'test(gemma4_hf_bundle_and_tokenizer_json)'`.
 
 ## Applications and the C interface
 
@@ -1731,16 +1769,11 @@ is dropped. None is a gap in status.md until then.
   E2B never does.
   To try: old images replaced by a placeholder, and dropped turns summarised by the model. A
   strategy in the configuration or through C waits for an application.
-- **Control tokens and media placeholders inside user text and tool results.** Both Gemma 4
-  and Qwen4 tokenize the rendered chat text whole, so a literal control token (`<turn|>`,
-  `<|im_end|>`) in user text or a tool result becomes that real control token, and a literal
-  media placeholder (`<|image|>`, `<|image_pad|>`,
-  `<|vision_start|><|video_pad|><|vision_end|>`) causes `expand_images` or
-  `prompt_with_images` to refuse the turn (`1 image parts in the prompt, 0 images given`).
-  Retrieved passages are now checked and refused before entering the conversation
-  (`Tokenizer::special_in`); decide whether user text and tool results should also be
-  tokenized with special tokens disabled (or escaped) and how that interacts with
-  string-exact chat template rendering.
+- **Should system and developer prose be plain by default?** Plain-span tokenization
+  (2026-12-24) leaves system and developer messages outside `plain_spans` (trusted) to
+  preserve the existing contract for callers that intentionally embed control syntax there.
+  Decide whether system/developer prose should default to plain text as well, keeping only
+  template syntax and typed media trusted.
 - **Stopping a turn midway.** `Session::generate_with` can stop at any token; `barz_send` gives
   a C caller no way to ask it to. Wanted if so: something another thread may use without
   touching the assistant's handle, checked at each token and between rounds, and a rule for

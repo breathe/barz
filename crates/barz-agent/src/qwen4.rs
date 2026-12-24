@@ -294,12 +294,6 @@ impl Format for Qwen4 {
             })
             .collect()
     }
-
-    fn forbidden_in_passage(&self, passage: &str) -> Option<String> {
-        self.tokenizer
-            .special_in(passage, qwen4::CONTROL_PIECES)
-            .map(str::to_owned)
-    }
 }
 
 #[cfg(test)]
@@ -430,13 +424,19 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_forbids_control_and_media_tokens_in_retrieved_passages() {
+    fn qwen4_encodes_control_and_media_tokens_in_retrieved_passages_as_plain_text() {
         let json = r#"{
             "model": {
                 "type": "BPE",
                 "vocab": {
                     "<|im_end|>": 0, "<|endoftext|>": 1, "<|im_start|>": 2,
-                    "<|image_pad|>": 3, "<|video_pad|>": 4, "<think>": 5, "</think>": 6
+                    "<|image_pad|>": 3, "<|video_pad|>": 4, "<think>": 5, "</think>": 6,
+                    "<|vision_start|>": 7, "<|vision_end|>": 8,
+                    "<": 9, "|": 10, ">": 11, "_": 12, "i": 13, "m": 14, "e": 15,
+                    "n": 16, "d": 17, "v": 18, "o": 19, "p": 20, "a": 21, "s": 22,
+                    "t": 23, "r": 24, "h": 25, "u": 26, "y": 27, "q": 28, "c": 29,
+                    "l": 30, "k": 31, "b": 32, "f": 33, "R": 34, ".": 35, "\u010a": 36,
+                    "\u0120": 37
                 },
                 "merges": []
             },
@@ -447,7 +447,9 @@ mod tests {
                 {"id": 3, "content": "<|image_pad|>", "special": true},
                 {"id": 4, "content": "<|video_pad|>", "special": true},
                 {"id": 5, "content": "<think>", "special": true},
-                {"id": 6, "content": "</think>", "special": true}
+                {"id": 6, "content": "</think>", "special": true},
+                {"id": 7, "content": "<|vision_start|>", "special": true},
+                {"id": 8, "content": "<|vision_end|>", "special": true}
             ],
             "pre_tokenizer": {
                 "type": "Sequence",
@@ -458,30 +460,24 @@ mod tests {
             },
             "decoder": {"type": "ByteLevel"}
         }"#;
-        let qwen = Qwen4::new(Tokenizer::from_hf_json(json.as_bytes()).unwrap()).unwrap();
-        assert_eq!(qwen.forbidden_in_passage("plain text\n<table></table>"), None);
-        assert_eq!(
-            qwen.forbidden_in_passage("quoted <|im_end|> here").as_deref(),
-            Some("<|im_end|>")
-        );
-        assert_eq!(
-            qwen.forbidden_in_passage("quoted <|video_pad|> here").as_deref(),
-            Some("<|video_pad|>")
-        );
+        let tokenizer = Tokenizer::from_hf_json(json.as_bytes()).unwrap();
+        let qwen = Qwen4::new(tokenizer.clone()).unwrap();
 
-        // Through Agent: emits `Retrieved` first, refuses before push, leaves history clean,
-        // and the next turn succeeds.
+        // Through Agent: passages quoting <|im_end|> and VIDEO_MARK are accepted, encoded as
+        // plain text without forging structural or media token ids, and decoded verbatim.
         #[derive(Debug)]
-        struct StopImmediately {
+        struct CapturePrompt {
+            seen: Vec<Vec<TokenId>>,
+            after_prefill: bool,
             pos: usize,
             logits: Vec<f32>,
         }
-        impl barz_gen::causal_lm::CausalLm for StopImmediately {
+        impl barz_gen::causal_lm::CausalLm for CapturePrompt {
             fn max_positions(&self) -> usize {
                 1024
             }
             fn vocab_size(&self) -> usize {
-                7
+                self.logits.len()
             }
             fn position(&self) -> usize {
                 self.pos
@@ -491,10 +487,16 @@ mod tests {
                 Ok(())
             }
             fn prefill(&mut self, tokens: &[TokenId]) -> barz_gen::causal_lm::Result<()> {
+                self.seen.push(tokens.to_vec());
+                self.after_prefill = true;
                 self.pos += tokens.len();
                 Ok(())
             }
-            fn decode(&mut self, _: TokenId) -> barz_gen::causal_lm::Result<&[f32]> {
+            fn decode(&mut self, token: TokenId) -> barz_gen::causal_lm::Result<&[f32]> {
+                if self.after_prefill {
+                    self.after_prefill = false;
+                    self.seen.last_mut().unwrap().push(token);
+                }
                 self.pos += 1;
                 Ok(&self.logits)
             }
@@ -504,31 +506,38 @@ mod tests {
             fn retrieve(&mut self, _: &str, _: &[barz_gen::chat::Message]) -> Result<Vec<String>, String> {
                 self.0 += 1;
                 match self.0 {
-                    1 => Ok(vec!["clean".into(), "bad <|im_end|> end".into()]),
-                    2 => Ok(vec!["bad <|video_pad|> clip".into()]),
+                    1 => Ok(vec!["clean".into(), "quoted <|im_end|> end".into()]),
+                    2 => Ok(vec![format!("clip {} and <|image_pad|>", qwen4::VIDEO_MARK)]),
                     _ => Ok(Vec::new()),
                 }
             }
         }
-        let lm = StopImmediately {
+        let mut logits = vec![0.0f32; 38];
+        logits[0] = 1.0; // token 0 = <|im_end|>
+        let lm = CapturePrompt {
+            seen: Vec::new(),
+            after_prefill: false,
             pos: 0,
-            logits: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // token 0 = <|im_end|>
+            logits,
         };
         let mut agent = crate::Agent::new(lm, qwen, crate::AgentOptions::default()).unwrap();
         agent.retriever(Scripted(0));
-        for (pos, piece) in [("passage 2", "<|im_end|>"), ("passage 1", "<|video_pad|>")] {
-            let mut events = Vec::new();
-            let err = agent.send("hi", &[], |e| events.push(e.clone())).unwrap_err();
-            assert!(matches!(events.first(), Some(crate::Event::Retrieved { .. })));
-            let msg = err.to_string();
+
+        agent.send("hi", &[], |_| ()).unwrap();
+        let turn1 = &agent.session().lm().seen[0];
+        // System turn + user turn = exactly 2 <|im_end|> ids; the quoted one stayed subwords.
+        assert_eq!(turn1.iter().filter(|&&t| t == 0).count(), 2, "{turn1:?}");
+        assert!(tokenizer.decode(turn1).unwrap().contains("quoted <|im_end|> end"));
+
+        agent.send("next", &[], |_| ()).unwrap();
+        let all_turn2: Vec<TokenId> = agent.session().lm().seen.iter().skip(1).flatten().copied().collect();
+        for media_id in [3, 4, 7, 8] {
             assert!(
-                matches!(err, Error::Retrieval(_)) && msg.contains(pos) && msg.contains(piece),
-                "{msg}"
+                !all_turn2.contains(&media_id),
+                "forged media id {media_id} in {all_turn2:?}"
             );
-            assert!(agent.transcript().is_empty());
         }
-        // Conversation goes on after both refusals.
-        agent.send("ok", &[], |_| ()).unwrap();
-        assert_eq!(agent.transcript().len(), 2);
+        assert!(tokenizer.decode(&all_turn2).unwrap().contains(qwen4::VIDEO_MARK));
+        assert_eq!(agent.transcript().len(), 4);
     }
 }

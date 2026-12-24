@@ -91,7 +91,9 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
 - **The transcript is the source of truth**: messages of parts (text, image or video, tool
   call, tool result), serializable, independent of any backend. A renderer per family turns
   a window of it into inputs, deterministically; chat templates are rendered in Rust,
-  string-exact against the model's own.
+  string-exact against the model's own. Untrusted message content (user text, retrieved
+  passages, tool results, and text-rendered assistant history) is tokenized as plain text
+  so it cannot forge control or media tokens.
 - **The history is the application's to shape.** Every message is kept in a transcript that
   is only added to; what the model is shown of it is a window, and once not all fits, one
   strategy says what the window holds, before each round. An application may give its own.

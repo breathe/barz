@@ -143,11 +143,6 @@ pub trait Format: fmt::Debug {
     fn detected(&self, _answer: &str) -> Vec<LabelledBox> {
         Vec::new()
     }
-    /// The first reserved control or media token piece appearing in a retrieved `passage`, if
-    /// any, so retrieved documents cannot end a turn or inject media placeholders.
-    fn forbidden_in_passage(&self, _passage: &str) -> Option<String> {
-        None
-    }
 }
 
 /// A format behind a pointer is that format: what an agent whose family is chosen as it
@@ -182,9 +177,6 @@ impl<F: Format + ?Sized> Format for Box<F> {
     }
     fn detected(&self, answer: &str) -> Vec<LabelledBox> {
         (**self).detected(answer)
-    }
-    fn forbidden_in_passage(&self, passage: &str) -> Option<String> {
-        (**self).forbidden_in_passage(passage)
     }
 }
 
@@ -604,14 +596,6 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 on_event(&Event::Retrieved {
                     passages: found.clone(),
                 });
-                for (i, passage) in found.iter().enumerate() {
-                    if let Some(piece) = self.format.forbidden_in_passage(passage) {
-                        return Err(Error::Retrieval(format!(
-                            "passage {} contains reserved token {piece:?}",
-                            i + 1
-                        )));
-                    }
-                }
                 (found, expiry)
             }
             None => (Vec::new(), Expiry::default()),
@@ -1773,7 +1757,7 @@ mod tests {
     }
 
     #[test]
-    fn retrieval_errors_control_token_refusal_and_oversized_passages_recover_cleanly() {
+    fn retrieval_errors_and_oversized_passages_recover_cleanly() {
         // 1. Retriever error leaves transcript and window untouched.
         let mut agent = toy(60);
         agent.retriever(retriever_fn(|_, _| Err("index offline".into())));
@@ -1781,70 +1765,7 @@ mod tests {
         assert!(agent.transcript().is_empty());
         assert!(agent.conversation().messages.is_empty());
 
-        // 2. Passage with a reserved control/media token emits `Retrieved` first, then fails
-        // before push with an error naming the passage position and piece, leaving history clean.
-        #[derive(Debug)]
-        struct RefuseControl;
-        impl Format for RefuseControl {
-            fn prompt(&mut self, c: &Conversation, m: &[Media]) -> Result<Vec<Input>, Error> {
-                Bytes.prompt(c, m)
-            }
-            fn stop(&self) -> &[TokenId] {
-                Bytes.stop()
-            }
-            fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
-                Bytes.grammar(tools)
-            }
-            fn text(&self, tokens: &[TokenId]) -> String {
-                Bytes.text(tokens)
-            }
-            fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
-                Bytes.read(tokens)
-            }
-            fn forbidden_in_passage(&self, passage: &str) -> Option<String> {
-                ["<|im_end|>", "<|image|>"]
-                    .into_iter()
-                    .find(|m| passage.contains(m))
-                    .map(str::to_owned)
-            }
-        }
-        let mut agent = Agent::new(
-            Echo::new(80, vec![2, 3, 4]),
-            RefuseControl,
-            AgentOptions {
-                max_tokens: 8,
-                ..AgentOptions::default()
-            },
-        )
-        .unwrap();
-        let mut step = 0;
-        agent.retriever(retriever_fn(move |_, _| {
-            step += 1;
-            Ok(if step == 1 {
-                vec!["clean passage".into(), "doc quoting <|im_end|>".into()]
-            } else {
-                Vec::new()
-            })
-        }));
-        let mut seen = Vec::new();
-        let err = agent.send("first", &[], |e| seen.push(e.clone())).unwrap_err();
-        assert_eq!(
-            seen,
-            vec![Event::Retrieved {
-                passages: vec!["clean passage".into(), "doc quoting <|im_end|>".into()]
-            }],
-            "retrieved event must be emitted even on a refused turn"
-        );
-        let msg = err.to_string();
-        assert!(
-            matches!(err, Error::Retrieval(_)) && msg.contains("passage 2") && msg.contains("<|im_end|>"),
-            "{msg}"
-        );
-        assert!(agent.transcript().is_empty());
-        assert!(agent.conversation().messages.is_empty());
-        assert!(agent.send("second", &[], |_| ()).is_ok());
-
-        // 3. Oversized passages fail with DoesNotFit and the next ordinary turn succeeds
+        // 2. Oversized passages fail with DoesNotFit and the next ordinary turn succeeds
         // under both NextTurn and WhenFull (and on both rewindable and non-rewindable caches).
         for (rewindable, when_full) in [(true, false), (false, false), (false, true)] {
             let mut lm = Echo::new(40, vec![2, 3, 4]);

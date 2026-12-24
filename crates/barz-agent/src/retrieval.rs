@@ -43,10 +43,11 @@ pub enum Expiry {
 /// retriever that reads past messages should ignore those parts if it does not want old
 /// passages reintroduced.
 ///
-/// Passages containing any control or media token piece that the model family's tokenizer
-/// recognises directly (such as `<|turn>`, `<|im_end|>`, `<|image|>`, or `<|video_pad|>`)
-/// are refused before entering the conversation so retrieved documents cannot alter turn
-/// structure or inject media placeholders.
+/// Passages containing literal control or media token pieces (such as `<|turn>`, `<|im_end|>`,
+/// `<|image|>`, or `<|video_pad|>`) are tokenized as plain text via
+/// [`Tokenizer::encode_with_plain_spans`](barz_gen::tokenizer::Tokenizer::encode_with_plain_spans),
+/// so retrieved documents quoting markup work without altering turn structure or triggering
+/// media expansion.
 pub trait Retriever {
     /// Returns passages relevant to `query`, or an empty list for none. Non-empty passages
     /// are attached to the user's message as ephemeral parts.

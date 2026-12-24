@@ -185,28 +185,44 @@ fn answers_and_runs_again((lm, tokenizer): (BundleLm, Tokenizer)) {
 }
 
 #[test]
-fn bundle_tokenizer_catches_all_qwen4_control_pieces_and_allows_ordinary_html() {
-    if absent("BARZ_QWEN4_BUNDLE") {
+fn qwen4_bundle_tokenizer_blocks_control_pieces_in_plain_spans() {
+    use barz_gen::chat::{Content, Conversation, Message, Part, Role};
+
+    if absent("BARZ_QWEN4_BUNDLE") || absent("BARZ_QWEN4_TOKENIZER_TESTDATA") {
         return;
     }
     let bundle = Bundle::open(barz_testing::data_path("BARZ_QWEN4_BUNDLE").join("model.litertlm")).unwrap();
-    let tokenizer = Tokenizer::from_bundle(&bundle).unwrap();
+    let bundle_tok = Tokenizer::from_bundle(&bundle).unwrap();
+    let hf_tok = Tokenizer::from_hf_json(
+        &std::fs::read(barz_testing::data_path("BARZ_QWEN4_TOKENIZER_TESTDATA").join("tokenizer.json")).unwrap(),
+    )
+    .unwrap();
+    let im_end = bundle_tok.piece_to_id("<|im_end|>").unwrap();
+
     let mut checked = 0;
     for &piece in qwen4::CONTROL_PIECES {
-        if tokenizer.piece_to_id(piece).is_some() {
-            assert_eq!(
-                tokenizer.special_in(&format!("before {piece} after"), qwen4::CONTROL_PIECES),
-                Some(piece)
-            );
-            checked += 1;
+        let Some(piece_id) = bundle_tok.piece_to_id(piece) else {
+            continue;
+        };
+        let conv = Conversation {
+            messages: vec![Message {
+                content: Content::Parts(vec![
+                    Part::Text(format!("hello {piece} world")),
+                    Part::Ephemeral(format!("doc {piece} ref")),
+                ]),
+                ..Message::text(Role::User, "")
+            }],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        };
+        let bundle_ids = qwen4::prompt(&conv, &bundle_tok).unwrap();
+        let hf_ids = qwen4::prompt(&conv, &hf_tok).unwrap();
+        assert_eq!(bundle_ids, hf_ids, "bundle and HF diverged on {piece:?}");
+        assert_eq!(bundle_ids.iter().filter(|&&id| id == im_end).count(), 2, "{piece:?}");
+        if !["<|im_start|>", "<|im_end|>", "<think>", "</think>"].contains(&piece) {
+            assert!(!bundle_ids.contains(&piece_id), "bundle forged {piece:?} ({piece_id})");
         }
+        checked += 1;
     }
     assert!(checked >= 27, "expected Qwen4 control pieces in bundle, got {checked}");
-    assert_eq!(
-        tokenizer.special_in(
-            "ordinary text\n<table><tr><td>1</td></tr></table>",
-            qwen4::CONTROL_PIECES
-        ),
-        None
-    );
 }

@@ -43,6 +43,7 @@ use crate::chat::{Content, Conversation, Message, Part, Role, Tool, ToolCall};
 use crate::models::py;
 use crate::tokenizer::{TokenId, Tokenizer};
 use serde_json::{Map, Value};
+use std::ops::Range;
 use std::sync::Arc;
 
 /// What the template cannot render.
@@ -60,9 +61,8 @@ impl std::error::Error for Error {}
 /// The pieces a turn stops at: the end of a turn, and the end of text.
 pub const STOP: [&str; 2] = ["<|im_end|>", "<|endoftext|>"];
 
-/// Qwen4's control, media and structural token pieces, used with [`Tokenizer::special_in`]
-/// beside the tokenizer's own special/added pieces so SentencePiece bundles catch the same
-/// tokens as Hugging Face `tokenizer.json`.
+/// Qwen4's control, media and structural token pieces, shared by both Hugging Face and
+/// SentencePiece tokenizers when encoding plain spans ([`Tokenizer::encode_with_plain_spans`]).
 pub const CONTROL_PIECES: &[&str] = &[
     "<|endoftext|>",
     "<|im_start|>",
@@ -104,30 +104,127 @@ const HOW_TO_CALL: &str = "</tools>\n\nIf you choose to call a function, use exa
                            <function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n\
                            </parameter>\n</function>\n</tool_call>";
 
+/// A rendered text buffer paired with the byte spans of untrusted content inside it.
+#[derive(Default)]
+struct TextBuf {
+    text: String,
+    plain_spans: Vec<Range<usize>>,
+}
+
+impl TextBuf {
+    fn from_trusted(s: String) -> Self {
+        TextBuf {
+            text: s,
+            plain_spans: Vec::new(),
+        }
+    }
+
+    fn push_trusted(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+
+    fn push_plain(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(s);
+        let end = self.text.len();
+        if let Some(last) = self.plain_spans.last_mut()
+            && last.end == start
+        {
+            last.end = end;
+        } else {
+            self.plain_spans.push(start..end);
+        }
+    }
+
+    fn push(&mut self, s: &str, plain: bool) {
+        if plain {
+            self.push_plain(s);
+        } else {
+            self.push_trusted(s);
+        }
+    }
+
+    fn flush_into(&mut self, done: &mut Vec<Segment<'_>>) {
+        if !self.text.is_empty() {
+            done.push(Segment::Text {
+                text: std::mem::take(&mut self.text),
+                plain_spans: std::mem::take(&mut self.plain_spans),
+            });
+        }
+    }
+
+    /// Appends `other` clipped to `[start..end)`, shifting its plain spans into `self`.
+    fn push_slice(&mut self, other: &TextBuf, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let base = self.text.len();
+        self.text.push_str(&other.text[start..end]);
+        for span in &other.plain_spans {
+            let s = span.start.max(start);
+            let e = span.end.min(end);
+            if s < e {
+                let shifted_start = base + (s - start);
+                let shifted_end = base + (e - start);
+                if let Some(last) = self.plain_spans.last_mut()
+                    && last.end == shifted_start
+                {
+                    last.end = shifted_end;
+                } else {
+                    self.plain_spans.push(shifted_start..shifted_end);
+                }
+            }
+        }
+    }
+}
+
 /// A message's content as the template's `format_content` writes it.
-fn format_content(content: &Content, out: &mut String) {
+fn format_content(content: &Content, plain: bool, split_videos: bool, out: &mut TextBuf, done: &mut Vec<Segment<'_>>) {
     match content {
         Content::None => {}
-        Content::Text(text) => out.push_str(text),
+        Content::Text(text) => out.push(text, plain),
         Content::Parts(parts) => {
-            let start = out.len();
+            let mut had_content = false;
             for part in parts {
                 match part {
-                    Part::Text(text) => out.push_str(text),
+                    Part::Text(text) => {
+                        if !text.is_empty() {
+                            had_content = true;
+                        }
+                        out.push(text, plain);
+                    }
                     Part::Ephemeral(_) => {}
-                    Part::Image => out.push_str("<|vision_start|><|image_pad|><|vision_end|>"),
-                    Part::Video => out.push_str("<|vision_start|><|video_pad|><|vision_end|>"),
-                    Part::Audio => out.push_str("<|audio_start|><|audio_pad|><|audio_end|>"),
+                    Part::Image => {
+                        had_content = true;
+                        out.push_trusted("<|vision_start|><|image_pad|><|vision_end|>");
+                    }
+                    Part::Video => {
+                        had_content = true;
+                        if split_videos {
+                            out.flush_into(done);
+                            done.push(Segment::Video);
+                        } else {
+                            out.push_trusted(VIDEO_MARK);
+                        }
+                    }
+                    Part::Audio => {
+                        had_content = true;
+                        out.push_trusted("<|audio_start|><|audio_pad|><|audio_end|>");
+                    }
                 }
             }
             for part in parts {
                 if let Part::Ephemeral(text) = part
                     && !text.is_empty()
                 {
-                    if out.len() > start {
-                        out.push_str("\n\n");
+                    if had_content {
+                        out.push_trusted("\n\n");
                     }
-                    out.push_str(text);
+                    had_content = true;
+                    out.push_plain(text);
                 }
             }
         }
@@ -145,31 +242,39 @@ fn tool_result(text: &str) -> String {
 
 /// Renders `conversation` as Qwen4's template does.
 pub fn render(conversation: &Conversation) -> Result<String, Error> {
-    let segments = segments(conversation, false)?;
+    let segments = segments(conversation, false, false)?;
     Ok(segments
         .into_iter()
         .map(|segment| match segment {
-            Segment::Text(text) => text,
-            Segment::Written(_) => unreachable!("not asked for"),
+            Segment::Text { text, .. } => text,
+            Segment::Video | Segment::Written(_) => unreachable!("not asked for"),
         })
         .collect())
 }
 
 /// `conversation` as the tokens of its prompt: [`render`]'s text in `tokenizer`'s tokens,
-/// but for each assistant message that keeps the tokens the model wrote it as
-/// ([`Message::written`]), which stand as they are, not rendered again from what was read
-/// of them. The template writes a past turn without its thinking and trimmed, which is not
-/// what the model wrote: rendered so, a turn the cache holds would have to be run again,
-/// and with it, on a cache that cannot be cut back, the whole conversation.
+/// with user text, retrieved passages, tool results, and text-rendered assistant turns
+/// tokenized with [`CONTROL_PIECES`] blocked so they cannot forge structural or media token
+/// ids. System messages and tool declarations remain trusted (outside plain spans): an
+/// application that pastes untrusted text into its system prompt gets no protection there.
+///
+/// Each assistant message that keeps the tokens the model wrote it as ([`Message::written`])
+/// stands as those exact tokens, not rendered again from what was read of them. The template
+/// writes a past turn without its thinking and trimmed, which is not what the model wrote:
+/// rendered so, a turn the cache holds would have to be run again, and with it, on a cache
+/// that cannot be cut back, the whole conversation.
 ///
 /// The tokens join the text around them at special tokens (a turn's opening and its
 /// thinking's), where the tokenizer splits the same whatever is on either side.
 pub fn prompt(conversation: &Conversation, tokenizer: &Tokenizer) -> Result<Vec<TokenId>, Error> {
     let mut tokens = Vec::new();
-    for segment in segments(conversation, true)? {
+    for segment in segments(conversation, true, false)? {
         match segment {
-            Segment::Text(text) => tokens.extend(tokenizer.encode(&text)),
+            Segment::Text { text, plain_spans } => {
+                tokens.extend(tokenizer.encode_with_plain_spans(&text, &plain_spans, CONTROL_PIECES));
+            }
             Segment::Written(written) => tokens.extend_from_slice(written),
+            Segment::Video => unreachable!("not asked for"),
         }
     }
     Ok(tokens)
@@ -214,10 +319,13 @@ const VIDEO_PAD: &str = "<|video_pad|>";
 
 /// [`prompt`], with each image part's mark replaced by that image's embeddings, one for
 /// each of its tokens: `images` gives them, in the conversation's order. The marks around
-/// it stay as the tokens they are. Each video part is replaced whole by its pairs of
-/// frames, in order, each `<1.5 seconds><|vision_start|>`, its rows, `<|vision_end|>`
-/// ([`video::mark`]); the text before a video, each pair's opening and its end are tokenized
-/// apart, as LiteRT-LM does. A turn kept as the model wrote it is not looked into: a mark
+/// it stay as the tokens they are. Each typed [`Part::Video`] part is replaced whole by its
+/// pairs of frames, in order, each `<1.5 seconds><|vision_start|>`, its rows,
+/// `<|vision_end|>` ([`video::mark`]); the text before a video, each pair's opening and its
+/// end are tokenized apart, as LiteRT-LM does. Literal media marks inside untrusted text
+/// (user text, retrieved passages, tool results, or text-rendered assistant history) stay
+/// plain text and never trigger image or video expansion. System messages and tool
+/// declarations stay trusted. A turn kept as the model wrote it is not looked into: a mark
 /// the model wrote is a token like any other.
 pub fn prompt_with_images(
     conversation: &Conversation,
@@ -233,30 +341,28 @@ pub fn prompt_with_images(
     let (pad, video_pad) = (id(IMAGE_PAD)?, id(VIDEO_PAD)?);
     let mut inputs = Vec::new();
     let (mut placed, mut shown) = (0, 0);
-    for segment in segments(conversation, true)? {
+    for segment in segments(conversation, true, true)? {
         match segment {
-            Segment::Text(text) => {
-                for (i, piece) in text.split(VIDEO_MARK).enumerate() {
-                    if i > 0 {
-                        for (seconds, rows) in videos.get(shown).into_iter().flatten() {
-                            let opening = format!("{}<|vision_start|>", video::mark(*seconds));
-                            inputs.extend(tokenizer.encode(&opening).into_iter().map(Input::Token));
-                            inputs.extend(rows.inputs(video_pad));
-                            inputs.extend(tokenizer.encode("<|vision_end|>").into_iter().map(Input::Token));
-                        }
-                        shown += 1;
-                    }
-                    for token in tokenizer.encode(piece) {
-                        if token != pad {
-                            inputs.push(Input::Token(token));
-                        } else if let Some(image) = images.get(placed) {
-                            inputs.extend(image.inputs(pad));
-                            placed += 1;
-                        } else {
-                            placed += 1;
-                        }
+            Segment::Text { text, plain_spans } => {
+                for token in tokenizer.encode_with_plain_spans(&text, &plain_spans, CONTROL_PIECES) {
+                    if token != pad {
+                        inputs.push(Input::Token(token));
+                    } else if let Some(image) = images.get(placed) {
+                        inputs.extend(image.inputs(pad));
+                        placed += 1;
+                    } else {
+                        placed += 1;
                     }
                 }
+            }
+            Segment::Video => {
+                for (seconds, rows) in videos.get(shown).into_iter().flatten() {
+                    let opening = format!("{}<|vision_start|>", video::mark(*seconds));
+                    inputs.extend(tokenizer.encode(&opening).into_iter().map(Input::Token));
+                    inputs.extend(rows.inputs(video_pad));
+                    inputs.extend(tokenizer.encode("<|vision_end|>").into_iter().map(Input::Token));
+                }
+                shown += 1;
             }
             Segment::Written(written) => inputs.extend(written.iter().map(|&t| Input::Token(t))),
         }
@@ -292,66 +398,85 @@ pub fn written(generated: &[TokenId], thinking: bool, tokenizer: &Tokenizer) -> 
     Ok(tokens)
 }
 
-/// A stretch of a rendered conversation: text, or the tokens of a turn as it was written.
+/// A stretch of a rendered conversation: text (with plain byte spans), a typed video slot,
+/// or the tokens of a turn as it was written.
 enum Segment<'a> {
-    Text(String),
+    Text {
+        text: String,
+        plain_spans: Vec<Range<usize>>,
+    },
+    Video,
     Written(&'a [TokenId]),
 }
 
 /// `conversation` as the template renders it, in stretches: all text, unless `written`
-/// asks for the turns that keep their tokens as those tokens.
-fn segments(conversation: &Conversation, written: bool) -> Result<Vec<Segment<'_>>, Error> {
+/// asks for the turns that keep their tokens as those tokens or `split_videos` asks for
+/// typed [`Part::Video`] slots.
+fn segments(conversation: &Conversation, written: bool, split_videos: bool) -> Result<Vec<Segment<'_>>, Error> {
     let mut done = Vec::new();
     let effort = if conversation.enable_thinking {
         conversation.effort.name()
     } else {
         "off"
     };
-    let mut out = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    let mut out = TextBuf::from_trusted(format!("<|im_start|>system\nReasoning effort is set to {effort}."));
     if !conversation.tools.is_empty() {
-        out.push_str(
+        out.push_trusted(
             "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
              You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
         );
         for tool in &conversation.tools {
-            out.push_str(&py::json_dumps(tool));
-            out.push('\n');
+            out.push_trusted(&py::json_dumps(tool));
+            out.push_trusted("\n");
         }
-        out.push_str(HOW_TO_CALL);
+        out.push_trusted(HOW_TO_CALL);
     }
-    out.push_str("<|im_end|>\n");
+    out.push_trusted("<|im_end|>\n");
 
     for message in &conversation.messages {
         match message.role {
             Role::User | Role::System => {
-                out.push_str("<|im_start|>");
-                out.push_str(message.role.as_str());
-                out.push('\n');
-                format_content(&message.content, &mut out);
-                out.push_str("<|im_end|>\n");
+                let plain = message.role == Role::User;
+                out.push_trusted("<|im_start|>");
+                out.push_trusted(message.role.as_str());
+                out.push_trusted("\n");
+                format_content(&message.content, plain, split_videos, &mut out, &mut done);
+                out.push_trusted("<|im_end|>\n");
             }
             Role::Assistant => match (&message.written, written) {
                 (Some(tokens), true) => {
-                    out.push_str("<|im_start|>assistant\n");
-                    done.push(Segment::Text(std::mem::take(&mut out)));
+                    out.push_trusted("<|im_start|>assistant\n");
+                    out.flush_into(&mut done);
                     done.push(Segment::Written(tokens));
-                    out.push('\n');
+                    out.push_trusted("\n");
                 }
-                _ => assistant(message, conversation.preserve_thinking, &mut out),
+                _ => assistant(
+                    message,
+                    conversation.preserve_thinking,
+                    split_videos,
+                    &mut out,
+                    &mut done,
+                ),
             },
             Role::Tool => match &message.content {
                 // Each part a result of its own, as the template takes a list of them.
                 Content::Parts(parts) => {
                     for part in parts {
-                        out.push_str("<|im_start|>tool\n");
-                        format_content(&Content::Parts(vec![part.clone()]), &mut out);
-                        out.push_str("\n<|im_end|>\n");
+                        out.push_trusted("<|im_start|>tool\n");
+                        format_content(
+                            &Content::Parts(vec![part.clone()]),
+                            true,
+                            split_videos,
+                            &mut out,
+                            &mut done,
+                        );
+                        out.push_trusted("\n<|im_end|>\n");
                     }
                 }
                 Content::Text(text) => {
-                    out.push_str("<|im_start|>tool\n");
-                    out.push_str(&tool_result(text));
-                    out.push_str("\n<|im_end|>\n");
+                    out.push_trusted("<|im_start|>tool\n");
+                    out.push_plain(&tool_result(text));
+                    out.push_trusted("\n<|im_end|>\n");
                 }
                 Content::None => {}
             },
@@ -360,41 +485,87 @@ fn segments(conversation: &Conversation, written: bool) -> Result<Vec<Segment<'_
         }
     }
     if conversation.add_generation_prompt {
-        out.push_str("<|im_start|>assistant\n<think>");
+        out.push_trusted("<|im_start|>assistant\n<think>");
         if !conversation.enable_thinking {
-            out.push_str("</think>");
+            out.push_trusted("</think>");
         }
     }
-    done.push(Segment::Text(out));
+    out.flush_into(&mut done);
     Ok(done)
 }
 
-fn assistant(message: &Message, preserve_thinking: bool, out: &mut String) {
-    let mut content = String::new();
-    format_content(&message.content, &mut content);
-    out.push_str("<|im_start|>assistant\n<think>");
+fn assistant(
+    message: &Message,
+    preserve_thinking: bool,
+    split_videos: bool,
+    out: &mut TextBuf,
+    done: &mut Vec<Segment<'_>>,
+) {
+    let mut content_done = Vec::new();
+    let mut content_tail = TextBuf::default();
+    format_content(
+        &message.content,
+        true,
+        split_videos,
+        &mut content_tail,
+        &mut content_done,
+    );
+
+    out.push_trusted("<|im_start|>assistant\n<think>");
     if preserve_thinking {
-        out.push_str(py::strip(message.reasoning.as_deref().unwrap_or("")));
+        out.push_plain(py::strip(message.reasoning.as_deref().unwrap_or("")));
     }
-    out.push_str("</think>");
-    out.push_str(py::strip(&content));
-    for call in &message.tool_calls {
-        out.push_str("<tool_call>\n<function=");
-        out.push_str(&call.name);
-        out.push_str(">\n");
-        for (name, value) in call.arguments.iter().flatten() {
-            out.push_str("<parameter=");
-            out.push_str(name);
-            out.push_str(">\n");
-            match value {
-                Value::String(text) => out.push_str(text),
-                other => out.push_str(&py::json_dumps(other)),
+    out.push_trusted("</think>");
+
+    if content_done.is_empty() {
+        let trimmed = py::strip(&content_tail.text);
+        let start = trimmed.as_ptr() as usize - content_tail.text.as_ptr() as usize;
+        out.push_slice(&content_tail, start, start + trimmed.len());
+    } else {
+        // Trim leading whitespace before the first video and trailing whitespace after the last.
+        let mut trimmed_leading = false;
+        for seg in content_done {
+            match seg {
+                Segment::Text { text, plain_spans } => {
+                    let buf = TextBuf { text, plain_spans };
+                    let start = if !trimmed_leading {
+                        trimmed_leading = true;
+                        let s = py::strip_start(&buf.text);
+                        s.as_ptr() as usize - buf.text.as_ptr() as usize
+                    } else {
+                        0
+                    };
+                    out.push_slice(&buf, start, buf.text.len());
+                }
+                Segment::Video => {
+                    trimmed_leading = true;
+                    out.flush_into(done);
+                    done.push(Segment::Video);
+                }
+                Segment::Written(_) => unreachable!("content has no written segment"),
             }
-            out.push_str("\n</parameter>\n");
         }
-        out.push_str("</function>\n</tool_call>");
+        let end = py::strip_end(&content_tail.text).len();
+        out.push_slice(&content_tail, 0, end);
     }
-    out.push_str("<|im_end|>\n");
+
+    for call in &message.tool_calls {
+        out.push_trusted("<tool_call>\n<function=");
+        out.push_plain(&call.name);
+        out.push_trusted(">\n");
+        for (name, value) in call.arguments.iter().flatten() {
+            out.push_trusted("<parameter=");
+            out.push_plain(name);
+            out.push_trusted(">\n");
+            match value {
+                Value::String(text) => out.push_plain(text),
+                other => out.push_plain(&py::json_dumps(other)),
+            }
+            out.push_trusted("\n</parameter>\n");
+        }
+        out.push_trusted("</function>\n</tool_call>");
+    }
+    out.push_trusted("<|im_end|>\n");
 }
 
 /// What the model wrote in one turn: its text, its thinking, and the tools it called.
@@ -504,10 +675,11 @@ mod tests {
             name: "get_weather".into(),
             arguments: arguments.as_object().cloned(),
         }];
-        let mut rendered = String::new();
-        assistant(&message, false, &mut rendered);
+        let mut rendered = TextBuf::default();
+        let mut done = Vec::new();
+        assistant(&message, false, false, &mut rendered, &mut done);
         // What the model would have written after the prompt's `<think>`: from `</think>`.
-        let written = rendered.strip_prefix("<|im_start|>assistant\n<think>").unwrap();
+        let written = rendered.text.strip_prefix("<|im_start|>assistant\n<think>").unwrap();
         let response = parse_response(written.trim_end(), &tools(), true).unwrap();
         assert_eq!(response.content, "Looking.");
         assert_eq!(response.reasoning, None);
@@ -601,19 +773,32 @@ mod tests {
         let photo_plain = render(&with_parts(vec![Part::Image])).unwrap();
         assert_eq!(photo_dropped, photo_plain);
 
-        // Literal VIDEO_MARK in an ephemeral passage is refused by prompt_with_images when
-        // no video was provided.
+        // Literal VIDEO_MARK and IMAGE_PAD in an ephemeral passage stay plain text and do
+        // not trigger video or image expansion in prompt_with_images.
         let tok_json = r#"{
             "model": {
                 "type": "BPE",
-                "vocab": {"<|im_end|>": 0, "<|endoftext|>": 1, "<|image_pad|>": 2, "<|video_pad|>": 3},
+                "vocab": {
+                    "<|im_end|>": 0, "<|endoftext|>": 1, "<|image_pad|>": 2, "<|video_pad|>": 3,
+                    "<|vision_start|>": 4, "<|vision_end|>": 5, "<|im_start|>": 6,
+                    "<think>": 7, "</think>": 8, "<": 9, "|": 10, ">": 11, "_": 12,
+                    "v": 13, "i": 14, "s": 15, "o": 16, "n": 17, "t": 18, "a": 19,
+                    "r": 20, "d": 21, "e": 22, "p": 23, "m": 24, "g": 25, "q": 26,
+                    "u": 27, "y": 28, "f": 29, "R": 30, "h": 31, ".": 32, "\u010a": 33,
+                    "\u0120": 34, "k": 35
+                },
                 "merges": []
             },
             "added_tokens": [
                 {"id": 0, "content": "<|im_end|>", "special": true},
                 {"id": 1, "content": "<|endoftext|>", "special": true},
                 {"id": 2, "content": "<|image_pad|>", "special": true},
-                {"id": 3, "content": "<|video_pad|>", "special": true}
+                {"id": 3, "content": "<|video_pad|>", "special": true},
+                {"id": 4, "content": "<|vision_start|>", "special": true},
+                {"id": 5, "content": "<|vision_end|>", "special": true},
+                {"id": 6, "content": "<|im_start|>", "special": true},
+                {"id": 7, "content": "<think>", "special": true},
+                {"id": 8, "content": "</think>", "special": true}
             ],
             "pre_tokenizer": {
                 "type": "Sequence",
@@ -625,13 +810,29 @@ mod tests {
             "decoder": {"type": "ByteLevel"}
         }"#;
         let tokenizer = Tokenizer::from_hf_json(tok_json.as_bytes()).unwrap();
-        let err = prompt_with_images(
-            &with_parts(vec![Part::Text("q".into()), Part::Ephemeral(VIDEO_MARK.into())]),
+        let inputs = prompt_with_images(
+            &with_parts(vec![
+                Part::Text("q".into()),
+                Part::Ephemeral(format!("{VIDEO_MARK} {IMAGE_PAD}")),
+            ]),
             &tokenizer,
             &[],
             &[],
         )
-        .unwrap_err();
-        assert!(err.0.contains("1 video parts"), "{err}");
+        .unwrap();
+        let tokens: Vec<TokenId> = inputs
+            .iter()
+            .map(|i| match i {
+                Input::Token(t) => *t,
+                Input::Embedding(..) => panic!("literal marks must not expand embeddings"),
+            })
+            .collect();
+        for forbidden in [2, 3, 4, 5] {
+            assert!(
+                !tokens.contains(&forbidden),
+                "forged media id {forbidden} in {tokens:?}"
+            );
+        }
+        assert!(tokenizer.decode(&tokens).unwrap().contains(VIDEO_MARK));
     }
 }

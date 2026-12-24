@@ -285,7 +285,10 @@
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
               ];
               "barz-gen.gemma4_chat" = [ "BARZ_GEMMA4_CHAT_TESTDATA" ];
-              "barz-gen.gemma4_litert" = [ "BARZ_GEMMA4_BUNDLE" ];
+              "barz-gen.gemma4_litert" = [
+                "BARZ_GEMMA4_BUNDLE"
+                "BARZ_GEMMA4_TOKENIZER_TESTDATA"
+              ];
               "barz-gen.gemma4_long" = [
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_LONG_REFERENCE_TESTDATA"

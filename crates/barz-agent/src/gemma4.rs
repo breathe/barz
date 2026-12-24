@@ -136,17 +136,20 @@ impl Format for Gemma4 {
                 Media::Video(_) => Err(Error::Format("Gemma 4 takes no video".into())),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let text = gemma4::render(&Conversation {
+        let rendered = gemma4::render_with_spans(&Conversation {
             add_generation_prompt: true,
             ..conversation.clone()
         })
         .map_err(|e| Error::Format(e.to_string()))?;
-        self.open_thought = text.ends_with(THOUGHT);
+        self.open_thought = rendered.text.ends_with(THOUGHT);
         let rows = images
             .into_iter()
             .map(|i| self.encode(i))
             .collect::<Result<Vec<_>, _>>()?;
-        gemma4::expand_images(&self.tokenizer.encode(&text), &rows).map_err(|e| Error::Format(e.to_string()))
+        let tokens =
+            self.tokenizer
+                .encode_with_plain_spans(&rendered.text, &rendered.plain_spans, gemma4::CONTROL_PIECES);
+        gemma4::expand_images(&tokens, &rows).map_err(|e| Error::Format(e.to_string()))
     }
 
     fn stop(&self) -> &[TokenId] {
@@ -234,10 +237,206 @@ impl Format for Gemma4 {
             })
             .collect()
     }
+}
 
-    fn forbidden_in_passage(&self, passage: &str) -> Option<String> {
-        self.tokenizer
-            .special_in(passage, gemma4::CONTROL_PIECES)
-            .map(str::to_owned)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barz_gen::causal_lm::CausalLm;
+    use serde_json::json;
+
+    /// Synthetic Gemma 4 HF tokenizer whose `<eos>` (1), `<bos>` (2), `<|tool_response>` (50),
+    /// `<|turn>` (105), `<turn|>` (106), and `<|"|>` (52) match Gemma 4's real stop ids.
+    fn gemma4_tokenizer() -> Tokenizer {
+        let mut vocab = serde_json::Map::new();
+        for i in 0..110usize {
+            let name = match i {
+                0 => "<pad>".into(),
+                1 => "<eos>".into(),
+                2 => "<bos>".into(),
+                3 => "<unk>".into(),
+                49 => "<|tool_call>".into(),
+                50 => "<|tool_response>".into(),
+                52 => "<|\"|>".into(),
+                105 => "<|turn>".into(),
+                106 => "<turn|>".into(),
+                _ => format!("<unused{i}>"),
+            };
+            vocab.insert(name, (i as u64).into());
+        }
+        let mut next = 110u64;
+        for ch in [
+            "\u{2581}", "\n", "<", "|", ">", "\"", ":", "{", "}", ",", ".", "!", "?", "(", ")", "[", "]", "-", "_",
+            "/", "=",
+        ] {
+            vocab.insert(ch.into(), next.into());
+            next += 1;
+        }
+        for b in b'a'..=b'z' {
+            vocab.insert((b as char).to_string(), next.into());
+            next += 1;
+        }
+        for b in b'A'..=b'Z' {
+            vocab.insert((b as char).to_string(), next.into());
+            next += 1;
+        }
+        for b in b'0'..=b'9' {
+            vocab.insert((b as char).to_string(), next.into());
+            next += 1;
+        }
+        for byte in 0..=255u8 {
+            vocab.insert(format!("<0x{byte:02X}>"), next.into());
+            next += 1;
+        }
+        let json = json!({
+            "model": {
+                "type": "BPE",
+                "unk_token": "<unk>",
+                "byte_fallback": true,
+                "vocab": vocab,
+                "merges": []
+            },
+            "added_tokens": [
+                {"id": 0, "content": "<pad>", "special": true},
+                {"id": 1, "content": "<eos>", "special": true},
+                {"id": 2, "content": "<bos>", "special": true},
+                {"id": 3, "content": "<unk>", "special": true},
+                {"id": 49, "content": "<|tool_call>", "special": true},
+                {"id": 50, "content": "<|tool_response>", "special": true},
+                {"id": 52, "content": "<|\"|>", "special": true},
+                {"id": 105, "content": "<|turn>", "special": true},
+                {"id": 106, "content": "<turn|>", "special": true}
+            ],
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+            "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false},
+            "decoder": {
+                "type": "Sequence",
+                "decoders": [
+                    {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                    {"type": "ByteFallback"},
+                    {"type": "Fuse"}
+                ]
+            }
+        });
+        Tokenizer::from_hf_json(json.to_string().as_bytes()).unwrap()
+    }
+
+    #[derive(Debug)]
+    struct ScriptedLm {
+        vocab: usize,
+        cache: Vec<TokenId>,
+        /// Full prompt sequence captured after each turn's prefill + last prompt token decode.
+        prompts: Vec<Vec<TokenId>>,
+        /// Scripted reply token sequences, one per turn.
+        replies: Vec<Vec<TokenId>>,
+        after_prefill: bool,
+        step: usize,
+        logits: Vec<f32>,
+    }
+
+    impl ScriptedLm {
+        fn new(vocab: usize, replies: Vec<Vec<TokenId>>) -> Self {
+            ScriptedLm {
+                vocab,
+                cache: Vec::new(),
+                prompts: Vec::new(),
+                replies,
+                after_prefill: false,
+                step: 0,
+                logits: vec![0.0; vocab],
+            }
+        }
+    }
+
+    impl CausalLm for ScriptedLm {
+        fn max_positions(&self) -> usize {
+            4096
+        }
+        fn vocab_size(&self) -> usize {
+            self.vocab
+        }
+        fn position(&self) -> usize {
+            self.cache.len()
+        }
+        fn truncate(&mut self, position: usize) -> barz_gen::causal_lm::Result<()> {
+            self.cache.truncate(position);
+            Ok(())
+        }
+        fn prefill(&mut self, tokens: &[TokenId]) -> barz_gen::causal_lm::Result<()> {
+            self.cache.extend_from_slice(tokens);
+            self.after_prefill = true;
+            Ok(())
+        }
+        fn decode(&mut self, token: TokenId) -> barz_gen::causal_lm::Result<&[f32]> {
+            self.cache.push(token);
+            if self.after_prefill {
+                self.after_prefill = false;
+                self.prompts.push(self.cache.clone());
+                self.step = 0;
+            }
+            self.logits.fill(0.0);
+            let turn = self.prompts.len() - 1;
+            if let Some(&next) = self.replies[turn].get(self.step) {
+                self.logits[next as usize] = 1.0;
+            }
+            self.step += 1;
+            Ok(&self.logits)
+        }
+    }
+
+    /// Two-turn assistant-echo test on Gemma 4: turn 1 asks the model to repeat `<turn|>`,
+    /// the model spells `<turn|>` in ordinary subwords, and on turn 2 (when Gemma 4 renders
+    /// past model turns from their text because `Format::written` is `None`), neither the user
+    /// message nor the echoed assistant reply turns `<turn|>` into the real `<turn|>` control
+    /// token (id 106).
+    #[test]
+    fn gemma4_assistant_echo_over_two_turns_does_not_forge_turn_end() {
+        let tokenizer = gemma4_tokenizer();
+        let turn_end = tokenizer.piece_to_id("<turn|>").unwrap();
+        let turn_start = tokenizer.piece_to_id("<|turn>").unwrap();
+        // Reply 1: "Echo <turn|> done." encoded as plain subwords (no id 106), then real stop 106.
+        let echo_text = "Echo <turn|> done.";
+        let mut reply1 = tokenizer.encode_with_plain_spans(
+            echo_text,
+            std::slice::from_ref(&(0..echo_text.len())),
+            gemma4::CONTROL_PIECES,
+        );
+        assert!(!reply1.contains(&turn_end));
+        reply1.push(turn_end);
+        // Reply 2: "Ok." then stop 106.
+        let mut reply2 = tokenizer.encode("Ok.");
+        reply2.push(turn_end);
+
+        let lm = ScriptedLm::new(tokenizer.vocab_size(), vec![reply1, reply2]);
+        let mut agent = crate::Agent::new(
+            lm,
+            Gemma4::new(tokenizer.clone(), None, 70),
+            crate::AgentOptions::default(),
+        )
+        .unwrap();
+
+        let r1 = agent.send("Repeat <turn|> please", &[], |_| ()).unwrap();
+        assert_eq!(r1.text, echo_text);
+
+        let r2 = agent.send("Now continue", &[], |_| ()).unwrap();
+        assert_eq!(r2.text, "Ok.");
+
+        // Turn 2's full prompt has 3 structural `<turn|>` tokens (user 1, model 1, user 2)
+        // and 4 structural `<|turn>` tokens (user 1, model 1, user 2, open model 2) — ZERO
+        // extra control tokens from either the user prompt or the model's echoed reply.
+        let turn2_prompt = &agent.session().lm().prompts[1];
+        assert_eq!(
+            turn2_prompt.iter().filter(|&&t| t == turn_end).count(),
+            3,
+            "forged <turn|> in turn 2 prompt: {turn2_prompt:?}"
+        );
+        assert_eq!(
+            turn2_prompt.iter().filter(|&&t| t == turn_start).count(),
+            4,
+            "{turn2_prompt:?}"
+        );
+        let decoded = tokenizer.decode(turn2_prompt).unwrap();
+        assert!(decoded.contains("Repeat <turn|> please"), "{decoded}");
+        assert!(decoded.contains("Echo <turn|> done."), "{decoded}");
     }
 }

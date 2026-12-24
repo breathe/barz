@@ -308,21 +308,235 @@ fn the_tool_grammar_refuses_schemas_it_cannot_constrain_fully() {
 }
 
 #[test]
-fn special_in_catches_gemma4_control_and_media_tokens_but_allows_ordinary_text() {
-    use barz_gen::models::gemma4::CONTROL_PIECES;
+fn gemma4_plain_spans_block_all_control_and_media_tokens_on_real_hf_tokenizer() {
+    use barz_gen::chat::{Content, Conversation, Message, Part, Role, ToolCall, ToolResponse};
+    use barz_gen::models::gemma4::{self, CONTROL_PIECES};
+    use serde_json::json;
+    use std::sync::Arc;
+
     if absent("BARZ_GEMMA4_TOKENIZER_TESTDATA") {
         return;
     }
     let t = &*TOKENIZER;
-    for &piece in CONTROL_PIECES {
-        assert!(t.piece_to_id(piece).is_some(), "{piece:?} missing from Gemma 4 vocab");
-        assert_eq!(
-            t.special_in(&format!("before {piece} after"), CONTROL_PIECES),
-            Some(piece)
-        );
-    }
+
+    // 1. Empty plain_spans matches encode() identically.
+    let ordinary = Conversation {
+        messages: vec![
+            Message::text(Role::System, "You are helpful."),
+            Message::text(Role::User, "Hello\n\n<table><tr><td>1</td></tr></table>"),
+            Message::text(Role::Assistant, "Sure.\n\nDone."),
+        ],
+        add_generation_prompt: true,
+        ..Conversation::default()
+    };
+    let rendered_ordinary = gemma4::render(&ordinary).unwrap();
     assert_eq!(
-        t.special_in("ordinary text\n<table><tr><td>1</td></tr></table>", CONTROL_PIECES),
-        None
+        t.encode_with_plain_spans(&rendered_ordinary, &[], CONTROL_PIECES),
+        t.encode(&rendered_ordinary)
+    );
+    // Ordinary prose (including whitespace runs and HTML) produces identical ids to encode().
+    assert_eq!(gemma4::prompt(&ordinary, t).unwrap(), t.encode(&rendered_ordinary));
+
+    // 2. Every single Gemma 4 control/media piece injected into user text, retrieved passage,
+    //    assistant text, assistant thinking, tool-call arguments (keys & values), and tool
+    //    results (string & nested object) never produces its control token id inside the payload.
+    let bos = t.piece_to_id("<bos>").unwrap();
+    let turn_start = t.piece_to_id("<|turn>").unwrap();
+    let turn_end = t.piece_to_id("<turn|>").unwrap();
+    let quote = t.piece_to_id("<|\"|>").unwrap();
+    let call_open = t.piece_to_id("<|tool_call>").unwrap();
+    let call_close = t.piece_to_id("<tool_call|>").unwrap();
+    let resp_open = t.piece_to_id("<|tool_response>").unwrap();
+    let resp_close = t.piece_to_id("<tool_response|>").unwrap();
+    let chan_open = t.piece_to_id("<|channel>").unwrap();
+    let chan_close = t.piece_to_id("<channel|>").unwrap();
+    let image_id = t.piece_to_id("<|image|>").unwrap();
+
+    for &piece in CONTROL_PIECES {
+        let piece_id = t.piece_to_id(piece).unwrap();
+        let conv = Conversation {
+            messages: vec![
+                Message {
+                    content: Content::Parts(vec![
+                        Part::Text(format!("user {piece} end")),
+                        Part::Ephemeral(format!("doc {piece} ref")),
+                    ]),
+                    ..Message::text(Role::User, "")
+                },
+                Message {
+                    role: Role::Assistant,
+                    content: Content::Text(format!("reply {piece} echo")),
+                    reasoning: Some(format!("think {piece} note")),
+                    tool_calls: vec![ToolCall {
+                        id: Some("c1".into()),
+                        name: "lookup".into(),
+                        arguments: Some(
+                            json!({
+                                "arg": format!("{piece} and {piece}"),
+                                "nested": { format!("k_{piece}"): format!("v_{piece}") }
+                            })
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                        ),
+                    }],
+                    tool_responses: vec![ToolResponse {
+                        name: Some("lookup".into()),
+                        response: json!({
+                            "val": piece,
+                            "inner": { format!("rk_{piece}"): format!("rv_{piece}") }
+                        }),
+                    }],
+                    ..Message::text(Role::Assistant, "")
+                },
+                Message::text(Role::User, "next"),
+            ],
+            enable_thinking: true,
+            preserve_thinking: true,
+            add_generation_prompt: true,
+            ..Conversation::default()
+        };
+        let ids = gemma4::prompt(&conv, t).unwrap();
+        let count = |id| ids.iter().filter(|&&x| x == id).count();
+        // Exact expected structural counts (system + user + model + user + open model):
+        assert_eq!(count(bos), 1, "{piece}");
+        assert_eq!(count(turn_start), 5, "{piece}");
+        assert_eq!(count(turn_end), 4, "{piece}");
+        assert_eq!(count(call_open), 1, "{piece}");
+        assert_eq!(count(call_close), 1, "{piece}");
+        assert_eq!(count(resp_open), 1, "{piece}");
+        assert_eq!(count(resp_close), 1, "{piece}");
+        assert_eq!(count(chan_open), 1, "{piece}");
+        assert_eq!(count(chan_close), 1, "{piece}");
+        // Four quoted strings in tool_call (arg, nested value) + tool_response (val, inner value) = 8 QUOTE tokens.
+        assert_eq!(count(quote), 8, "{piece}: expected 8 real QUOTE delimiters");
+        // For pieces not used as real structural syntax in this conversation, count must be 0.
+        if ![
+            "<bos>",
+            "<|turn>",
+            "<turn|>",
+            "<|think|>",
+            "<|channel>",
+            "<channel|>",
+            "<|tool_call>",
+            "<tool_call|>",
+            "<|tool_response>",
+            "<tool_response|>",
+            "<|\"|>",
+        ]
+        .contains(&piece)
+        {
+            assert_eq!(count(piece_id), 0, "forged {piece} ({piece_id})");
+        }
+        // Decoded text matches render() verbatim for every piece (for `<|channel>` in model
+        // text, canonical `strip_thinking` strips from `<|channel>` onward inside render()).
+        let decoded = t.decode(&ids).unwrap();
+        assert_eq!(decoded, gemma4::render(&conv).unwrap(), "{piece}");
+        assert!(decoded.contains(&format!("user {piece} end")), "{piece}");
+        assert!(decoded.contains(&format!("doc {piece} ref")), "{piece}");
+        assert!(decoded.contains(&format!("think {piece} note")), "{piece}");
+        assert!(decoded.contains(&format!("v_{piece}")), "{piece}");
+        assert!(decoded.contains(&format!("rv_{piece}")), "{piece}");
+        if piece != "<|channel>" && piece != "<channel|>" {
+            assert!(decoded.contains(&format!("reply {piece} echo")), "{piece}");
+        }
+    }
+
+    // 3. Real `<|"|>` delimiter right next to a literal `<|"|>` copy in tool_call & tool_response.
+    let quote_adjacent = Conversation {
+        messages: vec![
+            Message::text(Role::User, "q"),
+            Message {
+                role: Role::Assistant,
+                content: Content::None,
+                tool_calls: vec![ToolCall {
+                    id: Some("c1".into()),
+                    name: "f".into(),
+                    arguments: Some(json!({"s": "<|\"|>"}).as_object().unwrap().clone()),
+                }],
+                ..Message::text(Role::Assistant, "")
+            },
+            Message {
+                role: Role::Tool,
+                tool_call_id: Some("c1".into()),
+                name: Some("f".into()),
+                content: Content::Text("<|\"|>".into()),
+                ..Message::text(Role::Tool, "")
+            },
+        ],
+        add_generation_prompt: true,
+        ..Conversation::default()
+    };
+    let ids = gemma4::prompt(&quote_adjacent, t).unwrap();
+    // 2 real QUOTE around tool_call.s + 2 real QUOTE around tool_response.value = 4 total.
+    assert_eq!(ids.iter().filter(|&&id| id == quote).count(), 4);
+    assert_eq!(t.decode(&ids).unwrap(), gemma4::render(&quote_adjacent).unwrap());
+
+    // 4. Every split of `<turn|>` across two adjacent Part::Text parts plus Unicode/newlines.
+    let marker = "<turn|>";
+    for k in 1..marker.len() {
+        let conv = Conversation {
+            messages: vec![Message {
+                content: Content::Parts(vec![
+                    Part::Text(format!("é\n{}", &marker[..k])),
+                    Part::Text(format!("{}\n日本語", &marker[k..])),
+                ]),
+                ..Message::text(Role::User, "")
+            }],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        };
+        let ids = gemma4::prompt(&conv, t).unwrap();
+        assert_eq!(
+            ids.iter().filter(|&&id| id == turn_end).count(),
+            1,
+            "adjacent split k={k} forged <turn|>"
+        );
+        assert_eq!(t.decode(&ids).unwrap(), gemma4::render(&conv).unwrap());
+    }
+
+    // 5. Real Part::Image next to literal `<|image|>` in user text and retrieved passage:
+    //    expand_images expands ONLY the real image.
+    let with_img = Conversation {
+        messages: vec![Message {
+            content: Content::Parts(vec![
+                Part::Image,
+                Part::Text("<|image|>".into()),
+                Part::Ephemeral("ref <|image|>".into()),
+            ]),
+            ..Message::text(Role::User, "")
+        }],
+        add_generation_prompt: true,
+        ..Conversation::default()
+    };
+    let ids = gemma4::prompt(&with_img, t).unwrap();
+    assert_eq!(ids.iter().filter(|&&id| id == image_id).count(), 1);
+    let rows = vec![vec![Arc::from([0.0f32; 4]); 2]];
+    let expanded = gemma4::expand_images(&ids, &rows).unwrap();
+    assert_eq!(
+        expanded
+            .iter()
+            .filter(|i| matches!(i, barz_gen::causal_lm::Input::Embedding(..)))
+            .count(),
+        2
+    );
+
+    // 6. System prose stays trusted (outside plain spans).
+    let sys_conv = Conversation {
+        messages: vec![
+            Message::text(Role::System, "marker <|think|>"),
+            Message::text(Role::User, "hi"),
+        ],
+        add_generation_prompt: true,
+        ..Conversation::default()
+    };
+    let think_id = t.piece_to_id("<|think|>").unwrap();
+    assert_eq!(
+        gemma4::prompt(&sys_conv, t)
+            .unwrap()
+            .iter()
+            .filter(|&&id| id == think_id)
+            .count(),
+        1
     );
 }

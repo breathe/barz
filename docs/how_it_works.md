@@ -583,9 +583,7 @@ Events stream out of every turn: `Retrieved { passages }`, `TextDelta`, `ToolCal
 An application plugs in a retriever through `Agent::retriever` (`barz_agent::retrieval::Retriever`;
 no built-in index, JSON configuration or `barz.h` registration yet, as with `History`).
 Before each user turn, `retrieve(query, transcript)` returns passages that are emitted in a
-`retrieved` event (full text, even when empty or when the turn is refused), checked against
-the model family's reserved control and media tokens (`Tokenizer::special_in`, refusing any
-match before the turn enters the transcript or window), attached to the user message as
+`retrieved` event (full text, even when empty), attached to the user message as
 `Part::Ephemeral` parts, and rendered last in the message joined by `"\n\n"` so the cache
 prefix before them stays intact. The transcript keeps them verbatim. By default
 (`Expiry::WhenFull`), past turns' ephemeral parts stay in the window while the conversation
@@ -600,6 +598,28 @@ to checkpoint at `K`, so the next turn restores `K` and replays only the tail (~
 at ~2.5k tokens instead of 4.0–6.0 s); on non-rewindable runtimes without cheap checkpoints
 (LiteRT's `BundleLm`), dropping them reads the conversation again. Expiry removes a passage
 from later prompts, not from earlier model replies in the window or from the transcript.
+
+### Plain-span tokenization
+
+While `gemma4::render` and `qwen4::render` stay string-exact against each family's chat
+template, their tokenizing entry points (`gemma4::render_with_spans` / `gemma4::prompt`,
+`qwen4::prompt` / `qwen4::prompt_with_images`) record byte spans as untrusted text is
+emitted — user text, retrieved passages (`Part::Ephemeral`), tool results (including nested
+object keys and string leaves), and text-rendered assistant turns (content, thinking bodies,
+and tool-call names/arguments) — and pass those spans to
+`Tokenizer::encode_with_plain_spans` with the family's shared `CONTROL_PIECES`. Inside or
+straddling any plain span, blocked pieces are neither matched whole (HF `added_tokens`,
+SentencePiece `user_defined`/control) nor re-formed by `ignore_merges` or BPE merges, while
+non-blocked ordinary pieces (whitespace runs, HTML tags) and cross-boundary BPE merges
+(such as Qwen4's `}\n` after a JSON tool result) encode unchanged. Qwen4 expands videos
+from typed `Part::Video` segments rather than scanning rendered text for `VIDEO_MARK`, so
+literal media marks in untrusted text never trigger image or video expansion. System and
+developer prose, tool declarations, template delimiters (including Gemma 4's `<|"|>`), and
+`Message::written` token slices stay outside plain spans. This prevents forged control or
+media token ids; it does not prevent plain text from persuading the model, nor does it alter
+template string checks that match the canonical template (Gemma 4's `strip_thinking` strips
+`<|channel>…<channel|>` from past model text; Qwen4's LiteRT-LM template has no
+`<tool_response>` user-message check).
 
 ### Thinking
 

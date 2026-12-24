@@ -5,8 +5,9 @@
 //! (or the unknown piece) where the vocabulary has none.
 
 use super::proto::{self, ModelProto, PieceType};
-use super::{Error, TokenId};
+use super::{Error, TokenId, overlaps};
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::Range;
 
 /// The space symbol SentencePiece writes for whitespace: U+2581, LOWER ONE EIGHTH BLOCK.
 const SPACE: char = '\u{2581}';
@@ -115,21 +116,36 @@ impl SentencePiece {
         self.piece(id).map(|p| p.piece.as_str())
     }
 
-    /// Control pieces of this model (matched whole when `with_control_pieces_in_text` is on).
-    pub(crate) fn special_pieces(&self) -> Vec<&str> {
-        self.pieces
-            .iter()
-            .filter(|p| p.kind == PieceType::Control)
-            .map(|p| p.piece.as_str())
-            .collect()
-    }
-
     /// Encodes `text`, adding no beginning or end of sequence.
     pub fn encode(&self, text: &str) -> Vec<TokenId> {
-        let normalized = self.normalize(text);
+        let (normalized, _) = self.normalize_with_spans(text, &[], &[]);
+        self.encode_normalized(&normalized, &[], &[], &[])
+    }
+
+    pub(crate) fn encode_with_plain_spans(
+        &self,
+        text: &str,
+        plain_spans: &[Range<usize>],
+        blocked: &[&str],
+    ) -> Vec<TokenId> {
+        let blocked_ids: Vec<TokenId> = blocked.iter().filter_map(|p| self.piece_to_id(p)).collect();
+        if plain_spans.is_empty() || blocked_ids.is_empty() {
+            return self.encode(text);
+        }
+        let (normalized, norm_spans) = self.normalize_with_spans(text, plain_spans, blocked);
+        self.encode_normalized(&normalized, &norm_spans, blocked, &blocked_ids)
+    }
+
+    fn encode_normalized(
+        &self,
+        normalized: &str,
+        norm_spans: &[Range<usize>],
+        blocked: &[&str],
+        blocked_ids: &[TokenId],
+    ) -> Vec<TokenId> {
         let mut ids = Vec::new();
         let mut unknown_before = false;
-        for (piece, id) in self.bpe(&normalized) {
+        for (piece, id) in self.bpe(normalized, norm_spans, blocked, blocked_ids) {
             if id != self.unk {
                 ids.push(id);
                 unknown_before = false;
@@ -195,47 +211,87 @@ impl SentencePiece {
         self.pieces.get(id as usize).ok_or(Error::UnknownId(id))
     }
 
-    /// The longest user-defined symbol at the start of `s`.
-    fn user_defined_at(&self, s: &str) -> Option<usize> {
+    /// The longest user-defined symbol at the start of `s` (at byte offset `at`) that is not
+    /// blocked by `plain_spans`.
+    fn user_defined_at(&self, s: &str, at: usize, plain_spans: &[Range<usize>], blocked: &[&str]) -> Option<usize> {
         self.user_defined
             .iter()
-            .find(|u| s.starts_with(u.as_str()))
-            .map(|u| u.len())
+            .find(|u| {
+                s.starts_with(u.as_str()) && !(blocked.contains(&u.as_str()) && overlaps(plain_spans, at, at + u.len()))
+            })
+            .map(String::len)
     }
 
     /// SentencePiece's identity normalization: user-defined symbols are kept as they are;
     /// elsewhere spaces may be trimmed and collapsed, and become the space symbol; a dummy
-    /// space may lead.
-    fn normalize(&self, text: &str) -> String {
+    /// space may lead. Maps `plain_spans` from `text` to the returned normalized buffer.
+    fn normalize_with_spans(
+        &self,
+        text: &str,
+        plain_spans: &[Range<usize>],
+        blocked: &[&str],
+    ) -> (String, Vec<Range<usize>>) {
         let mut out = String::with_capacity(text.len() + 3);
+        let mut norm_spans: Vec<Range<usize>> = Vec::new();
+        let push_span = |spans: &mut Vec<Range<usize>>, start: usize, end: usize| {
+            if start >= end {
+                return;
+            }
+            if let Some(last) = spans.last_mut()
+                && last.end == start
+            {
+                last.end = end;
+            } else {
+                spans.push(start..end);
+            }
+        };
         let space = if self.escape_whitespaces { SPACE } else { ' ' };
         let mut rest = text;
+        let mut at = 0;
         if self.remove_extra_whitespaces {
-            rest = rest.trim_start_matches(' ');
+            let trimmed = rest.trim_start_matches(' ');
+            at += rest.len() - trimmed.len();
+            rest = trimmed;
         }
         if rest.is_empty() {
-            return out;
+            return (out, norm_spans);
         }
         if self.add_dummy_prefix {
             out.push(space);
         }
         let mut space_before = false;
         while let Some(c) = rest.chars().next() {
-            if let Some(len) = self.user_defined_at(rest) {
+            if let Some(len) = self.user_defined_at(rest, at, plain_spans, blocked) {
+                let out_start = out.len();
                 out.push_str(&rest[..len]);
+                if overlaps(plain_spans, at, at + len) {
+                    push_span(&mut norm_spans, out_start, out.len());
+                }
                 rest = &rest[len..];
+                at += len;
                 space_before = false;
                 continue;
             }
-            rest = &rest[c.len_utf8()..];
+            let char_len = c.len_utf8();
+            let char_plain = overlaps(plain_spans, at, at + char_len);
+            rest = &rest[char_len..];
+            at += char_len;
             if c == ' ' {
                 if self.remove_extra_whitespaces && space_before {
                     continue;
                 }
+                let out_start = out.len();
                 out.push(space);
+                if char_plain {
+                    push_span(&mut norm_spans, out_start, out.len());
+                }
                 space_before = true;
             } else {
+                let out_start = out.len();
                 out.push(c);
+                if char_plain {
+                    push_span(&mut norm_spans, out_start, out.len());
+                }
                 space_before = false;
             }
         }
@@ -243,13 +299,25 @@ impl SentencePiece {
             while out.ends_with(space) {
                 out.pop();
             }
+            let len = out.len();
+            norm_spans.retain_mut(|s| {
+                s.end = s.end.min(len);
+                s.start < s.end
+            });
         }
-        out
+        (out, norm_spans)
     }
 
     /// SentencePiece's BPE: the pieces of `normalized`, each with its id (`unk` where the
-    /// vocabulary has none).
-    fn bpe<'s>(&self, normalized: &'s str) -> Vec<(&'s str, TokenId)> {
+    /// vocabulary has none). Pieces in `blocked` / `blocked_ids` are neither frozen whole nor
+    /// formed by merges wherever their byte range overlaps `norm_spans`.
+    fn bpe<'s>(
+        &self,
+        normalized: &'s str,
+        norm_spans: &[Range<usize>],
+        blocked: &[&str],
+        blocked_ids: &[TokenId],
+    ) -> Vec<(&'s str, TokenId)> {
         struct Symbol {
             start: usize,
             len: usize,
@@ -282,7 +350,7 @@ impl SentencePiece {
         let mut at = 0;
         while at < normalized.len() {
             let rest = &normalized[at..];
-            let (len, frozen) = match self.user_defined_at(rest) {
+            let (len, frozen) = match self.user_defined_at(rest, at, norm_spans, blocked) {
                 Some(len) => (len, true),
                 None => (rest.chars().next().expect("not empty").len_utf8(), false),
             };
@@ -316,8 +384,12 @@ impl SentencePiece {
             if l.frozen || r.frozen {
                 return;
             }
-            let merged = &normalized[l.start..r.start + r.len];
+            let end = r.start + r.len;
+            let merged = &normalized[l.start..end];
             if let Some(&id) = self.mergeable.get(merged) {
+                if blocked_ids.contains(&id) && overlaps(norm_spans, l.start, end) {
+                    return;
+                }
                 let p = &self.pieces[id as usize];
                 agenda.push(Pair {
                     score: p.score,
@@ -354,25 +426,34 @@ impl SentencePiece {
         let mut out = Vec::new();
         let mut index = (!symbols.is_empty()).then_some(0);
         while let Some(i) = index {
-            self.resegment(text(&symbols[i]), &unmerge, &mut out);
-            index = symbols[i].next;
+            let s = &symbols[i];
+            self.resegment(text(s), s.start, s.frozen, &unmerge, norm_spans, blocked_ids, &mut out);
+            index = s.next;
         }
         out
     }
 
     /// A piece the vocabulary marks unused is emitted as the two pieces it was merged from.
+    #[allow(clippy::too_many_arguments)]
     fn resegment<'s>(
         &self,
         piece: &'s str,
+        start: usize,
+        frozen: bool,
         unmerge: &HashMap<&'s str, (&'s str, &'s str)>,
+        norm_spans: &[Range<usize>],
+        blocked_ids: &[TokenId],
         out: &mut Vec<(&'s str, TokenId)>,
     ) {
-        let id = self.piece_to_id(piece).unwrap_or(self.unk);
+        let mut id = self.piece_to_id(piece).unwrap_or(self.unk);
+        if !frozen && blocked_ids.contains(&id) && overlaps(norm_spans, start, start + piece.len()) {
+            id = self.unk;
+        }
         if self.pieces[id as usize].kind == PieceType::Unused
             && let Some(&(left, right)) = unmerge.get(piece)
         {
-            self.resegment(left, unmerge, out);
-            self.resegment(right, unmerge, out);
+            self.resegment(left, start, false, unmerge, norm_spans, blocked_ids, out);
+            self.resegment(right, start + left.len(), false, unmerge, norm_spans, blocked_ids, out);
             return;
         }
         out.push((piece, id));

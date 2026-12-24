@@ -16,9 +16,10 @@
 //!
 //! Each stage accepts only the forms it implements and refuses the rest at load.
 
-use super::{Error, TokenId};
+use super::{Error, TokenId, overlaps};
 use serde_json::Value;
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::Range;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HfBpe {
@@ -54,6 +55,11 @@ fn byte_char(byte: u8) -> char {
     }
     let before = (0..byte).filter(|&b| !prints(b)).count() as u32;
     char::from_u32(0x100 + before).expect("below U+0200")
+}
+
+#[cfg(test)]
+pub(super) fn byte_char_for_test(byte: u8) -> char {
+    byte_char(byte)
 }
 
 /// The byte a `ByteLevel` character stands for, if it is one of the alphabet (all of which
@@ -319,17 +325,13 @@ impl HfBpe {
             .ok_or(Error::UnknownId(id))
     }
 
-    pub(crate) fn special_pieces(&self) -> Vec<&str> {
-        self.added.iter().map(|(s, _)| s.as_str()).collect()
-    }
-
     pub(crate) fn encode(&self, text: &str) -> Vec<TokenId> {
         let mut ids = Vec::new();
         let mut rest = text;
         let mut plain = String::new();
         while !rest.is_empty() {
             if let Some((token, id)) = self.added.iter().find(|(t, _)| rest.starts_with(t.as_str())) {
-                self.encode_plain(&plain, &mut ids);
+                self.encode_plain(&plain, &[], &mut ids);
                 plain.clear();
                 ids.push(*id);
                 rest = &rest[token.len()..];
@@ -339,12 +341,62 @@ impl HfBpe {
                 rest = &rest[c.len_utf8()..];
             }
         }
-        self.encode_plain(&plain, &mut ids);
+        self.encode_plain(&plain, &[], &mut ids);
         ids
     }
 
-    /// Normalizes, pre-tokenizes and runs BPE on text holding no added token.
-    fn encode_plain(&self, text: &str, ids: &mut Vec<TokenId>) {
+    pub(crate) fn encode_with_plain_spans(
+        &self,
+        text: &str,
+        plain_spans: &[Range<usize>],
+        blocked: &[&str],
+    ) -> Vec<TokenId> {
+        // Only added tokens are blocked on HF: trusted occurrences are always split out in the
+        // outer loop before `encode_plain`, so masking `blocked_ids` inside `encode_plain` can
+        // never suppress a legitimate merge in trusted text adjacent to a plain span.
+        let blocked_ids: Vec<TokenId> = self
+            .added
+            .iter()
+            .filter(|(t, _)| blocked.contains(&t.as_str()))
+            .map(|(_, id)| *id)
+            .collect();
+        if plain_spans.is_empty() || blocked_ids.is_empty() {
+            return self.encode(text);
+        }
+        let mut ids = Vec::new();
+        let mut at = 0;
+        let mut plain = String::new();
+        let mut plain_has_span = false;
+        while at < text.len() {
+            let rest = &text[at..];
+            if let Some((token, id)) = self.added.iter().find(|(t, id)| {
+                rest.starts_with(t.as_str()) && !(blocked_ids.contains(id) && overlaps(plain_spans, at, at + t.len()))
+            }) {
+                let mask = if plain_has_span { blocked_ids.as_slice() } else { &[] };
+                self.encode_plain(&plain, mask, &mut ids);
+                plain.clear();
+                plain_has_span = false;
+                ids.push(*id);
+                at += token.len();
+            } else {
+                let c = rest.chars().next().expect("not empty");
+                let len = c.len_utf8();
+                if overlaps(plain_spans, at, at + len) {
+                    plain_has_span = true;
+                }
+                plain.push(c);
+                at += len;
+            }
+        }
+        let mask = if plain_has_span { blocked_ids.as_slice() } else { &[] };
+        self.encode_plain(&plain, mask, &mut ids);
+        ids
+    }
+
+    /// Normalizes, pre-tokenizes and runs BPE on text holding no added token. Any id in
+    /// `blocked_ids` is refused during whole-piece lookup, single-character seeding, and BPE
+    /// merges so skipped special tokens can never be re-formed.
+    fn encode_plain(&self, text: &str, blocked_ids: &[TokenId], ids: &mut Vec<TokenId>) {
         if text.is_empty() {
             return;
         }
@@ -353,11 +405,11 @@ impl HfBpe {
             let mut start = 0;
             let matches = split.find_iter(text).map_while(|found| found.ok());
             for found in matches {
-                self.byte_piece(&text[start..found.start()], ids);
-                self.byte_piece(found.as_str(), ids);
+                self.byte_piece(&text[start..found.start()], blocked_ids, ids);
+                self.byte_piece(found.as_str(), blocked_ids, ids);
                 start = found.end();
             }
-            self.byte_piece(&text[start..], ids);
+            self.byte_piece(&text[start..], blocked_ids, ids);
             return;
         }
         let normalized = match &self.replace {
@@ -368,29 +420,29 @@ impl HfBpe {
             Some(delimiter) if !delimiter.is_empty() => {
                 let mut start = 0;
                 for (at, d) in normalized.match_indices(delimiter.as_str()) {
-                    self.bpe(&normalized[start..at + d.len()], ids);
+                    self.bpe(&normalized[start..at + d.len()], blocked_ids, ids);
                     start = at + d.len();
                 }
-                self.bpe(&normalized[start..], ids);
+                self.bpe(&normalized[start..], blocked_ids, ids);
             }
-            _ => self.bpe(&normalized, ids),
+            _ => self.bpe(&normalized, blocked_ids, ids),
         }
     }
 
     /// One piece of a byte-level model: its bytes as the alphabet's characters, taken whole
     /// if that is a token and merges are to be ignored for it, and merged otherwise.
-    fn byte_piece(&self, piece: &str, ids: &mut Vec<TokenId>) {
+    fn byte_piece(&self, piece: &str, blocked_ids: &[TokenId], ids: &mut Vec<TokenId>) {
         if piece.is_empty() {
             return;
         }
         let written: String = piece.bytes().map(byte_char).collect();
         match self.vocab.get(&written) {
-            Some(&id) if self.ignore_merges => ids.push(id),
-            _ => self.bpe(&written, ids),
+            Some(&id) if self.ignore_merges && !blocked_ids.contains(&id) => ids.push(id),
+            _ => self.bpe(&written, blocked_ids, ids),
         }
     }
 
-    fn bpe(&self, word: &str, ids: &mut Vec<TokenId>) {
+    fn bpe(&self, word: &str, blocked_ids: &[TokenId], ids: &mut Vec<TokenId>) {
         if word.is_empty() {
             return;
         }
@@ -407,7 +459,7 @@ impl HfBpe {
         let mut buf = [0u8; 4];
         for c in word.chars() {
             let s = c.encode_utf8(&mut buf);
-            if let Some(&id) = self.vocab.get(&*s) {
+            if let Some(&id) = self.vocab.get(&*s).filter(|id| !blocked_ids.contains(id)) {
                 push(&mut symbols, id);
                 unknown_before = false;
             } else if let Some(bytes) = &self.bytes {
@@ -422,6 +474,13 @@ impl HfBpe {
                 unknown_before = true;
             }
         }
+
+        let merge_of = |a: TokenId, b: TokenId| {
+            self.merges
+                .get(&(a, b))
+                .copied()
+                .filter(|&(_, merged)| !blocked_ids.contains(&merged))
+        };
 
         // Lowest rank first; among equal ranks, the leftmost.
         #[derive(PartialEq, Eq)]
@@ -443,11 +502,7 @@ impl HfBpe {
         let mut queue: BinaryHeap<Merge> = symbols
             .windows(2)
             .enumerate()
-            .filter_map(|(pos, w)| {
-                self.merges
-                    .get(&(w[0].0, w[1].0))
-                    .map(|&(rank, merged)| Merge { rank, pos, merged })
-            })
+            .filter_map(|(pos, w)| merge_of(w[0].0, w[1].0).map(|(rank, merged)| Merge { rank, pos, merged }))
             .collect();
         while let Some(top) = queue.pop() {
             let (id, prev, next, removed) = symbols[top.pos];
@@ -456,11 +511,7 @@ impl HfBpe {
                 continue;
             }
             // Expired: the pair at this position is no longer the one queued.
-            if self
-                .merges
-                .get(&(id, symbols[next].0))
-                .is_none_or(|&(_, m)| m != top.merged)
-            {
+            if merge_of(id, symbols[next].0).is_none_or(|(_, m)| m != top.merged) {
                 continue;
             }
             let after = symbols[next].2;
@@ -470,12 +521,12 @@ impl HfBpe {
                 symbols[a].1 = Some(top.pos);
             }
             if let Some(p) = prev
-                && let Some(&(rank, merged)) = self.merges.get(&(symbols[p].0, top.merged))
+                && let Some((rank, merged)) = merge_of(symbols[p].0, top.merged)
             {
                 queue.push(Merge { rank, pos: p, merged });
             }
             if let Some(a) = after
-                && let Some(&(rank, merged)) = self.merges.get(&(top.merged, symbols[a].0))
+                && let Some((rank, merged)) = merge_of(top.merged, symbols[a].0)
             {
                 queue.push(Merge {
                     rank,
