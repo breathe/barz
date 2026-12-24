@@ -7,8 +7,8 @@
 //! newest overlay, while clicks older than the ring are explicitly refused as stale.
 
 use crate::state::{
-    EmaBuffer, Overlay, SelectOutcome, TARGET_PATCHES, has_usable_basis_variance, project_to_rgb_with_ema,
-    similarity_map_to_u8, target_pixel_size, uv_to_patch,
+    EmaBuffer, Overlay, SelectOutcome, TARGET_PATCHES, has_usable_basis_variance, patch_center_uv,
+    project_to_rgb_with_ema, similarity_map_to_u8, target_pixel_size, uv_to_patch,
 };
 use barz_mlx::{Array, Device, Stream, dtype};
 use barz_track::dinov3::mlx::{Dinov3Mlx, Dtype, GpuBasis};
@@ -53,6 +53,7 @@ pub struct MirrorEngine {
     /// L2-normalized `[hidden_size, 1]` float32 query vector on GPU, set by `select`.
     query: Option<Array>,
     selected_patch: Option<(usize, usize)>,
+    selected_uv: Option<(f32, f32)>,
     color_ema: EmaBuffer,
     sim_ema: EmaBuffer,
     ring: VecDeque<CachedGrid>,
@@ -76,6 +77,7 @@ impl MirrorEngine {
             basis: None,
             query: None,
             selected_patch: None,
+            selected_uv: None,
             color_ema: EmaBuffer::new(),
             sim_ema: EmaBuffer::new(),
             ring: VecDeque::with_capacity(FEATURE_RING_CAPACITY),
@@ -254,6 +256,7 @@ impl MirrorEngine {
             basis_ready,
             has_query: self.query.is_some(),
             selected_patch: self.selected_patch,
+            selected_uv: self.selected_uv,
             peak_patch,
             model_ms,
             rgb: out_rgb,
@@ -296,6 +299,9 @@ impl MirrorEngine {
 
         self.query = Some(query);
         self.selected_patch = Some((py, px));
+        // Compute normalized UV from the *clicked* grid's dimensions so the fading ring stays
+        // accurately positioned and in-bounds even if `latest` has a different grid shape.
+        self.selected_uv = Some(patch_center_uv(py, px, clicked.height_patches, clicked.width_patches));
         // A new query always restarts similarity smoothing from empty history.
         self.sim_ema.clear();
         let smoothed = self.sim_ema.apply(&sim_vals);
@@ -312,6 +318,7 @@ impl MirrorEngine {
             basis_ready: latest.basis_ready,
             has_query: true,
             selected_patch: self.selected_patch,
+            selected_uv: self.selected_uv,
             peak_patch,
             model_ms: latest.model_ms,
             rgb: latest.rgb.clone(),
@@ -325,6 +332,7 @@ impl MirrorEngine {
     pub fn clear_selection(&mut self) -> Option<&Overlay> {
         self.query = None;
         self.selected_patch = None;
+        self.selected_uv = None;
         self.sim_ema.clear();
         let latest = self.ring.back()?;
         let overlay = Overlay {
@@ -338,6 +346,7 @@ impl MirrorEngine {
             basis_ready: latest.basis_ready,
             has_query: false,
             selected_patch: None,
+            selected_uv: None,
             peak_patch: None,
             model_ms: latest.model_ms,
             rgb: latest.rgb.clone(),
@@ -604,8 +613,51 @@ mod tests {
             engine.reset_basis();
             let cleared = engine.clear_selection().unwrap();
             assert!(!cleared.has_query);
+            assert!(cleared.selected_uv.is_none());
             assert!(cleared.similarity.is_empty());
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_gpu_mixed_grid_edge_click_keeps_normalized_uv_in_bounds() {
+        let dir = write_synthetic_model_dir();
+        let enc = Dinov3Mlx::load(&dir, Device::Gpu, Dtype::Float16).unwrap();
+        // target_patches = 15:
+        // - wide 48x80 (5:3) -> (3, 5) patches (rightmost px = 4)
+        // - square 48x48 (1:1) -> (4, 4) or tall 80x48 (3:5) -> (5, 3) patches (width = 3 < 4!)
+        let mut engine = MirrorEngine::from_encoder(enc, 15);
+
+        let wide = textured_rgb(48, 80, 1);
+        let ov_wide = engine.step(1, 1_000_000, &wide, 80, 48, 80, 48, false).unwrap();
+        assert_eq!((ov_wide.height_patches, ov_wide.width_patches), (3, 5));
+
+        // Worker advances to a narrower 3-column grid (80x48 -> 5x3 patches).
+        let narrow = textured_rgb(80, 48, 2);
+        let ov_narrow = engine.step(2, 2_000_000, &narrow, 48, 80, 48, 80, false).unwrap();
+        assert_eq!((ov_narrow.height_patches, ov_narrow.width_patches), (5, 3));
+
+        // Click the far right edge of frame 1 (px = 4 on 5 columns, which exceeds frame 2's
+        // 3 columns!). Normalized `selected_uv` must come from frame 1's 3x5 grid -> (0.9, 5/6)
+        // strictly inside [0, 1]^2, NOT (4.5 / 3.0) = 1.5 offscreen.
+        let SelectOutcome::Applied(ov_sel) = engine.select(1, 0.99, 0.99).unwrap() else {
+            panic!("mixed-grid click on ring frame 1 should succeed");
+        };
+        assert_eq!(ov_sel.frame_id, 2);
+        assert_eq!((ov_sel.height_patches, ov_sel.width_patches), (5, 3));
+        assert_eq!(ov_sel.selected_patch, Some((2, 4)));
+        let (u, v) = ov_sel.selected_uv.expect("selected_uv present");
+        assert!((u - 0.9).abs() < 1e-5, "expected u=0.9 from 5-col grid, got {u}");
+        assert!(
+            (v - (2.5 / 3.0)).abs() < 1e-5,
+            "expected v=2.5/3 from 3-row grid, got {v}"
+        );
+        assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v));
+
+        // Subsequent step on the narrower grid preserves the normalized UV in bounds.
+        let ov_next = engine.step(3, 3_000_000, &narrow, 48, 80, 48, 80, false).unwrap();
+        assert_eq!(ov_next.selected_uv, Some((u, v)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

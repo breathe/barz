@@ -48,6 +48,8 @@ typedef struct BarzMirrorOverlay {
     bool has_query;
     size_t selected_py;
     size_t selected_px;
+    float selected_u;
+    float selected_v;
     size_t peak_py;
     size_t peak_px;
     double model_ms;
