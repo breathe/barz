@@ -39,6 +39,7 @@ dependencies = [
  "barz-gen",
  "barz-testing",
  "barz-track",
+ "libc",
  "png",
  "serde_json",
 ]

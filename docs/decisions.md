@@ -875,6 +875,40 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   ignored. MLX's cache is saved for a question on the side by holding its buffers, which
   costs nothing until the next token is written; without it the conversation would be read
   again after each such question, the two sharing only their first token.
+- **2026-12-23 — The camera app measures its own memory as `memory` events, and runs at
+  ~3.2 GiB peak on the iPhone 16 Pro with ~2.9–3.0 GiB headroom.** `barz-camera` samples
+  `proc_pid_rusage` (`RUSAGE_INFO_V4`: physical footprint `ri_phys_footprint` and
+  process-lifetime peak `ri_lifetime_max_phys_footprint`, which include Metal GPU buffers)
+  on macOS/iOS plus `os_proc_available_memory()` as `available_bytes` on iOS only, and
+  `/proc/self/status` (`VmRSS`/`VmHWM`) on Linux/Android; probe failures are nonfatal.
+  Events are emitted once all models load (`loaded`), after each turn (`turn`, with
+  `turn_peak_bytes` sampled across start, `prompt`, `first_token` and end), on frame 1 of
+  following and whenever `now_bytes` rises by ≥ 8 MiB above the last reported `now_bytes`
+  (probed every 10 frames so `track_frame` stays one folded row in `EventLog.swift` and
+  growth below the launch peak is still caught), and when following ends (`stopped`).
+  Three rested runs of the 5-frame self-test (~45 s rest between runs) and one rested
+  300-frame following run on the iPhone 16 Pro (barz's Gemma 4 E2B bundle + LiftFeat, all
+  GPU; observed `now_bytes + available_bytes` = 6,144 MiB across these runs, not a
+  guaranteed system kill threshold; self-test runs without the live camera or preview
+  layer, so the interactive app will sit somewhat higher), median (min–max) in MiB:
+
+  | point | `now` | `turn_peak` | `peak` (since launch) | `available` |
+  |---|---|---|---|---|
+  | `loaded` | 2,491 (2,466–2,540) | — | 2,491 (2,483–2,540) | 3,653 (3,604–3,678) |
+  | `turn` 1 (`photo: true`) | 3,128 (3,070–3,134) | 3,134 (3,070–3,164) | 3,165 (3,157–3,212) | 3,016 (3,010–3,074) |
+  | `turn` 2 (`detect_objects`) | 3,127 (3,126–3,171) | 3,148 (3,127–3,171) | 3,247 (3,203–3,292) | 3,017 (2,973–3,018) |
+  | `following` #1 / `stopped` (5) | 3,192 (3,191–3,240) | — | 3,247 (3,203–3,292) | 2,952 (2,904–2,953) |
+  | 300-frame run (`#1` → post-stop) | 3,204 → 3,127 | — | 3,215 | 2,940 → 3,017 |
+
+  Across 300 repeated frames of `coffee.png` (probed every 10th frame against frame 1's
+  `now_bytes` of 3,204 MiB), no sampled reading rose by ≥ 8 MiB above frame 1, and the
+  post-`tracker.stop` reading at `stopped(300)` was 3,127 MiB (`peak` unchanged at 3,215
+  MiB, `available` 3,017 MiB). Turn 2's process-lifetime `peak` rose ~45–127 MiB above its
+  sampled `turn_peak` between sampled points (not directly bracketed; hypothesized to occur
+  during `detect`'s side question and KV save/restore).
+  Measured at the commit adding this entry (`git log -S '300-frame following run' --
+  docs/decisions.md`) on the iPhone 16 Pro: `scripts/ios/app.sh selftest DEVICE coffee.png`
+  (three runs) and `scripts/ios/app.sh selftest DEVICE coffee.png 300`.
 
 ## Tracking
 

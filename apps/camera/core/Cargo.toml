@@ -17,6 +17,9 @@ barz-gen.workspace = true
 barz-track = { workspace = true, features = ["litert"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 barz-testing.workspace = true
 png = "0.18"

@@ -4,7 +4,8 @@
 #   app.sh build                       the app, for a device
 #   app.sh install DEVICE              onto the device (after build)
 #   app.sh data DEVICE [SRC=DEST]...   the models into the app's Documents, each once
-#   app.sh selftest DEVICE IMAGE       a session on IMAGE without camera or screen; the
+#   app.sh selftest DEVICE IMAGE [FRAMES]
+#                                      a session on IMAGE without camera or screen; the
 #                                      events on the console, the last line its verdict
 #   app.sh screens DEVICE DIR [ASK]... the screen driven as a person would (after build): a
 #                                      photo with the shutter, each ASK typed and sent, and
@@ -76,8 +77,10 @@ data)
 selftest)
   device "${1:-}"
   [ -n "${2:-}" ] || { echo "which image? (a file name in the app's Documents)" >&2; exit 2; }
+  extra=()
+  if [ -n "${3:-}" ]; then extra=(--frames "$3"); fi
   out=$(x /usr/bin/xcrun devicectl device process launch --device "$1" --console --terminate-existing \
-    "$bundle_id" --selftest "$2" 2>&1 | tr -d "\r") || true
+    "$bundle_id" --selftest "$2" ${extra[@]+"${extra[@]}"} 2>&1 | tr -d "\r") || true
   printf "%s\n" "$out" | grep -vE "^(INFO|WARNING|[IWE][0-9]{4}) "
   printf "%s\n" "$out" | grep -q "^selftest: ok$"
   ;;

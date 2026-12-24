@@ -716,7 +716,10 @@ followed things when some are chosen, and otherwise all that is detected ("it" a
 name what is drawn, "everything" all that is detected).
 
 The system prompt names one tool for each kind of request. Thinking is off unless asked for.
-The crate tells four events of its own (`detect`, `boxes`, `tracking`, `track_frame`) and has
+The crate tells five events of its own (`detect`, `boxes`, `tracking`, `track_frame`,
+`memory`: process physical footprint on macOS/iOS or RSS on Linux/Android, process-lifetime
+peak, iOS `available_bytes`, and turn peak, emitted after loading, after each turn, on frame
+1 and ≥ 8 MiB `now` growth while following, and when following ends) and has
 its own C calls (`include/barz_camera.h`: `barz_camera_open`, `_send`, `_track_frame`,
 `_stop_tracking`, `_set_thinking`, `_close`); its static library, the one the app links,
 holds barz's C interface too. `examples/requests.rs` runs a list of requests through it and

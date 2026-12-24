@@ -21,9 +21,19 @@
 //! - `boxes`: the boxes now drawn, after a turn that changed them;
 //! - `tracking`: following began (`on`, with the reference's keypoints) or ended, and why;
 //! - `track_frame`: one later frame: where each box is, by what, and the milliseconds the
-//!   network and the matching took.
+//!   network and the matching took;
+//! - `memory`: the process's memory at key points (`at`: `"loaded"`, `"turn"`, `"following"`,
+//!   `"stopped"`): `now_bytes`, `peak_bytes` (the process-lifetime peak since launch), and on
+//!   iOS `available_bytes` (headroom remaining before jetsam). On macOS and iOS these are the
+//!   physical footprint, which includes Metal GPU buffers; on Linux and Android, resident set
+//!   (`VmRSS` and `VmHWM`). `"turn"` also carries `turn`, `photo` and `turn_peak_bytes` (the
+//!   largest `now_bytes` sampled across the turn's start, `prompt`, `first_token` and end);
+//!   `"following"` carries `frame` (emitted on frame 1 and whenever `now_bytes` rises by at
+//!   least 8 MiB above the last reported `now_bytes`, probed every 10th frame); `"stopped"`
+//!   carries `frames`.
 
 pub mod ffi;
+mod memory;
 
 use barz_agent::assistant::{self, Assistant};
 use barz_agent::record::Events;
@@ -109,6 +119,19 @@ impl Things {
     }
 }
 
+/// How often `track_frame` probes memory after frame 1.
+const FOLLOW_PROBE_EVERY: u64 = 10;
+/// Rise in `now_bytes` above the last reported `following` reading that triggers another event.
+const FOLLOW_GROWTH_BYTES: u64 = 8 * 1024 * 1024;
+
+fn should_probe_following(frame: u64) -> bool {
+    frame == 1 || frame.is_multiple_of(FOLLOW_PROBE_EVERY)
+}
+
+fn should_report_following(frame: u64, now_bytes: u64, last_reported_now: u64) -> bool {
+    frame == 1 || now_bytes >= last_reported_now.saturating_add(FOLLOW_GROWTH_BYTES)
+}
+
 /// The camera's assistant: one conversation about one photo at a time.
 #[derive(Debug)]
 pub struct Camera {
@@ -120,6 +143,12 @@ pub struct Camera {
     /// The photo the conversation is about.
     photo: Rc<RefCell<Option<Image>>>,
     tracker: Option<ImageTracker>,
+    /// Largest `now_bytes` sampled during the turn in progress (start, `prompt`, `first_token`, end).
+    turn_peak: Rc<Cell<u64>>,
+    /// Frames tracked in the current following run.
+    follow_frames: u64,
+    /// `now_bytes` of the last `"following"` memory event in the current run.
+    follow_last_now: u64,
 }
 
 /// A name as it is compared: lower case, without a leading article, a plural's `s` or
@@ -170,8 +199,24 @@ fn function(name: &str, description: &str, properties: Value, required: &[&str])
 
 impl Camera {
     /// Loads the models `config` names, telling `sink` every event from the first.
-    pub fn open(config: &Config, sink: impl FnMut(&str) + 'static) -> Result<Camera, String> {
-        let mut assistant = Assistant::open(&config.assistant, sink)?;
+    pub fn open(config: &Config, mut sink: impl FnMut(&str) + 'static) -> Result<Camera, String> {
+        let turn_peak = Rc::new(Cell::new(0u64));
+        let sample_peak = turn_peak.clone();
+        let mut assistant = Assistant::open(&config.assistant, move |line| {
+            let is_turn_step = (line.contains(r#""event":"prompt""#) || line.contains(r#""event":"first_token""#))
+                && serde_json::from_str::<Value>(line)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("event")
+                            .and_then(Value::as_str)
+                            .map(|e| e == "prompt" || e == "first_token")
+                    })
+                    .unwrap_or(false);
+            if is_turn_step && let Some(m) = memory::current() {
+                sample_peak.set(sample_peak.get().max(m.now_bytes));
+            }
+            sink(line);
+        })?;
         let events = assistant.events().clone();
         let tracker = match &config.tracker {
             None => None,
@@ -326,18 +371,43 @@ impl Camera {
                 json!({"tracking": "on", "following": following, "done": "nothing more to do"})
             },
         );
-        Ok(Camera {
+        let camera = Camera {
             assistant,
             things,
             track_asked,
             on,
             photo,
             tracker,
-        })
+            turn_peak,
+            follow_frames: 0,
+            follow_last_now: 0,
+        };
+        camera.emit_memory("loaded", json!({}));
+        Ok(camera)
     }
 
     fn events(&self) -> &Events {
         self.assistant.events()
+    }
+
+    fn emit_memory(&self, at: &str, extra: Value) {
+        if let Some(reading) = memory::current() {
+            self.emit_memory_reading(at, reading, extra);
+        }
+    }
+
+    fn emit_memory_reading(&self, at: &str, reading: memory::Memory, extra: Value) {
+        let mut fields = serde_json::Map::new();
+        fields.insert("at".into(), at.into());
+        if let Value::Object(extra) = extra {
+            fields.extend(extra);
+        }
+        fields.insert("now_bytes".into(), reading.now_bytes.into());
+        fields.insert("peak_bytes".into(), reading.peak_bytes.into());
+        if let Some(available) = reading.available_bytes {
+            fields.insert("available_bytes".into(), available.into());
+        }
+        self.events().emit("memory", Value::Object(fields));
     }
 
     /// The boxes now drawn.
@@ -354,12 +424,14 @@ impl Camera {
     /// about (its boxes and any following end). The answer streams as events; the turn ends
     /// with the boxes if it changed them, and following begun if it was asked for.
     pub fn send(&mut self, text: &str, photo: Option<Image>) -> Result<(), String> {
+        let had_photo = photo.is_some();
         if let Some(photo) = &photo {
             *self.photo.borrow_mut() = Some(photo.clone());
             self.things.borrow_mut().clear();
             self.end_following("a new photo");
         }
         self.track_asked.set(false);
+        self.turn_peak.set(memory::current().map_or(0, |m| m.now_bytes));
         let before = self.boxes();
         self.assistant.send(text, photo)?;
         let boxes = self.boxes();
@@ -370,6 +442,18 @@ impl Camera {
         }
         if self.track_asked.get() {
             self.follow()?;
+        }
+        if let Some(reading) = memory::current() {
+            let turn_peak = self.turn_peak.get().max(reading.now_bytes);
+            self.emit_memory_reading(
+                "turn",
+                reading,
+                json!({
+                    "turn": self.events().turn(),
+                    "photo": had_photo,
+                    "turn_peak_bytes": turn_peak,
+                }),
+            );
         }
         Ok(())
     }
@@ -387,6 +471,8 @@ impl Camera {
         match tracker.reference(&photo.pixels, photo.width, photo.height) {
             Ok(reference) => {
                 self.on.set(true);
+                self.follow_frames = 0;
+                self.follow_last_now = 0;
                 self.events().emit(
                     "tracking",
                     json!({
@@ -413,8 +499,12 @@ impl Camera {
 
     fn end_following(&mut self, reason: &str) {
         self.on.set(false);
+        let frames = self.follow_frames;
+        self.follow_frames = 0;
+        self.follow_last_now = 0;
         if self.tracker.as_mut().is_some_and(ImageTracker::stop) {
             self.events().emit("tracking", json!({"on": false, "reason": reason}));
+            self.emit_memory("stopped", json!({"frames": frames}));
         }
     }
 
@@ -465,6 +555,14 @@ impl Camera {
                 "boxes": list,
             }),
         );
+        self.follow_frames += 1;
+        if should_probe_following(self.follow_frames)
+            && let Some(reading) = memory::current()
+            && should_report_following(self.follow_frames, reading.now_bytes, self.follow_last_now)
+        {
+            self.follow_last_now = reading.now_bytes;
+            self.emit_memory_reading("following", reading, json!({"frame": self.follow_frames}));
+        }
         Ok(())
     }
 }
@@ -544,5 +642,24 @@ mod tests {
         assert_eq!(things.detected.len(), 3, "and the rest stays detected");
         things.clear();
         assert!(things.drawn().is_empty() && things.followed.is_none());
+    }
+
+    #[test]
+    fn following_memory_reports_frame_one_and_growth_in_now() {
+        let mib = 1024 * 1024;
+        assert!(should_probe_following(1));
+        assert!(!should_probe_following(2));
+        assert!(!should_probe_following(9));
+        assert!(should_probe_following(10));
+        assert!(should_probe_following(20));
+
+        assert!(should_report_following(1, 100 * mib, 0));
+        // Flat or small drift does not report.
+        assert!(!should_report_following(10, 100 * mib, 100 * mib));
+        assert!(!should_report_following(20, 107 * mib, 100 * mib));
+        // Slow drift that reaches +8 MiB above the last reported `now` reports.
+        assert!(should_report_following(30, 108 * mib, 100 * mib));
+        // Dropping below the last reported value does not report.
+        assert!(!should_report_following(40, 90 * mib, 108 * mib));
     }
 }

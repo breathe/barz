@@ -57,6 +57,18 @@ fn decode_rgb(path: &Path) -> (usize, usize, Vec<u8>) {
     )
 }
 
+fn assert_memory(event: &Value, at: &str) {
+    assert_eq!(event["at"], at, "{event}");
+    let now = event["now_bytes"].as_u64().unwrap();
+    let peak = event["peak_bytes"].as_u64().unwrap();
+    assert!(now > 0, "now_bytes > 0: {event}");
+    assert!(peak >= now, "peak_bytes >= now_bytes: {event}");
+    #[cfg(target_os = "ios")]
+    assert!(event["available_bytes"].as_u64().is_some(), "{event}");
+    #[cfg(not(target_os = "ios"))]
+    assert!(event.get("available_bytes").is_none(), "{event}");
+}
+
 fn session(device: &str) {
     let bundle = barz_testing::data_path("BARZ_GEMMA4_BUNDLE").join("model.litertlm");
     let tracker = barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA").join("liftfeat_480x640.tflite");
@@ -92,6 +104,9 @@ fn session(device: &str) {
             format!("tracker on {device}")
         ]
     );
+    let mem_loaded = told.named("memory", 0);
+    assert_eq!(mem_loaded.len(), 1, "{mem_loaded:?}");
+    assert_memory(&mem_loaded[0], "loaded");
 
     let send = |text: &str, photo: Option<&(usize, usize, Vec<u8>)>| {
         let text = CString::new(text).unwrap();
@@ -147,6 +162,21 @@ fn session(device: &str) {
     let end = &told.named("turn_end", from)[0];
     assert!(end["generated"].as_u64().unwrap() > 3 && end["turn_ms"].as_f64().unwrap() > 0.0);
     assert!(told.named("boxes", from).is_empty(), "nothing was drawn");
+    let mem_photo = told.named("memory", from);
+    assert_eq!(mem_photo.len(), 1, "{mem_photo:?}");
+    assert_memory(&mem_photo[0], "turn");
+    assert_eq!(mem_photo[0]["photo"], true, "{}", mem_photo[0]);
+    let turn_peak = mem_photo[0]["turn_peak_bytes"].as_u64().unwrap();
+    assert!(
+        turn_peak >= mem_photo[0]["now_bytes"].as_u64().unwrap(),
+        "{}",
+        mem_photo[0]
+    );
+    assert!(
+        mem_photo[0]["peak_bytes"].as_u64().unwrap() >= turn_peak,
+        "{}",
+        mem_photo[0]
+    );
 
     // Find the cup: a tool call, and the boxes after it. The cup is the photo's middle.
     let from = told.lines.len();
@@ -199,6 +229,10 @@ fn session(device: &str) {
     // The photo itself as a later frame: the box is where it was drawn.
     let from = told.lines.len();
     assert!(unsafe { barz_track_frame(barz, coffee.2.as_ptr(), coffee.0, coffee.1) });
+    let mem_follow = told.named("memory", from);
+    assert_eq!(mem_follow.len(), 1, "{mem_follow:?}");
+    assert_memory(&mem_follow[0], "following");
+    assert_eq!(mem_follow[0]["frame"], 1, "{}", mem_follow[0]);
     let frame = &told.named("track_frame", from)[0];
     let found = &frame["boxes"][0];
     assert_eq!(found["found"], true, "{frame}");
@@ -247,8 +281,13 @@ fn session(device: &str) {
     );
 
     // Stopped, a frame is refused again.
+    let from = told.lines.len();
     unsafe { barz_stop_tracking(barz) };
     assert_eq!(told.named("tracking", from).last().unwrap()["on"], false);
+    let mem_stopped = told.named("memory", from);
+    assert_eq!(mem_stopped.len(), 1, "{mem_stopped:?}");
+    assert_memory(&mem_stopped[0], "stopped");
+    assert_eq!(mem_stopped[0]["frames"], 2, "{}", mem_stopped[0]);
     assert!(!unsafe { barz_track_frame(barz, coffee.2.as_ptr(), coffee.0, coffee.1) });
 
     // A new photo, and asked at once to track a thing nobody has found yet: the model

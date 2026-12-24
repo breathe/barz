@@ -37,6 +37,7 @@ final class EventLog {
 
     private static func seconds(_ ms: Double?) -> String { String(format: "%.1f s", (ms ?? 0) / 1000) }
     private static func whole(_ value: Double?) -> Int { Int(value ?? 0) }
+    private static func mib(_ bytes: Double?) -> String { String(format: "%.0f MiB", (bytes ?? 0) / 1_048_576) }
 
     /// An event in a few words, from its own fields.
     static func summary(of event: BarzEvent) -> String {
@@ -94,6 +95,21 @@ final class EventLog {
             return String(
                 format: "%d of %d found, network %.0f ms, matching %.0f ms", found, boxes.count,
                 event.number("network_ms") ?? 0, event.number("match_ms") ?? 0)
+        case "memory":
+            let at = event.string("at") ?? "?"
+            let detail: String = switch at {
+            case "following": " #\(whole(event.number("frame")))"
+            case "stopped": " (\(whole(event.number("frames"))) frames)"
+            default: ""
+            }
+            var parts = ["peak \(mib(event.number("peak_bytes")))"]
+            if let turnPeak = event.number("turn_peak_bytes") {
+                parts.insert("turn peak \(mib(turnPeak))", at: 0)
+            }
+            if let available = event.number("available_bytes") {
+                parts.append("\(mib(available)) left")
+            }
+            return "\(at)\(detail): \(mib(event.number("now_bytes"))) (\(parts.joined(separator: ", ")))"
         case "error":
             return event.string("message") ?? "something failed"
         default:
