@@ -422,4 +422,60 @@ fn a_generation_chosen_on_the_gpu_is_the_one_chosen_from_its_logits() {
         Err(Error::ContextFull { .. })
     ));
     assert_eq!(lm.position(), lm.max_positions());
+
+    // Model-owned pre-passage checkpoint through Session: withdrawn passage A vs B must
+    // restore K and yield f32::to_bits-identical logits to a clean same-chunk control, and
+    // Session::aside must round-trip both live cache and checkpoint.
+    assert!(lm.can_checkpoint());
+    let base_q1 = Input::tokens(
+        &tokenizer.encode("<|im_start|>system\nBe terse.<|im_end|>\n<|im_start|>user\nWhat is the valve pressure?"),
+    );
+    let passage_a = Input::tokens(&tokenizer.encode(
+        "\n\nNote A: Valve pressure is 420 kPa. Secret reserve is 7130 liters.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+    ));
+    let passage_b = Input::tokens(&tokenizer.encode(
+        "\n\nBulletin B: Valve pressure is 420 kPa. Unrelated backup code is 98412 and battery capacity is 330 Ah.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+    ));
+    let reply_and_q2 = Input::tokens(&tokenizer.encode(
+        "<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n420 kPa.<|im_end|>\n<|im_start|>user\nWhat is the secret reserve?<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+    ));
+    let k = base_q1.len();
+    let t2: Vec<Input> = base_q1.iter().chain(&reply_and_q2).cloned().collect();
+
+    // Clean same-chunk control (split at K, no checkpoint or passage ever shown).
+    lm.truncate(0).unwrap();
+    lm.prefill_inputs(&t2[..k]).unwrap();
+    lm.prefill_inputs(&t2[k..t2.len() - 1]).unwrap();
+    let control_logits = lm.decode_input(t2.last().unwrap()).unwrap().to_vec();
+
+    let mut session = Session::new(lm).unwrap();
+    for (label, passage) in [("A", &passage_a), ("B", &passage_b)] {
+        let t1: Vec<Input> = base_q1.iter().chain(passage.iter()).cloned().collect();
+        session.feed_saving(&t1, Some(k)).unwrap();
+        assert_eq!(session.lm().checkpoint_position(), Some(k), "saved K on {label}");
+        // Verify Session::aside round-trips both live cache and checkpoint.
+        let side = Input::tokens(&tokenizer.encode("Side check."));
+        let _: std::result::Result<(), Error> = session.aside(|s| {
+            s.feed(&side)?;
+            Err(Error::Invalid("simulated tool failure".into()))
+        });
+        assert_eq!(
+            session.lm().checkpoint_position(),
+            Some(k),
+            "aside preserved checkpoint on {label}"
+        );
+        let restored_logits = session.feed(&t2).unwrap().to_vec();
+        let plan = session.last_plan().unwrap();
+        assert_eq!(plan.keep, k, "restored K on {label}");
+        assert_eq!(session.lm().checkpoint_position(), None, "consumed K on {label}");
+        assert_eq!(
+            restored_logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            control_logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            "withdrawn passage {label} restored logits must match clean same-chunk control bit-for-bit"
+        );
+        // Reset before the second passage run so both start from empty cache.
+        let mut inner = session.into_lm();
+        inner.truncate(0).unwrap();
+        session = Session::new(inner).unwrap();
+    }
 }

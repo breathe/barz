@@ -19,18 +19,20 @@ pub enum Expiry {
     /// Drop past turns' passages before the next user turn, on every cache (the default).
     ///
     /// Gives the same semantics on every model family. On a cache that can be cut back
-    /// (Gemma 4), dropping them rebuilds only the tail of the cache; on one that cannot
-    /// (Qwen4), it reads the conversation again (about 5 s at ~3.8k tokens on Qwen4-35B-A3B
-    /// on MLX, against ~0.08 s without a rebuild).
+    /// (Gemma 4), dropping them rebuilds only the tail of the cache. On Qwen4 MLX (which
+    /// supports cheap model-owned checkpoints), round 0 saves a single checkpoint right
+    /// before the passages so the next turn restores it and replays only the tail (~169–219 ms
+    /// at ~2.5k tokens vs ~84 ms for `WhenFull`). On non-rewindable runtimes without cheap
+    /// checkpoints (LiteRT's `BundleLm`), dropping them reads the conversation again.
     #[default]
     NextTurn,
     /// Keep past turns' passages in the window while the conversation fits, and drop them
     /// first when it overflows (against the history strategy's target).
     ///
-    /// Avoids rebuilding a non-rewindable cache on every retrieval turn (~0.08 s against
-    /// ~5 s on Qwen4 MLX at ~3.8k tokens), at the cost that a passage the retriever no
-    /// longer returns remains visible to the model until the context overflows. Choose this
-    /// only for passages that stay valid across turns.
+    /// Avoids replaying the tail on Qwen4 MLX (~84 ms vs ~169–219 ms at ~2.5k tokens) or
+    /// rebuilding the whole conversation on LiteRT's `BundleLm`, at the cost that a passage
+    /// the retriever no longer returns remains visible to the model until the context
+    /// overflows. Choose this only for passages that stay valid across turns.
     WhenFull,
 }
 
@@ -53,8 +55,8 @@ pub trait Retriever {
     /// When past turns' passages are dropped from the window. Defaults to
     /// [`Expiry::NextTurn`] so the same application behaves the same on every model family;
     /// override with [`Expiry::WhenFull`] for passages that stay valid across turns when you
-    /// want to avoid the full-conversation rebuild (~5 s vs ~0.08 s at ~3.8k tokens on Qwen4
-    /// MLX) on a non-rewindable cache.
+    /// want to avoid tail replay on Qwen4 MLX (~169–219 ms vs ~84 ms at ~2.5k tokens) or a
+    /// full-conversation rebuild on non-checkpointing non-rewindable caches (LiteRT).
     fn expiry(&self) -> Expiry {
         Expiry::NextTurn
     }

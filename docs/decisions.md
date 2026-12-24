@@ -1397,6 +1397,135 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   docs/decisions.md`) on the M5 Mac, idle: `cargo run --release -p barz-gen --features mlx
   --example qwen4_snapshot_bench -- BARZ_QWEN4_HF q8 4096` and `q8 16384` (and `f32 4096`
   for the float32 check).
+- **2026-12-24 — Adopted model-owned pre-passage checkpoints on Qwen4 MLX (`CausalLm::checkpoint`,
+  `Session::feed_saving`, `Session::generate_with_checkpoint`).** Following the experiment
+  above, `Qwen4Mlx` now owns at most one reference-counted `Option<Cache>` checkpoint beside
+  its live cache (`can_checkpoint() == true`; restored and consumed by `truncate(k)`, cleared
+  by `truncate(0)`, and round-tripped alongside the live cache by `save`/`restore` so
+  `Session::aside` needs no extra plumbing and `Session<M>` keeps `Send + Sync` whenever `M`
+  does). On round 0 of a turn with `Expiry::NextTurn` passages, `Agent` computes `K` from the
+  settled window (reusing cached vision rows) and passes it to `generate_with_checkpoint`;
+  Gemma 4 (rewindable) and LiteRT `BundleLm` (`can_checkpoint() == false`) do no extra render
+  or split. Re-measured end to end through `Agent` on Qwen4-35B-A3B MLX 8-bit (M5 GPU, idle)
+  over the ~2.5k-token `BARZ_RETRIEVAL=1` benchmark (`history_bench` asserts `kept > 0` on
+  every `NextTurn` scored turn when checkpoints are enabled):
+  - **4-conversation comparison (`0..4`, before vs after):**
+    - **Plain (`8192`, ~2,520 tokens):** `NextTurn` post-retrieval TTFT dropped from
+      **3,970.4 ms** to **169.3 ms** (`140.5–169.9 ms`, round-0 prefill `167.7 ms`,
+      `kept = 2426`, `run = 94`, **23.5× faster**; `WhenFull` **83.4 ms**, `83.4–83.8 ms`,
+      `kept = 2554`, `run = 29`). Withdrawn facts stayed **8/8 abstained, 0/8 leaked**
+      (`WhenFull` `0/8` abstained, `8/8` leaked); updates stayed **16/16 right, 0/16 stale**;
+      Entry 01 recall stayed **4/4**. Largest end-of-turn readings rose by +106 MiB MLX alive
+      / +112 MiB process `now` (`36,076` / `39,403 MiB` vs `35,970` / `39,291 MiB` before;
+      `WhenFull` unchanged at `35,959` / `39,291 MiB`).
+    - **Thinking (`BARZ_THINKING=256`, `max_tokens = 512`, `8448`, ~2,554 tokens):**
+      `NextTurn` post-retrieval TTFT dropped from **6,037.6 ms** to **218.7 ms**
+      (`212.6–220.9 ms`, round-0 prefill `216.5 ms`, `kept = 2427`, `run = 127`, **27.6×
+      faster**; `WhenFull` **84.7 ms**, `83.2–86.5 ms`, `kept = 2590`, `run = 28`). Withdrawn
+      facts stayed **8/8 abstained, 0/8 leaked** (`WhenFull` `0/8` abstained, `8/8` leaked);
+      updates moved from `16/16` to **15/16 right, 0/16 stale, 1/16 `Other`** (seed 3
+      `updated-explicit-2` gave `909 °C` plus a caution noting Turn 0's `494 °C`; `WhenFull`
+      stayed `12/16` right, `4/16 Other`); Entry 01 recall moved from `4/4` to **3/4** (seed 3
+      gave `Site Depot` plus an `"I don't know"` note about Turn 1's expired passage). Largest
+      end-of-turn readings rose by +174 MiB MLX alive / +131 MiB process `now` (`36,149` /
+      `39,411 MiB` vs `35,975` / `39,280 MiB` before).
+  - **Paired 12-conversation thinking check (`4..16`, `next-turn` only, `BARZ_THINKING=256`,
+    `8448` positions, same binary with vs without `BARZ_NO_CHECKPOINT=1`, idle M5 GPU;
+    24 withdrawn, 48 updates, 12 Entry 01 recalls each):**
+
+    | run | withdrawn abstained (leaked) | withdrawn `Other` | updates `Right` (stale / `Other`) | ttft `Right` | value right by eye | retract / deny source | strict fmt | post-ret TTFT ms | kept / run |
+    |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+    | checkpoints ON | 22/24 (0) | 2 | 43/48 (0 / 5) | 11/12 | 84/84 | 9/84 | 75/84 | 217.8 (210.7–305.4) | 2426 / 127 |
+    | checkpoints OFF | 23/24 (0) | 1 | 47/48 (0 / 1) | 12/12 | 83/84 | 3/84 | 79/84 | 5352.8 (5114.8–5832.0) | 0 / 2553 |
+
+    All 8 `Other` answers on ON stated the right answer (or abstained cleanly) and appended a
+    parenthetical retracting Turn 0's answer because Turn 0's passage had expired (`84/84`
+    factually right, `0/24` leaked). On OFF, `conv 15 updated-explicit-2` refused the new
+    `641 °C` and cited stale `417 °C`, and `conv 8, 9 updated-explicit-2` added implausibility
+    caveats that still scored `Right` (`44/48` strict update format vs `43/48` ON). On the
+    49/84 scored turns where the previous retrieval turn's written tokens matched between ON
+    and OFF, Turn 1's prompt tokens were 100% identical (4 ON vs 1 OFF retractions); on the
+    35/84 where the previous retrieval turn's written tokens differed (29 short cases at
+    `local_turn 0`, 6 `ttft` cases at `local_turn 1`, thinking or visible answer), prefix and
+    suffix outside those written tokens were identical (5 ON vs 2 OFF retractions).
+    - **True in-turn MLX peak memory** (via `barz_mlx::reset_peak_memory()` before each
+      `agent.send`): overall run MLX peak was **identical** (**37,704 MiB** ON vs **37,704
+      MiB** OFF, dominated by `ttft` Turn 0's ~2.4k-token prefill); `ttft` Turn 1 (saving
+      checkpoint) peaked at **36,284** vs **36,225 MiB** (**+59 MiB**); `ttft` Turn 2
+      (restoring checkpoint vs full rebuild) peaked at **36,402** vs **37,704 MiB**
+      (**−1,302 MiB** below full rebuild). Largest end-of-turn readings were `36,114` vs
+      `35,960 MiB` MLX alive (+154 MiB) and `39,410` vs `39,284 MiB` process `now` (+126 MiB);
+      process lifetime peak was `41,079` vs `40,819 MiB` (+260 MiB).
+  - **Controlled split-prefill investigation (`examples/split_control.rs`, Turn 0 fixed from
+    the `BARZ_NO_CHECKPOINT=1` run, 72 short cases `4..16`: 24 withdrawn `n = 143..243`,
+    48 updated `n = 161..432`; `neither` reproduced `cp_off` with `0/72` diffs):**
+    `Qwen4Mlx::run` chunks only at `RUN_AT_ONCE = 2048` from each call's start plus final
+    decode `[1]`, so these short prompts have no interior `2048` boundary. Real
+    `Session::feed_saving` (`restore(K0)` and `restore(K0) + save(K1)`) matched clean unsaved
+    splits to `f32::to_bits` equality and identical generated tokens in both `q8` and `f32`.
+
+    | arm (`q8`, fixed Turn 0) | call lengths (`n = prompt`) | updates val right | updates retract/deny | updates strict fmt | withdrawn abs (leaked) | withdrawn retract/deny | total retract/deny |
+    |---|---|---:|---:|---:|---:|---:|---:|
+    | `neither` | `[n−1, 1]` | 47/48 | 2/48 | 44/48 | 24/24 (0) | 1/24 | 3/72 |
+    | `K0` (`70/71`) | `[K0, n−1−K0, 1]` | 47/48 | 2/48 | 44/48 | 24/24 (0) | 3/24 | 5/72 |
+    | `K1` (updates) | `[K1, n−1−K1, 1]` | 47/48 | 4/48 | 43/48 | — | — | — |
+    | `K0+K1` (updates) | `[K0, K1−K0, n−1−K1, 1]` | 45/48 | 4/48 | 42/48 | — | — | 7/72 (with `K0` wd) |
+    | `cut=24` | `[24, n−25, 1]` | 45/48 | 3/48 | 44/48 | 24/24 (0) | 2/24 | 5/72 |
+    | `cut=48` | `[48, n−49, 1]` | 44/48 | 9/48 | 38/48 | 24/24 (0) | 0/24 | 9/72 |
+    | `cut=90` | `[90, n−91, 1]` | 45/48 | 4/48 | 44/48 | 24/24 (0) | 1/24 | 5/72 |
+
+    What the table shows against splits: **every split arm retracts more in total than
+    `neither`** (`3/72` unsplit vs `5`, `7`, `5`, `9`, `5` across `K0`, `K0+K1`, `24`, `48`,
+    `90`), and value misses are `1, 1, 3, 3, 4, 4`, all on the implausible 600–949 °C
+    cooling-loop prompt (`updated-explicit-2`; the other 36 update prompts scored `36/36` in
+    every arm and withdrawn stayed `24/24` abstained, `0/24` leaked across all 5 arms,
+    confirmed with thousands-comma normalization on a withdrawn-only `split_control` rerun
+    recording raw answers via `BARZ_OUT` and matching `history_score`'s `0/24` on the paired
+    `cp_on`/`cp_off` runs). Because the 12 seeds
+    share templates, these counts are not an independent rate; case by case, movements go both
+    ways (`neither → K0` fixed `12, 15:updated-explicit-2` and `10:withdrawn-2` while flipping
+    `6, 9:updated-explicit-2` and `7, 8, 14:withdrawn-2`; adding `K1` on top of `K0` moved
+    `9:updated-explicit-2` to refusal and `4:updated-explicit-1`, `6:updated-neutral-1`,
+    `13:updated-explicit-2` from clean to retract/refusal).
+    - **Teacher-forced margins (`q8`, 21 discordant pairs):** `pos0 KL` is `0.00001–0.00098`
+      nats everywhere, and every first argmax difference occurs inside `<think>` at a small
+      margin (20 of 21 in `0.02–0.61` logits, e.g. `8:withdrawn-2` `K0` `0.0199`,
+      `10:withdrawn-2` `K0` `0.2408` in the opposite direction, `6:updated-neutral-1` `K0+K1`
+      `0.1790`).
+    - **Float32 matching splits (`MLX_ENABLE_TF32=0`, 4 discordant cases:
+      `6:updated-neutral-1`, `8:withdrawn-2`, `10:withdrawn-2`, `15:updated-explicit-2`):**
+      all four cases produced identical final answers across `neither`, `K0`, `K1`, and
+      `K0+K1` (`15:updated-explicit-2` retracted Turn 0's `417 °C` even in unsplit float32).
+      Seven of eight split comparisons had rounded `pos0 KL` `0.00000`, `max|d| <= 0.0001`,
+      and zero argmax diffs across all 152–370 generated tokens; `8:withdrawn-2` (`K0`) had
+      rounded `pos0 KL` `0.00000`, `max|d| = 0.2690`, one late `<think>` flip at `t = 102`
+      (`margin = 0.0637`), and an identical final answer. This weakens a shared carried-state fault explanation on these
+      cases (without excluding every state or `q8`-specific fault); what is proven bit for
+      bit is that `restore(K0) [+ save(K1)]` equals the same unsaved splits on the tested
+      cases.
+    - **`q8` cut-position probe (`8:withdrawn-2`, `n = 143`, 22 cuts `15..129`):** `pos0 KL`
+      against `neither` stayed `0.00009–0.00115` across all 22 cuts; cuts `65, 69, 70, 71, 72`
+      (with both parts above 64 rows, covering all four `cut % 4` residues) produced the same
+      rounded summary figures against `neither` (`pos0 KL = 0.00037`, `max|d| = 2.9501`,
+      `t = 22` `margin_split = 0.2545`; full logit vectors were not compared pairwise across
+      those cuts), whereas `64` (`[64, 78, 1]`, `0.00014`) and `95` (`[95, 47, 1]`,
+      `0.00099`) differed. The `64 → 65` transition on this prompt suggests shape-sensitive
+      arithmetic rather than identifying a specific MLX kernel (moving the cut also changes
+      the cache offset).
+  - At longer prompts (measured separately in the standalone experiment above), 4k restore
+    TTFT is **128–312 ms** (vs `7.1–8.0 s` rebuild) and 16k is **155–415 ms** (vs
+    `34.5–36.1 s` rebuild).
+  - `Expiry::NextTurn` remains the default on every cache; `Expiry::WhenFull` remains
+    available for non-checkpointing runtimes (LiteRT) or zero-replay workloads.
+  Measured at the commit adding this entry (`git log -S 'Adopted model-owned pre-passage' --
+  docs/decisions.md`) on the M5 Mac, idle: `BARZ_RETRIEVAL=1 cargo run --release -p barz-agent
+  --example history_bench -- BARZ_QWEN4_HF OUT 4 8192` (and `BARZ_THINKING=256` at `8448`;
+  paired check `4..16 8448 next-turn` with and without `BARZ_NO_CHECKPOINT=1`), scored by
+  `history_score`; split controls via `cargo run --release -p barz-agent --example
+  split_control -- BARZ_QWEN4_HF CP_OFF_JSONL q8` (and `f32` on the four discordant cases,
+  `probe 8:withdrawn-2` for the 22-cut sweep); end-to-end GPU tests
+  `provable run tests-gpu.barz-agent.qwen4_mlx_agent` and
+  `provable run tests-gpu.barz-gen.qwen4_mlx`.
 
 ## Quantization and conversion
 
@@ -1626,9 +1755,26 @@ is dropped. None is a gap in status.md until then.
   near its first line, and the whole conversation runs again. Saving the cache does not
   help (what is saved comes after the change). The saved cache's keys and values are also
   copied whole, which grows with the context. Reconsider.
-- **Prefix snapshots.** The prefix rule already reuses a cache; snapshots matter for
-  switching among several conversations, and for a cache that cannot be cut back (the item
-  above). Reconsider.
+- **Prefix snapshots.** The prefix rule already reuses a cache, and `Qwen4Mlx` now keeps one
+  cheap model-owned checkpoint for `NextTurn` retrieval expiry (2026-12-24, above). Multi-conversation
+  prefix snapshots remain open, as does **pre-passage checkpointing on LiteRT (`BundleLm`)**:
+  `BundleLm::save` copies every cache buffer and state whole, so `can_checkpoint()` stays
+  `false` there until measured whether copying beats a full re-read on Qwen4 LiteRT.
+- **Placeholder note where a removed `NextTurn` passage was.** Under `NextTurn` expiry, Qwen4
+  occasionally disowns a correct earlier answer because its retrieved source is no longer in
+  context — both with and without checkpoints (and in float32 unsplit). Decide whether
+  replacing expired passages with a short line (such as `"notes shown for this turn have been
+  removed"`) prevents unsupported retractions without hurting withdrawn-fact abstention.
+- **Canonical prefill scheduling (fixed absolute blocks with aligned saves, or padding
+  remainders to fixed row counts).** Restoring at an arbitrary `K` changes prefill row counts
+  and cache offsets relative to an unsplit rebuild (2026-12-24, above). To settle the cause
+  before changing scheduling, compare identical leading rows before the split at `64` and `65`,
+  locate the first operation that differs, and record what MLX actually dispatched. If
+  canonical scheduling is tried, decide whether chunking prefills on a fixed absolute grid
+  with aligned checkpoints (or padding remainders to fixed row counts) is worth its extra
+  replay/throughput cost for exact rebuild equivalence; any experiment must verify a real
+  non-zero restore (`K0 = 70` floors to `0` on a `256` grid) and compare rows after the split
+  boundary as well as before.
 - **A tensor-ops trait, MLX and ONNX.** Wait for a model that needs them.
 - **`barz diff`, and stages inside the decoder** (a conversion with intermediate outputs).
   Lockstep and the stages barz already sees cover most of it. Reconsider.

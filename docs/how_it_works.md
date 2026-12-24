@@ -380,15 +380,25 @@ format refuses on round 0 is dropped from the transcript and window so later tur
 
 `barz_gen::session::Session` keeps a `CausalLm`'s cache in step with the inputs it should
 hold: given the whole sequence wanted, it keeps the shared prefix (`context::plan`),
-truncates the rest (or, for a cache that cannot be cut back, runs the sequence again from
-its start), prefills all new inputs but the last and decodes the last for its logits.
-`Session::aside` runs a sequence apart, the cache saved before and put back after. If an
+truncates the rest (or, for a cache that cannot be cut back, restores a model-owned
+checkpoint if one lies inside the common prefix and leaves at least one input to decode, or
+otherwise runs the sequence again from its start), prefills all new inputs but the last and
+decodes the last for its logits. On a non-rewindable model whose `CausalLm::can_checkpoint`
+is true (currently `Qwen4Mlx`, which keeps one reference-counted `Option<Cache>` beside its
+live cache, restored and consumed by `truncate(k)`, cleared by `truncate(0)`, and
+round-tripped alongside the live cache by `save`/`restore`), `Session::feed_saving` and
+`Session::generate_with_checkpoint` accept a single `checkpoint_at` position so the model
+saves right before ephemeral passages in one feed pass. `Session` holds no saved cache of
+its own, so `Session<M>` stays `Send + Sync` whenever `M` is. `Session::aside` runs a
+sequence apart, the cache (and any checkpoint) saved before and put back after. A turn
+after history is trimmed, a changed system prompt, tools or thinking, or a turn after a
+runtime error still rebuilds in full on a non-rewindable cache. If an
 error happens past the first cache mutation (a failed prefill, decode, logits read, or
 `aside` restore), `Session` clears its metadata and empties the cache with `truncate(0)` on
 every runtime — costing one full re-read on the next turn (including on rewindable caches
 such as the phone) rather than risking a half-written cache; if `truncate(0)` itself fails,
 the session refuses reuse until a subsequent `truncate(0)` succeeds. Errors raised before
-any mutation (such as `ContextFull`) leave the cache as it was.
+any mutation (such as `ContextFull`) leave the cache and any checkpoint as they were.
 
 ## Generating a token
 
@@ -579,10 +589,15 @@ match before the turn enters the transcript or window), attached to the user mes
 `Part::Ephemeral` parts, and rendered last in the message joined by `"\n\n"` so the cache
 prefix before them stays intact. The transcript keeps them verbatim. By default
 (`Expiry::NextTurn`), past turns' ephemeral parts are dropped from the window on the next
-turn on every cache (`Rebuild::Changed`): a tail rebuild on Gemma 4, or a full rebuild on
-Qwen4 (~5 s at ~3.8k tokens on MLX). An application whose passages stay valid across turns
+turn on every cache (`Rebuild::Changed`): a tail rebuild on Gemma 4; on Qwen4 MLX
+(`can_checkpoint() == true`), round 0 computes the common prefix `K` before the turn's
+ephemeral passages from the settled window (reusing cached vision rows) and asks `Session`
+to checkpoint at `K`, so the next turn restores `K` and replays only the tail (~169–219 ms
+at ~2.5k tokens instead of 4.0–6.0 s); on non-rewindable runtimes without cheap checkpoints
+(LiteRT's `BundleLm`), dropping them reads the conversation again. An application whose
+passages stay valid across turns
 may instead override `Retriever::expiry` to `Expiry::WhenFull`, keeping past passages in the
-window while the conversation fits (~0.08 s on Qwen4 MLX) and dropping them first on
+window while the conversation fits (~83–85 ms on Qwen4 MLX) and dropping them first on
 overflow (`history::drop_ephemeral`, `Rebuild::Trimmed`) by `DropOldest`, `ShortenResults`,
 and as a fallback in `Agent` for custom strategies. Expiry removes a passage from later
 prompts, not from earlier model replies in the window or from the transcript.

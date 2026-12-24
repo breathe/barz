@@ -94,6 +94,14 @@ impl<M: CausalLm> Session<M> {
     /// with it, and returns the logits for the token after `wanted`. `wanted` must not be
     /// empty.
     pub fn feed(&mut self, wanted: &[Input]) -> Result<&[f32]> {
+        self.feed_saving(wanted, None)
+    }
+
+    /// [`Session::feed`], and on a non-rewindable model with [`CausalLm::can_checkpoint`],
+    /// asks the model to remember a single checkpoint at `checkpoint_at` (`0 < at <
+    /// wanted.len()`) before continuing through the rest of `wanted`. A later feed that parts
+    /// from the cache after that point restores the checkpoint instead of rebuilding from 0.
+    pub fn feed_saving(&mut self, wanted: &[Input], checkpoint_at: Option<usize>) -> Result<&[f32]> {
         self.ensure_healthy()?;
         if wanted.is_empty() {
             return Err(Error::Invalid("nothing to feed".into()));
@@ -107,26 +115,48 @@ impl<M: CausalLm> Session<M> {
         if self.logits.is_some() && self.inputs == wanted {
             return Ok(self.logits.as_deref().expect("checked"));
         }
-        let mut p = plan(&self.inputs, wanted);
-        // A cache that cannot be cut back is emptied instead, and everything run again.
+        let raw = plan(&self.inputs, wanted);
+        let mut p = raw;
+        // A cache that cannot be cut back either restores its checkpoint (if it lies within
+        // the common prefix and leaves at least one input to decode) or empties to 0.
         if p.rewind > 0 && !self.lm.rewindable() {
-            p = plan(&[], wanted);
-            p.rewind = self.inputs.len();
+            let keep = self
+                .lm
+                .checkpoint_position()
+                .filter(|&k| k > 0 && k <= raw.keep && k < wanted.len())
+                .unwrap_or(0);
+            p = Plan {
+                keep,
+                rewind: self.inputs.len() - keep,
+                prefill: wanted.len() - keep,
+            };
         }
         self.last_plan = None;
         self.logits = None;
         let run = (|| -> Result<Vec<f32>> {
             self.lm.truncate(p.keep)?;
             self.inputs.truncate(p.keep);
-            // Prefill all but the last new input; decode the last for its logits.
-            let new = &wanted[p.keep..];
-            let (body, last) = new.split_at(new.len() - 1);
-            if !body.is_empty() {
-                self.lm.prefill_inputs(body)?;
-                self.inputs.extend_from_slice(body);
+            if let Some(at) = checkpoint_at
+                && !self.lm.rewindable()
+                && self.lm.can_checkpoint()
+                && at > 0
+                && at < wanted.len()
+                && at >= self.inputs.len()
+            {
+                if at > self.inputs.len() {
+                    self.lm.prefill_inputs(&wanted[self.inputs.len()..at])?;
+                    self.inputs.extend_from_slice(&wanted[self.inputs.len()..at]);
+                }
+                self.lm.checkpoint()?;
             }
-            let logits = self.lm.decode_input(&last[0])?.to_vec();
-            self.inputs.push(last[0].clone());
+            // Prefill all remaining inputs but the last; decode the last for its logits.
+            let last_index = wanted.len() - 1;
+            if last_index > self.inputs.len() {
+                self.lm.prefill_inputs(&wanted[self.inputs.len()..last_index])?;
+                self.inputs.extend_from_slice(&wanted[self.inputs.len()..last_index]);
+            }
+            let logits = self.lm.decode_input(&wanted[last_index])?.to_vec();
+            self.inputs.push(wanted[last_index].clone());
             Ok(logits)
         })();
         match run {
@@ -186,6 +216,22 @@ impl<M: CausalLm> Session<M> {
         stop: &[TokenId],
         sampler: &mut SamplerState,
         constraint: &mut dyn Constraint,
+        on_token: impl FnMut(TokenId) -> bool,
+    ) -> Result<(Vec<TokenId>, Stop)> {
+        self.generate_with_checkpoint(prompt, None, max_tokens, stop, sampler, constraint, on_token)
+    }
+
+    /// [`Session::generate_with`], feeding `prompt` through [`Session::feed_saving`] with
+    /// `checkpoint_at` in a single pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_with_checkpoint(
+        &mut self,
+        prompt: &[Input],
+        checkpoint_at: Option<usize>,
+        max_tokens: usize,
+        stop: &[TokenId],
+        sampler: &mut SamplerState,
+        constraint: &mut dyn Constraint,
         mut on_token: impl FnMut(TokenId) -> bool,
     ) -> Result<(Vec<TokenId>, Stop)> {
         // The first token is chosen from the logits the prompt's last input gave; each one
@@ -194,7 +240,7 @@ impl<M: CausalLm> Session<M> {
         // a feed would have it: the cache holds every token generated, and a later turn
         // continues from here.
         let settings = sampler.sampler().clone();
-        let logits = self.feed(prompt)?;
+        let logits = self.feed_saving(prompt, checkpoint_at)?;
         let mut out = Vec::new();
         if max_tokens == 0 {
             return Ok((out, Stop::Length));

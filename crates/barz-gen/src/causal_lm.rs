@@ -139,15 +139,37 @@ pub trait CausalLm {
     /// The number of positions the cache holds now, which is the position of the next token.
     fn position(&self) -> usize;
 
-    /// Forgets every position from `position` on. Fails past [`CausalLm::position`].
+    /// Forgets every position from `position` on. Fails past [`CausalLm::position`]. On a
+    /// cache that cannot be cut back, `0` clears both the live cache and any checkpoint,
+    /// `self.position()` preserves any checkpoint, and the position reported by
+    /// [`CausalLm::checkpoint_position`] restores and consumes that checkpoint.
     fn truncate(&mut self, position: usize) -> Result<()>;
 
     /// Whether the cache can be cut back to any earlier position. One that cannot (a model
     /// with a state of fixed size, which each position overwrites) can only be emptied,
-    /// `truncate(0)`, or left as it is: a sequence that parts from what it holds is then run
-    /// again from its start.
+    /// `truncate(0)`, cut back to its saved checkpoint, or left as it is: a sequence that
+    /// parts from what it holds is then run again from its start or from its checkpoint.
     fn rewindable(&self) -> bool {
         true
+    }
+
+    /// Whether remembering one cache checkpoint via [`CausalLm::checkpoint`] is cheap and
+    /// supported. Non-rewindable runtimes whose save is a cheap reference clone (Qwen4 on
+    /// MLX) return `true`; rewindable caches and copy-based drivers stay `false`.
+    fn can_checkpoint(&self) -> bool {
+        false
+    }
+
+    /// Remembers the current cache as the lone checkpoint, replacing any earlier one (dropped
+    /// first), if [`CausalLm::can_checkpoint`] is true and the cache is non-empty. Returns
+    /// whether a checkpoint was stored.
+    fn checkpoint(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// The position of the currently held checkpoint, if any.
+    fn checkpoint_position(&self) -> Option<usize> {
+        None
     }
 
     /// The cache as it is, saved whole, to be put back later ([`CausalLm::restore`]) after
@@ -217,6 +239,18 @@ impl<M: CausalLm + ?Sized> CausalLm for Box<M> {
 
     fn rewindable(&self) -> bool {
         (**self).rewindable()
+    }
+
+    fn can_checkpoint(&self) -> bool {
+        (**self).can_checkpoint()
+    }
+
+    fn checkpoint(&mut self) -> Result<bool> {
+        (**self).checkpoint()
+    }
+
+    fn checkpoint_position(&self) -> Option<usize> {
+        (**self).checkpoint_position()
     }
 
     fn save(&mut self) -> Result<Option<Saved>> {

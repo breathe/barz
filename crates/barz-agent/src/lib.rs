@@ -575,6 +575,11 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
         &self.session
     }
 
+    /// The session back, its cache as the agent left it.
+    pub fn into_session(self) -> Session<M> {
+        self.session
+    }
+
     /// Runs the user's turn: `text` and `images` (placed before the text), to the model's
     /// answer, calling tools on the way. `on_event` sees each [`Event`] as it happens.
     pub fn send(&mut self, text: &str, images: &[Image], on_event: impl FnMut(&Event)) -> Result<Reply, Error> {
@@ -640,6 +645,15 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 round,
                 inputs: prompt.len(),
             });
+            // On round 0 of a turn carrying `NextTurn` ephemeral passages on a non-rewindable
+            // model with cheap checkpoints (Qwen4 on MLX), compute the common prefix `K`
+            // before the passages from the settled window so the next turn restores `K`
+            // instead of rebuilding the whole conversation from position 0.
+            let checkpoint_at = if round == 0 && !self.session.lm().rewindable() && self.session.lm().can_checkpoint() {
+                self.pre_passage_prefix(&prompt)?
+            } else {
+                None
+            };
             // The tools' grammar, if their calls are held to it, and whatever else the
             // format holds a turn to (a bound on its thinking), with tools or without.
             let constrained: &[Tool] = match self.options.constrain_tools {
@@ -660,8 +674,9 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             let mut thought = String::new();
             let begun = std::time::Instant::now();
             let mut first = None;
-            let (out, stop) = self.session.generate_with(
+            let (out, stop) = self.session.generate_with_checkpoint(
                 &prompt,
+                checkpoint_at,
                 self.options.max_tokens,
                 format.stop(),
                 &mut self.sampler,
@@ -834,6 +849,38 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
             false => Err(Error::DoesNotFit { needed, max }),
         }
     }
+
+    /// Common prefix length between the settled window with and without the turn in
+    /// progress's `NextTurn` ephemeral passages (`None` when there are none). Vision
+    /// embeddings are already cached inside `self.format` from `fit()`, so the extra render
+    /// reuses them without re-encoding.
+    fn pre_passage_prefix(&mut self, prompt: &[Input]) -> Result<Option<usize>, Error> {
+        let Some(last) = self.window.last() else {
+            return Ok(None);
+        };
+        if last.expiry != Expiry::NextTurn {
+            return Ok(None);
+        }
+        let has_ephemeral = match &last.message.content {
+            Content::Parts(parts) => parts.iter().any(|p| matches!(p, Part::Ephemeral(_))),
+            Content::Text(_) | Content::None => false,
+        };
+        if !has_ephemeral {
+            return Ok(None);
+        }
+        let mut without = self.window.clone();
+        if let Some(entry) = without.last_mut()
+            && let Content::Parts(parts) = &mut entry.message.content
+        {
+            parts.retain(|p| !matches!(p, Part::Ephemeral(_)));
+        }
+        let media: Vec<Media> = without.iter().flat_map(|e| &e.media).cloned().collect();
+        let plain = self
+            .format
+            .prompt(&shown(&self.system, &self.settings, &without), &media)?;
+        let k = plain.iter().zip(prompt).take_while(|(a, b)| a == b).count();
+        Ok((k > 0 && k < prompt.len()).then_some(k))
+    }
 }
 
 /// The conversation of `window`'s messages after the system prompt.
@@ -856,20 +903,28 @@ mod tests {
     #[derive(Debug)]
     struct Echo {
         cache: Vec<Input>,
+        checkpoint: Option<Vec<Input>>,
         max: usize,
         script: Vec<TokenId>,
         logits: Vec<f32>,
         rewindable: bool,
+        checkpoints: bool,
+        checkpoint_calls: usize,
+        decode_input_calls: usize,
     }
 
     impl Echo {
         fn new(max: usize, script: Vec<TokenId>) -> Self {
             Echo {
                 cache: Vec::new(),
+                checkpoint: None,
                 max,
                 script,
                 logits: Vec::new(),
                 rewindable: true,
+                checkpoints: false,
+                checkpoint_calls: 0,
+                decode_input_calls: 0,
             }
         }
     }
@@ -887,8 +942,49 @@ mod tests {
         fn rewindable(&self) -> bool {
             self.rewindable
         }
+        fn can_checkpoint(&self) -> bool {
+            self.checkpoints
+        }
+        fn checkpoint(&mut self) -> LmResult<bool> {
+            self.checkpoint_calls += 1;
+            if !self.checkpoints || self.cache.is_empty() {
+                return Ok(false);
+            }
+            self.checkpoint = None;
+            self.checkpoint = Some(self.cache.clone());
+            Ok(true)
+        }
+        fn checkpoint_position(&self) -> Option<usize> {
+            self.checkpoint.as_ref().map(Vec::len)
+        }
+        fn save(&mut self) -> LmResult<Option<causal_lm::Saved>> {
+            Ok(self
+                .checkpoints
+                .then(|| causal_lm::Saved(Box::new((self.cache.clone(), self.checkpoint.clone())))))
+        }
+        fn restore(&mut self, saved: &causal_lm::Saved) -> LmResult<()> {
+            let (cache, checkpoint) = saved
+                .0
+                .downcast_ref::<(Vec<Input>, Option<Vec<Input>>)>()
+                .expect("Echo saved");
+            self.cache = cache.clone();
+            self.checkpoint = checkpoint.clone();
+            Ok(())
+        }
         fn truncate(&mut self, position: usize) -> LmResult<()> {
-            if !self.rewindable && position > 0 && position < self.cache.len() {
+            if position == self.cache.len() {
+                return Ok(());
+            }
+            if !self.rewindable {
+                if position == 0 {
+                    self.cache.clear();
+                    self.checkpoint = None;
+                    return Ok(());
+                }
+                if self.checkpoint.as_ref().is_some_and(|cp| cp.len() == position) {
+                    self.cache = self.checkpoint.take().expect("checked");
+                    return Ok(());
+                }
                 return Err(causal_lm::Error::Invalid("cache cannot be cut back".into()));
             }
             self.cache.truncate(position);
@@ -898,8 +994,16 @@ mod tests {
             self.cache.extend(Input::tokens(tokens));
             Ok(())
         }
+        fn prefill_inputs(&mut self, inputs: &[Input]) -> LmResult<()> {
+            self.cache.extend_from_slice(inputs);
+            Ok(())
+        }
         fn decode(&mut self, token: TokenId) -> LmResult<&[f32]> {
-            self.cache.push(Input::Token(token));
+            self.decode_input(&Input::Token(token))
+        }
+        fn decode_input(&mut self, input: &Input) -> LmResult<&[f32]> {
+            self.decode_input_calls += 1;
+            self.cache.push(input.clone());
             // The next scripted token: the count of tokens past the last 1 (a turn's start).
             let since = self.cache.iter().rev().take_while(|i| i.token() != Some(1)).count();
             let next = self.script.get(since).copied().unwrap_or(15);
@@ -1784,5 +1888,311 @@ mod tests {
             Content::Parts(vec![Part::Text("one".into())]),
             "stateful switch to WhenFull on turn 2 must not preserve turn 1's NextTurn passage"
         );
+    }
+
+    #[test]
+    fn agent_checkpoints_pre_passage_prefix_reuses_media_and_survives_tool_aside() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        // Format placing cached image embeddings before text and ephemeral parts, counting
+        // both prompt renders and vision encoder invocations.
+        #[derive(Debug)]
+        struct MediaFormat {
+            prompt_calls: Rc<Cell<usize>>,
+            encoder_calls: Rc<Cell<usize>>,
+            cache: HashMap<usize, Arc<[f32]>>,
+            call_once: Cell<bool>,
+        }
+        impl Format for MediaFormat {
+            fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error> {
+                self.prompt_calls.set(self.prompt_calls.get() + 1);
+                let mut out = Vec::new();
+                let mut m_idx = 0;
+                for m in &conversation.messages {
+                    out.push(Input::Token(1));
+                    if let Some(written) = &m.written {
+                        out.extend(Input::tokens(written));
+                        continue;
+                    }
+                    match &m.content {
+                        Content::None => {}
+                        Content::Text(t) => out.extend(t.bytes().map(|b| Input::Token(8 + u32::from(b % 7)))),
+                        Content::Parts(parts) => {
+                            let mut first_eph = true;
+                            for p in parts {
+                                match p {
+                                    Part::Image => {
+                                        let Media::Image(img) = &media[m_idx] else {
+                                            panic!("expected image");
+                                        };
+                                        m_idx += 1;
+                                        let key = img.pixels.as_ptr() as usize;
+                                        let emb = self.cache.entry(key).or_insert_with(|| {
+                                            self.encoder_calls.set(self.encoder_calls.get() + 1);
+                                            Arc::from([img.width as f32, img.height as f32])
+                                        });
+                                        out.push(Input::Embedding(emb.clone(), None));
+                                    }
+                                    Part::Video | Part::Audio => unreachable!(),
+                                    Part::Text(t) => {
+                                        out.extend(t.bytes().map(|b| Input::Token(8 + u32::from(b % 7))));
+                                    }
+                                    Part::Ephemeral(t) => {
+                                        if first_eph {
+                                            out.push(Input::Token(7));
+                                            first_eph = false;
+                                        }
+                                        out.extend(t.bytes().map(|b| Input::Token(8 + u32::from(b % 7))));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                out.push(Input::Token(1));
+                Ok(out)
+            }
+            fn stop(&self) -> &[TokenId] {
+                Bytes.stop()
+            }
+            fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+                Bytes.grammar(tools)
+            }
+            fn text(&self, tokens: &[TokenId]) -> String {
+                Bytes.text(tokens)
+            }
+            fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+                if self.call_once.replace(false) {
+                    return Ok(Response {
+                        content: String::new(),
+                        reasoning: None,
+                        tool_calls: vec![barz_gen::chat::ToolCall {
+                            id: None,
+                            name: "ping".into(),
+                            arguments: Some(serde_json::Map::new()),
+                        }],
+                    });
+                }
+                Bytes.read(tokens)
+            }
+            fn written(&self, tokens: &[TokenId]) -> Result<Option<Vec<TokenId>>, Error> {
+                Ok(Some(tokens.to_vec()))
+            }
+        }
+
+        let prompt_calls = Rc::new(Cell::new(0));
+        let encoder_calls = Rc::new(Cell::new(0));
+        let mut lm = Echo::new(200, vec![2, 3, 4]);
+        lm.rewindable = false;
+        lm.checkpoints = true;
+        let mut agent = Agent::new(
+            lm,
+            MediaFormat {
+                prompt_calls: prompt_calls.clone(),
+                encoder_calls: encoder_calls.clone(),
+                cache: HashMap::new(),
+                call_once: Cell::new(true),
+            },
+            AgentOptions {
+                max_tokens: 8,
+                ..AgentOptions::default()
+            },
+        )
+        .unwrap();
+        agent.tool_asking(
+            serde_json::json!({"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}),
+            |_, ask| {
+                // Run a side question through Session::aside; outer checkpoint must survive.
+                let _ = ask.ask("side", &[], 2).unwrap();
+                serde_json::json!({"ok": true})
+            },
+        );
+        let mut turn_num = 0usize;
+        agent.retriever(retriever_fn(move |_, _| {
+            turn_num += 1;
+            Ok(if turn_num == 1 {
+                vec!["ephemeral passage one".into()]
+            } else {
+                Vec::new()
+            })
+        }));
+
+        let photo = Media::Image(Image {
+            width: 2,
+            height: 2,
+            pixels: Arc::from(vec![0u8; 12]),
+        });
+        let decodes_before = agent.session().lm().decode_input_calls;
+        let reply1 = agent.send_with("look", &[photo], |_| ()).unwrap();
+        assert_eq!(reply1.tool_calls, 1);
+        // Vision encoder ran once across fit + pre_passage_prefix + tool round.
+        assert_eq!(encoder_calls.get(), 1, "extra render must reuse cached image rows");
+        // Round 0 prompt was decoded once (1 for round-0 prompt + 4 generated tokens,
+        // + 3 for ask.ask("side", 2), + 1 for round-1 prompt + 4 generated tokens = 13 total;
+        // a double feed on round 0 would add an extra decode_input).
+        assert_eq!(agent.session().lm().decode_input_calls - decodes_before, 13);
+        assert_eq!(agent.session().lm().checkpoint_calls, 1);
+        let k1 = agent
+            .session()
+            .lm()
+            .checkpoint_position()
+            .expect("checkpoint survived tool round and aside");
+        // Media sits strictly before K: [Token(1), Embedding, 'l', 'o', 'o', 'k'] => len 6.
+        assert!(
+            matches!(agent.session().inputs()[1], Input::Embedding(..)) && k1 >= 6,
+            "media must precede K={k1}"
+        );
+
+        // Turn 2 (no passages): restores K1 instead of rebuilding from 0.
+        let mut rebuilt = None;
+        agent
+            .send("follow up", &[], |ev| {
+                if let Event::ContextRebuilt {
+                    reason,
+                    kept,
+                    prefilled,
+                } = ev
+                {
+                    rebuilt = Some((*reason, *kept, *prefilled));
+                }
+            })
+            .unwrap();
+        assert_eq!(rebuilt.map(|(r, k, _)| (r, k)), Some((Rebuild::Changed, k1)));
+        assert_eq!(agent.session().lm().checkpoint_position(), None, "consumed on turn 2");
+
+        // Turn 3 with Expiry::WhenFull: must NOT checkpoint or do an extra render.
+        let cp_before = agent.session().lm().checkpoint_calls;
+        agent.retriever(when_full_retriever(|_, _| Ok(vec!["retained note".into()])));
+        agent.send("when full", &[], |_| ()).unwrap();
+        assert_eq!(agent.session().lm().checkpoint_calls, cp_before);
+
+        // Turn 4 after system change: falls back cleanly to kept == 0 full rebuild.
+        agent.retriever(retriever_fn(|_, _| Ok(vec!["short note".into()])));
+        agent.send("save again", &[], |_| ()).unwrap();
+        assert!(agent.session().lm().checkpoint_position().is_some());
+        agent.retriever(retriever_fn(|_, _| Ok(Vec::new())));
+        agent.system("new system prompt");
+        let mut rebuilt4 = None;
+        agent
+            .send("after system change", &[], |ev| {
+                if let Event::ContextRebuilt { kept, .. } = ev {
+                    rebuilt4 = Some(*kept);
+                }
+            })
+            .unwrap();
+        assert_eq!(rebuilt4, Some(0));
+        assert_eq!(agent.session().lm().checkpoint_position(), None);
+    }
+
+    #[test]
+    fn agent_skips_checkpoint_and_extra_render_on_rewindable_and_non_checkpointing_models() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Debug)]
+        struct CountingBytes(Rc<Cell<usize>>);
+        impl Format for CountingBytes {
+            fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error> {
+                self.0.set(self.0.get() + 1);
+                Bytes.prompt(conversation, media)
+            }
+            fn stop(&self) -> &[TokenId] {
+                Bytes.stop()
+            }
+            fn grammar(&self, tools: &[Tool]) -> Result<Option<Box<dyn Constraint>>, Error> {
+                Bytes.grammar(tools)
+            }
+            fn text(&self, tokens: &[TokenId]) -> String {
+                Bytes.text(tokens)
+            }
+            fn read(&self, tokens: &[TokenId]) -> Result<Response, Error> {
+                Bytes.read(tokens)
+            }
+        }
+
+        // Compare prompt call counts against a plain non-retrieval turn on rewindable (Gemma 4)
+        // and non-rewindable without can_checkpoint (LiteRT BundleLm).
+        for (rewindable, checkpoints) in [(true, false), (false, false)] {
+            let count_plain = Rc::new(Cell::new(0));
+            let mut lm1 = Echo::new(200, vec![2, 3, 4]);
+            lm1.rewindable = rewindable;
+            lm1.checkpoints = checkpoints;
+            let mut a1 = Agent::new(
+                lm1,
+                CountingBytes(count_plain.clone()),
+                AgentOptions {
+                    max_tokens: 8,
+                    ..AgentOptions::default()
+                },
+            )
+            .unwrap();
+            a1.send("hello", &[], |_| ()).unwrap();
+
+            let count_ret = Rc::new(Cell::new(0));
+            let mut lm2 = Echo::new(200, vec![2, 3, 4]);
+            lm2.rewindable = rewindable;
+            lm2.checkpoints = checkpoints;
+            let mut a2 = Agent::new(
+                lm2,
+                CountingBytes(count_ret.clone()),
+                AgentOptions {
+                    max_tokens: 8,
+                    ..AgentOptions::default()
+                },
+            )
+            .unwrap();
+            a2.retriever(retriever_fn(|_, _| Ok(vec!["passage".into()])));
+            a2.send("hello", &[], |_| ()).unwrap();
+
+            assert_eq!(a2.session().lm().checkpoint_calls, 0);
+            assert_eq!(
+                count_ret.get(),
+                count_plain.get(),
+                "no extra render when can_checkpoint is false (rewindable={rewindable})"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_withdrawn_passage_ab_restores_identical_cache_state() {
+        let run = |passage: &'static str| -> (usize, Vec<Input>) {
+            let mut lm = Echo::new(200, vec![2, 3, 4]);
+            lm.rewindable = false;
+            lm.checkpoints = true;
+            let mut agent = Agent::new(
+                lm,
+                WrittenBytes,
+                AgentOptions {
+                    max_tokens: 8,
+                    ..AgentOptions::default()
+                },
+            )
+            .unwrap();
+            let mut step = 0;
+            agent.retriever(retriever_fn(move |_, _| {
+                step += 1;
+                Ok(if step == 1 { vec![passage.into()] } else { Vec::new() })
+            }));
+            agent.send("first question", &[], |_| ()).unwrap();
+            let mut kept = 0;
+            agent
+                .send("second question", &[], |ev| {
+                    if let Event::ContextRebuilt { kept: k, .. } = ev {
+                        kept = *k;
+                    }
+                })
+                .unwrap();
+            (kept, agent.session().lm().cache.clone())
+        };
+        let (ka, cache_a) = run("secret alpha 1111");
+        let (kb, cache_b) = run("completely different secret beta 9999999");
+        assert!(
+            ka > 0 && ka == kb,
+            "both must restore the same pre-passage K ({ka} vs {kb})"
+        );
+        assert_eq!(cache_a, cache_b, "restored cache holds no trace of withdrawn passage");
     }
 }

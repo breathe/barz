@@ -130,6 +130,14 @@ fn main() {
     let dir = PathBuf::from(args.next().expect(usage));
     let transcript = std::fs::read_to_string(args.next().expect(usage)).unwrap();
     let history = args.next().expect(usage);
+    let header: Value =
+        serde_json::from_str(transcript.lines().next().expect("a transcript")).expect("transcript settings");
+    if header["settings"]["retrieval"].as_bool() == Some(true) {
+        eprintln!(
+            "history_replay does not support retrieval transcripts (independent cases and model-owned checkpoints); use history_score instead"
+        );
+        std::process::exit(1);
+    }
     let tokenizer = ["tokenizer.json", "tokenizer-compat/tokenizer.json"]
         .iter()
         .find_map(|name| std::fs::read(dir.join(name)).ok())

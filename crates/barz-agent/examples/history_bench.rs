@@ -30,7 +30,9 @@
 //! call brings back, and asks later for a row of it that no answer named. `BARZ_RETRIEVAL=1`
 //! runs the retrieval expiry scenario instead (`next-turn,when-full`, alternated per seed:
 //! ~2.5k-token post-retrieval TTFT, withdrawn unasked-for facts, and contradictory updates,
-//! each independent case in a fresh session). macOS only.
+//! each independent case in a fresh session). `BARZ_NO_CHECKPOINT` disables model-owned
+//! pre-passage checkpoints (`Within::can_checkpoint` returns false) for paired comparisons.
+//! macOS only.
 
 #[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
 fn main() {
@@ -61,6 +63,7 @@ fn main() {
     struct Within<'a> {
         lm: &'a mut Box<dyn CausalLm>,
         max: usize,
+        allow_checkpoint: bool,
         rounds: Rc<RefCell<Vec<Round>>>,
     }
 
@@ -104,6 +107,21 @@ fn main() {
         }
         fn rewindable(&self) -> bool {
             self.lm.rewindable()
+        }
+        fn can_checkpoint(&self) -> bool {
+            self.allow_checkpoint && self.lm.can_checkpoint()
+        }
+        fn checkpoint(&mut self) -> LmResult<bool> {
+            if !self.allow_checkpoint {
+                return Ok(false);
+            }
+            self.lm.checkpoint()
+        }
+        fn checkpoint_position(&self) -> Option<usize> {
+            if !self.allow_checkpoint {
+                return None;
+            }
+            self.lm.checkpoint_position()
         }
         fn save(&mut self) -> LmResult<Option<Saved>> {
             self.lm.save()
@@ -212,13 +230,17 @@ fn main() {
         }
     }
 
-    /// What MLX holds in arrays alive and in freed ones it keeps, and the process in all, in
-    /// MiB: read between turns, when nothing runs.
+    /// Memory readings in MiB: end-of-turn MLX alive/kept and process footprint (`now`),
+    /// MLX peak since the last `reset_peak_memory()` (`peak`, capturing in-turn peaks while a
+    /// checkpoint and live cache coexist), and process lifetime peak (`process_peak`).
     fn memory() -> Value {
+        let proc = barz_testing::memory();
         json!({
             "alive": barz_mlx::active_memory() >> 20,
             "kept": barz_mlx::kept_memory() >> 20,
-            "process": barz_testing::memory().now >> 20,
+            "peak": barz_mlx::peak_memory() >> 20,
+            "process": proc.now >> 20,
+            "process_peak": proc.peak >> 20,
         })
     }
 
@@ -469,6 +491,7 @@ fn main() {
     let positions: usize = args.next().map_or(4096, |n| n.parse().expect(usage));
     let only = args.next();
     let named_rows = std::env::var_os("BARZ_NAMED_ROWS").is_some();
+    let allow_checkpoint = std::env::var_os("BARZ_NO_CHECKPOINT").is_none();
     let thinking: Option<usize> = std::env::var("BARZ_THINKING").ok().map(|n| n.parse().expect("tokens"));
     let max_tokens = 256 + thinking.unwrap_or(0);
     let bundle = dir.is_file().then(|| Bundle::open(&dir).unwrap());
@@ -561,6 +584,7 @@ fn main() {
             let within = Within {
                 lm: &mut lm,
                 max,
+                allow_checkpoint,
                 rounds,
             };
             let mut warm = Agent::new(
@@ -745,6 +769,7 @@ fn main() {
                 "model": dir.file_name().map(|name| name.to_string_lossy()),
                 "max_tokens": max_tokens,
                 "thinking": thinking,
+                "checkpoints": allow_checkpoint,
                 "histories": policies.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
                 "cases": sample_cases.len(),
                 "turns": turns_per_run,
@@ -768,6 +793,7 @@ fn main() {
                     let within = Within {
                         lm: &mut lm,
                         max,
+                        allow_checkpoint,
                         rounds: rounds.clone(),
                     };
                     let mut agent = Agent::new(
@@ -795,6 +821,7 @@ fn main() {
                         let mut thought = String::new();
                         let mut first_token_ms: Option<f64> = None;
                         let mut trimmed = false;
+                        barz_mlx::reset_peak_memory();
                         let send_start = Instant::now();
                         let reply = agent.send(&step.user, &[], |event| {
                             let mut events = events.borrow_mut();
@@ -872,6 +899,18 @@ fn main() {
                             .into_iter()
                             .map(|r| json!({"kept": r.kept, "given": r.given, "written": r.written}))
                             .collect();
+                        if expiry == Expiry::NextTurn
+                            && agent.session().lm().can_checkpoint()
+                            && step.asked.is_some()
+                            && answer.is_some()
+                        {
+                            let kept = cache.first().and_then(|r| r["kept"].as_u64()).unwrap_or(0);
+                            assert!(
+                                kept > 0,
+                                "{name} conv {c} case {} turn {local_turn}: expected checkpoint restore (kept > 0), got {cache:?}",
+                                case.name
+                            );
+                        }
                         write(json!({
                             "history": name,
                             "positions": max,
@@ -978,6 +1017,7 @@ fn main() {
             let within = Within {
                 lm: &mut lm,
                 max,
+                allow_checkpoint,
                 rounds: rounds.clone(),
             };
             let mut agent = Agent::new(within, format, options).unwrap();
@@ -1041,6 +1081,7 @@ fn main() {
             let begun = Instant::now();
             for (turn, (text, asked)) in turns(c, longer, leak_tests).into_iter().enumerate() {
                 let mut thought = String::new();
+                barz_mlx::reset_peak_memory();
                 let reply = agent.send(&text, &[], |event| {
                     let mut events = events.borrow_mut();
                     // A thought comes in pieces, before the answer or the calls.

@@ -559,8 +559,18 @@ pub struct Qwen4Mlx {
     eps: f32,
     max_positions: usize,
     cache: Option<Cache>,
+    /// One cheap reference-counted checkpoint (at most one), restored and consumed by
+    /// `truncate(checkpoint.position)` and cleared by `truncate(0)`.
+    checkpoint: Option<Cache>,
     position: usize,
     logits: Vec<f32>,
+}
+
+/// What [`Qwen4Mlx::save`] holds: both the live cache and any checkpoint, so `Session::aside`
+/// round-trips both without checkpoint bookkeeping of its own.
+struct SavedQwen4 {
+    cache: Option<Cache>,
+    checkpoint: Option<Cache>,
 }
 
 impl Qwen4Mlx {
@@ -912,6 +922,7 @@ impl Qwen4Mlx {
             eps: float(&text["rms_norm_eps"], "rms_norm_eps")? as f32,
             max_positions: options.max_positions,
             cache: None,
+            checkpoint: None,
             position: 0,
             logits: Vec::new(),
         };
@@ -1587,39 +1598,72 @@ impl CausalLm for Qwen4Mlx {
         self.position
     }
 
-    /// To the start, or where it is: the linear layers' state holds no earlier position.
+    /// To the start, to the saved checkpoint's position (consuming it), or where it is: the
+    /// linear layers' state holds no other earlier position.
     fn truncate(&mut self, position: usize) -> Result<()> {
         if position == self.position {
             return Ok(());
         }
-        if position != 0 {
-            return Err(invalid(format!(
-                "Qwen4's cache is cut back only to its start, not to {position} of {}",
-                self.position
-            )));
+        if position == 0 {
+            self.cache = None;
+            self.checkpoint = None;
+            self.position = 0;
+            return Ok(());
         }
-        self.cache = None;
-        self.position = 0;
-        Ok(())
+        if self.checkpoint.as_ref().is_some_and(|c| c.position == position) {
+            let cp = self.checkpoint.take().expect("checked");
+            self.cache = Some(cp);
+            self.position = position;
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "Qwen4's cache is cut back only to its start or its checkpoint, not to {position} of {}",
+            self.position
+        )))
     }
 
     fn rewindable(&self) -> bool {
         false
     }
 
+    fn can_checkpoint(&self) -> bool {
+        true
+    }
+
+    fn checkpoint(&mut self) -> Result<bool> {
+        // Drop any earlier checkpoint first so two never coexist here.
+        self.checkpoint = None;
+        if let Some(cache) = &self.cache {
+            barz_mlx::eval(&cache.arrays()).map_err(runtime)?;
+            self.checkpoint = Some(cache.clone());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn checkpoint_position(&self) -> Option<usize> {
+        self.checkpoint.as_ref().map(|c| c.position)
+    }
+
     /// The cache's arrays themselves, not copies: what is run after makes arrays of its
-    /// own, and these stay as they are.
+    /// own, and these stay as they are. Includes any checkpoint so `Session::aside`
+    /// round-trips both.
     fn save(&mut self) -> Result<Option<Saved>> {
-        Ok(Some(Saved(Box::new(self.cache.clone()))))
+        Ok(Some(Saved(Box::new(SavedQwen4 {
+            cache: self.cache.clone(),
+            checkpoint: self.checkpoint.clone(),
+        }))))
     }
 
     fn restore(&mut self, saved: &Saved) -> Result<()> {
         let saved = saved
             .0
-            .downcast_ref::<Option<Cache>>()
+            .downcast_ref::<SavedQwen4>()
             .ok_or_else(|| invalid("a saved cache that is not this model's"))?;
-        self.cache = saved.clone();
-        self.position = saved.as_ref().map_or(0, |c| c.position);
+        self.cache = saved.cache.clone();
+        self.checkpoint = saved.checkpoint.clone();
+        self.position = saved.cache.as_ref().map_or(0, |c| c.position);
         Ok(())
     }
 

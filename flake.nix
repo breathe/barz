@@ -259,6 +259,10 @@
                 "BARZ_QWEN4_BUNDLE"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
               ];
+              "barz-agent.qwen4_mlx_agent" = mac [
+                "BARZ_QWEN4_HF"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+              ];
               "barz-camera.session" = [
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
