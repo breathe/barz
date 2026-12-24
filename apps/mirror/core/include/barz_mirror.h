@@ -35,10 +35,14 @@ enum {
 
 // One processed overlay frame. `rgb` has `height_patches * width_patches * 3` bytes;
 // `similarity` has `height_patches * width_patches` bytes when `has_query` is true (else
-// NULL and `similarity_len == 0`). Both pointers stay valid until the next call on the handle.
+// NULL and `similarity_len == 0`); `feature_change` has `height_patches * width_patches`
+// bytes when `has_feature_change` is true (only when trails are enabled, unselected, same
+// grid as previous frame, and within 500 ms capture gap; else NULL and 0). All pointers
+// stay valid until the next call on the handle.
 typedef struct BarzMirrorOverlay {
     uint64_t frame_id;
     uint64_t capture_ns;
+    uint64_t effect_generation;
     size_t src_width;
     size_t src_height;
     size_t height_patches;
@@ -46,6 +50,7 @@ typedef struct BarzMirrorOverlay {
     bool mirrored;
     bool basis_ready;
     bool has_query;
+    bool has_feature_change;
     size_t selected_py;
     size_t selected_px;
     float selected_u;
@@ -57,6 +62,8 @@ typedef struct BarzMirrorOverlay {
     size_t rgb_len;
     const uint8_t *similarity;
     size_t similarity_len;
+    const uint8_t *feature_change;
+    size_t feature_change_len;
 } BarzMirrorOverlay;
 
 // Opens DINOv3 ViT-S/16 from `weights_dir` (local directory holding config.json,
@@ -140,6 +147,10 @@ void barz_mirror_reset_basis(BarzMirror *mirror);
 // Enables or disables temporal EMA smoothing (off by default; alpha = 0.4 when enabled).
 // Always clears EMA history on any state change.
 void barz_mirror_set_smoothing(BarzMirror *mirror, bool enabled);
+
+// Enables or disables GPU feature-change (`1 - cos`) computation for unselected trails.
+// Off by default so disabled trails incur zero extra GPU work.
+void barz_mirror_set_trails(BarzMirror *mirror, bool enabled);
 
 // Current process physical memory footprint in bytes (0 if unavailable on this platform).
 uint64_t barz_mirror_memory_bytes(void);

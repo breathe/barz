@@ -84,10 +84,17 @@ func copyOverlay(_ raw: BarzMirrorOverlay, revision: UInt64) -> OverlaySnapshot 
     } else {
         sim = []
     }
+    let change: [UInt8]
+    if raw.has_feature_change, let p = raw.feature_change, raw.feature_change_len > 0 {
+        change = Array(UnsafeBufferPointer(start: p, count: raw.feature_change_len))
+    } else {
+        change = []
+    }
     return OverlaySnapshot(
         revision: revision,
         frameId: raw.frame_id,
         captureNs: raw.capture_ns,
+        effectGeneration: raw.effect_generation,
         srcWidth: raw.src_width,
         srcHeight: raw.src_height,
         heightPatches: raw.height_patches,
@@ -95,6 +102,7 @@ func copyOverlay(_ raw: BarzMirrorOverlay, revision: UInt64) -> OverlaySnapshot 
         mirrored: raw.mirrored,
         basisReady: raw.basis_ready,
         hasQuery: raw.has_query,
+        hasFeatureChange: raw.has_feature_change,
         selectedPy: raw.selected_py,
         selectedPx: raw.selected_px,
         selectedU: raw.selected_u,
@@ -103,7 +111,8 @@ func copyOverlay(_ raw: BarzMirrorOverlay, revision: UInt64) -> OverlaySnapshot 
         peakPx: raw.peak_px,
         modelMs: raw.model_ms,
         rgb: rgb,
-        similarity: sim
+        similarity: sim,
+        featureChange: change
     )
 }
 
@@ -121,6 +130,14 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     @Published var smoothingEnabled: Bool = false {
         didSet { setSmoothingOnWorker(smoothingEnabled) }
     }
+    /// Region-similarity / feature-change trails are OFF by default (zero extra GPU work while off)
+    /// and automatically paused whenever macOS Reduce Motion is enabled.
+    @Published var trailsEnabled: Bool = false {
+        didSet { applyEffectsState() }
+    }
+    @Published private(set) var reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        didSet { applyEffectsState() }
+    }
     @Published var hud = HudSnapshot()
     @Published var weightsPath: String?
 
@@ -133,6 +150,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     // (required because MLX binds its GPU stream to one OS pthread).
     private let inferenceWorker = DedicatedWorkerThread(name: "org.barz.mirror.inference")
     private let captureQueue = DispatchQueue(label: "org.barz.mirror.capture", qos: .userInteractive)
+    private var reduceMotionObserver: NSObjectProtocol?
 
     // Worker-thread-only handle box (allows `deinit` to close the handle on `inferenceWorker`
     // without forming a weak reference to `self` during deallocation).
@@ -162,9 +180,20 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             latestOverlaySlot: latestOverlaySlot
         )
         super.init()
+        reduceMotionObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        }
     }
 
     deinit {
+        if let obs = reduceMotionObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            reduceMotionObserver = nil
+        }
         hudTimer?.invalidate()
         hudTimer = nil
         captureSession?.stopRunning()
@@ -650,6 +679,29 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         inferenceWorker.async { [weak self] in
             guard let self = self, let handle = self.handleBox.ptr else { return }
             barz_mirror_set_smoothing(handle, enabled)
+        }
+    }
+
+    private func applyEffectsState() {
+        let effectiveTrails = trailsEnabled && !reduceMotion
+        renderer?.trailsEnabled = effectiveTrails
+        setTrailsOnWorker(effectiveTrails)
+    }
+
+    /// Synchronous trails setter for `--selftest` (bypasses system Reduce Motion so automated
+    /// self-tests always verify Trails deterministically).
+    func setTrailsForSelfTest(_ enabled: Bool) {
+        renderer?.trailsEnabled = enabled
+        inferenceWorker.sync {
+            guard let handle = self.handleBox.ptr else { return }
+            barz_mirror_set_trails(handle, enabled)
+        }
+    }
+
+    private func setTrailsOnWorker(_ enabled: Bool) {
+        inferenceWorker.async { [weak self] in
+            guard let self = self, let handle = self.handleBox.ptr else { return }
+            barz_mirror_set_trails(handle, enabled)
         }
     }
 

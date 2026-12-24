@@ -7,8 +7,9 @@
 //! newest overlay, while clicks older than the ring are explicitly refused as stale.
 
 use crate::state::{
-    EmaBuffer, Overlay, SelectOutcome, TARGET_PATCHES, has_usable_basis_variance, patch_center_uv,
-    project_to_rgb_with_ema, similarity_map_to_u8, target_pixel_size, uv_to_patch,
+    EmaBuffer, FEATURE_CHANGE_TARGET_GAP_NS, MAX_FEATURE_CHANGE_GAP_NS, Overlay, SelectOutcome, TARGET_PATCHES,
+    feature_change_map_to_u8, has_usable_basis_variance, patch_center_uv, project_to_rgb_with_ema,
+    similarity_map_to_u8, target_pixel_size, uv_to_patch,
 };
 use barz_mlx::{Array, Device, Stream, dtype};
 use barz_track::dinov3::mlx::{Dinov3Mlx, Dtype, GpuBasis};
@@ -56,6 +57,8 @@ pub struct MirrorEngine {
     selected_uv: Option<(f32, f32)>,
     color_ema: EmaBuffer,
     sim_ema: EmaBuffer,
+    trails_enabled: bool,
+    effect_generation: u64,
     ring: VecDeque<CachedGrid>,
     last_overlay: Option<Overlay>,
     target_patches: usize,
@@ -80,6 +83,8 @@ impl MirrorEngine {
             selected_uv: None,
             color_ema: EmaBuffer::new(),
             sim_ema: EmaBuffer::new(),
+            trails_enabled: false,
+            effect_generation: 1,
             ring: VecDeque::with_capacity(FEATURE_RING_CAPACITY),
             last_overlay: None,
             target_patches,
@@ -98,11 +103,13 @@ impl MirrorEngine {
         self.last_overlay.as_ref()
     }
 
-    /// Clears the locked semantic colour basis and resets colour EMA history so the next
-    /// non-degenerate frame fits and locks a fresh basis.
+    /// Clears the locked semantic colour basis, resets colour EMA history, and bumps
+    /// `effect_generation` so the renderer clears trail/particle history atomically when the
+    /// next frame with the new palette is published.
     pub fn reset_basis(&mut self) {
         self.basis = None;
         self.color_ema.clear();
+        self.effect_generation = self.effect_generation.wrapping_add(1).max(1);
     }
 
     /// Enables or disables temporal EMA smoothing (off by default; `alpha = 0.4` when on).
@@ -110,6 +117,12 @@ impl MirrorEngine {
     pub fn set_smoothing(&mut self, enabled: bool) {
         self.color_ema.set_enabled(enabled);
         self.sim_ema.set_enabled(enabled);
+    }
+
+    /// Enables or disables GPU feature-change (`1 - cos`) computation for unselected trails.
+    /// Off by default so disabled trails incur zero extra GPU ops or readback.
+    pub fn set_trails(&mut self, enabled: bool) {
+        self.trails_enabled = enabled;
     }
 
     /// Runs one frame through DINOv3, updating the cached GPU patch grid and returning the
@@ -185,47 +198,99 @@ impl MirrorEngine {
             }
         }
 
-        // Single GPU eval + compact readback: `[N, 3]` projected colours + optional `[N, 1]`
-        // cosine similarity map (never downloading `[N, 384]` in steady state).
-        let (out_rgb, out_sim, peak_patch, basis_ready) = match (&self.basis, &self.query) {
-            (Some(basis), Some(query)) => {
-                let proj = self.encoder.project_patches_array(&hidden, hp, wp, basis)?;
-                let proj_f32 = s.astype(&proj, dtype::MLX_FLOAT32).map_err(runtime)?;
-                let sim = s.matmul(&patches_unit, query).map_err(runtime)?;
-                let combined = s.concatenate(&[&proj_f32, &sim], 1).map_err(runtime)?;
-                barz_mlx::eval(&[&combined, &patches_unit]).map_err(runtime)?;
-                let flat = self.encoder.read_f32(&combined)?;
-                let mut proj_vals = Vec::with_capacity(n_patches * 3);
-                let mut sim_vals = Vec::with_capacity(n_patches);
-                for row in flat.as_chunks::<4>().0 {
-                    proj_vals.extend_from_slice(&row[..3]);
-                    sim_vals.push(row[3]);
-                }
-                let rgb_bytes = project_to_rgb_with_ema(basis.cpu(), &proj_vals, &mut self.color_ema);
-                let smoothed_sim = self.sim_ema.apply(&sim_vals);
-                let (sim_bytes, peak) = similarity_map_to_u8(&smoothed_sim, hp, wp);
-                (rgb_bytes, sim_bytes, peak, true)
-            }
-            (Some(basis), None) => {
-                let proj = self.encoder.project_patches_array(&hidden, hp, wp, basis)?;
-                barz_mlx::eval(&[&proj, &patches_unit]).map_err(runtime)?;
-                let proj_vals = self.encoder.read_f32(&proj)?;
-                let rgb_bytes = project_to_rgb_with_ema(basis.cpu(), &proj_vals, &mut self.color_ema);
-                (rgb_bytes, Vec::new(), None, true)
-            }
-            (None, Some(query)) => {
-                let sim = s.matmul(&patches_unit, query).map_err(runtime)?;
-                barz_mlx::eval(&[&sim, &patches_unit]).map_err(runtime)?;
-                let sim_vals = self.encoder.read_f32(&sim)?;
-                let smoothed_sim = self.sim_ema.apply(&sim_vals);
-                let (sim_bytes, peak) = similarity_map_to_u8(&smoothed_sim, hp, wp);
-                (vec![128u8; n_patches * 3], sim_bytes, peak, false)
-            }
-            (None, None) => {
-                patches_unit.eval().map_err(runtime)?;
-                (vec![128u8; n_patches * 3], Vec::new(), None, false)
-            }
+        // Feature-change (`1 - cos`) is computed ONLY when trails are enabled, no click query
+        // is active, and a contiguous suffix of prior ring frames shares `(hp, wp)` within
+        // `MAX_FEATURE_CHANGE_GAP_NS`. Picks the ring entry closest to ~100 ms back (about 3
+        // frames at 30 Hz) so ordinary slow movement clears the 0.10 sensor-noise floor without
+        // lowering the floor, while stopping at any grid/transpose change or >500 ms pause.
+        let prev_for_change = if self.trails_enabled && self.query.is_none() {
+            self.ring
+                .iter()
+                .rev()
+                .take_while(|prev| {
+                    let same_grid = prev.height_patches == hp && prev.width_patches == wp;
+                    let short_gap =
+                        capture_ns >= prev.capture_ns && (capture_ns - prev.capture_ns) <= MAX_FEATURE_CHANGE_GAP_NS;
+                    same_grid && short_gap
+                })
+                .min_by_key(|prev| (capture_ns - prev.capture_ns).abs_diff(FEATURE_CHANGE_TARGET_GAP_NS))
+                .map(|prev| &prev.patches_unit)
+        } else {
+            None
         };
+
+        // Single GPU eval + compact readback: `[N, 3]` projected colours + optional 4th channel
+        // (`[N, 1]` cosine similarity when selected, or `[N, 1]` feature change `1 - cos` when
+        // trails are enabled and unselected). Never downloads `[N, 384]` in steady state.
+        let shape = (hp, wp);
+        let (out_rgb, out_sim, peak_patch, out_change, has_change, basis_ready) =
+            match (&self.basis, &self.query, prev_for_change) {
+                (Some(basis), Some(query), _) => {
+                    let proj = self.encoder.project_patches_array(&hidden, hp, wp, basis)?;
+                    let proj_f32 = s.astype(&proj, dtype::MLX_FLOAT32).map_err(runtime)?;
+                    let sim = s.matmul(&patches_unit, query).map_err(runtime)?;
+                    let combined = s.concatenate(&[&proj_f32, &sim], 1).map_err(runtime)?;
+                    barz_mlx::eval(&[&combined, &patches_unit]).map_err(runtime)?;
+                    let flat = self.encoder.read_f32(&combined)?;
+                    let mut proj_vals = Vec::with_capacity(n_patches * 3);
+                    let mut sim_vals = Vec::with_capacity(n_patches);
+                    for row in flat.as_chunks::<4>().0 {
+                        proj_vals.extend_from_slice(&row[..3]);
+                        sim_vals.push(row[3]);
+                    }
+                    let rgb_bytes = project_to_rgb_with_ema(basis.cpu(), &proj_vals, shape, &mut self.color_ema);
+                    let smoothed_sim = self.sim_ema.apply(&sim_vals, shape);
+                    let (sim_bytes, peak) = similarity_map_to_u8(&smoothed_sim, hp, wp);
+                    (rgb_bytes, sim_bytes, peak, Vec::new(), false, true)
+                }
+                (Some(basis), None, Some(prev_unit)) => {
+                    let proj = self.encoder.project_patches_array(&hidden, hp, wp, basis)?;
+                    let proj_f32 = s.astype(&proj, dtype::MLX_FLOAT32).map_err(runtime)?;
+                    let prod = s.multiply(&patches_unit, prev_unit).map_err(runtime)?;
+                    let dot = s.sum_axis(&prod, 1, true).map_err(runtime)?;
+                    let change = s.subtract(&Array::scalar(1.0), &dot).map_err(runtime)?;
+                    let combined = s.concatenate(&[&proj_f32, &change], 1).map_err(runtime)?;
+                    barz_mlx::eval(&[&combined, &patches_unit]).map_err(runtime)?;
+                    let flat = self.encoder.read_f32(&combined)?;
+                    let mut proj_vals = Vec::with_capacity(n_patches * 3);
+                    let mut change_vals = Vec::with_capacity(n_patches);
+                    for row in flat.as_chunks::<4>().0 {
+                        proj_vals.extend_from_slice(&row[..3]);
+                        change_vals.push(row[3]);
+                    }
+                    let rgb_bytes = project_to_rgb_with_ema(basis.cpu(), &proj_vals, shape, &mut self.color_ema);
+                    let change_bytes = feature_change_map_to_u8(&change_vals);
+                    (rgb_bytes, Vec::new(), None, change_bytes, true, true)
+                }
+                (Some(basis), None, None) => {
+                    let proj = self.encoder.project_patches_array(&hidden, hp, wp, basis)?;
+                    barz_mlx::eval(&[&proj, &patches_unit]).map_err(runtime)?;
+                    let proj_vals = self.encoder.read_f32(&proj)?;
+                    let rgb_bytes = project_to_rgb_with_ema(basis.cpu(), &proj_vals, shape, &mut self.color_ema);
+                    (rgb_bytes, Vec::new(), None, Vec::new(), false, true)
+                }
+                (None, Some(query), _) => {
+                    let sim = s.matmul(&patches_unit, query).map_err(runtime)?;
+                    barz_mlx::eval(&[&sim, &patches_unit]).map_err(runtime)?;
+                    let sim_vals = self.encoder.read_f32(&sim)?;
+                    let smoothed_sim = self.sim_ema.apply(&sim_vals, shape);
+                    let (sim_bytes, peak) = similarity_map_to_u8(&smoothed_sim, hp, wp);
+                    (vec![128u8; n_patches * 3], sim_bytes, peak, Vec::new(), false, false)
+                }
+                (None, None, Some(prev_unit)) => {
+                    let prod = s.multiply(&patches_unit, prev_unit).map_err(runtime)?;
+                    let dot = s.sum_axis(&prod, 1, true).map_err(runtime)?;
+                    let change = s.subtract(&Array::scalar(1.0), &dot).map_err(runtime)?;
+                    barz_mlx::eval(&[&change, &patches_unit]).map_err(runtime)?;
+                    let change_vals = self.encoder.read_f32(&change)?;
+                    let change_bytes = feature_change_map_to_u8(&change_vals);
+                    (vec![128u8; n_patches * 3], Vec::new(), None, change_bytes, true, false)
+                }
+                (None, None, None) => {
+                    patches_unit.eval().map_err(runtime)?;
+                    (vec![128u8; n_patches * 3], Vec::new(), None, Vec::new(), false, false)
+                }
+            };
 
         let model_ms = t0.elapsed().as_secs_f64() * 1e3;
         if self.ring.len() == FEATURE_RING_CAPACITY {
@@ -248,6 +313,7 @@ impl MirrorEngine {
         let overlay = Overlay {
             frame_id,
             capture_ns,
+            effect_generation: self.effect_generation,
             src_width,
             src_height,
             height_patches: hp,
@@ -255,12 +321,14 @@ impl MirrorEngine {
             mirrored,
             basis_ready,
             has_query: self.query.is_some(),
+            has_feature_change: has_change,
             selected_patch: self.selected_patch,
             selected_uv: self.selected_uv,
             peak_patch,
             model_ms,
             rgb: out_rgb,
             similarity: out_sim,
+            feature_change: out_change,
         };
         self.last_overlay = Some(overlay);
         Ok(self.last_overlay.as_ref().expect("set above"))
@@ -302,14 +370,18 @@ impl MirrorEngine {
         // Compute normalized UV from the *clicked* grid's dimensions so the fading ring stays
         // accurately positioned and in-bounds even if `latest` has a different grid shape.
         self.selected_uv = Some(patch_center_uv(py, px, clicked.height_patches, clicked.width_patches));
-        // A new query always restarts similarity smoothing from empty history.
+        // A new query always restarts similarity smoothing and effect history atomically.
         self.sim_ema.clear();
-        let smoothed = self.sim_ema.apply(&sim_vals);
+        self.effect_generation = self.effect_generation.wrapping_add(1).max(1);
+        let smoothed = self
+            .sim_ema
+            .apply(&sim_vals, (latest.height_patches, latest.width_patches));
         let (sim_bytes, peak_patch) = similarity_map_to_u8(&smoothed, latest.height_patches, latest.width_patches);
 
         let overlay = Overlay {
             frame_id: latest.frame_id,
             capture_ns: latest.capture_ns,
+            effect_generation: self.effect_generation,
             src_width: latest.src_width,
             src_height: latest.src_height,
             height_patches: latest.height_patches,
@@ -317,27 +389,32 @@ impl MirrorEngine {
             mirrored: latest.mirrored,
             basis_ready: latest.basis_ready,
             has_query: true,
+            has_feature_change: false,
             selected_patch: self.selected_patch,
             selected_uv: self.selected_uv,
             peak_patch,
             model_ms: latest.model_ms,
             rgb: latest.rgb.clone(),
             similarity: sim_bytes,
+            feature_change: Vec::new(),
         };
         self.last_overlay = Some(overlay.clone());
         Ok(SelectOutcome::Applied(overlay))
     }
 
-    /// Clears any active click selection and resets similarity EMA history.
+    /// Clears any active click selection, resets similarity EMA history, and bumps
+    /// `effect_generation` so the renderer clears effect history atomically on this overlay.
     pub fn clear_selection(&mut self) -> Option<&Overlay> {
         self.query = None;
         self.selected_patch = None;
         self.selected_uv = None;
         self.sim_ema.clear();
+        self.effect_generation = self.effect_generation.wrapping_add(1).max(1);
         let latest = self.ring.back()?;
         let overlay = Overlay {
             frame_id: latest.frame_id,
             capture_ns: latest.capture_ns,
+            effect_generation: self.effect_generation,
             src_width: latest.src_width,
             src_height: latest.src_height,
             height_patches: latest.height_patches,
@@ -345,12 +422,14 @@ impl MirrorEngine {
             mirrored: latest.mirrored,
             basis_ready: latest.basis_ready,
             has_query: false,
+            has_feature_change: false,
             selected_patch: None,
             selected_uv: None,
             peak_patch: None,
             model_ms: latest.model_ms,
             rgb: latest.rgb.clone(),
             similarity: Vec::new(),
+            feature_change: Vec::new(),
         };
         self.last_overlay = Some(overlay);
         self.last_overlay.as_ref()
@@ -608,13 +687,17 @@ mod tests {
                 }
             );
 
-            // Turning smoothing on + resetting basis + clearing selection all succeed cleanly.
+            // Turning smoothing on + resetting basis + clearing selection bump effect_generation.
+            let gen_before = engine.last_overlay().unwrap().effect_generation;
             engine.set_smoothing(true);
             engine.reset_basis();
+            let gen_after_reset = engine.effect_generation;
+            assert!(gen_after_reset > gen_before);
             let cleared = engine.clear_selection().unwrap();
             assert!(!cleared.has_query);
             assert!(cleared.selected_uv.is_none());
             assert!(cleared.similarity.is_empty());
+            assert!(cleared.effect_generation > gen_after_reset);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -658,6 +741,92 @@ mod tests {
         // Subsequent step on the narrower grid preserves the normalized UV in bounds.
         let ov_next = engine.step(3, 3_000_000, &narrow, 48, 80, 48, 80, false).unwrap();
         assert_eq!(ov_next.selected_uv, Some((u, v)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_gpu_feature_change_suppression_exposure_and_transpose() {
+        let dir = write_synthetic_model_dir();
+        let enc = Dinov3Mlx::load(&dir, Device::Gpu, Dtype::Float16).unwrap();
+        // target_patches = 15: 48x80 -> (3, 5), 80x48 -> (5, 3) (same product 15!).
+        let mut engine = MirrorEngine::from_encoder(enc, 15);
+
+        let wide_a = textured_rgb(48, 80, 1);
+        // Trails OFF by default -> never computes feature_change.
+        let ov0 = engine.step(1, 100_000_000, &wide_a, 80, 48, 80, 48, false).unwrap();
+        assert!(!ov0.has_feature_change && ov0.feature_change.is_empty());
+        let ov1 = engine.step(2, 133_000_000, &wide_a, 80, 48, 80, 48, false).unwrap();
+        assert!(!ov1.has_feature_change && ov1.feature_change.is_empty());
+
+        // Turn trails ON -> identical frame produces all-zero feature_change (clamped floor).
+        engine.set_trails(true);
+        let ov_same = engine.step(3, 166_000_000, &wide_a, 80, 48, 80, 48, false).unwrap();
+        assert!(ov_same.has_feature_change);
+        assert_eq!(ov_same.feature_change.len(), 15);
+        assert!(
+            ov_same.feature_change.iter().all(|&b| b == 0),
+            "identical frames must yield zero feature_change: {:?}",
+            ov_same.feature_change
+        );
+
+        // Mild uniform exposure shift (+10 brightness) produces much less change than a new scene.
+        let wide_bright: Vec<u8> = wide_a.iter().map(|&v| v.saturating_add(10)).collect();
+        let ov_exp = engine
+            .step(4, 199_000_000, &wide_bright, 80, 48, 80, 48, false)
+            .unwrap();
+        assert!(ov_exp.has_feature_change);
+        let exp_sum: usize = ov_exp.feature_change.iter().map(|&b| b as usize).sum();
+
+        // Distinct spatial scene -> strong non-zero feature change.
+        let wide_b = textured_rgb(48, 80, 99);
+        let ov_diff = engine.step(5, 232_000_000, &wide_b, 80, 48, 80, 48, false).unwrap();
+        assert!(ov_diff.has_feature_change);
+        let diff_sum: usize = ov_diff.feature_change.iter().map(|&b| b as usize).sum();
+        assert!(diff_sum > 0, "changed scene should produce non-zero feature_change");
+        assert!(
+            diff_sum > exp_sum,
+            "scene change ({diff_sum}) should exceed mild exposure shift ({exp_sum})"
+        );
+
+        // Long capture gap (> 500 ms) suppresses feature_change.
+        let ov_gap = engine
+            .step(
+                6,
+                232_000_000 + MAX_FEATURE_CHANGE_GAP_NS + 1_000_000,
+                &wide_a,
+                80,
+                48,
+                80,
+                48,
+                false,
+            )
+            .unwrap();
+        assert!(!ov_gap.has_feature_change && ov_gap.feature_change.is_empty());
+
+        // Exact-product 90° transpose (3, 5) -> (5, 3) suppresses feature_change AND resets EMA.
+        engine.set_smoothing(true);
+        let _ = engine.step(7, 800_000_000, &wide_a, 80, 48, 80, 48, false).unwrap();
+        let tall = textured_rgb(80, 48, 7);
+        let ov_trans = engine.step(8, 833_000_000, &tall, 48, 80, 48, 80, false).unwrap();
+        assert_eq!((ov_trans.height_patches, ov_trans.width_patches), (5, 3));
+        assert!(
+            !ov_trans.has_feature_change && ov_trans.feature_change.is_empty(),
+            "90° transpose must suppress feature_change"
+        );
+        // Verify EMA reset on transpose: next step with smoothing OFF on the same tall frame must
+        // match `ov_trans.rgb` exactly (proving `ov_trans` had zero stale blend from the wide frame).
+        let rgb_trans = ov_trans.rgb.clone();
+        engine.set_smoothing(false);
+        let ov_tall_raw = engine.step(9, 866_000_000, &tall, 48, 80, 48, 80, false).unwrap();
+        assert_eq!(rgb_trans, ov_tall_raw.rgb, "transpose must reset color EMA history");
+
+        // Fresh engine with trails ON suppresses on the very first frame.
+        let enc2 = Dinov3Mlx::load(&dir, Device::Gpu, Dtype::Float16).unwrap();
+        let mut fresh = MirrorEngine::from_encoder(enc2, 15);
+        fresh.set_trails(true);
+        let ov_first = fresh.step(1, 100_000_000, &wide_a, 80, 48, 80, 48, false).unwrap();
+        assert!(!ov_first.has_feature_change && ov_first.feature_change.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -21,6 +21,21 @@ pub const MIN_BASIS_VARIANCE: f64 = 1e-4;
 pub const SIM_LOW: f32 = 0.45;
 pub const SIM_HIGH: f32 = 0.95;
 
+/// Feature-change (`1 - cos`) soft-knee window mapped to `[0, 255]` for unselected trails.
+/// Values at or below `FEATURE_CHANGE_FLOOR` map strictly to `0` so live camera sensor noise
+/// on a still room never shimmers.
+pub const FEATURE_CHANGE_FLOOR: f32 = 0.10;
+pub const FEATURE_CHANGE_HIGH: f32 = 0.45;
+
+/// Target lookback (~100 ms, about 3 frames at 30 Hz) inside the feature ring when computing
+/// unselected feature change (`1 - cos`). Comparing across ~100 ms lets ordinary slow movement
+/// clear the `0.10` noise floor cleanly without lowering the floor against live sensor noise.
+pub const FEATURE_CHANGE_TARGET_GAP_NS: u64 = 100_000_000;
+
+/// Maximum capture-timestamp gap (500 ms) between consecutive frames for computing feature
+/// change; longer pauses or stalled capture suppress feature change cleanly.
+pub const MAX_FEATURE_CHANGE_GAP_NS: u64 = 500_000_000;
+
 /// Aspect-preserving `(height_patches, width_patches)` grid near `target_patches` for a frame
 /// of `src_height` × `src_width`. Always at least `(1, 1)`.
 ///
@@ -207,14 +222,36 @@ pub fn similarity_map_to_u8(sims: &[f32], hp: usize, wp: usize) -> (Vec<u8>, Opt
     (out, peak)
 }
 
+/// Maps a clamped patch feature change `delta = clamp(1 - cos, 0, 2)` to `[0, 255]` using a
+/// cubic smoothstep soft knee above [`FEATURE_CHANGE_FLOOR`]. Values `<= FEATURE_CHANGE_FLOOR`
+/// or non-finite map strictly to `0` so camera sensor noise on a still scene produces no trail.
+pub fn feature_change_to_u8(delta: f32) -> u8 {
+    if !delta.is_finite() || delta <= FEATURE_CHANGE_FLOOR {
+        return 0;
+    }
+    let t = ((delta - FEATURE_CHANGE_FLOOR) / (FEATURE_CHANGE_HIGH - FEATURE_CHANGE_FLOOR)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    (smooth * 255.0).round() as u8
+}
+
+/// Converts a `[hp * wp]` slice of `1 - cos` values into clamped, noise-floored `u8` bytes.
+pub fn feature_change_map_to_u8(deltas: &[f32]) -> Vec<u8> {
+    deltas
+        .iter()
+        .map(|&d| feature_change_to_u8(d.clamp(0.0, 2.0)))
+        .collect()
+}
+
 /// Temporal EMA smoother over flat float buffers (`[N, 3]` projected colours or `[N]` cosines).
 ///
 /// Off by default (`alpha = None`). Turning smoothing on, turning it off, resetting the colour
-/// basis, changing the click query, or changing patch grid dimensions always clears history so
+/// basis, changing the click query, or changing patch grid `(height_patches, width_patches)`
+/// (including an exact-product 90° transpose such as `24×43 → 43×24`) always clears history so
 /// stale state never bleeds across transitions.
 #[derive(Debug, Clone, Default)]
 pub struct EmaBuffer {
     alpha: Option<f32>,
+    shape: Option<(usize, usize)>,
     prev: Vec<f32>,
 }
 
@@ -226,7 +263,7 @@ impl EmaBuffer {
     /// Enables (`Some(EMA_ALPHA)`) or disables (`None`) smoothing, always clearing history.
     pub fn set_enabled(&mut self, enabled: bool) {
         self.alpha = enabled.then_some(EMA_ALPHA);
-        self.prev.clear();
+        self.clear();
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -235,16 +272,19 @@ impl EmaBuffer {
 
     /// Clears accumulated history (called on basis reset, query change, or shape change).
     pub fn clear(&mut self) {
+        self.shape = None;
         self.prev.clear();
     }
 
-    /// Applies EMA in-place if enabled; on the first frame after empty history or a length
-    /// change, seeds directly from `values` with zero blend lag.
-    pub fn apply(&mut self, values: &[f32]) -> Vec<f32> {
+    /// Applies EMA in-place if enabled; on the first frame after empty history, a `(hp, wp)`
+    /// shape change (including transpose), or a length change, seeds directly from `values`
+    /// with zero blend lag.
+    pub fn apply(&mut self, values: &[f32], shape: (usize, usize)) -> Vec<f32> {
         let Some(alpha) = self.alpha else {
             return values.to_vec();
         };
-        if self.prev.len() != values.len() {
+        if self.shape != Some(shape) || self.prev.len() != values.len() {
+            self.shape = Some(shape);
             self.prev = values.to_vec();
             return self.prev.clone();
         }
@@ -257,9 +297,14 @@ impl EmaBuffer {
 }
 
 /// Converts raw projected `[N, 3]` floats to RGB8 using `basis`, optionally applying temporal
-/// EMA before quantizing to `u8`.
-pub fn project_to_rgb_with_ema(basis: &ProjectionBasis, projected: &[f32], ema: &mut EmaBuffer) -> Vec<u8> {
-    let smoothed = ema.apply(projected);
+/// EMA keyed on `(hp, wp)` before quantizing to `u8`.
+pub fn project_to_rgb_with_ema(
+    basis: &ProjectionBasis,
+    projected: &[f32],
+    shape: (usize, usize),
+    ema: &mut EmaBuffer,
+) -> Vec<u8> {
+    let smoothed = ema.apply(projected, shape);
     basis.projected_to_rgb(&smoothed)
 }
 
@@ -268,6 +313,10 @@ pub fn project_to_rgb_with_ema(basis: &ProjectionBasis, projected: &[f32], ema: 
 pub struct Overlay {
     pub frame_id: u64,
     pub capture_ns: u64,
+    /// Monotonically incremented on the worker whenever effect history must reset (new click
+    /// selection, clear selection, or colour-basis reset). Carried on the immutable overlay so
+    /// the renderer resets atomically when it first draws the new generation without racing.
+    pub effect_generation: u64,
     pub src_width: usize,
     pub src_height: usize,
     pub height_patches: usize,
@@ -275,6 +324,11 @@ pub struct Overlay {
     pub mirrored: bool,
     pub basis_ready: bool,
     pub has_query: bool,
+    /// True when `feature_change` holds a valid `[height_patches * width_patches]` `1 - cos`
+    /// change map (only computed when trails are enabled, no click query is active, a prior
+    /// frame of identical `(hp, wp)` exists, and the capture gap is within
+    /// [`MAX_FEATURE_CHANGE_GAP_NS`]).
+    pub has_feature_change: bool,
     pub selected_patch: Option<(usize, usize)>,
     /// Normalized `(u, v)` in `[0, 1]^2` of the clicked patch center on its source grid, so
     /// display rings remain in-bounds even when applied to a newer frame with another grid size.
@@ -283,6 +337,7 @@ pub struct Overlay {
     pub model_ms: f64,
     pub rgb: Vec<u8>,
     pub similarity: Vec<u8>,
+    pub feature_change: Vec<u8>,
 }
 
 /// Outcome of a click-selection request against a displayed overlay frame ID.
@@ -381,32 +436,60 @@ mod tests {
     }
 
     #[test]
-    fn ema_buffer_defaults_off_and_clears_history_on_toggle_reset_and_shape_change() {
+    fn ema_buffer_defaults_off_and_clears_history_on_toggle_reset_and_transpose() {
         let mut ema = EmaBuffer::new();
         assert!(!ema.is_enabled());
-        assert_eq!(ema.apply(&[1.0, 2.0]), vec![1.0, 2.0]);
-        assert_eq!(ema.apply(&[3.0, 4.0]), vec![3.0, 4.0]);
+        assert_eq!(ema.apply(&[1.0, 2.0], (1, 2)), vec![1.0, 2.0]);
+        assert_eq!(ema.apply(&[3.0, 4.0], (1, 2)), vec![3.0, 4.0]);
 
         // Enabling starts from empty history -> first frame passes through unblended.
         ema.set_enabled(true);
         assert!(ema.is_enabled());
-        assert_eq!(ema.apply(&[10.0, 20.0]), vec![10.0, 20.0]);
-        // Second frame blends at alpha = 0.4.
-        let blended = ema.apply(&[20.0, 10.0]);
+        assert_eq!(ema.apply(&[10.0, 20.0], (1, 2)), vec![10.0, 20.0]);
+        // Second frame with identical (hp, wp) blends at alpha = 0.4.
+        let blended = ema.apply(&[20.0, 10.0], (1, 2));
         assert!((blended[0] - 14.0).abs() < 1e-5 && (blended[1] - 16.0).abs() < 1e-5);
+
+        // Exact-product 90° transpose (2, 1) after (1, 2) MUST reset history (zero bleed).
+        assert_eq!(ema.apply(&[50.0, 60.0], (2, 1)), vec![50.0, 60.0]);
+        // Same check at realistic 16:9 <-> 9:16 transpose (24, 43) -> (43, 24) (1,032 patches).
+        let a = vec![1.0f32; 24 * 43];
+        let b = vec![9.0f32; 43 * 24];
+        assert_eq!(ema.apply(&a, (24, 43)), a);
+        assert_eq!(ema.apply(&b, (43, 24)), b);
 
         // Explicit clear (basis reset or new query) restarts from empty history.
         ema.clear();
-        assert_eq!(ema.apply(&[100.0, 0.0]), vec![100.0, 0.0]);
+        assert_eq!(ema.apply(&[100.0, 0.0], (1, 2)), vec![100.0, 0.0]);
 
-        // Shape change restarts cleanly without panicking.
-        assert_eq!(ema.apply(&[5.0, 6.0, 7.0]), vec![5.0, 6.0, 7.0]);
+        // Shape change with different length restarts cleanly without panicking.
+        assert_eq!(ema.apply(&[5.0, 6.0, 7.0], (1, 3)), vec![5.0, 6.0, 7.0]);
 
         // Toggling off and back on restarts from empty history.
         ema.set_enabled(false);
-        assert_eq!(ema.apply(&[1.0, 2.0, 3.0]), vec![1.0, 2.0, 3.0]);
+        assert_eq!(ema.apply(&[1.0, 2.0, 3.0], (1, 3)), vec![1.0, 2.0, 3.0]);
         ema.set_enabled(true);
-        assert_eq!(ema.apply(&[9.0, 8.0, 7.0]), vec![9.0, 8.0, 7.0]);
+        assert_eq!(ema.apply(&[9.0, 8.0, 7.0], (1, 3)), vec![9.0, 8.0, 7.0]);
+    }
+
+    #[test]
+    fn feature_change_soft_knee_suppresses_noise_floor_and_rises_monotonically() {
+        assert_eq!(feature_change_to_u8(f32::NAN), 0);
+        assert_eq!(feature_change_to_u8(-0.05), 0);
+        assert_eq!(feature_change_to_u8(0.0), 0);
+        assert_eq!(feature_change_to_u8(FEATURE_CHANGE_FLOOR), 0);
+        let mid = feature_change_to_u8(0.5 * (FEATURE_CHANGE_FLOOR + FEATURE_CHANGE_HIGH));
+        assert!(
+            mid > 100 && mid < 155,
+            "expected smoothstep midpoint near 128, got {mid}"
+        );
+        assert_eq!(feature_change_to_u8(FEATURE_CHANGE_HIGH), 255);
+        assert_eq!(feature_change_to_u8(1.5), 255);
+        let mapped = feature_change_map_to_u8(&[-1e-5, 0.05, 0.20, 0.35, 0.80]);
+        assert_eq!(mapped[0], 0);
+        assert_eq!(mapped[1], 0);
+        assert!(mapped[2] > 0 && mapped[2] < mapped[3] && mapped[3] < mapped[4]);
+        assert_eq!(mapped[4], 255);
     }
 
     #[test]

@@ -25,7 +25,7 @@ enum MirrorViewMode: UInt32, CaseIterable, Identifiable {
     }
 }
 
-/// Layout-matched to `MirrorUniforms` in `MirrorShaders.metal` (64 bytes, 16-byte aligned).
+/// Layout-matched to `MirrorUniforms` in `MirrorShaders.metal` (80 bytes, 16-byte aligned).
 struct MirrorUniforms {
     var drawRect: SIMD4<Float>
     var patchGrid: SIMD2<Float>
@@ -36,8 +36,20 @@ struct MirrorUniforms {
     var hasOverlay: UInt32
     var hasQuery: UInt32
     var ringAlpha: Float
+    var hasTrails: UInt32
+    var trailIntensity: Float
+    var hasChange: UInt32
+    var _pad0: UInt32 = 0
     var _pad1: UInt32 = 0
     var _pad2: UInt32 = 0
+}
+
+/// Layout-matched to `TrailUpdateUniforms` in `MirrorShaders.metal` (16 bytes).
+struct TrailUpdateUniforms {
+    var decay: Float
+    var mode: UInt32
+    var _pad0: UInt32 = 0
+    var _pad1: UInt32 = 0
 }
 
 struct DisplayedOverlayMeta {
@@ -53,6 +65,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    private let trailPipeline: MTLComputePipelineState
     private var textureCache: CVMetalTextureCache?
 
     private let displayedFrameSlot: LatestSlot<CapturedFrame>
@@ -60,23 +73,40 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
 
     private var semanticTex: MTLTexture?
     private var simTex: MTLTexture?
+    private var changeTex: MTLTexture?
+    private var trailTexA: MTLTexture?
+    private var trailTexB: MTLTexture?
+    private var trailReadIsA: Bool = true
+    private var trailGrid: (Int, Int) = (0, 0)
+    private var lastTrailGeneration: UInt64 = 0
+    private var lastTrailTickNs: UInt64 = 0
+    private var lastInjectedTrailKey: (frameId: UInt64, generation: UInt64)? = nil
     private var offscreenTarget: MTLTexture?
     private let fallbackRGBA: MTLTexture
     private let fallbackR8: MTLTexture
     private var rgbaScratch: [UInt8] = []
     private var lastUploadedRevision: UInt64 = 0
 
+    /// Trail persistence dimensions (`320×240` RGBA16Float × 2 ≈ 1.2 MiB, allocated lazily only
+    /// when Trails are turned on) and frame-rate-independent half-life (0.35 s).
+    private static let trailWidth: Int = 320
+    private static let trailHeight: Int = 240
+    static let trailHalfLifeSec: Double = 0.35
+
     // Render parameters updated from the main thread.
     private let stateLock = NSLock()
     private var _viewMode: MirrorViewMode = .overlay
     private var _blend: Float = 0.55
+    private var _trailsEnabled: Bool = false
+    private var _trailsNeedReset: Bool = true
     private var _displayedMeta: DisplayedOverlayMeta?
     private var _clickTimeNs: UInt64 = 0
 
-    // Telemetry: display rate, overlay age at draw start, and completed GPU renders.
+    // Telemetry: display rate, overlay age at draw start, Metal GPU time, and completed renders.
     private var lastDrawNs: UInt64 = 0
     let displayFrameMsStats = RollingStats(capacity: 2000)
     let overlayAgeMsStats = RollingStats(capacity: 2000)
+    let gpuDrawMsStats = RollingStats(capacity: 2000)
     private var _submittedDrawCount: UInt64 = 0
     private var _completedRenderCount: UInt64 = 0
     private var _completedByGrid: [String: UInt64] = [:]
@@ -92,7 +122,9 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
               let queue = device.makeCommandQueue(),
               let library = device.makeDefaultLibrary(),
               let vertexFn = library.makeFunction(name: "mirrorVertex"),
-              let fragmentFn = library.makeFunction(name: "mirrorFragment")
+              let fragmentFn = library.makeFunction(name: "mirrorFragment"),
+              let trailFn = library.makeFunction(name: "trailUpdateKernel"),
+              let trailPipeline = try? device.makeComputePipelineState(function: trailFn)
         else { return nil }
 
         let desc = MTLRenderPipelineDescriptor()
@@ -130,6 +162,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         self.device = device
         self.commandQueue = queue
         self.pipeline = pipeline
+        self.trailPipeline = trailPipeline
         self.textureCache = cache
         self.displayedFrameSlot = displayedFrameSlot
         self.latestOverlaySlot = latestOverlaySlot
@@ -146,6 +179,31 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     var blend: Float {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _blend }
         set { stateLock.lock(); _blend = newValue; stateLock.unlock() }
+    }
+
+    var trailsEnabled: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _trailsEnabled }
+        set {
+            stateLock.lock()
+            if _trailsEnabled != newValue {
+                _trailsEnabled = newValue
+                _trailsNeedReset = true
+            }
+            stateLock.unlock()
+        }
+    }
+
+    /// Test-only helper to start an independent `--selftest` trail sub-check from a blank slate
+    /// (production code resets trail history strictly via immutable `overlay.effectGeneration`).
+    func resetTrailsForSelfTest() {
+        waitForInFlightDraws()
+        stateLock.lock()
+        _trailsNeedReset = true
+        stateLock.unlock()
+        lastTrailGeneration = 0
+        lastTrailTickNs = 0
+        lastInjectedTrailKey = nil
+        trailGrid = (0, 0)
     }
 
     var displayedOverlayMeta: DisplayedOverlayMeta? {
@@ -180,6 +238,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         waitForInFlightDraws()
         displayFrameMsStats.reset()
         overlayAgeMsStats.reset()
+        gpuDrawMsStats.reset()
         lastDrawNs = 0
         stateLock.lock()
         _submittedDrawCount = 0
@@ -188,6 +247,34 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         _renderErrorCount = 0
         _lastRenderError = nil
         stateLock.unlock()
+    }
+
+    /// Reads back `(meanAlpha, maxAlpha)` from the current trail persistence buffer for
+    /// `--selftest` assertions (call only after `waitForInFlightDraws()`).
+    func readTrailAlphaStatsForSelfTest() -> (mean: Float, max: Float) {
+        waitForInFlightDraws()
+        guard let tex = trailReadIsA ? trailTexA : trailTexB else { return (0, 0) }
+        let w = tex.width
+        let h = tex.height
+        let count = w * h * 4
+        var vals = [Float16](repeating: 0, count: count)
+        vals.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.getBytes(
+                base,
+                bytesPerRow: w * 4 * MemoryLayout<Float16>.stride,
+                from: MTLRegionMake2D(0, 0, w, h),
+                mipmapLevel: 0
+            )
+        }
+        var sum: Double = 0
+        var mx: Float = 0
+        for i in stride(from: 3, to: count, by: 4) {
+            let a = Float(vals[i])
+            sum += Double(a)
+            if a > mx { mx = a }
+        }
+        return (Float(sum / Double(w * h)), mx)
     }
 
     /// Marks the moment a click selection was applied so the white click ring fades out ~1 s later.
@@ -286,6 +373,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             viewMode: self.viewMode,
             blend: self.blend,
             ringAlpha: currentRingAlpha(nowNs: nowNs),
+            nowNs: nowNs,
             waitUntilCompleted: false
         )
     }
@@ -302,9 +390,10 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         outputWidth: Int,
         outputHeight: Int,
         readbackImage: Bool,
-        ringAlpha: Float = 1.0
+        ringAlpha: Float = 1.0,
+        nowNsOverride: UInt64? = nil
     ) -> (submitted: Bool, image: CGImage?) {
-        let nowNs = monotonicNowNs()
+        let nowNs = nowNsOverride ?? monotonicNowNs()
         if lastDrawNs != 0 && nowNs > lastDrawNs {
             let dtMs = Double(nowNs - lastDrawNs) / 1_000_000.0
             displayFrameMsStats.add(dtMs)
@@ -382,6 +471,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             viewMode: viewMode,
             blend: blend,
             ringAlpha: ringAlpha,
+            nowNs: nowNs,
             waitUntilCompleted: readbackImage
         )
         guard submitted else { return (false, nil) }
@@ -415,6 +505,25 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         return (true, cg)
     }
 
+    private func ensureTrailTextures() -> Bool {
+        if trailTexA != nil && trailTexB != nil { return true }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: Self.trailWidth,
+            height: Self.trailHeight,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .shared
+        guard let a = device.makeTexture(descriptor: desc),
+              let b = device.makeTexture(descriptor: desc)
+        else { return false }
+        trailTexA = a
+        trailTexB = b
+        trailReadIsA = true
+        return true
+    }
+
     private func encodeDraw(
         renderPassDescriptor: MTLRenderPassDescriptor,
         drawable: CAMetalDrawable?,
@@ -429,6 +538,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         viewMode: MirrorViewMode,
         blend: Float,
         ringAlpha: Float,
+        nowNs: UInt64,
         waitUntilCompleted: Bool
     ) -> Bool {
         if let overlay = overlay {
@@ -450,6 +560,93 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         let selV: Float = overlay?.selectedV ?? 0.5
         let gridKey: String? = overlay.map { "\($0.heightPatches)x\($0.widthPatches)" }
 
+        stateLock.lock()
+        let trailsOn = _trailsEnabled
+        let needReset = _trailsNeedReset
+        _trailsNeedReset = false
+        stateLock.unlock()
+
+        guard let cmd = commandQueue.makeCommandBuffer() else {
+            stateLock.lock()
+            _renderErrorCount &+= 1
+            _lastRenderError = "failed to create Metal command buffer"
+            stateLock.unlock()
+            return false
+        }
+
+        // Trails update pass: runs ONLY when Trails are enabled (zero GPU work while off).
+        // Clears history (decay = 0) on toggle, effectGeneration change, grid change, or >0.5 s
+        // display gap, while keeping `lastInjectedTrailKey = (frameId, effectGeneration)` across
+        // gaps so a frozen overlay never re-lights after a pause.
+        var activeTrailTex: MTLTexture = fallbackRGBA
+        var hasTrailsFlag: UInt32 = 0
+        if trailsOn && overlay != nil && semanticTex != nil && ensureTrailTextures(),
+           let texA = trailTexA, let texB = trailTexB,
+           let ov = overlay
+        {
+            let curGrid = (ov.heightPatches, ov.widthPatches)
+            let rawDtSec: Double = (lastTrailTickNs != 0 && nowNs > lastTrailTickNs)
+                ? Double(nowNs - lastTrailTickNs) / 1_000_000_000.0
+                : 0.0
+            let genChanged = (lastTrailGeneration != ov.effectGeneration)
+            let gridChanged = (curGrid != trailGrid)
+            let timeGap = (rawDtSec > 0.5)
+            let clearHistory = needReset || genChanged || gridChanged || timeGap
+            let decay: Float
+            if clearHistory {
+                decay = 0.0
+                trailGrid = curGrid
+                lastTrailGeneration = ov.effectGeneration
+            } else {
+                let dtClamped = min(rawDtSec, 0.05)
+                decay = dtClamped > 0.0 ? Float(exp2(-dtClamped / Self.trailHalfLifeSec)) : 1.0
+            }
+            lastTrailTickNs = nowNs
+
+            let key = (frameId: ov.frameId, generation: ov.effectGeneration)
+            let isNewFrameOrGen: Bool = {
+                guard let prev = lastInjectedTrailKey else { return true }
+                return prev.frameId != key.frameId || prev.generation != key.generation
+            }()
+            var mode: UInt32 = 0
+            if isNewFrameOrGen {
+                if ov.hasQuery && simTex != nil {
+                    mode = 1
+                } else if ov.hasFeatureChange && changeTex != nil {
+                    mode = 2
+                }
+                lastInjectedTrailKey = key
+            }
+
+            let readTex = trailReadIsA ? texA : texB
+            let writeTex = trailReadIsA ? texB : texA
+            if let cenc = cmd.makeComputeCommandEncoder() {
+                var tu = TrailUpdateUniforms(decay: decay, mode: mode)
+                cenc.setComputePipelineState(trailPipeline)
+                cenc.setBytes(&tu, length: MemoryLayout<TrailUpdateUniforms>.stride, index: 0)
+                cenc.setTexture(readTex, index: 0)
+                cenc.setTexture(writeTex, index: 1)
+                cenc.setTexture(semanticTex ?? fallbackRGBA, index: 2)
+                cenc.setTexture(simTex ?? fallbackR8, index: 3)
+                cenc.setTexture(changeTex ?? fallbackR8, index: 4)
+                let tg = MTLSize(width: 8, height: 8, depth: 1)
+                let grid = MTLSize(
+                    width: (Self.trailWidth + tg.width - 1) / tg.width,
+                    height: (Self.trailHeight + tg.height - 1) / tg.height,
+                    depth: 1
+                )
+                cenc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+                cenc.endEncoding()
+                trailReadIsA.toggle()
+                activeTrailTex = writeTex
+                hasTrailsFlag = 1
+            }
+        } else if !trailsOn {
+            lastTrailTickNs = 0
+            lastTrailGeneration = 0
+            trailGrid = (0, 0)
+        }
+
         var uniforms = MirrorUniforms(
             drawRect: drawRect,
             patchGrid: SIMD2<Float>(wp, hp),
@@ -459,15 +656,16 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             mirrored: mirrored ? 1 : 0,
             hasOverlay: (overlay != nil && semanticTex != nil) ? 1 : 0,
             hasQuery: (overlay?.hasQuery == true && simTex != nil) ? 1 : 0,
-            ringAlpha: ringAlpha
+            ringAlpha: ringAlpha,
+            hasTrails: hasTrailsFlag,
+            trailIntensity: 0.88,
+            hasChange: (overlay?.hasFeatureChange == true && changeTex != nil) ? 1 : 0
         )
 
-        guard let cmd = commandQueue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: renderPassDescriptor)
-        else {
+        guard let enc = cmd.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             stateLock.lock()
             _renderErrorCount &+= 1
-            _lastRenderError = "failed to create Metal command buffer or render encoder"
+            _lastRenderError = "failed to create Metal render encoder"
             stateLock.unlock()
             return false
         }
@@ -476,6 +674,8 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         enc.setFragmentTexture(cameraTexture, index: 0)
         enc.setFragmentTexture(semanticTex ?? fallbackRGBA, index: 1)
         enc.setFragmentTexture(simTex ?? fallbackR8, index: 2)
+        enc.setFragmentTexture(activeTrailTex, index: 3)
+        enc.setFragmentTexture(changeTex ?? fallbackR8, index: 4)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         enc.endEncoding()
 
@@ -492,6 +692,9 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             // Keep CVMetalTexture (and its backing IOSurface) alive until GPU execution finishes.
             _ = keepCV
             if let self = self {
+                if buffer.status == .completed && buffer.gpuEndTime > buffer.gpuStartTime {
+                    self.gpuDrawMsStats.add((buffer.gpuEndTime - buffer.gpuStartTime) * 1000.0)
+                }
                 self.stateLock.lock()
                 if buffer.status == .completed {
                     self._completedRenderCount &+= 1
@@ -566,6 +769,24 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             }
         } else {
             simTex = nil
+        }
+
+        if overlay.hasFeatureChange && overlay.featureChange.count == n {
+            let chDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .r8Unorm, width: wp, height: hp, mipmapped: false
+            )
+            chDesc.usage = [.shaderRead]
+            if let newCh = device.makeTexture(descriptor: chDesc) {
+                newCh.replace(
+                    region: MTLRegionMake2D(0, 0, wp, hp),
+                    mipmapLevel: 0,
+                    withBytes: overlay.featureChange,
+                    bytesPerRow: wp
+                )
+                changeTex = newCh
+            }
+        } else {
+            changeTex = nil
         }
         lastUploadedRevision = overlay.revision
     }

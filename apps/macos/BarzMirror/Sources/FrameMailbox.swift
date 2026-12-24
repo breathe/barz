@@ -22,6 +22,7 @@ struct OverlaySnapshot {
     let revision: UInt64
     let frameId: UInt64
     let captureNs: UInt64
+    let effectGeneration: UInt64
     let srcWidth: Int
     let srcHeight: Int
     let heightPatches: Int
@@ -29,6 +30,7 @@ struct OverlaySnapshot {
     let mirrored: Bool
     let basisReady: Bool
     let hasQuery: Bool
+    let hasFeatureChange: Bool
     let selectedPy: Int
     let selectedPx: Int
     let selectedU: Float
@@ -38,6 +40,7 @@ struct OverlaySnapshot {
     let modelMs: Double
     let rgb: [UInt8]
     let similarity: [UInt8]
+    let featureChange: [UInt8]
 }
 
 /// Bounded capacity-1 latest-frame mailbox.

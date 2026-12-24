@@ -149,6 +149,16 @@ struct ContentView: View {
                 .font(.caption)
                 .help("Temporal EMA smoothing (off by default for lowest lag).")
 
+            Toggle("Trails", isOn: $controller.trailsEnabled)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .disabled(controller.reduceMotion)
+                .help(
+                    controller.reduceMotion
+                        ? "Paused while System Settings → Accessibility → Reduce Motion is enabled."
+                        : "Fading afterglow driven by selected region similarity (or feature change when unselected)."
+                )
+
             Button("Reset Colours") {
                 controller.resetColours()
             }
@@ -174,7 +184,7 @@ struct ContentView: View {
                         .font(.headline)
                     Text("Built with DINO (DINOv3 ViT-S/16, Meta DINOv3 License).")
                         .font(.caption)
-                    Text("Click any point in the picture to highlight patches with similar visual features as you move. Press R to refit colours, Esc to clear.")
+                    Text("Click any point in the picture to highlight patches with similar visual features as you move. Turn on Trails for a fading semantic afterglow. Press R to refit colours, Esc to clear.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Text("All inference runs locally on this Mac. No video or images are recorded or sent anywhere.")

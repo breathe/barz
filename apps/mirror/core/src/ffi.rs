@@ -30,6 +30,7 @@ pub const BARZ_MIRROR_FILL: i32 = 1;
 pub struct BarzMirrorOverlay {
     pub frame_id: u64,
     pub capture_ns: u64,
+    pub effect_generation: u64,
     pub src_width: usize,
     pub src_height: usize,
     pub height_patches: usize,
@@ -37,6 +38,7 @@ pub struct BarzMirrorOverlay {
     pub mirrored: bool,
     pub basis_ready: bool,
     pub has_query: bool,
+    pub has_feature_change: bool,
     pub selected_py: usize,
     pub selected_px: usize,
     pub selected_u: f32,
@@ -48,6 +50,8 @@ pub struct BarzMirrorOverlay {
     pub rgb_len: usize,
     pub similarity: *const u8,
     pub similarity_len: usize,
+    pub feature_change: *const u8,
+    pub feature_change_len: usize,
 }
 
 /// Opaque handle exposed to Swift/C.
@@ -83,9 +87,15 @@ fn fill_overlay(ov: &Overlay, out: *mut BarzMirrorOverlay) {
     } else {
         (ov.similarity.as_ptr(), ov.similarity.len())
     };
+    let (change_ptr, change_len) = if ov.feature_change.is_empty() {
+        (ptr::null(), 0)
+    } else {
+        (ov.feature_change.as_ptr(), ov.feature_change.len())
+    };
     let val = BarzMirrorOverlay {
         frame_id: ov.frame_id,
         capture_ns: ov.capture_ns,
+        effect_generation: ov.effect_generation,
         src_width: ov.src_width,
         src_height: ov.src_height,
         height_patches: ov.height_patches,
@@ -93,6 +103,7 @@ fn fill_overlay(ov: &Overlay, out: *mut BarzMirrorOverlay) {
         mirrored: ov.mirrored,
         basis_ready: ov.basis_ready,
         has_query: ov.has_query,
+        has_feature_change: ov.has_feature_change,
         selected_py,
         selected_px,
         selected_u,
@@ -104,6 +115,8 @@ fn fill_overlay(ov: &Overlay, out: *mut BarzMirrorOverlay) {
         rgb_len: ov.rgb.len(),
         similarity: sim_ptr,
         similarity_len: sim_len,
+        feature_change: change_ptr,
+        feature_change_len: change_len,
     };
     // SAFETY: caller guarantees `out` is valid and aligned.
     unsafe { out.write(val) };
@@ -407,6 +420,22 @@ pub unsafe extern "C" fn barz_mirror_set_smoothing(mirror: *mut BarzMirror, enab
     }));
 }
 
+/// Enables or disables GPU feature-change (`1 - cos`) computation for unselected trails.
+///
+/// # Safety
+/// `mirror` is null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_set_trails(mirror: *mut BarzMirror, enabled: bool) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        if let Some(mirror) = unsafe { mirror.as_mut() } {
+            mirror.engine.set_trails(enabled);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (mirror, enabled);
+    }));
+}
+
 /// Current process physical memory footprint in bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn barz_mirror_memory_bytes() -> u64 {
@@ -499,6 +528,7 @@ mod tests {
             barz_mirror_close(ptr::null_mut());
             barz_mirror_reset_basis(ptr::null_mut());
             barz_mirror_set_smoothing(ptr::null_mut(), true);
+            barz_mirror_set_trails(ptr::null_mut(), true);
             assert_eq!(
                 barz_mirror_select(ptr::null_mut(), 1, 0.5, 0.5, ptr::null_mut()),
                 BARZ_MIRROR_SELECT_ERROR
