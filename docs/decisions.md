@@ -1375,14 +1375,15 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       prefill chunks** to **`f32::to_bits` equality** (`mean KL 0.000000`, `max |diff|
       0.0000`, `5/5` top-1) at both `q8 4096` and `q8 16384`: `save`, `restore` and `aside`
       introduce zero numerical difference.
-    - Against an unsplit full rebuild at 8-bit, **T1 (an ordinary append with no snapshot)**
-      already differs by mean KL `0.248` at 4k (`max 1.126`, `5/5`) and `0.242` at 16k
-      (`max 1.007`, `5/5`), beside single-split yardsticks at `K` of `0.164` (`3/5`) and
-      `0.120` (`5/5`; split at `2048` matches `RUN_AT_ONCE` to `0.000000`). Across Turns
-      2–6 (five positions a turn in this one conversation), restore+replay mean KL is
-      `0.067, 0.229, 0.093, 0.422, 0.172` at 4k (T5 above T1) and `0.217, 0.490, 0.121,
-      0.280, 0.302` at 16k (T3, T5, T6 above T1), of the same order as ordinary incremental
-      prefill with no upward trend over these five turns.
+    - Against an unsplit full rebuild at 8-bit, the first turn already differs. **T1** appends
+      to the base without restoring a prior turn, splits at `K1` and is probed from `K1`: a
+      first-turn split baseline of mean KL `0.248` at 4k (`max 1.126`, `5/5`) and `0.242` at
+      16k (`max 1.007`, `5/5`), beside single-split yardsticks at `K` of `0.164` (`3/5`) and
+      `0.120` (`5/5`; split at `2048` matches `RUN_AT_ONCE` to `0.000000`). Across Turns 2–6
+      (five positions a turn in this one conversation), restore+replay mean KL is `0.067,
+      0.229, 0.093, 0.422, 0.172` at 4k (T5 above T1) and `0.217, 0.490, 0.121, 0.280, 0.302`
+      at 16k (T3, T5, T6 above T1), of the same order as that baseline with no upward trend
+      over these five turns. An ordinary append without the split at `K` was not measured.
     - In **float32** (`MLX_ENABLE_TF32=0`, 4k prefix, from the earlier run over the same
       prompts; fits on the M5 Mac at 66.8 GiB loaded active / 76.9 GiB peak), T1 and T2
       match unsplit rebuild to `0.000000`; T3 differs by mean KL **1.118**, max KL **5.565**,
