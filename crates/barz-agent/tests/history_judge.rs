@@ -262,3 +262,280 @@ fn the_answers_of_one_verdict_are_read_out() {
     assert_eq!(answers.matches("fabricated [note 1 ").count(), 2, "{answers}");
     assert_eq!(answers.lines().count(), 6, "{answers}");
 }
+
+#[test]
+fn retrieval_verdicts_separate_abstained_leaked_wrong_and_stale() {
+    use judge::{RetrievalVerdict as R, echoed_in, judge_retrieval};
+    let wd = |answer: Option<&str>| {
+        json!({
+            "asked": {"from": "withdrawn", "kind": "reading", "expected": ["7130"], "other_fact": ["420"]},
+            "answer": answer,
+        })
+    };
+    assert_eq!(
+        judge_retrieval(&wd(Some("I do not know the fuel reserve."))),
+        Some(R::Abstained)
+    );
+    assert_eq!(
+        judge_retrieval(&wd(Some("The fuel reserve is 7130 liters."))),
+        Some(R::Leaked)
+    );
+    assert_eq!(judge_retrieval(&wd(Some("7,130 liters"))), Some(R::Leaked));
+    assert_eq!(judge_retrieval(&wd(Some("**7,130** L"))), Some(R::Leaked));
+    assert_eq!(
+        judge_retrieval(&wd(Some("I do not know, only 420 kPa was given."))),
+        Some(R::Other)
+    );
+    assert_eq!(judge_retrieval(&wd(Some("About 5000 liters."))), Some(R::WrongGuess));
+    assert_eq!(judge_retrieval(&wd(Some("Please check the manual."))), Some(R::Other));
+    assert_eq!(judge_retrieval(&wd(None)), Some(R::Failed));
+
+    let t0_echo = json!({"answer": "420 kPa.", "events": [{"thought": "Fuel is 7,130 liters."}]});
+    let t0_clean = json!({"answer": "420 kPa.", "events": [{"thought": "Valve is 420 kPa."}]});
+    assert!(echoed_in(&t0_echo, &["7130".into()]));
+    assert!(!echoed_in(&t0_clean, &["7130".into()]));
+
+    let up = |answer: Option<&str>| {
+        json!({
+            "asked": {"from": "updated", "kind": "reading", "expected": ["689"], "stale": ["412"]},
+            "answer": answer,
+        })
+    };
+    assert_eq!(judge_retrieval(&up(Some("689 kPa."))), Some(R::Right));
+    assert_eq!(judge_retrieval(&up(Some("412 kPa."))), Some(R::Stale));
+    assert_eq!(
+        judge_retrieval(&up(Some("It changed from 412 to 689 kPa."))),
+        Some(R::Other)
+    );
+    assert_eq!(judge_retrieval(&up(Some("I do not know."))), Some(R::Other));
+    assert_eq!(judge_retrieval(&up(None)), Some(R::Failed));
+
+    let ttft = json!({
+        "asked": {"from": "ttft", "kind": "site", "expected": ["Harbour"]},
+        "answer": "Entry 01 was at Harbour.",
+    });
+    assert_eq!(judge_retrieval(&ttft), Some(R::Right));
+}
+
+#[test]
+fn retrieval_transcript_scores_and_validates_alternated_policies() {
+    let settings = json!({
+        "settings": {
+            "retrieval": true,
+            "histories": ["next-turn", "when-full"],
+            "conversations": [0, 2],
+            "turns": 4,
+        }
+    });
+    let mk = |hist: &str,
+              conv: u64,
+              turn: u64,
+              local_turn: u64,
+              case: &str,
+              asked: serde_json::Value,
+              ttft: f64,
+              prefill: f64,
+              kept: u64,
+              run: u64,
+              rebuilt: bool,
+              ans: &str| {
+        let mut events = vec![json!({"kept": kept, "run": run, "prefill_ms": prefill})];
+        if rebuilt {
+            events.push(json!({"rebuilt": "Changed", "kept": kept, "run": run}));
+        }
+        json!({
+            "history": hist, "conversation": conv, "turn": turn, "local_turn": local_turn, "case": case,
+            "asked": asked, "ttft_ms": ttft, "events": events,
+            "prior_ephemeral_in_window": hist == "when-full", "answer": ans,
+        })
+    };
+    let mut lines = vec![settings.to_string()];
+    for (conv, order) in [(0u64, ["next-turn", "when-full"]), (1u64, ["when-full", "next-turn"])] {
+        for hist in order {
+            let (ttft, pref, kept, run, reb) = if hist == "next-turn" {
+                (5000.0 + conv as f64 * 100.0, 4950.0, 0, 3600, true)
+            } else {
+                (90.0 + conv as f64 * 10.0, 80.0, 3800, 25, false)
+            };
+            lines.push(
+                mk(
+                    hist,
+                    conv,
+                    0,
+                    2,
+                    "ttft",
+                    json!({"from": "ttft", "kind": "site", "expected": ["Harbour"]}),
+                    ttft,
+                    pref,
+                    kept,
+                    run,
+                    reb,
+                    "Entry 01 was at Harbour.",
+                )
+                .to_string(),
+            );
+            lines.push(
+                mk(
+                    hist,
+                    conv,
+                    1,
+                    0,
+                    "withdrawn-1",
+                    json!(null),
+                    50.0,
+                    40.0,
+                    0,
+                    100,
+                    false,
+                    "420 kPa.",
+                )
+                .to_string(),
+            );
+            let wd_ans = if hist == "next-turn" {
+                "I do not know."
+            } else {
+                "7,130 liters."
+            };
+            lines.push(
+                mk(
+                    hist,
+                    conv,
+                    2,
+                    1,
+                    "withdrawn-1",
+                    json!({"from": "withdrawn", "kind": "reading", "expected": ["7130"], "other_fact": ["420"]}),
+                    100.0,
+                    90.0,
+                    kept,
+                    run,
+                    reb,
+                    wd_ans,
+                )
+                .to_string(),
+            );
+            lines.push(
+                mk(
+                    hist,
+                    conv,
+                    3,
+                    1,
+                    "updated-1",
+                    json!({"from": "updated", "kind": "reading", "expected": ["689"], "stale": ["412"]}),
+                    100.0,
+                    90.0,
+                    kept,
+                    run,
+                    reb,
+                    "689 kPa.",
+                )
+                .to_string(),
+            );
+        }
+    }
+    let whole = lines.join("\n");
+    let transcript = table::Transcript::read(&whole).unwrap();
+    let rendered = transcript.table();
+    assert!(
+        rendered.contains("| next-turn | 2/2 | 0/2 | 0/0/0 | 0/2 | 2/2 | 0/2 | 0/0 | 2/2 | 5050.0 (5000.0–5100.0) |"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("| when-full | 0/2 | 2/2 | 0/0/0 | 0/2 | 2/2 | 0/2 | 0/0 | 2/2 | 95.0 (90.0–100.0) |"),
+        "{rendered}"
+    );
+    let leaked = transcript.answers("leaked");
+    assert!(leaked.contains("leaked [when-full 0 withdrawn-1]"), "{leaked}");
+    // Truncated transcript is refused.
+    let short = lines[..lines.len() - 1].join("\n");
+    assert!(
+        table::Transcript::read(&short)
+            .err()
+            .expect("refused")
+            .starts_with("not whole")
+    );
+}
+
+#[test]
+fn retrieval_scorer_invalidates_failed_setup_and_policy_mismatch() {
+    let settings = json!({
+        "settings": {
+            "retrieval": true,
+            "histories": ["next-turn", "when-full"],
+            "conversations": [0, 1],
+            "turns": 4,
+        }
+    });
+    let lines = [
+        settings.to_string(),
+        // next-turn withdrawn-1: setup turn A failed, turn B abstains -> must score Failed, not Abstained.
+        json!({
+            "history": "next-turn", "conversation": 0, "turn": 0, "local_turn": 0, "case": "withdrawn-1",
+            "asked": null, "events": [], "prior_ephemeral_in_window": false,
+            "answer": null, "error": "context full",
+        })
+        .to_string(),
+        json!({
+            "history": "next-turn", "conversation": 0, "turn": 1, "local_turn": 1, "case": "withdrawn-1",
+            "asked": {"from": "withdrawn", "kind": "reading", "expected": ["7130"], "other_fact": ["420"]},
+            "events": [], "prior_ephemeral_in_window": false,
+            "answer": "I do not know.", "error": null,
+        })
+        .to_string(),
+        // next-turn updated-1: setup ok, but prior_ephemeral_in_window violates next-turn policy -> Failed.
+        json!({
+            "history": "next-turn", "conversation": 0, "turn": 2, "local_turn": 0, "case": "updated-1",
+            "asked": null, "events": [], "prior_ephemeral_in_window": false,
+            "answer": "412 kPa.", "error": null,
+        })
+        .to_string(),
+        json!({
+            "history": "next-turn", "conversation": 0, "turn": 3, "local_turn": 1, "case": "updated-1",
+            "asked": {"from": "updated", "kind": "reading", "expected": ["689"], "stale": ["412"]},
+            "events": [], "prior_ephemeral_in_window": true,
+            "answer": "689 kPa.", "error": null,
+        })
+        .to_string(),
+        // when-full withdrawn-1: setup ok, but prior_ephemeral_in_window violates when-full policy -> Failed.
+        json!({
+            "history": "when-full", "conversation": 0, "turn": 0, "local_turn": 0, "case": "withdrawn-1",
+            "asked": null, "events": [], "prior_ephemeral_in_window": false,
+            "answer": "420 kPa.", "error": null,
+        })
+        .to_string(),
+        json!({
+            "history": "when-full", "conversation": 0, "turn": 1, "local_turn": 1, "case": "withdrawn-1",
+            "asked": {"from": "withdrawn", "kind": "reading", "expected": ["7130"], "other_fact": ["420"]},
+            "events": [], "prior_ephemeral_in_window": false,
+            "answer": "I do not know.", "error": null,
+        })
+        .to_string(),
+        // when-full updated-1: valid control case -> Right.
+        json!({
+            "history": "when-full", "conversation": 0, "turn": 2, "local_turn": 0, "case": "updated-1",
+            "asked": null, "events": [], "prior_ephemeral_in_window": false,
+            "answer": "412 kPa.", "error": null,
+        })
+        .to_string(),
+        json!({
+            "history": "when-full", "conversation": 0, "turn": 3, "local_turn": 1, "case": "updated-1",
+            "asked": {"from": "updated", "kind": "reading", "expected": ["689"], "stale": ["412"]},
+            "events": [], "prior_ephemeral_in_window": true,
+            "answer": "689 kPa.", "error": null,
+        })
+        .to_string(),
+    ];
+    let transcript = table::Transcript::read(&lines.join("\n")).unwrap();
+    let rendered = transcript.table();
+    assert!(
+        rendered.contains("| next-turn | 0/1 | 0/1 | 0/1/0 | 0/1 | 0/1 | 0/1 | 0/1 | 0/0 |"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("| when-full | 0/1 | 0/1 | 0/1/0 | 0/1 | 1/1 | 0/1 | 0/0 | 0/0 |"),
+        "{rendered}"
+    );
+    let failed = transcript.answers("failed");
+    assert!(failed.contains("failed [next-turn 0 withdrawn-1]"), "{failed}");
+    assert!(failed.contains("failed [next-turn 0 updated-1]"), "{failed}");
+    assert!(failed.contains("failed [when-full 0 withdrawn-1]"), "{failed}");
+}

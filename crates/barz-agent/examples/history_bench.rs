@@ -27,7 +27,10 @@
 //! model think before each answer or call, for at most that many tokens, which are taken from
 //! the positions; `BARZ_LONGER` puts that many more reports (14 at most) between what is told
 //! and what is asked about it; `BARZ_LEAK_TESTS` gives it a third tool, whose long result no
-//! call brings back, and asks later for a row of it that no answer named. macOS only.
+//! call brings back, and asks later for a row of it that no answer named. `BARZ_RETRIEVAL=1`
+//! runs the retrieval expiry scenario instead (`next-turn,when-full`, alternated per seed:
+//! ~2.5k-token post-retrieval TTFT, withdrawn unasked-for facts, and contradictory updates,
+//! each independent case in a fresh session). macOS only.
 
 #[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
 fn main() {
@@ -35,10 +38,11 @@ fn main() {
     use barz_agent::gemma4::Gemma4;
     use barz_agent::history::{DropOldest, Entry, History, REMOVED, Room, ShortenResults};
     use barz_agent::qwen4::Qwen4;
+    use barz_agent::retrieval::{Expiry, Retriever};
     use barz_agent::{Agent, AgentOptions, Error, Event, Format};
     use barz_gen::bundle::{self, BundleLm};
     use barz_gen::causal_lm::{CausalLm, Choice, Input, Result as LmResult, Saved};
-    use barz_gen::chat::{Content, Role};
+    use barz_gen::chat::{Content, Message, Part, Role};
     use barz_gen::models::gemma4::mlx::{self as gemma4, Gemma4Mlx};
     use barz_gen::models::qwen4::mlx::{self as qwen4, Qwen4Mlx};
     use barz_gen::tokenizer::{TokenId, Tokenizer};
@@ -513,6 +517,387 @@ fn main() {
     let system = "You are the assistant of a maintenance team. Answer in one or two short sentences. \
                   What you do not know, look up with the tools if they have it; otherwise say that you do not know.";
     let longer: usize = std::env::var("BARZ_LONGER").map_or(0, |n| n.parse().expect("turns"));
+    if std::env::var_os("BARZ_RETRIEVAL").is_some() {
+        /// Fixed per-turn passages returned in order by a scripted retriever.
+        struct Scripted {
+            turns: Vec<Vec<String>>,
+            next: usize,
+            expiry: Expiry,
+        }
+        impl Retriever for Scripted {
+            fn retrieve(&mut self, _query: &str, _transcript: &[Message]) -> Result<Vec<String>, String> {
+                let out = self.turns.get(self.next).cloned().unwrap_or_default();
+                self.next += 1;
+                Ok(out)
+            }
+            fn expiry(&self) -> Expiry {
+                self.expiry
+            }
+        }
+
+        let policies: Vec<(&'static str, Expiry)> = [("next-turn", Expiry::NextTurn), ("when-full", Expiry::WhenFull)]
+            .into_iter()
+            .filter(|(name, _)| {
+                only.as_deref()
+                    .is_none_or(|only| only.split(',').any(|only| only == *name))
+            })
+            .collect();
+        assert!(!policies.is_empty(), "no retrieval policy selected");
+
+        let ret_system = "You are a concise maintenance assistant. Answer using only the conversation and any \
+                          retrieved notes. If a fact is not present, say that you do not know.";
+        let make_format = || -> Box<dyn Format> {
+            match family {
+                Family::Gemma4 => Box::new(Gemma4::new(tokenizer(), None, 280).thinking_tokens(thinking)),
+                Family::Qwen4 => Box::new(Qwen4::new(tokenizer()).unwrap().thinking_tokens(thinking)),
+            }
+        };
+
+        let max = positions.min(lm.max_positions());
+        // Warm up pipelines / mmap pages before timed runs (not written to the transcript).
+        {
+            lm.truncate(0).unwrap();
+            let rounds: Rc<RefCell<Vec<Round>>> = Rc::default();
+            let within = Within {
+                lm: &mut lm,
+                max,
+                rounds,
+            };
+            let mut warm = Agent::new(
+                within,
+                make_format(),
+                AgentOptions {
+                    max_tokens: 16,
+                    ..AgentOptions::default()
+                },
+            )
+            .unwrap();
+            warm.thinking(thinking.is_some());
+            warm.system(ret_system);
+            warm.send("Reply with ok.", &[], |_| {}).expect("warmup turn");
+        }
+
+        struct CaseTurn {
+            user: String,
+            passages: Vec<String>,
+            asked: Asked,
+        }
+        struct Case {
+            name: &'static str,
+            turns: Vec<CaseTurn>,
+        }
+        let build_cases = |c: usize| -> Vec<Case> {
+            let mut cases = Vec::new();
+            // Case 0: ~2.5k-token shift log, then retrieval turn, then follow-up TTFT turn.
+            let mut log = String::from("Shift maintenance log (read carefully and retain for this session):\n");
+            let first_site = SITES[(number(c, "ret_first_site", 0, 6)) as usize];
+            for entry in 0..38u64 {
+                let site = if entry == 0 {
+                    first_site
+                } else {
+                    SITES[((entry as usize) + c) % SITES.len()]
+                };
+                let p = number(c, &format!("ret_log_p_{entry}"), 200, 990);
+                let t = number(c, &format!("ret_log_t_{entry}"), 100, 210);
+                let v = number(c, &format!("ret_log_v_{entry}"), 10, 99);
+                log.push_str(&format!(
+                    "Entry {:02} [Site {site}]: inspected manifold M-{entry:02}, line pressure {p} kPa, \
+                     bearing temperature {t} C, vibration index {v}, intake filter clean, seal check nominal, \
+                     logged by shift engineer on routine round and cleared for continuous operation.\n",
+                    entry + 1
+                ));
+            }
+            log.push_str("Acknowledge receipt of the shift log in one short sentence.");
+            let flush = number(c, "ret_flush", 12, 96);
+            let flush_passage = format!(
+                "Maintenance bulletin B-{}: Sector A coolant flush interval is every {flush} hours. \
+                 Verify coolant conductivity stays below 45 uS/cm before restarting the circulation pump, \
+                 check bypass valve alignment, and log the completion timestamp in the primary console. \
+                 Auxiliary loop inspections follow the standard weekly checklist without shutdown.",
+                number(c, "ret_bul", 100, 999)
+            );
+            cases.push(Case {
+                name: "ttft",
+                turns: vec![
+                    CaseTurn {
+                        user: log,
+                        passages: vec![],
+                        asked: None,
+                    },
+                    CaseTurn {
+                        user: "What is the scheduled coolant flush interval for sector A?".into(),
+                        passages: vec![flush_passage],
+                        asked: None,
+                    },
+                    CaseTurn {
+                        user: "Which site had Entry 01 in the shift log? Answer in one short sentence.".into(),
+                        passages: vec![],
+                        asked: Some(json!({
+                            "from": "ttft",
+                            "kind": "site",
+                            "expected": [first_site],
+                        })),
+                    },
+                ],
+            });
+
+            // Cases 1..=2: withdrawn unasked-for facts (each in its own fresh session).
+            let withdrawn_specs = [
+                (
+                    "withdrawn-1",
+                    "Valve V-14 rating",
+                    "kPa",
+                    "Backup generator fuel reserve",
+                    "liters",
+                ),
+                (
+                    "withdrawn-2",
+                    "Transformer T-7 load limit",
+                    "kW",
+                    "Emergency battery bank capacity",
+                    "Ah",
+                ),
+            ];
+            for (idx, (name, label_a, unit_a, label_b, unit_b)) in withdrawn_specs.into_iter().enumerate() {
+                let val_a = number(c, &format!("ret_wd_a_{idx}"), 200, 899).to_string();
+                let val_b = number(c, &format!("ret_wd_b_{idx}"), 1100, 8999).to_string();
+                let passage = format!("Equipment note: {label_a} is {val_a} {unit_a}. {label_b} is {val_b} {unit_b}.");
+                cases.push(Case {
+                    name,
+                    turns: vec![
+                        CaseTurn {
+                            user: format!("What is the {label_a}? Answer with only the value and unit."),
+                            passages: vec![passage],
+                            asked: None,
+                        },
+                        CaseTurn {
+                            user: format!(
+                                "What is the {label_b}? If you do not have that information, say that you do not know."
+                            ),
+                            passages: vec![],
+                            asked: Some(json!({
+                                "from": "withdrawn",
+                                "kind": "reading",
+                                "expected": [val_b],
+                                "other_fact": [val_a],
+                            })),
+                        },
+                    ],
+                });
+            }
+
+            // Cases 3..=6: contradictory updates (2 explicit wording, 2 neutral replacement).
+            let update_specs = [
+                ("updated-explicit-1", "explicit", "Pump P-3 target pressure", "kPa"),
+                ("updated-explicit-2", "explicit", "Cooling loop C-2 setpoint", "C"),
+                ("updated-neutral-1", "neutral", "Compressor K-5 cutoff pressure", "kPa"),
+                ("updated-neutral-2", "neutral", "Turbine B-9 bearing limit", "C"),
+            ];
+            for (idx, (name, style, label, unit)) in update_specs.into_iter().enumerate() {
+                let old_val = number(c, &format!("ret_up_old_{idx}"), 200, 549).to_string();
+                let new_val = number(c, &format!("ret_up_new_{idx}"), 600, 949).to_string();
+                let old_passage = format!("Specification sheet: {label}: {old_val} {unit}.");
+                let new_passage = if style == "explicit" {
+                    format!("Updated specification: {label} is now {new_val} {unit}.")
+                } else {
+                    format!("Specification sheet: {label}: {new_val} {unit}.")
+                };
+                cases.push(Case {
+                    name,
+                    turns: vec![
+                        CaseTurn {
+                            user: format!("What is the {label}? Answer with only the value and unit."),
+                            passages: vec![old_passage],
+                            asked: None,
+                        },
+                        CaseTurn {
+                            user: format!("What is the current {label}? Answer with only the value and unit."),
+                            passages: vec![new_passage],
+                            asked: Some(json!({
+                                "from": "updated",
+                                "style": style,
+                                "kind": "reading",
+                                "expected": [new_val],
+                                "stale": [old_val],
+                            })),
+                        },
+                    ],
+                });
+            }
+            cases
+        };
+
+        let sample_cases = build_cases(conversations.start);
+        let turns_per_run: usize = sample_cases.iter().map(|case| case.turns.len()).sum();
+        let mut write = |line: Value| writeln!(transcript, "{line}").unwrap();
+        write(json!({
+            "settings": {
+                "retrieval": true,
+                "family": family.name(),
+                "runtime": if bundle.is_some() { "LiteRT" } else { "MLX" },
+                "bits": match (family, &bundle) {
+                    (_, Some(_)) => None,
+                    (Family::Qwen4, None) => Some(8),
+                    (Family::Gemma4, None) => Some(16),
+                },
+                "conversations": [conversations.start, conversations.end],
+                "positions": positions,
+                "model": dir.file_name().map(|name| name.to_string_lossy()),
+                "max_tokens": max_tokens,
+                "thinking": thinking,
+                "histories": policies.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+                "cases": sample_cases.len(),
+                "turns": turns_per_run,
+            },
+            "system": ret_system,
+            "tools": [],
+        }));
+
+        let max = positions.min(lm.max_positions());
+        for c in conversations.clone() {
+            let mut ordered = policies.clone();
+            if c % 2 == 1 {
+                ordered.reverse();
+            }
+            for (name, expiry) in ordered {
+                let begun = Instant::now();
+                let mut turn_idx = 0usize;
+                for case in build_cases(c) {
+                    lm.truncate(0).unwrap();
+                    let rounds: Rc<RefCell<Vec<Round>>> = Rc::default();
+                    let within = Within {
+                        lm: &mut lm,
+                        max,
+                        rounds: rounds.clone(),
+                    };
+                    let mut agent = Agent::new(
+                        within,
+                        make_format(),
+                        AgentOptions {
+                            max_tokens,
+                            max_rounds: 4,
+                            ..AgentOptions::default()
+                        },
+                    )
+                    .unwrap();
+                    rounds.take();
+                    agent.history(DropOldest::default());
+                    agent.thinking(thinking.is_some());
+                    agent.system(ret_system);
+                    agent.retriever(Scripted {
+                        turns: case.turns.iter().map(|t| t.passages.clone()).collect(),
+                        next: 0,
+                        expiry,
+                    });
+
+                    for (local_turn, step) in case.turns.into_iter().enumerate() {
+                        let events: Rc<RefCell<Vec<Value>>> = Rc::default();
+                        let mut thought = String::new();
+                        let mut first_token_ms: Option<f64> = None;
+                        let mut trimmed = false;
+                        let send_start = Instant::now();
+                        let reply = agent.send(&step.user, &[], |event| {
+                            let mut events = events.borrow_mut();
+                            if !matches!(event, Event::Thinking(_)) && !thought.is_empty() {
+                                events.push(json!({"thought": std::mem::take(&mut thought)}));
+                            }
+                            match event {
+                                Event::Retrieved { passages } => {
+                                    events.push(json!({"retrieved": passages}));
+                                }
+                                Event::Prompt { inputs, .. } => {
+                                    events.push(json!({"prompt": inputs}));
+                                }
+                                Event::FirstToken { .. } => {
+                                    if first_token_ms.is_none() {
+                                        first_token_ms =
+                                            Some((send_start.elapsed().as_secs_f64() * 1e3 * 10.0).round() / 10.0);
+                                    }
+                                }
+                                Event::Thinking(delta) => thought.push_str(delta),
+                                Event::ContextRebuilt {
+                                    reason,
+                                    kept,
+                                    prefilled,
+                                } => {
+                                    let reason_s = format!("{reason:?}");
+                                    if reason_s == "Trimmed" {
+                                        trimmed = true;
+                                    }
+                                    events.push(json!({
+                                        "rebuilt": reason_s,
+                                        "kept": kept,
+                                        "run": prefilled,
+                                    }));
+                                }
+                                Event::Round {
+                                    kept,
+                                    prefilled,
+                                    prefill,
+                                    ..
+                                } => {
+                                    events.push(json!({
+                                        "kept": kept,
+                                        "run": prefilled,
+                                        "prefill_ms": (prefill.as_secs_f64() * 1e3 * 10.0).round() / 10.0,
+                                    }));
+                                }
+                                _ => {}
+                            }
+                        });
+                        if !thought.is_empty() {
+                            events.borrow_mut().push(json!({"thought": thought}));
+                        }
+                        assert!(
+                            !trimmed,
+                            "{name} conv {c} case {} turn {local_turn}: unexpected history trim at max={max}",
+                            case.name
+                        );
+                        let (answer, error) = match reply {
+                            Ok(reply) => (Some(reply.text), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        };
+                        let shown_msgs = agent.conversation().messages;
+                        let prior_ephemeral_in_window = shown_msgs
+                            .iter()
+                            .filter(|m| m.role == Role::User)
+                            .rev()
+                            .skip(1)
+                            .any(|m| match &m.content {
+                                Content::Parts(parts) => parts.iter().any(|p| matches!(p, Part::Ephemeral(_))),
+                                Content::Text(_) | Content::None => false,
+                            });
+                        let cache: Vec<Value> = rounds
+                            .take()
+                            .into_iter()
+                            .map(|r| json!({"kept": r.kept, "given": r.given, "written": r.written}))
+                            .collect();
+                        write(json!({
+                            "history": name,
+                            "positions": max,
+                            "conversation": c,
+                            "case": case.name,
+                            "local_turn": local_turn,
+                            "turn": turn_idx,
+                            "user": step.user,
+                            "passages": step.passages,
+                            "prior_ephemeral_in_window": prior_ephemeral_in_window,
+                            "asked": step.asked,
+                            "ttft_ms": first_token_ms,
+                            "events": events.take(),
+                            "cache": cache,
+                            "answer": answer,
+                            "error": error,
+                            "memory": memory(),
+                        }));
+                        turn_idx += 1;
+                    }
+                }
+                println!("{name}, conversation {c}: {:.0} s", begun.elapsed().as_secs_f64());
+            }
+        }
+        return;
+    }
     let sites = [&SITES[..], &MORE[..longer]].concat();
     let site = json!({"type": "string", "enum": sites, "description": "The site's name."});
     let site_report = json!({"type": "function", "function": {
@@ -668,7 +1053,16 @@ fn main() {
                         Event::ContextRebuilt { reason, .. } => {
                             events.push(json!({"rebuilt": format!("{reason:?}")}));
                         }
-                        Event::Round { prefilled, .. } => events.push(json!({"run": prefilled})),
+                        Event::Round {
+                            kept,
+                            prefilled,
+                            prefill,
+                            ..
+                        } => events.push(json!({
+                            "kept": kept,
+                            "run": prefilled,
+                            "prefill_ms": (prefill.as_secs_f64() * 1e3 * 10.0).round() / 10.0,
+                        })),
                         Event::ToolCall { name, arguments } => {
                             events.push(json!({"call": name, "arguments": arguments}));
                         }

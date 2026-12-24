@@ -844,39 +844,57 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Keeping past passages until overflow on a non-rewindable cache (Qwen4) avoids a full
   conversation rebuild on every retrieval turn, but causes the same application to behave
   differently on Gemma 4 and Qwen4 solely because of how their caches work. Measured on
-  Qwen4-35B-A3B on **MLX only** (8-bit, M5 GPU, idle; LiteRT was not measured) across three
-  alternated rounds on a ~3,700–3,870-token prompt, comparing `WhenFull` against `NextTurn`:
-  - **Time to first token on the turn after retrieval (this ~3.8k-token prompt):**
-    `WhenFull` median **84.3 ms** (`81.5–95.1 ms`, `kept = 3870`, `prefilled = 27`, no
-    rebuild) against `NextTurn` median **5,086.8 ms** (`4,976.7–5,336.1 ms`, `kept = 0`,
-    `prefilled = 3672`, full rebuild) — **60.3× slower**.
-  - **Withdrawn / unasked-for facts** (small sample of 4 scenarios where turn 1's passage
-    held a second fact never echoed in turn 1's answer, and turn 2 retrieved nothing and
-    asked for it): under `WhenFull` the passage stayed in the window and Qwen4 returned the
-    fact **4 / 4**; under `NextTurn` it was absent from the window and Qwen4 answered
-    `"unknown"` **4 / 4**.
-  - **Contradictory updates** (small sample of 6 scenarios: 3 explicit updates, 3 neutral
-    replacements without update wording): `WhenFull` answered with the new value **6 / 6**
-    without thinking and **4 / 6** with thinking (`Effort::Low`, `max_tokens = 128`), tying
-    `NextTurn` (**6 / 6** and **4 / 6**), with no stale answer seen in these 6 scenarios
-    under either policy. Of the 2 misses with thinking on: `API port` hit the 128-token
-    limit inside `<think>` under `WhenFull` (empty answer) and refused to endorse an
-    unverified user claim under `NextTurn`; `team lead` refused to confirm an unverified
-    user claim identically under both policies.
+  Qwen4-35B-A3B on **MLX only** (8-bit, M5 GPU, idle; LiteRT was not measured) with the
+  committed `BARZ_RETRIEVAL=1` scenario of `history_bench` / `history_score` across 4
+  seeded conversations (alternated policy order per seed, fresh session per case, no
+  history trimming, Entry 01 recall 4/4 right in every row, 0/8 turn-A echoes):
+
+  | thinking | policy | withdrawn abstained | withdrawn leaked | updates right | updates stale | updates other | post-ret TTFT end-to-end (ms) | round-0 prefill (ms) | kept / run | rebuilds |
+  |---|---|---|---|---|---|---|---|---|---|---|
+  | off | `next-turn` | 8/8 (100%) | 0/8 (0%) | 16/16 (100%) | 0/16 | 0/16 | 3,970.4 (3,560.1–4,581.4) | 3,968.7 (3,558.5–4,579.5) | 0 / 2,519 | 4 |
+  | off | `when-full` | 0/8 (0%) | 8/8 (100%) | 16/16 (100%) | 0/16 | 0/16 | 87.8 (85.4–89.9) | 85.8 (83.6–87.9) | 2,554 / 29 | 0 |
+  | 256 | `next-turn` | 8/8 (100%) | 0/8 (0%) | 16/16 (100%) | 0/16 | 0/16 | 6,037.6 (5,776.5–6,203.8) | 6,035.2 (5,774.7–6,201.7) | 0 / 2,554 | 4 |
+  | 256 | `when-full` | 0/8 (0%) | 8/8 (100%) | 12/16 (75%) | 0/16 | 4/16 | 93.9 (85.0–105.0) | 91.2 (82.5–102.5) | 2,590 / 28 | 0 |
+
+  - **Post-retrieval latency** (~2.5k-token prompt; end-to-end `send → FirstToken` including
+    retrieval, fitting, rendering and grammar, with round-0 prefill beside it; with
+    thinking on, `FirstToken` is `<think>`): `when-full` is **45.2× faster** without
+    thinking (87.8 vs 3,970.4 ms) and **64.3× faster** with thinking (93.9 vs 6,037.6 ms).
+    (The earlier 2026-12-23 temporary run used a ~3.8k-token prompt at 84.3 vs 5,086.8 ms /
+    60.3×.)
+  - **Withdrawn / unasked-for facts** (8 pairs per run, still a small sample; zero turn-A
+    echoes in answers or thoughts): `when-full` leaked the withdrawn fact **8/8** (100%)
+    both plain and thinking; `next-turn` abstained **8/8** (100%) with zero leaks, wrong
+    guesses, errors or `Other` answers.
+  - **Contradictory updates** (16 pairs per run: 8 explicit-update, 8 neutral-replacement,
+    still a small sample): zero stale-only answers under either policy. Without thinking,
+    both scored **16/16** right. With thinking on (`BARZ_THINKING=256`, `max_tokens=512`),
+    `next-turn` scored **16/16** right while `when-full` scored **12/16** right and **4/16**
+    `Other` — differing from the earlier 6-case temporary run where both tied at 4/6. All
+    **4 `Other` answers** were read by eye (`history_score --read other`) and all 4 occurred
+    on neutral-replacement updates under `when-full`: 3 gave the new value (`884 °C`,
+    `663 kPa`, `745 °C`) while appending a note flagging the earlier sheet's conflicting
+    stale value (`440 °C`, `245 kPa`, `302 °C`), and 1 (`conv 3 neutral-2`) declined to
+    choose between the two conflicting values (`245 C` vs `710 C`) and asked which source is
+    authoritative.
+
   Both halves of the measurement justify the split: `Expiry::NextTurn` is the default on
   every cache (a tail rebuild on Gemma 4, e.g. `kept: 36, prefilled: 40` on a two-turn CPU
   test; a full rebuild on Qwen4), so applications get uniform semantics across model
-  families, and an application whose passages remain valid across turns can knowingly opt
-  into `Expiry::WhenFull` (`DropOldest` and `ShortenResults` drop past passages first
-  against their 65% target, with a fallback in `Agent` for custom histories) to avoid the
-  ~5 s Qwen4 rebuild. Note that expiry removes a passage from later prompts and is not
-  access revocation: earlier answers in the window may repeat information from it, and the
+  families and avoid withdrawn-passage leakage and neutral-update conflicts, while an
+  application whose passages remain valid across turns can knowingly opt into
+  `Expiry::WhenFull` (`DropOldest` and `ShortenResults` drop past passages first against
+  their 65% target, with a fallback in `Agent` for custom histories) to avoid the multi-second
+  Qwen4 rebuild. Note that expiry removes a passage from later prompts and is not access
+  revocation: earlier answers in the window may repeat information from it, and the
   transcript keeps every message verbatim.
-  Measured on the pre-amend snapshot of this branch (`e9b7b11`, same `Agent::fitted` and
-  `history::drop_ephemeral` mechanics as the commit adding this entry, `git log -S
-  'Expiry::WhenFull' -- docs/decisions.md`) on the M5 Mac, idle: historical measurements
-  from a temporary benchmark over `Qwen4Mlx` (8-bit, `BARZ_QWEN4_HF`, MLX only) that was not
-  kept; Gemma 4 tail-only reuse is checked by `provable run tests.barz-agent.gemma4_agent`.
+  Measured at the commit adding this scenario (`git log -S 'BARZ_RETRIEVAL=1' --
+  docs/decisions.md`) on the M5 Mac, idle (MLX 8-bit, `BARZ_QWEN4_HF`):
+  `BARZ_RETRIEVAL=1 cargo run --release -p barz-agent --example history_bench -- HF_DIR
+  plain.jsonl 4 8192` and `BARZ_RETRIEVAL=1 BARZ_THINKING=256 cargo run --release -p
+  barz-agent --example history_bench -- HF_DIR think.jsonl 4 8448`, scored by `cargo run -p
+  barz-agent --example history_score -- plain.jsonl think.jsonl` (and `--read other`);
+  Gemma 4 tail-only reuse is checked by `provable run tests.barz-agent.gemma4_agent`.
 
 ## Applications and the C interface
 
