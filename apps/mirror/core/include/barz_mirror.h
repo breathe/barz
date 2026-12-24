@@ -57,6 +57,7 @@ typedef struct BarzMirrorOverlay {
     float selected_v;
     size_t peak_py;
     size_t peak_px;
+    float peak_sim;
     double model_ms;
     const uint8_t *rgb;
     size_t rgb_len;

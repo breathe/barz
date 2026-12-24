@@ -37,6 +37,7 @@ struct OverlaySnapshot {
     let selectedV: Float
     let peakPy: Int
     let peakPx: Int
+    let peakSim: Float
     let modelMs: Double
     let rgb: [UInt8]
     let similarity: [UInt8]

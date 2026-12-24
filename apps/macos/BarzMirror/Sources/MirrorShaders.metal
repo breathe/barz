@@ -217,3 +217,281 @@ fragment float4 mirrorFragment(
     }
     return float4(clamp(color, 0.0, 1.0), 1.0);
 }
+
+// MARK: - Click-Only Region-Attracted Particles (Mirror v2 Commit 2)
+
+struct Particle {
+    float2 pos;
+    float2 vel;
+    float alpha;
+    float phase;
+    uint seed;
+    float life;
+};
+
+struct ParticleUpdateUniforms {
+    // Clamped display-clock step in seconds (<= 0.05).
+    float dt;
+    // Post-EMA max cosine similarity of the current overlay (0.0 when no query is active).
+    float peakSim;
+    // Absolute peak cosine similarity floor below which the region is treated as gone.
+    float simFloor;
+    // Maximum UV displacement allowed in one display tick.
+    float maxStep;
+    uint count;
+    // 1 to deterministically re-seed/scatter and zero alpha (toggle/gen/grid/gap/new click).
+    uint reset;
+    // 1 when a click query is active; 0 hides/resets particles.
+    uint hasQuery;
+    uint seedSalt;
+};
+
+struct ParticleDrawUniforms {
+    float4 drawRect;
+    float2 viewportSize;
+    uint mirrored;
+    float baseRadiusPx;
+};
+
+static inline uint hashUint(uint x) {
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static inline float hashFloat01(uint x) {
+    return float(hashUint(x) & 0x00ffffffu) / float(0x01000000u);
+}
+
+static inline float2 particleHomePos(uint gid, uint count, uint seedSalt, thread uint &outSeed) {
+    uint cols = 64u;
+    uint rows = max(1u, (count + cols - 1u) / cols);
+    uint gx = gid % cols;
+    uint gy = gid / cols;
+    uint s = hashUint(gid * 1664525u + 1013904223u + seedSalt);
+    float jx = hashFloat01(s ^ 0x13579bdfu);
+    float jy = hashFloat01(s ^ 0x2468ace1u);
+    outSeed = s;
+    return float2(
+        0.04 + 0.92 * ((float(gx) + jx) / float(cols)),
+        0.04 + 0.92 * ((float(gy) + jy) / float(rows))
+    );
+}
+
+kernel void particleUpdateKernel(
+    constant ParticleUpdateUniforms &u [[buffer(0)]],
+    device Particle *particles [[buffer(1)]],
+    texture2d<float> simTex [[texture(0)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= u.count) {
+        return;
+    }
+
+    uint homeSeed = 0u;
+    float2 homePos = particleHomePos(gid, u.count, u.seedSalt, homeSeed);
+
+    if (u.reset != 0 || u.hasQuery == 0) {
+        Particle p;
+        p.pos = homePos;
+        p.vel = float2(0.0, 0.0);
+        p.alpha = 0.0;
+        p.phase = hashFloat01(homeSeed ^ 0x9e3779b9u) * 6.2831853;
+        p.seed = homeSeed;
+        p.life = hashFloat01(homeSeed ^ 0xabcdef01u);
+        particles[gid] = p;
+        return;
+    }
+
+    Particle p = particles[gid];
+    float dt = clamp(u.dt, 0.0, 0.05);
+    if (dt <= 0.0) {
+        return;
+    }
+
+    // Soft absolute presence gate: fades smoothly from 0 at (simFloor - 0.04 = 0.58) to 1 at
+    // (simFloor + 0.08 = 0.70), so absent regions disperse and dim rather than climbing noise.
+    float regionPresent = smoothstep(u.simFloor - 0.04, u.simFloor + 0.08, u.peakSim);
+    float s0 = sampleCatmullRom(simTex, p.pos).r;
+
+    if (regionPresent > 0.01) {
+        // Staggered lifecycle (~3.2 s per particle) that smoothly fades particles out and
+        // rejection-samples uniform new positions across high-similarity territory (`s >= 0.45`)
+        // so broad regions stay evenly covered without relying on forces to spread them.
+        float lifeRate = 0.25 + 0.14 * hashFloat01(p.seed ^ 0x71c3a9d5u);
+        p.life += dt * lifeRate;
+        if (p.life >= 1.0) {
+            p.life = fract(p.life);
+            p.seed = hashUint(p.seed ^ 0x9e3779b9u);
+            bool found = false;
+            float2 candidate = homePos;
+            uint probeState = p.seed;
+            for (uint k = 0u; k < 12u; ++k) {
+                probeState = hashUint(probeState + 0x9e3779b9u + k * 2654435761u);
+                float rx = 0.04 + 0.92 * hashFloat01(probeState ^ 0x13579bdfu);
+                float ry = 0.04 + 0.92 * hashFloat01(probeState ^ 0x2468ace1u);
+                float2 probePos = float2(rx, ry);
+                if (sampleCatmullRom(simTex, probePos).r >= 0.45) {
+                    candidate = probePos;
+                    found = true;
+                    break;
+                }
+            }
+            p.pos = found ? candidate : homePos;
+            p.vel = float2(0.0, 0.0);
+            p.alpha = 0.0;
+            p.phase = hashFloat01(p.seed ^ 0x3c6ef372u) * 6.2831853;
+            particles[gid] = p;
+            return;
+        }
+
+        // Edge-only inward attraction: active outside and at the boundary (`s0 < 0.58`), dropping
+        // strictly to 0.0 well inside the matching region (`s0 >= 0.58`) so particles never
+        // collapse onto a single central peak.
+        float inwardWeight = 1.0 - smoothstep(0.28, 0.58, s0);
+        float2 pullAccel = float2(0.0);
+        float gradLen = 0.0;
+        if (inwardWeight > 0.001) {
+            constexpr float h1 = 0.035;
+            constexpr float h2 = 0.10;
+            float2 g1 = float2(
+                sampleCatmullRom(simTex, clamp(p.pos + float2(h1, 0.0), 0.0, 1.0)).r -
+                sampleCatmullRom(simTex, clamp(p.pos - float2(h1, 0.0), 0.0, 1.0)).r,
+                sampleCatmullRom(simTex, clamp(p.pos + float2(0.0, h1), 0.0, 1.0)).r -
+                sampleCatmullRom(simTex, clamp(p.pos - float2(0.0, h1), 0.0, 1.0)).r
+            ) / (2.0 * h1);
+            float2 g2 = float2(
+                sampleCatmullRom(simTex, clamp(p.pos + float2(h2, 0.0), 0.0, 1.0)).r -
+                sampleCatmullRom(simTex, clamp(p.pos - float2(h2, 0.0), 0.0, 1.0)).r,
+                sampleCatmullRom(simTex, clamp(p.pos + float2(0.0, h2), 0.0, 1.0)).r -
+                sampleCatmullRom(simTex, clamp(p.pos - float2(0.0, h2), 0.0, 1.0)).r
+            ) / (2.0 * h2);
+            float2 grad = g1 * 0.55 + g2 * 0.45;
+            gradLen = length(grad);
+            if (gradLen > 1e-4) {
+                float2 dir = grad / gradLen;
+                pullAccel = dir * (min(gradLen, 2.5) * 0.48 * inwardWeight);
+            }
+        }
+
+        // Gentle organic wander & swirl inside the matching region (no central sink).
+        float swirlSign = ((p.seed & 1u) != 0u) ? 1.0 : -1.0;
+        float2 flow = float2(
+            sin(p.pos.y * 12.0 + p.phase * swirlSign),
+            cos(p.pos.x * 12.0 - p.phase * swirlSign)
+        ) * (0.14 * smoothstep(0.18, 0.60, s0));
+
+        float2 accel = (pullAccel + flow) * regionPresent;
+        if (s0 < 0.08 && gradLen < 0.08) {
+            accel += (homePos - p.pos) * 0.75;
+        }
+        p.vel += accel * dt;
+
+        // Smooth fade-in/fade-out over each particle's lifecycle, gated by both global region
+        // presence and local absolute similarity (`s0 > 0.16`).
+        float lifeEnv = smoothstep(0.0, 0.14, p.life) * (1.0 - smoothstep(0.84, 1.0, p.life));
+        float localMatch = smoothstep(0.16, 0.58, s0);
+        float targetAlpha = regionPresent * localMatch * lifeEnv;
+        float alphaDecay = exp2(-dt / 0.10);
+        p.alpha = mix(targetAlpha, p.alpha, alphaDecay);
+        if (p.alpha < 1e-3 && targetAlpha < 1e-3) {
+            p.alpha = 0.0;
+        }
+    } else {
+        // Region has gone: zero attraction, smooth dispersion back toward the uniform home grid,
+        // and smooth fade-out.
+        float2 drift = float2(cos(p.phase), sin(p.phase)) * 0.18;
+        p.vel += ((homePos - p.pos) * 1.4 + drift) * dt;
+        p.alpha *= exp2(-dt / 0.16);
+        if (p.alpha < 1e-3) {
+            p.alpha = 0.0;
+        }
+    }
+
+    // Damping, speed cap, and strict per-tick displacement cap.
+    p.vel *= exp2(-dt / 0.22);
+    float speed = length(p.vel);
+    if (speed > 0.55) {
+        p.vel *= (0.55 / speed);
+    }
+    float2 step = p.vel * dt;
+    float stepLen = length(step);
+    if (stepLen > u.maxStep && stepLen > 1e-6) {
+        step *= (u.maxStep / stepLen);
+    }
+    p.pos += step;
+
+    if (p.pos.x < 0.015) { p.pos.x = 0.015; p.vel.x = abs(p.vel.x) * 0.4; }
+    if (p.pos.x > 0.985) { p.pos.x = 0.985; p.vel.x = -abs(p.vel.x) * 0.4; }
+    if (p.pos.y < 0.015) { p.pos.y = 0.015; p.vel.y = abs(p.vel.y) * 0.4; }
+    if (p.pos.y > 0.985) { p.pos.y = 0.985; p.vel.y = -abs(p.vel.y) * 0.4; }
+
+    p.phase = fmod(p.phase + dt * 1.8, 6.2831853);
+    particles[gid] = p;
+}
+
+struct ParticleVertOut {
+    float4 position [[position]];
+    float2 quadUV;
+    float3 color;
+    float alpha;
+};
+
+vertex ParticleVertOut particleVertex(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    constant ParticleDrawUniforms &u [[buffer(0)]],
+    const device Particle *particles [[buffer(1)]],
+    texture2d<float> semanticTex [[texture(0)]]
+) {
+    ParticleVertOut out;
+    Particle p = particles[iid];
+    if (p.alpha < 0.015) {
+        out.position = float4(2.0, 2.0, 0.0, 1.0);
+        out.quadUV = float2(0.0);
+        out.color = float3(0.0);
+        out.alpha = 0.0;
+        return out;
+    }
+
+    constexpr float2 corners[4] = {
+        float2(-1.0, -1.0),
+        float2( 1.0, -1.0),
+        float2(-1.0,  1.0),
+        float2( 1.0,  1.0),
+    };
+    float2 c = corners[vid];
+
+    float2 rel = float2(u.mirrored != 0 ? (1.0 - p.pos.x) : p.pos.x, p.pos.y);
+    float2 viewUV = u.drawRect.xy + rel * u.drawRect.zw;
+    float2 ndc = float2(viewUV.x * 2.0 - 1.0, 1.0 - viewUV.y * 2.0);
+
+    float sizeScale = 0.72 + 0.50 * hashFloat01(p.seed ^ 0x55aa55aau);
+    float radiusPx = u.baseRadiusPx * sizeScale * (0.65 + 0.35 * p.alpha);
+    float2 ndcOffset = c * (2.0 * radiusPx / max(u.viewportSize, float2(1.0)));
+
+    // Keep most of each particle in the region's semantic colour (lifted slightly so darker
+    // hues stay crisp without burning out to white when particles overlap).
+    float3 sem = sampleCatmullRom(semanticTex, p.pos).rgb;
+    float3 bodyColor = clamp(mix(sem, max(sem, float3(0.22)) * 1.15, 0.35), 0.0, 0.88);
+    out.position = float4(ndc + ndcOffset, 0.0, 1.0);
+    out.quadUV = c;
+    out.color = bodyColor;
+    out.alpha = clamp(p.alpha, 0.0, 1.0);
+    return out;
+}
+
+fragment float4 particleFragment(ParticleVertOut in [[stage_in]]) {
+    float r2 = dot(in.quadUV, in.quadUV);
+    if (r2 > 1.0) {
+        discard_fragment();
+    }
+    float halo = exp(-3.6 * r2);
+    float core = exp(-24.0 * r2);
+    float3 rgb = mix(in.color, float3(0.96, 0.94, 0.86), 0.38 * core);
+    float a = clamp(in.alpha * (0.62 * halo + 0.25 * core), 0.0, 0.78);
+    return float4(rgb, a);
+}

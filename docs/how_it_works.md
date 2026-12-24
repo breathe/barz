@@ -838,7 +838,18 @@ clamped to `50 ms`, clearing history on `effect_generation` change, grid change,
 >0.5 s pause while retaining `(frame_id, effect_generation)` across pauses so a frozen
 overlay never re-injects). Premultiplied trail RGB is composited once (exact `0.35 s` visual
 half-life) and attenuated over the currently matched object so the wake glows behind moving
-objects without washing out the object itself. Each new
+objects without washing out the object itself. An optional **Particles** effect (off by
+default, active only after a click, disabled automatically under Reduce Motion, zero GPU
+allocations or passes while off or unselected) maintains a preallocated `64 KiB` GPU buffer
+of `2,048` deterministic particles advanced on the display clock with bounded steps
+(`dt <= 50 ms`, `step <= 0.025` UV/tick). Inward gradient pull acts only outside and at the
+edge of the matching region (`s0 < 0.58`), dropping to zero well inside where gentle swirl
+and periodic uniform rejection-sampled respawns (`s >= 0.45`) keep broad regions evenly
+populated without collapsing to a central peak. Visibility is soft-gated on the post-EMA
+peak similarity (`smoothstep(0.58, 0.70, peak_sim)`, dispersing back to the home grid and
+fading out when absent) and local similarity, drawn as one instanced alpha-over pass in the
+region's semantic colour (holding brightness down where particles overlap) and reset cleanly
+on toggle, `effect_generation` change, grid change, or >0.5 s pause. Each new
 overlay revision allocates fresh immutable small Metal textures (`wp × hp`), and each camera
 `CVMetalTexture` is retained until command-buffer completion so earlier GPU draws never race
 with uploads or buffer recycling. It discovers local DINOv3 ViT-S/16 weights (`--weights`,
@@ -853,10 +864,11 @@ a camera-free, person-free end-to-end check driving the production `MirrorContro
 `MirrorRenderer` over image files, verifying the 4-frame feature ring, coalesced overload
 scheduling with alternating grids, prompt click and stop under overload, trail noise/exposure
 suppression, rendered-pixel `0.35 s` visual half-life over a dark frame, frozen-pause silence,
-race-free `effect_generation` resets, a 12-frame moving cut-out sequence, 60 Hz Metal
-command-buffer GPU timings with the model running, command-buffer completion with zero errors,
-sustained memory, and optional rendered PNG snapshots (`--snapshot`, `--trails-snapshot`,
-`--cutout-dir`).
+race-free `effect_generation` resets, a 12-frame moving cut-out sequence, deterministic seeded
+particle tests (two-peak convergence, absent-region dispersion, reset, 30/60 Hz stability,
+and unselected silence), 60 Hz Metal command-buffer GPU timings with the model running,
+command-buffer completion with zero errors, sustained memory, and optional rendered PNG
+snapshots (`--snapshot`, `--trails-snapshot`, `--particles-snapshot`, `--cutout-dir`).
 
 ### iOS
 

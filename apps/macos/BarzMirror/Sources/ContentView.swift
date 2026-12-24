@@ -159,6 +159,16 @@ struct ContentView: View {
                         : "Fading afterglow driven by selected region similarity (or feature change when unselected)."
                 )
 
+            Toggle("Particles", isOn: $controller.particlesEnabled)
+                .toggleStyle(.checkbox)
+                .font(.caption)
+                .disabled(controller.reduceMotion)
+                .help(
+                    controller.reduceMotion
+                        ? "Paused while System Settings → Accessibility → Reduce Motion is enabled."
+                        : "Region-attracted particles over the clicked region (active only after a click; disperses when the region leaves)."
+                )
+
             Button("Reset Colours") {
                 controller.resetColours()
             }
@@ -184,7 +194,7 @@ struct ContentView: View {
                         .font(.headline)
                     Text("Built with DINO (DINOv3 ViT-S/16, Meta DINOv3 License).")
                         .font(.caption)
-                    Text("Click any point in the picture to highlight patches with similar visual features as you move. Turn on Trails for a fading semantic afterglow. Press R to refit colours, Esc to clear.")
+                    Text("Click any point in the picture to highlight patches with similar visual features as you move. Turn on Trails for a fading wake, or Particles to swarm over a clicked region. Press R to refit colours, Esc to clear.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Text("All inference runs locally on this Mac. No video or images are recorded or sent anywhere.")

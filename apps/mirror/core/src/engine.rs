@@ -223,7 +223,7 @@ impl MirrorEngine {
         // (`[N, 1]` cosine similarity when selected, or `[N, 1]` feature change `1 - cos` when
         // trails are enabled and unselected). Never downloads `[N, 384]` in steady state.
         let shape = (hp, wp);
-        let (out_rgb, out_sim, peak_patch, out_change, has_change, basis_ready) =
+        let (out_rgb, out_sim, peak_patch, peak_sim, out_change, has_change, basis_ready) =
             match (&self.basis, &self.query, prev_for_change) {
                 (Some(basis), Some(query), _) => {
                     let proj = self.encoder.project_patches_array(&hidden, hp, wp, basis)?;
@@ -240,8 +240,8 @@ impl MirrorEngine {
                     }
                     let rgb_bytes = project_to_rgb_with_ema(basis.cpu(), &proj_vals, shape, &mut self.color_ema);
                     let smoothed_sim = self.sim_ema.apply(&sim_vals, shape);
-                    let (sim_bytes, peak) = similarity_map_to_u8(&smoothed_sim, hp, wp);
-                    (rgb_bytes, sim_bytes, peak, Vec::new(), false, true)
+                    let (sim_bytes, peak, psim) = similarity_map_to_u8(&smoothed_sim, hp, wp);
+                    (rgb_bytes, sim_bytes, peak, psim, Vec::new(), false, true)
                 }
                 (Some(basis), None, Some(prev_unit)) => {
                     let proj = self.encoder.project_patches_array(&hidden, hp, wp, basis)?;
@@ -260,22 +260,30 @@ impl MirrorEngine {
                     }
                     let rgb_bytes = project_to_rgb_with_ema(basis.cpu(), &proj_vals, shape, &mut self.color_ema);
                     let change_bytes = feature_change_map_to_u8(&change_vals);
-                    (rgb_bytes, Vec::new(), None, change_bytes, true, true)
+                    (rgb_bytes, Vec::new(), None, 0.0, change_bytes, true, true)
                 }
                 (Some(basis), None, None) => {
                     let proj = self.encoder.project_patches_array(&hidden, hp, wp, basis)?;
                     barz_mlx::eval(&[&proj, &patches_unit]).map_err(runtime)?;
                     let proj_vals = self.encoder.read_f32(&proj)?;
                     let rgb_bytes = project_to_rgb_with_ema(basis.cpu(), &proj_vals, shape, &mut self.color_ema);
-                    (rgb_bytes, Vec::new(), None, Vec::new(), false, true)
+                    (rgb_bytes, Vec::new(), None, 0.0, Vec::new(), false, true)
                 }
                 (None, Some(query), _) => {
                     let sim = s.matmul(&patches_unit, query).map_err(runtime)?;
                     barz_mlx::eval(&[&sim, &patches_unit]).map_err(runtime)?;
                     let sim_vals = self.encoder.read_f32(&sim)?;
                     let smoothed_sim = self.sim_ema.apply(&sim_vals, shape);
-                    let (sim_bytes, peak) = similarity_map_to_u8(&smoothed_sim, hp, wp);
-                    (vec![128u8; n_patches * 3], sim_bytes, peak, Vec::new(), false, false)
+                    let (sim_bytes, peak, psim) = similarity_map_to_u8(&smoothed_sim, hp, wp);
+                    (
+                        vec![128u8; n_patches * 3],
+                        sim_bytes,
+                        peak,
+                        psim,
+                        Vec::new(),
+                        false,
+                        false,
+                    )
                 }
                 (None, None, Some(prev_unit)) => {
                     let prod = s.multiply(&patches_unit, prev_unit).map_err(runtime)?;
@@ -284,11 +292,27 @@ impl MirrorEngine {
                     barz_mlx::eval(&[&change, &patches_unit]).map_err(runtime)?;
                     let change_vals = self.encoder.read_f32(&change)?;
                     let change_bytes = feature_change_map_to_u8(&change_vals);
-                    (vec![128u8; n_patches * 3], Vec::new(), None, change_bytes, true, false)
+                    (
+                        vec![128u8; n_patches * 3],
+                        Vec::new(),
+                        None,
+                        0.0,
+                        change_bytes,
+                        true,
+                        false,
+                    )
                 }
                 (None, None, None) => {
                     patches_unit.eval().map_err(runtime)?;
-                    (vec![128u8; n_patches * 3], Vec::new(), None, Vec::new(), false, false)
+                    (
+                        vec![128u8; n_patches * 3],
+                        Vec::new(),
+                        None,
+                        0.0,
+                        Vec::new(),
+                        false,
+                        false,
+                    )
                 }
             };
 
@@ -325,6 +349,7 @@ impl MirrorEngine {
             selected_patch: self.selected_patch,
             selected_uv: self.selected_uv,
             peak_patch,
+            peak_sim,
             model_ms,
             rgb: out_rgb,
             similarity: out_sim,
@@ -376,7 +401,8 @@ impl MirrorEngine {
         let smoothed = self
             .sim_ema
             .apply(&sim_vals, (latest.height_patches, latest.width_patches));
-        let (sim_bytes, peak_patch) = similarity_map_to_u8(&smoothed, latest.height_patches, latest.width_patches);
+        let (sim_bytes, peak_patch, peak_sim) =
+            similarity_map_to_u8(&smoothed, latest.height_patches, latest.width_patches);
 
         let overlay = Overlay {
             frame_id: latest.frame_id,
@@ -393,6 +419,7 @@ impl MirrorEngine {
             selected_patch: self.selected_patch,
             selected_uv: self.selected_uv,
             peak_patch,
+            peak_sim,
             model_ms: latest.model_ms,
             rgb: latest.rgb.clone(),
             similarity: sim_bytes,
@@ -426,6 +453,7 @@ impl MirrorEngine {
             selected_patch: None,
             selected_uv: None,
             peak_patch: None,
+            peak_sim: 0.0,
             model_ms: latest.model_ms,
             rgb: latest.rgb.clone(),
             similarity: Vec::new(),

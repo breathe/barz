@@ -9,6 +9,7 @@ struct LaunchArgs {
     var targetHz: Double = 30.0
     var snapshotPath: String?
     var trailsSnapshotPath: String?
+    var particlesSnapshotPath: String?
     var cutoutDir: String?
     var clickU: Float = 0.50
     var clickV: Float = 0.50
@@ -40,6 +41,8 @@ struct LaunchArgs {
                 if i + 1 < args.count { i += 1; out.snapshotPath = args[i] }
             case "--trails-snapshot":
                 if i + 1 < args.count { i += 1; out.trailsSnapshotPath = args[i] }
+            case "--particles-snapshot":
+                if i + 1 < args.count { i += 1; out.particlesSnapshotPath = args[i] }
             case "--cutout-dir":
                 if i + 1 < args.count { i += 1; out.cutoutDir = args[i] }
             case "--scale":

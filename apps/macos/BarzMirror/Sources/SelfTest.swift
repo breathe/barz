@@ -180,13 +180,14 @@ private func makeMovingCutoutBuffer(
     return dst
 }
 
-/// Computes `(meanRGB, maxRGB)` in `[0, 1]` from a rendered `CGImage` (optionally over a normalized
-/// ROI `u0..u1`, `v0..v1`). Used to verify actual rendered pixel glow and fade over a dark frame.
+/// Computes `(meanRGB, maxRGB, whiteBurnoutFrac)` in `[0, 1]` from a rendered `CGImage`
+/// (optionally over a normalized ROI `u0..u1`, `v0..v1`). `whiteBurnoutFrac` counts pixels with
+/// all three channels >= 0.98 (burnt-out white saturation).
 private func measureRenderedRGB(
     _ image: CGImage,
     uRange: ClosedRange<Double> = 0.0...1.0,
     vRange: ClosedRange<Double> = 0.0...1.0
-) -> (mean: Double, max: Double) {
+) -> (mean: Double, max: Double, burnoutFrac: Double) {
     let w = image.width
     let h = image.height
     var bytes = [UInt8](repeating: 0, count: w * h * 4)
@@ -196,7 +197,7 @@ private func measureRenderedRGB(
         data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
         space: cs, bitmapInfo: info
     ) else {
-        return (0, 0)
+        return (0, 0, 0)
     }
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
     let x0 = max(0, min(w - 1, Int((uRange.lowerBound * Double(w)).rounded(.down))))
@@ -205,6 +206,7 @@ private func measureRenderedRGB(
     let y1 = max(y0 + 1, min(h, Int((vRange.upperBound * Double(h)).rounded(.up))))
     var sum: Double = 0
     var mx: Double = 0
+    var burnt: Int = 0
     var count: Int = 0
     for y in y0..<y1 {
         for x in x0..<x1 {
@@ -216,10 +218,12 @@ private func measureRenderedRGB(
             sum += lum
             let chMax = max(r, max(g, b))
             if chMax > mx { mx = chMax }
+            if r >= 0.98 && g >= 0.98 && b >= 0.98 { burnt += 1 }
             count += 1
         }
     }
-    return (count > 0 ? sum / Double(count) : 0, mx)
+    let denom = Double(max(1, count))
+    return (sum / denom, mx, Double(burnt) / denom)
 }
 
 /// Tests the real Swift `FrameMailbox` drop/overwrite semantics under producer overrun.
@@ -326,6 +330,17 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         }
         sem.wait()
         return (resCode, resSnap)
+    }
+
+    func verifyAndResetRenderStats(_ phase: String) -> String? {
+        controller.flushWorkerSync()
+        renderer.waitForInFlightDraws()
+        let st = renderer.renderStatus()
+        if st.errors != 0 || st.completed != st.submitted || renderer.lifetimeRenderErrors != 0 {
+            return "\(phase) render check failed: submitted=\(st.submitted) completed=\(st.completed) errors=\(st.errors) lifetimeErrors=\(renderer.lifetimeRenderErrors) last=\(st.lastError ?? "nil")"
+        }
+        controller.resetStatsForSelfTest()
+        return nil
     }
 
     // --- Phase 1: 4-frame feature ring verification ---
@@ -613,22 +628,25 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         return fail("Trails sensor-noise frames failed")
     }
     let noiseMaxByte = max(ovNoise1.featureChange.max() ?? 0, ovNoise3.featureChange.max() ?? 0)
-    _ = renderer.renderOffscreen(
+    guard renderer.renderOffscreen(
         cameraBuffer: noisyA, overlay: ovNoise0, viewMode: .overlay, blend: 0.55,
         outputWidth: 640, outputHeight: 360, readbackImage: false, ringAlpha: 0.0, nowNsOverride: baseT
-    )
-    _ = renderer.renderOffscreen(
+    ).submitted,
+          renderer.renderOffscreen(
         cameraBuffer: noisyB, overlay: ovNoise1, viewMode: .overlay, blend: 0.55,
         outputWidth: 640, outputHeight: 360, readbackImage: false, ringAlpha: 0.0, nowNsOverride: baseT + 33_333_333
-    )
-    _ = renderer.renderOffscreen(
+    ).submitted,
+          renderer.renderOffscreen(
         cameraBuffer: noisyA, overlay: ovNoise2, viewMode: .overlay, blend: 0.55,
         outputWidth: 640, outputHeight: 360, readbackImage: false, ringAlpha: 0.0, nowNsOverride: baseT + 66_666_666
-    )
-    _ = renderer.renderOffscreen(
+    ).submitted,
+          renderer.renderOffscreen(
         cameraBuffer: noisyB, overlay: ovNoise3, viewMode: .overlay, blend: 0.55,
         outputWidth: 640, outputHeight: 360, readbackImage: false, ringAlpha: 0.0, nowNsOverride: baseT + 100_000_000
-    )
+    ).submitted
+    else {
+        return fail("Trails sensor-noise renderOffscreen submission failed")
+    }
     let noiseTrail = renderer.readTrailAlphaStatsForSelfTest()
     guard ovNoise3.hasFeatureChange, noiseMaxByte == 0, noiseTrail.max < 0.001 else {
         return fail("sensor noise (±6/255) produced visible trail: maxByte=\(noiseMaxByte), trailMax=\(noiseTrail.max)")
@@ -660,41 +678,45 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     let darkW = 320
     let darkH = max(120, Int((Double(darkW) * Double(baseFrame.h) / Double(max(1, baseFrame.w))).rounded()))
     controller.setTrailsForSelfTest(false)
-    let (_, darkOffCg) = renderer.renderOffscreen(
+    let (darkOffOk, darkOffCg) = renderer.renderOffscreen(
         cameraBuffer: blackPb, overlay: ovShift1, viewMode: .overlay, blend: 0.0,
         outputWidth: darkW, outputHeight: darkH, readbackImage: true, ringAlpha: 0.0,
         nowNsOverride: 25_000_000_000
     )
-    let darkOff = darkOffCg.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0)
+    guard darkOffOk else { return fail("trails-off dark-background draw failed to submit") }
+    let darkOff = darkOffCg.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0, burnoutFrac: 1.0)
     guard darkOff.max < 1e-3 else {
         return fail("trails-off over black background was not black: max=\(darkOff.max)")
     }
 
     controller.setTrailsForSelfTest(true)
-    func measureRenderedFrozenFade(durationNs: UInt64, steps: Int, startNs: UInt64) -> (initMean: Double, initMax: Double, endMean: Double) {
+    func measureRenderedFrozenFade(durationNs: UInt64, steps: Int, startNs: UInt64) -> (ok: Bool, initMean: Double, initMax: Double, endMean: Double) {
         renderer.resetTrailsForSelfTest()
-        let (_, cg0) = renderer.renderOffscreen(
+        let (ok0, cg0) = renderer.renderOffscreen(
             cameraBuffer: blackPb, overlay: ovShift1, viewMode: .overlay, blend: 0.0,
             outputWidth: darkW, outputHeight: darkH, readbackImage: true, ringAlpha: 0.0,
             nowNsOverride: startNs
         )
-        let m0 = cg0.map { measureRenderedRGB($0) } ?? (mean: 0.0, max: 0.0)
+        guard ok0 else { return (false, 0, 0, 0) }
+        let m0 = cg0.map { measureRenderedRGB($0) } ?? (mean: 0.0, max: 0.0, burnoutFrac: 0.0)
         let stepNs = durationNs / UInt64(steps)
         var t = startNs
         var lastCg: CGImage? = cg0
         for s in 0..<steps {
             t &+= stepNs
-            let (_, cg) = renderer.renderOffscreen(
+            let (okS, cg) = renderer.renderOffscreen(
                 cameraBuffer: blackPb, overlay: ovShift1, viewMode: .overlay, blend: 0.0,
                 outputWidth: darkW, outputHeight: darkH, readbackImage: (s == steps - 1), ringAlpha: 0.0,
                 nowNsOverride: t
             )
+            guard okS else { return (false, 0, 0, 0) }
             if s == steps - 1 { lastCg = cg }
         }
-        let mEnd = lastCg.map { measureRenderedRGB($0) } ?? (mean: 0.0, max: 0.0)
-        return (m0.mean, m0.max, mEnd.mean)
+        let mEnd = lastCg.map { measureRenderedRGB($0) } ?? (mean: 0.0, max: 0.0, burnoutFrac: 0.0)
+        return (true, m0.mean, m0.max, mEnd.mean)
     }
     let halfLifeFade = measureRenderedFrozenFade(durationNs: 350_000_000, steps: 21, startNs: 30_000_000_000)
+    guard halfLifeFade.ok else { return fail("rendered-pixel half-life draw failed to submit") }
     let halfLifeRatio = halfLifeFade.initMean > 0 ? halfLifeFade.endMean / halfLifeFade.initMean : 0
     guard halfLifeFade.initMax > 0.30, halfLifeFade.initMean > 0.02, abs(halfLifeRatio - 0.50) < 0.05 else {
         return fail("rendered-pixel 0.35 s half-life failed: initMean=\(halfLifeFade.initMean) initMax=\(halfLifeFade.initMax) ratio=\(halfLifeRatio) (want ~0.50)")
@@ -703,6 +725,7 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     let expectedRatio50 = exp2(-0.50 / MirrorRenderer.trailHalfLifeSec)
     let pix30 = measureRenderedFrozenFade(durationNs: 500_000_000, steps: 15, startNs: 40_000_000_000)
     let pix60 = measureRenderedFrozenFade(durationNs: 500_000_000, steps: 30, startNs: 50_000_000_000)
+    guard pix30.ok && pix60.ok else { return fail("30/60 Hz frozen-decay draw failed to submit") }
     let ratio30 = pix30.initMean > 0 ? pix30.endMean / pix30.initMean : 0
     let ratio60 = pix60.initMean > 0 ? pix60.endMean / pix60.initMean : 0
     let relDiff = abs(ratio30 - ratio60) / expectedRatio50
@@ -714,21 +737,21 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     }
 
     // 4. Frozen overlay across a >500 ms display pause MUST clear history and STAY DARK (never re-inject).
-    let (_, gapCg0) = renderer.renderOffscreen(
+    let (gapOk0, gapCg0) = renderer.renderOffscreen(
         cameraBuffer: blackPb, overlay: ovShift1, viewMode: .overlay, blend: 0.0,
         outputWidth: darkW, outputHeight: darkH, readbackImage: true, ringAlpha: 0.0,
         nowNsOverride: 51_500_000_000 // +1.0 s display gap on the exact same frozen overlay!
     )
-    let gapPix0 = gapCg0.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0)
+    let gapPix0 = gapCg0.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0, burnoutFrac: 1.0)
     let gapAlpha0 = renderer.readTrailAlphaStatsForSelfTest()
-    let (_, gapCg1) = renderer.renderOffscreen(
+    let (gapOk1, gapCg1) = renderer.renderOffscreen(
         cameraBuffer: blackPb, overlay: ovShift1, viewMode: .overlay, blend: 0.0,
         outputWidth: darkW, outputHeight: darkH, readbackImage: true, ringAlpha: 0.0,
         nowNsOverride: 51_533_333_333
     )
-    let gapPix1 = gapCg1.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0)
-    guard gapAlpha0.max < 1e-4, gapPix0.max < 1e-3, gapPix1.max < 1e-3 else {
-        return fail("frozen overlay re-injected after >500 ms display pause: alphaMax=\(gapAlpha0.max) pix0=\(gapPix0.max) pix1=\(gapPix1.max)")
+    let gapPix1 = gapCg1.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0, burnoutFrac: 1.0)
+    guard gapOk0, gapOk1, gapAlpha0.max < 1e-4, gapPix0.max < 1e-3, gapPix1.max < 1e-3 else {
+        return fail("frozen overlay re-injected after >500 ms display pause: ok=(\(gapOk0),\(gapOk1)) alphaMax=\(gapAlpha0.max) pix0=\(gapPix0.max) pix1=\(gapPix1.max)")
     }
 
     // 5. Old overlay drawn during a reset (clearSelection) leaves ZERO ghost:
@@ -744,10 +767,12 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     guard raceClickCode == BARZ_MIRROR_SELECT_APPLIED, let ovRaceOld = raceSelOpt else {
         return fail("race-reset select failed: \(raceClickCode)")
     }
-    _ = renderer.renderOffscreen(
+    guard renderer.renderOffscreen(
         cameraBuffer: blackPb, overlay: ovRaceOld, viewMode: .overlay, blend: 0.0,
         outputWidth: darkW, outputHeight: darkH, readbackImage: false, ringAlpha: 0.0, nowNsOverride: raceT
-    )
+    ).submitted else {
+        return fail("race-reset seed draw failed to submit")
+    }
     let preClearAlpha = renderer.readTrailAlphaStatsForSelfTest().max
     guard preClearAlpha > 0.25 else {
         return fail("race-reset failed to seed initial trail: max=\(preClearAlpha)")
@@ -760,20 +785,22 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     else {
         return fail("clearSelection did not bump effectGeneration")
     }
-    _ = renderer.renderOffscreen(
+    guard renderer.renderOffscreen(
         cameraBuffer: blackPb, overlay: ovRaceOld, viewMode: .overlay, blend: 0.0,
         outputWidth: darkW, outputHeight: darkH, readbackImage: false, ringAlpha: 0.0,
         nowNsOverride: raceT + 16_666_667
-    )
-    let (_, afterRaceClearCg) = renderer.renderOffscreen(
+    ).submitted else {
+        return fail("race-reset stale draw failed to submit")
+    }
+    let (raceClearOk, afterRaceClearCg) = renderer.renderOffscreen(
         cameraBuffer: blackPb, overlay: ovRaceNew, viewMode: .overlay, blend: 0.0,
         outputWidth: darkW, outputHeight: darkH, readbackImage: true, ringAlpha: 0.0,
         nowNsOverride: raceT + 33_333_333
     )
     let afterRaceAlpha = renderer.readTrailAlphaStatsForSelfTest()
-    let afterRacePix = afterRaceClearCg.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0)
-    guard afterRaceAlpha.max < 1e-4, afterRacePix.max < 1e-3 else {
-        return fail("old overlay drawn during clearSelection left ghost: alphaMax=\(afterRaceAlpha.max) pixMax=\(afterRacePix.max)")
+    let afterRacePix = afterRaceClearCg.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0, burnoutFrac: 1.0)
+    guard raceClearOk, afterRaceAlpha.max < 1e-4, afterRacePix.max < 1e-3 else {
+        return fail("old overlay drawn during clearSelection left ghost: ok=\(raceClearOk) alphaMax=\(afterRaceAlpha.max) pixMax=\(afterRacePix.max)")
     }
 
     // 6. Fair moving cut-out test over a still background (12 frames, small 14 px/frame steps at
@@ -840,22 +867,24 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     }
     // Render final frame with Trails OFF.
     controller.setTrailsForSelfTest(false)
-    let (_, selOffCg) = renderer.renderOffscreen(
+    let (selOffOk, selOffCg) = renderer.renderOffscreen(
         cameraBuffer: cutoutPbs[nCutFrames - 1], overlay: selOvs[nCutFrames - 1],
         viewMode: .overlay, blend: 0.55, outputWidth: outW, outputHeight: outH,
         readbackImage: true, ringAlpha: 0.0, nowNsOverride: selCutT + UInt64(nCutFrames - 1) * 33_333_333
     )
+    guard selOffOk else { return fail("selected cut-out trails-off draw failed to submit") }
     // Render full 12-frame sequence with Trails ON.
     controller.setTrailsForSelfTest(true)
     renderer.resetTrailsForSelfTest()
     var selOnCg: CGImage?
     for k in 0..<nCutFrames {
-        let (_, cg) = renderer.renderOffscreen(
+        let (okK, cg) = renderer.renderOffscreen(
             cameraBuffer: cutoutPbs[k], overlay: selOvs[k],
             viewMode: .overlay, blend: 0.55, outputWidth: outW, outputHeight: outH,
             readbackImage: (k == nCutFrames - 1), ringAlpha: 0.0,
             nowNsOverride: selCutT + UInt64(k) * 33_333_333
         )
+        guard okK else { return fail("selected cut-out trails-on draw \(k) failed to submit") }
         if k == nCutFrames - 1 { selOnCg = cg }
     }
     let selCutTrail = renderer.readTrailAlphaStatsForSelfTest()
@@ -894,24 +923,29 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         }
     }
     controller.setTrailsForSelfTest(false)
-    let (_, unselOffCg) = renderer.renderOffscreen(
+    let (unselOffOk, unselOffCg) = renderer.renderOffscreen(
         cameraBuffer: cutoutPbs[nCutFrames - 1], overlay: unselOvs[nCutFrames - 1],
         viewMode: .overlay, blend: 0.55, outputWidth: outW, outputHeight: outH,
         readbackImage: true, ringAlpha: 0.0, nowNsOverride: unselCutT + UInt64(nCutFrames - 1) * 33_333_333
     )
+    guard unselOffOk else { return fail("unselected cut-out trails-off draw failed to submit") }
     controller.setTrailsForSelfTest(true)
     renderer.resetTrailsForSelfTest()
     var unselOnCg: CGImage?
     for k in 0..<nCutFrames {
-        let (_, cg) = renderer.renderOffscreen(
+        let (okK, cg) = renderer.renderOffscreen(
             cameraBuffer: cutoutPbs[k], overlay: unselOvs[k],
             viewMode: .overlay, blend: 0.55, outputWidth: outW, outputHeight: outH,
             readbackImage: (k == nCutFrames - 1), ringAlpha: 0.0,
             nowNsOverride: unselCutT + UInt64(k) * 33_333_333
         )
+        guard okK else { return fail("unselected cut-out trails-on draw \(k) failed to submit") }
         if k == nCutFrames - 1 { unselOnCg = cg }
     }
     let unselCutTrail = renderer.readTrailAlphaStatsForSelfTest()
+    if let err = verifyAndResetRenderStats("trails_phase") {
+        return fail(err)
+    }
     if let dirUrl = cutDirUrl, let offCg = unselOffCg, let onCg = unselOnCg {
         _ = writePNG(offCg, to: dirUrl.appendingPathComponent("cutout-unselected-off.png"))
         _ = writePNG(onCg, to: dirUrl.appendingPathComponent("cutout-unselected-on.png"))
@@ -923,10 +957,277 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         stepPx, selCutTrail.mean, selCutTrail.max, unselMeanAvg, unselMaxPeak, unselCutTrail.mean, unselCutTrail.max
     ))
 
-    // 7. Measured GPU command-buffer timestamps at 60 Hz with model running: Trails OFF vs Trails ON.
-    func measure60HzGpu(trails: Bool) -> (gpuP50: Double, gpuP95: Double, modelP50: Double, draws: UInt64) {
+    // --- Phase 2c: Mirror v2 Commit 2 — Click-only region-attracted Particles verification ---
+    // Deterministic seeded tests on the production `particleUpdateKernel`:
+    //   1. Broad flat-topped region (`[0.20, 0.80]^2`, 4×3 = 12 cells) at t = 2 s AND t = 10 s:
+    //      verifies particles stay spread across the region instead of collapsing into one blob.
+    //   2. Two-peak field -> particles populate BOTH peaks (note: broad-region uniformity above
+    //      is the anti-collapse check; two-peak checks multi-region coverage).
+    //   3. Absent/flat region (`peakSim = 0.50 < 0.58`) -> particles disperse & dim cleanly.
+    //   4. Reset -> positions scatter uniformly and alpha zeroes cleanly.
+    //   5. 30 Hz vs 60 Hz equal-wall-time stability -> both populate cleanly, zero NaN/OOB.
+    //   6. Real-image clicked snapshot (plus white-burnout pixel check), unselected silence
+    //      (particles ONLY after a click), real cross-image absent test, and 4-way 60 Hz Metal
+    //      command-buffer GPU timings (off, trails, particles, both), checking draw submissions
+    //      and zero command-buffer errors before every stats reset.
+    let synthW = 43
+    let synthH = 24
+    let peakA: (Float, Float) = (0.25, 0.50)
+    let peakB: (Float, Float) = (0.75, 0.50)
+    let sigma: Float = 0.09
+    var broadFlatBytes = [UInt8](repeating: 0, count: synthW * synthH)
+    var twoPeakBytes = [UInt8](repeating: 0, count: synthW * synthH)
+    var weakBumpBytes = [UInt8](repeating: 0, count: synthW * synthH)
+    for y in 0..<synthH {
+        let v = (Float(y) + 0.5) / Float(synthH)
+        for x in 0..<synthW {
+            let u = (Float(x) + 0.5) / Float(synthW)
+            // Broad flat-topped plateau inside [0.20, 0.80]^2 with soft 0.08 edge ramp.
+            let duOut = max(0.0, max(0.20 - u, u - 0.80))
+            let dvOut = max(0.0, max(0.20 - v, v - 0.80))
+            let distOut = sqrt(duOut * duOut + dvOut * dvOut)
+            let flatVal = max(0.0, min(1.0, 1.0 - distOut / 0.08)) * 0.90
+            broadFlatBytes[y * synthW + x] = UInt8(max(0, min(255, Int((flatVal * 255.0).rounded()))))
+
+            let dA = (u - peakA.0) * (u - peakA.0) + (v - peakA.1) * (v - peakA.1)
+            let dB = (u - peakB.0) * (u - peakB.0) + (v - peakB.1) * (v - peakB.1)
+            let g = max(exp(-dA / (2.0 * sigma * sigma)), exp(-dB / (2.0 * sigma * sigma)))
+            twoPeakBytes[y * synthW + x] = UInt8(max(0, min(255, Int((g * 255.0).rounded()))))
+            let weak = exp(-dA / (2.0 * 0.12 * 0.12)) * 0.22
+            weakBumpBytes[y * synthW + x] = UInt8(max(0, min(255, Int((weak * 255.0).rounded()))))
+        }
+    }
+
+    // 1. Broad flat-topped region uniformity at 2 s (120 ticks) and 10 s (600 ticks total).
+    guard renderer.stepSyntheticParticlesForSelfTest(
+        simValues: broadFlatBytes, width: synthW, height: synthH,
+        peakSim: 0.90, ticks: 120, dtSec: 1.0 / 60.0, resetFirst: true
+    ) else {
+        return fail("broad flat-topped particle 2 s compute failed")
+    }
+    let flat2s = renderer.readParticleRegionGridForSelfTest(
+        uMin: 0.22, uMax: 0.78, vMin: 0.22, vMax: 0.78, cols: 4, rows: 3
+    )
+    guard flat2s.nanCount == 0, flat2s.oobCount == 0,
+          flat2s.totalInRegion >= 600,
+          flat2s.occupiedCells >= 10,
+          flat2s.maxToFairRatio <= 2.5
+    else {
+        return fail("broad flat-topped 2 s uniformity failed: total=\(flat2s.totalInRegion) occ=\(flat2s.occupiedCells)/12 maxToFair=\(flat2s.maxToFairRatio) nan=\(flat2s.nanCount) oob=\(flat2s.oobCount)")
+    }
+    guard renderer.stepSyntheticParticlesForSelfTest(
+        simValues: broadFlatBytes, width: synthW, height: synthH,
+        peakSim: 0.90, ticks: 480, dtSec: 1.0 / 60.0, resetFirst: false
+    ) else {
+        return fail("broad flat-topped particle 10 s compute failed")
+    }
+    let flat10s = renderer.readParticleRegionGridForSelfTest(
+        uMin: 0.22, uMax: 0.78, vMin: 0.22, vMax: 0.78, cols: 4, rows: 3
+    )
+    guard flat10s.nanCount == 0, flat10s.oobCount == 0,
+          flat10s.totalInRegion >= 800,
+          flat10s.occupiedCells >= 10,
+          flat10s.maxToFairRatio <= 2.5
+    else {
+        return fail("broad flat-topped 10 s uniformity failed: total=\(flat10s.totalInRegion) occ=\(flat10s.occupiedCells)/12 maxToFair=\(flat10s.maxToFairRatio) nan=\(flat10s.nanCount) oob=\(flat10s.oobCount)")
+    }
+
+    // 2. Two-peak multi-region coverage (90 ticks at 60 Hz = 1.5 s).
+    guard renderer.stepSyntheticParticlesForSelfTest(
+        simValues: twoPeakBytes, width: synthW, height: synthH,
+        peakSim: 0.92, ticks: 90, dtSec: 1.0 / 60.0, resetFirst: true
+    ) else {
+        return fail("synthetic two-peak particle compute failed")
+    }
+    let twoPeak60 = renderer.readParticleStatsForSelfTest(peaks: [peakA, peakB], radius: 0.16)
+    guard twoPeak60.nanCount == 0, twoPeak60.oobCount == 0,
+          twoPeak60.meanAlpha > 0.12,
+          twoPeak60.peakFractions[0] >= 0.15,
+          twoPeak60.peakFractions[1] >= 0.15
+    else {
+        return fail("two-peak particle test failed: meanA=\(twoPeak60.meanAlpha) fracs=\(twoPeak60.peakFractions) nan=\(twoPeak60.nanCount) oob=\(twoPeak60.oobCount)")
+    }
+
+    // 3. Absent/flat region (`peakSim = 0.50 < 0.58`): starting from the active two-peak state,
+    //    particles MUST dim out and disperse instead of clinging to the weak bump.
+    guard renderer.stepSyntheticParticlesForSelfTest(
+        simValues: weakBumpBytes, width: synthW, height: synthH,
+        peakSim: 0.50, ticks: 75, dtSec: 1.0 / 60.0, resetFirst: false
+    ) else {
+        return fail("synthetic absent-region particle compute failed")
+    }
+    let absentStats = renderer.readParticleStatsForSelfTest(peaks: [peakA, peakB], radius: 0.16)
+    guard absentStats.nanCount == 0, absentStats.oobCount == 0,
+          absentStats.meanAlpha < 0.02, absentStats.maxAlpha < 0.05
+    else {
+        return fail("absent-region particle test did not dim/disperse: meanA=\(absentStats.meanAlpha) maxA=\(absentStats.maxAlpha) fracs=\(absentStats.peakFractions)")
+    }
+
+    // 4. Deterministic reset scatters uniformly (~pi*0.16^2 = 8% per circle) and zeroes alpha.
+    guard renderer.stepSyntheticParticlesForSelfTest(
+        simValues: twoPeakBytes, width: synthW, height: synthH,
+        peakSim: 0.92, ticks: 0, dtSec: 0, resetFirst: true
+    ) else {
+        return fail("synthetic particle reset failed")
+    }
+    let resetStats = renderer.readParticleStatsForSelfTest(peaks: [peakA, peakB], radius: 0.16)
+    guard resetStats.nanCount == 0, resetStats.oobCount == 0,
+          resetStats.maxAlpha < 1e-5,
+          resetStats.peakFractions[0] < 0.14, resetStats.peakFractions[1] < 0.14
+    else {
+        return fail("particle reset did not scatter/zero cleanly: maxA=\(resetStats.maxAlpha) fracs=\(resetStats.peakFractions)")
+    }
+
+    // 5. Equal wall-time (1.0 s) stability at 30 Hz (30 steps) vs 60 Hz (60 steps).
+    guard renderer.stepSyntheticParticlesForSelfTest(
+        simValues: twoPeakBytes, width: synthW, height: synthH,
+        peakSim: 0.92, ticks: 30, dtSec: 1.0 / 30.0, resetFirst: true
+    ) else {
+        return fail("30 Hz particle stability compute failed")
+    }
+    let twoPeak30 = renderer.readParticleStatsForSelfTest(peaks: [peakA, peakB], radius: 0.16)
+    guard twoPeak30.nanCount == 0, twoPeak30.oobCount == 0,
+          twoPeak30.peakFractions[0] >= 0.14, twoPeak30.peakFractions[1] >= 0.14
+    else {
+        return fail("30 Hz particle stability failed: meanA=\(twoPeak30.meanAlpha) fracs=\(twoPeak30.peakFractions)")
+    }
+
+    // 6. Real-image check: unselected particles produce ZERO rendered pixels over black;
+    //    clicking spreads semantic-coloured particles across the clicked object without burning
+    //    out to white, and saves `--particles-snapshot`.
+    controller.clearSelection()
+    controller.flushWorkerSync()
+    controller.setTrailsForSelfTest(false)
+    controller.setParticlesForSelfTest(true)
+    renderer.resetParticlesForSelfTest()
+    if let ovUnsel = controller.latestOverlaySlot.get() {
+        let (unselPartOk, unselPartCg) = renderer.renderOffscreen(
+            cameraBuffer: blackPb, overlay: ovUnsel, viewMode: .overlay, blend: 0.0,
+            outputWidth: darkW, outputHeight: darkH, readbackImage: true, ringAlpha: 0.0,
+            nowNsOverride: 90_000_000_000
+        )
+        guard unselPartOk else { return fail("unselected particles dark-background draw failed to submit") }
+        let unselPartPix = unselPartCg.map { measureRenderedRGB($0) } ?? (mean: 1.0, max: 1.0, burnoutFrac: 1.0)
+        guard unselPartPix.max < 1e-3 else {
+            return fail("unselected particles drew pixels when no click was active: max=\(unselPartPix.max)")
+        }
+    }
+
+    // Select the coffee cup on `baseFrame` and advance 120 display ticks at 60 Hz (2.0 s, long
+    // enough for uniform rejection-sampled respawns to cover the full region cleanly).
+    let partT: UInt64 = 95_000_000_000
+    guard let ovPartBase = enqueueWithTime(baseFrame.pb, w: baseFrame.w, h: baseFrame.h, captureNs: partT) else {
+        return fail("particles base frame failed")
+    }
+    let (partClickCode, partSelOpt) = selectSync(expectedFrameId: ovPartBase.frameId, u: args.clickU, v: args.clickV)
+    guard partClickCode == BARZ_MIRROR_SELECT_APPLIED, let ovPartSel = partSelOpt, ovPartSel.peakSim >= 0.85 else {
+        return fail("particles click select failed: code=\(partClickCode), peakSim=\(partSelOpt?.peakSim ?? 0)")
+    }
+    // Render the exact same clicked frame with Particles OFF as a burnout baseline so any
+    // pre-existing white pixels in the source image are separated from particle saturation.
+    controller.setParticlesForSelfTest(false)
+    let (okPartOff, partOffCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: baseFrame.pb, overlay: ovPartSel, viewMode: .overlay, blend: 0.55,
+        outputWidth: outW, outputHeight: outH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: partT
+    )
+    guard okPartOff, let partOffCg = partOffCgOpt else {
+        return fail("particles-off baseline CGImage readback failed (submitted=\(okPartOff))")
+    }
+    let offBurnoutFrac = measureRenderedRGB(partOffCg).burnoutFrac
+
+    controller.setParticlesForSelfTest(true)
+    renderer.resetParticlesForSelfTest()
+    var partSnapCg: CGImage?
+    for tickIdx in 0..<120 {
+        let t = partT + UInt64(tickIdx) * 16_666_667
+        let isLast = (tickIdx == 119)
+        let (okP, cg) = renderer.renderOffscreen(
+            cameraBuffer: baseFrame.pb, overlay: ovPartSel, viewMode: .overlay, blend: 0.55,
+            outputWidth: outW, outputHeight: outH,
+            readbackImage: isLast,
+            ringAlpha: 0.0, nowNsOverride: t
+        )
+        guard okP else { return fail("real-image particles draw \(tickIdx) failed to submit") }
+        if isLast { partSnapCg = cg }
+    }
+    let realPartStats = renderer.readParticleStatsForSelfTest()
+    guard realPartStats.nanCount == 0, realPartStats.oobCount == 0,
+          realPartStats.meanAlpha > 0.08, realPartStats.maxAlpha > 0.60
+    else {
+        return fail("real-image particles failed to activate: meanA=\(realPartStats.meanAlpha) maxA=\(realPartStats.maxAlpha)")
+    }
+    guard let cg = partSnapCg else {
+        return fail("particles snapshot CGImage readback returned nil")
+    }
+    let burnoutFrac = measureRenderedRGB(cg).burnoutFrac
+    let addedBurnout = max(0.0, burnoutFrac - offBurnoutFrac)
+    guard addedBurnout < 0.005 else {
+        return fail("particles added too many burnt-out white pixels: on=\(burnoutFrac) off=\(offBurnoutFrac) added=\(addedBurnout) (want < 0.005)")
+    }
+    if let pp = args.particlesSnapshotPath {
+        guard writePNG(cg, to: URL(fileURLWithPath: pp)) else {
+            return fail("failed to write particles snapshot PNG to \(pp)")
+        }
+        print("particles_snapshot: \(pp) (\(cg.width)x\(cg.height), peak_sim=\(String(format: "%.3f", ovPartSel.peakSim)), meanA=\(String(format: "%.3f", realPartStats.meanAlpha)), maxA=\(String(format: "%.3f", realPartStats.maxAlpha)), burnout=\(String(format: "%.4f", burnoutFrac)), added_burnout=\(String(format: "%.4f", addedBurnout)))")
+    }
+    if let dirUrl = cutDirUrl {
+        _ = writePNG(cg, to: dirUrl.appendingPathComponent("particles-selected-on.png"))
+    }
+
+    // Real-image absent-object check (if a second distinct image such as text.png was supplied):
+    // keep the coffee query active and feed the last image, checking `peakSim` and dimming if
+    // below the soft gate.
+    var absentRealNote = "n/a"
+    if loadedFrames.count >= 2 {
+        let other = loadedFrames[loadedFrames.count - 1]
+        let absentStartNs = partT + 2_100_000_000
+        if let ovOther = enqueueWithTime(other.pb, w: other.w, h: other.h, captureNs: absentStartNs) {
+            for tickIdx in 0..<60 {
+                let t = absentStartNs + UInt64(tickIdx) * 16_666_667
+                let (okA, _) = renderer.renderOffscreen(
+                    cameraBuffer: other.pb, overlay: ovOther, viewMode: .overlay, blend: 0.55,
+                    outputWidth: 640, outputHeight: 360, readbackImage: false, ringAlpha: 0.0,
+                    nowNsOverride: t
+                )
+                guard okA else { return fail("real absent-object draw \(tickIdx) failed to submit") }
+            }
+            let otherStats = renderer.readParticleStatsForSelfTest()
+            absentRealNote = String(format: "peakSim=%.3f meanA=%.3f", ovOther.peakSim, otherStats.meanAlpha)
+            if ovOther.peakSim < MirrorRenderer.particlePeakSimFloor - 0.04 {
+                guard otherStats.meanAlpha < 0.03 else {
+                    return fail("real absent-object frame (\(absentRealNote)) did not dim particles")
+                }
+            }
+        }
+    }
+    if let err = verifyAndResetRenderStats("particles_phase") {
+        return fail(err)
+    }
+
+    print(String(
+        format: "particles_check: flat_region 2s=(%d/12 max/fair=%.2f) 10s=(%d/12 max/fair=%.2f) two_peak_60hz=(%.2f,%.2f meanA=%.2f) two_peak_30hz=(%.2f,%.2f) burnout=%.4f absent_synth_meanA=%.4f reset_maxA=%.5f unsel_dark=true real_absent=(%@)",
+        flat2s.occupiedCells, flat2s.maxToFairRatio,
+        flat10s.occupiedCells, flat10s.maxToFairRatio,
+        twoPeak60.peakFractions[0], twoPeak60.peakFractions[1], twoPeak60.meanAlpha,
+        twoPeak30.peakFractions[0], twoPeak30.peakFractions[1],
+        burnoutFrac, absentStats.meanAlpha, resetStats.maxAlpha, absentRealNote
+    ))
+
+    // 7. Measured GPU command-buffer timestamps at 60 Hz with model running (active click so
+    //    Particles execute their real compute + instanced draw path):
+    //    effects_off | trails_on | particles_on | both_on.
+    guard let ovTimingBase = enqueueWithTime(baseFrame.pb, w: baseFrame.w, h: baseFrame.h, captureNs: monotonicNowNs()) else {
+        return fail("timing base frame failed")
+    }
+    let _ = selectSync(expectedFrameId: ovTimingBase.frameId, u: args.clickU, v: args.clickV)
+
+    func measure60HzGpu(label: String, trails: Bool, particles: Bool) -> (err: String?, gpuP50: Double, gpuP95: Double, modelP50: Double, draws: UInt64) {
+        if let err = verifyAndResetRenderStats("pre_\(label)") {
+            return (err, 0, 0, 0, 0)
+        }
         controller.setTrailsForSelfTest(trails)
-        controller.resetStatsForSelfTest()
+        controller.setParticlesForSelfTest(particles)
         let tStart = monotonicNowNs()
         let durNs: UInt64 = 2_000_000_000
         let tickNs: UInt64 = 16_666_667
@@ -946,10 +1247,13 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                 ))
             }
             if let ov = controller.latestOverlaySlot.get() {
-                _ = renderer.renderOffscreen(
+                let (okG, _) = renderer.renderOffscreen(
                     cameraBuffer: pb, overlay: ov, viewMode: .overlay, blend: 0.55,
                     outputWidth: 1280, outputHeight: 720, readbackImage: false
                 )
+                if !okG {
+                    return ("\(label) renderOffscreen failed to submit at tick \(k)", 0, 0, 0, 0)
+                }
             }
             k &+= 1
             let nextD = tStart &+ k &* tickNs
@@ -958,30 +1262,46 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         }
         controller.flushWorkerSync()
         renderer.waitForInFlightDraws()
+        let st = renderer.renderStatus()
+        if st.errors != 0 || st.completed != st.submitted {
+            return ("\(label) GPU timing renders failed: submitted=\(st.submitted) completed=\(st.completed) errors=\(st.errors) last=\(st.lastError ?? "nil")", 0, 0, 0, 0)
+        }
         let gp = renderer.gpuDrawMsStats.percentiles()
         let mp = controller.modelMsStats.percentiles()
-        return (gp.median, gp.p95, mp.median, renderer.renderStatus().completed)
+        return (nil, gp.median, gp.p95, mp.median, st.completed)
     }
-    let gpuOff = measure60HzGpu(trails: false)
-    let gpuOn = measure60HzGpu(trails: true)
+    let gpuOff = measure60HzGpu(label: "off", trails: false, particles: false)
+    if let err = gpuOff.err { return fail(err) }
+    let gpuTrails = measure60HzGpu(label: "trails", trails: true, particles: false)
+    if let err = gpuTrails.err { return fail(err) }
+    let gpuParticles = measure60HzGpu(label: "particles", trails: false, particles: true)
+    if let err = gpuParticles.err { return fail(err) }
+    let gpuBoth = measure60HzGpu(label: "both", trails: true, particles: true)
+    if let err = gpuBoth.err { return fail(err) }
     print(String(
         format: "trails_check: noise_max_byte=%u (trail_max=%.4f), exp_mean=%.2f vs shift_mean=%.2f, rendered_half_life_0.35s=%.3f (initMax=%.3f, want 0.500), rendered_0.5s 30Hz=%.3f vs 60Hz=%.3f (want %.3f), frozen_gap_dark=true, race_reset_dark=true",
         noiseMaxByte, noiseTrail.max, expChangeMean, shiftChangeMean, halfLifeRatio, halfLifeFade.initMax, ratio30, ratio60, expectedRatio50
     ))
     print(String(
-        format: "gpu_cmdbuf_60hz (1280x720, model running): trails_off p50=%.3f p95=%.3f ms (model p50=%.2f ms, n=%llu) | trails_on p50=%.3f p95=%.3f ms (model p50=%.2f ms, n=%llu)",
-        gpuOff.gpuP50, gpuOff.gpuP95, gpuOff.modelP50, gpuOff.draws,
-        gpuOn.gpuP50, gpuOn.gpuP95, gpuOn.modelP50, gpuOn.draws
+        format: "gpu_cmdbuf_60hz (1280x720, model running, clicked): off p50=%.3f p95=%.3f | trails p50=%.3f p95=%.3f | particles p50=%.3f p95=%.3f | both p50=%.3f p95=%.3f ms (model p50=%.2f ms, n=%llu)",
+        gpuOff.gpuP50, gpuOff.gpuP95,
+        gpuTrails.gpuP50, gpuTrails.gpuP95,
+        gpuParticles.gpuP50, gpuParticles.gpuP95,
+        gpuBoth.gpuP50, gpuBoth.gpuP95,
+        gpuBoth.modelP50, gpuBoth.draws
     ))
 
-    // Turn Trails back OFF for the default-state sustained loop check (app opens looking like v1).
+    // Turn both effects back OFF for the default-state sustained loop check (app opens looking like v1).
     controller.setTrailsForSelfTest(false)
+    controller.setParticlesForSelfTest(false)
     controller.resetColours()
     if !args.enableClick {
         controller.clearSelection()
     }
     _ = ovShift2
-    controller.flushWorkerSync()
+    if let err = verifyAndResetRenderStats("pre_sustained_loop") {
+        return fail(err)
+    }
 
     // --- Phase 3: Sustained paced file-fed loop through real MirrorController ---
     controller.resetStatsForSelfTest()
@@ -1056,8 +1376,13 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     let dispHz = dispP.median > 0.01 ? (1000.0 / dispP.median) : 0.0
     let renderSt = renderer.renderStatus()
 
-    guard tel.processed > 0, renderSt.completed > 0, renderSt.errors == 0, renderSt.completed == renderSt.submitted else {
-        return fail("sustained run check failed: processed=\(tel.processed), submitted=\(renderSt.submitted), completed=\(renderSt.completed), errors=\(renderSt.errors), lastErr=\(renderSt.lastError ?? "nil")")
+    guard tel.processed > 0,
+          renderSt.completed > 0,
+          renderSt.errors == 0,
+          renderSt.completed == renderSt.submitted,
+          renderer.lifetimeRenderErrors == 0
+    else {
+        return fail("sustained run check failed: processed=\(tel.processed), submitted=\(renderSt.submitted), completed=\(renderSt.completed), errors=\(renderSt.errors), lifetimeErrors=\(renderer.lifetimeRenderErrors), lastErr=\(renderSt.lastError ?? "nil")")
     }
 
     // Verify prompt stop during an active overload burst.

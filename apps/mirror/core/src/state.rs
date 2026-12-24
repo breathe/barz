@@ -21,6 +21,11 @@ pub const MIN_BASIS_VARIANCE: f64 = 1e-4;
 pub const SIM_LOW: f32 = 0.45;
 pub const SIM_HIGH: f32 = 0.95;
 
+/// Center of the soft peak cosine similarity gate (`smoothstep(0.58, 0.70, peak_sim)`) below
+/// which the clicked region is treated as absent so region-attracted particles disperse and
+/// dim rather than settling on a weak noise peak.
+pub const PARTICLE_PEAK_SIM_FLOOR: f32 = 0.62;
+
 /// Feature-change (`1 - cos`) soft-knee window mapped to `[0, 255]` for unselected trails.
 /// Values at or below `FEATURE_CHANGE_FLOOR` map strictly to `0` so live camera sensor noise
 /// on a still room never shimmers.
@@ -202,11 +207,12 @@ pub fn similarity_to_u8(cos: f32) -> u8 {
     (t * 255.0).round() as u8
 }
 
-/// Converts a `[hp * wp]` cosine similarity slice to `u8` heatmap bytes and returns the
-/// `(py, px)` coordinates of the highest-similarity patch.
-pub fn similarity_map_to_u8(sims: &[f32], hp: usize, wp: usize) -> (Vec<u8>, Option<(usize, usize)>) {
+/// Converts a `[hp * wp]` cosine similarity slice to `u8` heatmap bytes and returns
+/// `(bytes, peak_patch, peak_sim)` where `peak_sim` is the raw maximum finite cosine similarity
+/// (`0.0` if empty or all non-finite).
+pub fn similarity_map_to_u8(sims: &[f32], hp: usize, wp: usize) -> (Vec<u8>, Option<(usize, usize)>, f32) {
     if sims.is_empty() || sims.len() != hp * wp {
-        return (Vec::new(), None);
+        return (Vec::new(), None, 0.0);
     }
     let mut out = Vec::with_capacity(sims.len());
     let mut best_idx = 0usize;
@@ -218,8 +224,11 @@ pub fn similarity_map_to_u8(sims: &[f32], hp: usize, wp: usize) -> (Vec<u8>, Opt
         }
         out.push(similarity_to_u8(s));
     }
-    let peak = best_val.is_finite().then_some((best_idx / wp, best_idx % wp));
-    (out, peak)
+    if best_val.is_finite() {
+        (out, Some((best_idx / wp, best_idx % wp)), best_val)
+    } else {
+        (out, None, 0.0)
+    }
 }
 
 /// Maps a clamped patch feature change `delta = clamp(1 - cos, 0, 2)` to `[0, 255]` using a
@@ -334,6 +343,9 @@ pub struct Overlay {
     /// display rings remain in-bounds even when applied to a newer frame with another grid size.
     pub selected_uv: Option<(f32, f32)>,
     pub peak_patch: Option<(usize, usize)>,
+    /// Maximum finite cosine similarity in `similarity` after optional EMA smoothing (`0.0` when
+    /// `has_query` is false), fed into the particles' soft presence gate (`0.58..0.70`).
+    pub peak_sim: f32,
     pub model_ms: f64,
     pub rgb: Vec<u8>,
     pub similarity: Vec<u8>,
@@ -500,5 +512,23 @@ mod tests {
         assert!((u - (42.5 / 43.0)).abs() < 1e-6);
         assert!((v - (23.5 / 24.0)).abs() < 1e-6);
         assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v));
+    }
+
+    #[test]
+    fn similarity_map_reports_exact_peak_sim_and_handles_nonfinite() {
+        let (bytes, peak, peak_sim) = similarity_map_to_u8(&[0.2, 0.72, 0.50, 0.91, 0.45, 0.60], 2, 3);
+        assert_eq!(bytes.len(), 6);
+        assert_eq!(peak, Some((1, 0)));
+        assert!((peak_sim - 0.91).abs() < 1e-6);
+
+        let (nan_bytes, nan_peak, nan_sim) = similarity_map_to_u8(&[f32::NAN, f32::INFINITY], 1, 2);
+        assert_eq!(nan_bytes, vec![0, 0]);
+        assert_eq!(nan_peak, None);
+        assert_eq!(nan_sim, 0.0);
+
+        let (empty_bytes, empty_peak, empty_sim) = similarity_map_to_u8(&[], 0, 0);
+        assert!(empty_bytes.is_empty());
+        assert_eq!(empty_peak, None);
+        assert_eq!(empty_sim, 0.0);
     }
 }

@@ -52,6 +52,36 @@ struct TrailUpdateUniforms {
     var _pad1: UInt32 = 0
 }
 
+/// Layout-matched to `Particle` in `MirrorShaders.metal` (32 bytes, 8-byte aligned).
+struct ParticleState {
+    var pos: SIMD2<Float>
+    var vel: SIMD2<Float>
+    var alpha: Float
+    var phase: Float
+    var seed: UInt32
+    var life: Float
+}
+
+/// Layout-matched to `ParticleUpdateUniforms` in `MirrorShaders.metal` (32 bytes).
+struct ParticleUpdateUniforms {
+    var dt: Float
+    var peakSim: Float
+    var simFloor: Float
+    var maxStep: Float
+    var count: UInt32
+    var reset: UInt32
+    var hasQuery: UInt32
+    var seedSalt: UInt32
+}
+
+/// Layout-matched to `ParticleDrawUniforms` in `MirrorShaders.metal` (32 bytes).
+struct ParticleDrawUniforms {
+    var drawRect: SIMD4<Float>
+    var viewportSize: SIMD2<Float>
+    var mirrored: UInt32
+    var baseRadiusPx: Float
+}
+
 struct DisplayedOverlayMeta {
     let frameId: UInt64
     let srcWidth: Int
@@ -66,6 +96,8 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private let commandQueue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let trailPipeline: MTLComputePipelineState
+    private let particleUpdatePipeline: MTLComputePipelineState
+    private let particleRenderPipeline: MTLRenderPipelineState
     private var textureCache: CVMetalTextureCache?
 
     private let displayedFrameSlot: LatestSlot<CapturedFrame>
@@ -81,6 +113,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var lastTrailGeneration: UInt64 = 0
     private var lastTrailTickNs: UInt64 = 0
     private var lastInjectedTrailKey: (frameId: UInt64, generation: UInt64)? = nil
+    private var particleBuffer: MTLBuffer?
+    private var particleGrid: (Int, Int) = (0, 0)
+    private var lastParticleGeneration: UInt64 = 0
+    private var lastParticleTickNs: UInt64 = 0
+    private var particlesWereActive: Bool = false
     private var offscreenTarget: MTLTexture?
     private let fallbackRGBA: MTLTexture
     private let fallbackR8: MTLTexture
@@ -93,12 +130,20 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private static let trailHeight: Int = 240
     static let trailHalfLifeSec: Double = 0.35
 
+    /// Preallocated particle buffer constants (2,048 × 32 B = 64 KiB, allocated lazily only
+    /// when Particles are enabled and a click query is active).
+    static let particleCount: Int = 2048
+    static let particlePeakSimFloor: Float = 0.62
+    static let particleMaxStepUV: Float = 0.025
+
     // Render parameters updated from the main thread.
     private let stateLock = NSLock()
     private var _viewMode: MirrorViewMode = .overlay
     private var _blend: Float = 0.55
     private var _trailsEnabled: Bool = false
     private var _trailsNeedReset: Bool = true
+    private var _particlesEnabled: Bool = false
+    private var _particlesNeedReset: Bool = true
     private var _displayedMeta: DisplayedOverlayMeta?
     private var _clickTimeNs: UInt64 = 0
 
@@ -111,6 +156,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var _completedRenderCount: UInt64 = 0
     private var _completedByGrid: [String: UInt64] = [:]
     private var _renderErrorCount: UInt64 = 0
+    private var _lifetimeRenderErrorCount: UInt64 = 0
     private var _lastRenderError: String?
     private let inFlightDraws = DispatchGroup()
 
@@ -124,7 +170,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
               let vertexFn = library.makeFunction(name: "mirrorVertex"),
               let fragmentFn = library.makeFunction(name: "mirrorFragment"),
               let trailFn = library.makeFunction(name: "trailUpdateKernel"),
-              let trailPipeline = try? device.makeComputePipelineState(function: trailFn)
+              let trailPipeline = try? device.makeComputePipelineState(function: trailFn),
+              let partUpdateFn = library.makeFunction(name: "particleUpdateKernel"),
+              let particleUpdatePipeline = try? device.makeComputePipelineState(function: partUpdateFn),
+              let partVertFn = library.makeFunction(name: "particleVertex"),
+              let partFragFn = library.makeFunction(name: "particleFragment")
         else { return nil }
 
         let desc = MTLRenderPipelineDescriptor()
@@ -132,6 +182,25 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         desc.fragmentFunction = fragmentFn
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
         guard let pipeline = try? device.makeRenderPipelineState(descriptor: desc) else {
+            return nil
+        }
+
+        let partDesc = MTLRenderPipelineDescriptor()
+        partDesc.vertexFunction = partVertFn
+        partDesc.fragmentFunction = partFragFn
+        if let att = partDesc.colorAttachments[0] {
+            att.pixelFormat = .bgra8Unorm
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .add
+            att.alphaBlendOperation = .add
+            // Alpha-over keeps overlapping particles in the region's semantic colour instead of
+            // additively saturating dense clusters into blown-out white.
+            att.sourceRGBBlendFactor = .sourceAlpha
+            att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            att.sourceAlphaBlendFactor = .zero
+            att.destinationAlphaBlendFactor = .one
+        }
+        guard let particleRenderPipeline = try? device.makeRenderPipelineState(descriptor: partDesc) else {
             return nil
         }
 
@@ -163,6 +232,8 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         self.commandQueue = queue
         self.pipeline = pipeline
         self.trailPipeline = trailPipeline
+        self.particleUpdatePipeline = particleUpdatePipeline
+        self.particleRenderPipeline = particleRenderPipeline
         self.textureCache = cache
         self.displayedFrameSlot = displayedFrameSlot
         self.latestOverlaySlot = latestOverlaySlot
@@ -193,6 +264,18 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    var particlesEnabled: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _particlesEnabled }
+        set {
+            stateLock.lock()
+            if _particlesEnabled != newValue {
+                _particlesEnabled = newValue
+                _particlesNeedReset = true
+            }
+            stateLock.unlock()
+        }
+    }
+
     /// Test-only helper to start an independent `--selftest` trail sub-check from a blank slate
     /// (production code resets trail history strictly via immutable `overlay.effectGeneration`).
     func resetTrailsForSelfTest() {
@@ -204,6 +287,186 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         lastTrailTickNs = 0
         lastInjectedTrailKey = nil
         trailGrid = (0, 0)
+    }
+
+    /// Test-only helper to start an independent `--selftest` particle sub-check cleanly.
+    func resetParticlesForSelfTest() {
+        waitForInFlightDraws()
+        stateLock.lock()
+        _particlesNeedReset = true
+        stateLock.unlock()
+        lastParticleGeneration = 0
+        lastParticleTickNs = 0
+        particleGrid = (0, 0)
+        particlesWereActive = false
+    }
+
+    /// Runs the production `particleUpdateKernel` over a synthetic `R8Unorm` similarity grid
+    /// (`width × height`) for deterministic seeded `--selftest` checks (two-peak convergence,
+    /// flat/absent dispersion, discontinuity reset, and 30/60 Hz wall-time stability).
+    @discardableResult
+    func stepSyntheticParticlesForSelfTest(
+        simValues: [UInt8],
+        width: Int,
+        height: Int,
+        peakSim: Float,
+        ticks: Int,
+        dtSec: Float,
+        resetFirst: Bool,
+        hasQuery: Bool = true,
+        seedSalt: UInt32 = 0x5A17_0001
+    ) -> Bool {
+        waitForInFlightDraws()
+        guard width > 0, height > 0, simValues.count == width * height, ensureParticleBuffer(),
+              let pbuf = particleBuffer
+        else { return false }
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let synthSimTex = device.makeTexture(descriptor: desc) else { return false }
+        synthSimTex.replace(
+            region: MTLRegionMake2D(0, 0, width, height),
+            mipmapLevel: 0,
+            withBytes: simValues,
+            bytesPerRow: width
+        )
+
+        guard let cmd = commandQueue.makeCommandBuffer(),
+              let cenc = cmd.makeComputeCommandEncoder()
+        else { return false }
+        cenc.setComputePipelineState(particleUpdatePipeline)
+        let tg = MTLSize(width: 64, height: 1, depth: 1)
+        let grid = MTLSize(width: (Self.particleCount + 63) / 64, height: 1, depth: 1)
+
+        if resetFirst {
+            var ru = ParticleUpdateUniforms(
+                dt: 0,
+                peakSim: peakSim,
+                simFloor: Self.particlePeakSimFloor,
+                maxStep: Self.particleMaxStepUV,
+                count: UInt32(Self.particleCount),
+                reset: 1,
+                hasQuery: hasQuery ? 1 : 0,
+                seedSalt: seedSalt
+            )
+            cenc.setBytes(&ru, length: MemoryLayout<ParticleUpdateUniforms>.stride, index: 0)
+            cenc.setBuffer(pbuf, offset: 0, index: 1)
+            cenc.setTexture(synthSimTex, index: 0)
+            cenc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+        }
+
+        for _ in 0..<ticks {
+            var pu = ParticleUpdateUniforms(
+                dt: dtSec,
+                peakSim: peakSim,
+                simFloor: Self.particlePeakSimFloor,
+                maxStep: Self.particleMaxStepUV,
+                count: UInt32(Self.particleCount),
+                reset: 0,
+                hasQuery: hasQuery ? 1 : 0,
+                seedSalt: seedSalt
+            )
+            cenc.setBytes(&pu, length: MemoryLayout<ParticleUpdateUniforms>.stride, index: 0)
+            cenc.setBuffer(pbuf, offset: 0, index: 1)
+            cenc.setTexture(synthSimTex, index: 0)
+            cenc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+        }
+        cenc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        return cmd.status == .completed
+    }
+
+    /// Reads back particle statistics from the shared `64 KiB` GPU particle buffer for
+    /// `--selftest` assertions (call only after `waitForInFlightDraws()`).
+    func readParticleStatsForSelfTest(
+        peaks: [(Float, Float)] = [],
+        radius: Float = 0.16
+    ) -> (meanAlpha: Float, maxAlpha: Float, nanCount: Int, oobCount: Int, peakFractions: [Double]) {
+        waitForInFlightDraws()
+        guard let pbuf = particleBuffer else {
+            return (0, 0, 0, 0, Array(repeating: 0.0, count: peaks.count))
+        }
+        let ptr = pbuf.contents().bindMemory(to: ParticleState.self, capacity: Self.particleCount)
+        var alphaSum: Double = 0
+        var maxAlpha: Float = 0
+        var nanCount = 0
+        var oobCount = 0
+        var counts = Array(repeating: 0, count: peaks.count)
+        let r2 = radius * radius
+        for i in 0..<Self.particleCount {
+            let p = ptr[i]
+            if !p.pos.x.isFinite || !p.pos.y.isFinite || !p.vel.x.isFinite || !p.vel.y.isFinite || !p.alpha.isFinite {
+                nanCount += 1
+                continue
+            }
+            if p.pos.x < 0.0 || p.pos.x > 1.0 || p.pos.y < 0.0 || p.pos.y > 1.0 {
+                oobCount += 1
+            }
+            alphaSum += Double(p.alpha)
+            if p.alpha > maxAlpha { maxAlpha = p.alpha }
+            for (k, pk) in peaks.enumerated() {
+                let dx = p.pos.x - pk.0
+                let dy = p.pos.y - pk.1
+                if dx * dx + dy * dy <= r2 {
+                    counts[k] += 1
+                }
+            }
+        }
+        let fracs = counts.map { Double($0) / Double(Self.particleCount) }
+        return (Float(alphaSum / Double(Self.particleCount)), maxAlpha, nanCount, oobCount, fracs)
+    }
+
+    /// Evaluates spatial uniformity over a rectangular UV region split into `cols × rows` cells
+    /// (`--selftest` anti-collapse check on a broad flat-topped region).
+    func readParticleRegionGridForSelfTest(
+        uMin: Float,
+        uMax: Float,
+        vMin: Float,
+        vMax: Float,
+        cols: Int,
+        rows: Int
+    ) -> (totalInRegion: Int, occupiedCells: Int, maxToFairRatio: Double, nanCount: Int, oobCount: Int) {
+        waitForInFlightDraws()
+        guard let pbuf = particleBuffer, cols > 0, rows > 0 else {
+            return (0, 0, 0, 0, 0)
+        }
+        let ptr = pbuf.contents().bindMemory(to: ParticleState.self, capacity: Self.particleCount)
+        var cells = Array(repeating: 0, count: cols * rows)
+        var total = 0
+        var nanCount = 0
+        var oobCount = 0
+        let du = max(1e-5, uMax - uMin)
+        let dv = max(1e-5, vMax - vMin)
+        for i in 0..<Self.particleCount {
+            let p = ptr[i]
+            if !p.pos.x.isFinite || !p.pos.y.isFinite || !p.vel.x.isFinite || !p.vel.y.isFinite || !p.alpha.isFinite {
+                nanCount += 1
+                continue
+            }
+            if p.pos.x < 0.0 || p.pos.x > 1.0 || p.pos.y < 0.0 || p.pos.y > 1.0 {
+                oobCount += 1
+            }
+            if p.pos.x >= uMin && p.pos.x <= uMax && p.pos.y >= vMin && p.pos.y <= vMax {
+                let cx = min(cols - 1, max(0, Int(((p.pos.x - uMin) / du) * Float(cols))))
+                let cy = min(rows - 1, max(0, Int(((p.pos.y - vMin) / dv) * Float(rows))))
+                cells[cy * cols + cx] += 1
+                total += 1
+            }
+        }
+        let occupied = cells.filter { $0 > 0 }.count
+        let maxCell = cells.max() ?? 0
+        let fair = Double(total) / Double(cols * rows)
+        let ratio = fair > 0 ? Double(maxCell) / fair : 0.0
+        return (total, occupied, ratio, nanCount, oobCount)
+    }
+
+    var lifetimeRenderErrors: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _lifetimeRenderErrorCount
     }
 
     var displayedOverlayMeta: DisplayedOverlayMeta? {
@@ -524,6 +787,16 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         return true
     }
 
+    private func ensureParticleBuffer() -> Bool {
+        if particleBuffer != nil { return true }
+        let byteLen = Self.particleCount * MemoryLayout<ParticleState>.stride
+        guard let buf = device.makeBuffer(length: byteLen, options: .storageModeShared) else {
+            return false
+        }
+        particleBuffer = buf
+        return true
+    }
+
     private func encodeDraw(
         renderPassDescriptor: MTLRenderPassDescriptor,
         drawable: CAMetalDrawable?,
@@ -564,11 +837,15 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         let trailsOn = _trailsEnabled
         let needReset = _trailsNeedReset
         _trailsNeedReset = false
+        let particlesOn = _particlesEnabled
+        let needParticleReset = _particlesNeedReset
+        _particlesNeedReset = false
         stateLock.unlock()
 
         guard let cmd = commandQueue.makeCommandBuffer() else {
             stateLock.lock()
             _renderErrorCount &+= 1
+            _lifetimeRenderErrorCount &+= 1
             _lastRenderError = "failed to create Metal command buffer"
             stateLock.unlock()
             return false
@@ -647,6 +924,61 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             trailGrid = (0, 0)
         }
 
+        // Particles compute pass: runs ONLY when Particles are enabled AND a click query is
+        // active (`ov.hasQuery == true && simTex != nil`), incurring zero GPU allocation or
+        // compute/draw work while off or unselected. Resets deterministically on toggle,
+        // `effectGeneration` change, grid change, >0.5 s pause, or fresh click activation.
+        var drawParticles = false
+        if particlesOn && viewMode != .camera,
+           let ov = overlay, ov.hasQuery, let curSimTex = simTex, semanticTex != nil,
+           ensureParticleBuffer(), let pbuf = particleBuffer
+        {
+            let curGrid = (ov.heightPatches, ov.widthPatches)
+            let rawDtSec: Double = (lastParticleTickNs != 0 && nowNs > lastParticleTickNs)
+                ? Double(nowNs - lastParticleTickNs) / 1_000_000_000.0
+                : 0.0
+            let genChanged = (lastParticleGeneration != ov.effectGeneration)
+            let gridChanged = (curGrid != particleGrid)
+            let timeGap = (rawDtSec > 0.5)
+            let doReset = needParticleReset || !particlesWereActive || genChanged || gridChanged || timeGap
+            let dtClamped: Float = doReset ? 0.0 : Float(min(rawDtSec, 0.05))
+            if doReset {
+                particleGrid = curGrid
+                lastParticleGeneration = ov.effectGeneration
+            }
+            lastParticleTickNs = nowNs
+            particlesWereActive = true
+
+            if let cenc = cmd.makeComputeCommandEncoder() {
+                var pu = ParticleUpdateUniforms(
+                    dt: dtClamped,
+                    peakSim: ov.peakSim,
+                    simFloor: Self.particlePeakSimFloor,
+                    maxStep: Self.particleMaxStepUV,
+                    count: UInt32(Self.particleCount),
+                    reset: doReset ? 1 : 0,
+                    hasQuery: 1,
+                    seedSalt: UInt32(truncatingIfNeeded: ov.effectGeneration &* 2_654_435_761)
+                )
+                cenc.setComputePipelineState(particleUpdatePipeline)
+                cenc.setBytes(&pu, length: MemoryLayout<ParticleUpdateUniforms>.stride, index: 0)
+                cenc.setBuffer(pbuf, offset: 0, index: 1)
+                cenc.setTexture(curSimTex, index: 0)
+                let tg = MTLSize(width: 64, height: 1, depth: 1)
+                let grid = MTLSize(width: (Self.particleCount + 63) / 64, height: 1, depth: 1)
+                cenc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
+                cenc.endEncoding()
+                drawParticles = true
+            }
+        } else {
+            particlesWereActive = false
+            lastParticleTickNs = 0
+            if !particlesOn {
+                lastParticleGeneration = 0
+                particleGrid = (0, 0)
+            }
+        }
+
         var uniforms = MirrorUniforms(
             drawRect: drawRect,
             patchGrid: SIMD2<Float>(wp, hp),
@@ -665,6 +997,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
             stateLock.lock()
             _renderErrorCount &+= 1
+            _lifetimeRenderErrorCount &+= 1
             _lastRenderError = "failed to create Metal render encoder"
             stateLock.unlock()
             return false
@@ -677,6 +1010,25 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         enc.setFragmentTexture(activeTrailTex, index: 3)
         enc.setFragmentTexture(changeTex ?? fallbackR8, index: 4)
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+
+        if drawParticles, let pbuf = particleBuffer {
+            var pdu = ParticleDrawUniforms(
+                drawRect: drawRect,
+                viewportSize: SIMD2<Float>(Float(viewWidth), Float(viewHeight)),
+                mirrored: mirrored ? 1 : 0,
+                baseRadiusPx: max(3.0, Float(min(viewWidth, viewHeight)) * 0.0062)
+            )
+            enc.setRenderPipelineState(particleRenderPipeline)
+            enc.setVertexBytes(&pdu, length: MemoryLayout<ParticleDrawUniforms>.stride, index: 0)
+            enc.setVertexBuffer(pbuf, offset: 0, index: 1)
+            enc.setVertexTexture(semanticTex ?? fallbackRGBA, index: 0)
+            enc.drawPrimitives(
+                type: .triangleStrip,
+                vertexStart: 0,
+                vertexCount: 4,
+                instanceCount: Self.particleCount
+            )
+        }
         enc.endEncoding()
 
         if let drawable = drawable {
@@ -703,6 +1055,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                     }
                 } else {
                     self._renderErrorCount &+= 1
+                    self._lifetimeRenderErrorCount &+= 1
                     self._lastRenderError = buffer.error?.localizedDescription
                         ?? "MTLCommandBuffer failed with status \(buffer.status.rawValue)"
                 }

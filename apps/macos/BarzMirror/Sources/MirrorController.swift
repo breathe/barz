@@ -109,6 +109,7 @@ func copyOverlay(_ raw: BarzMirrorOverlay, revision: UInt64) -> OverlaySnapshot 
         selectedV: raw.selected_v,
         peakPy: raw.peak_py,
         peakPx: raw.peak_px,
+        peakSim: raw.peak_sim,
         modelMs: raw.model_ms,
         rgb: rgb,
         similarity: sim,
@@ -133,6 +134,11 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     /// Region-similarity / feature-change trails are OFF by default (zero extra GPU work while off)
     /// and automatically paused whenever macOS Reduce Motion is enabled.
     @Published var trailsEnabled: Bool = false {
+        didSet { applyEffectsState() }
+    }
+    /// Click-only region-attracted particles are OFF by default (zero extra GPU work while off or
+    /// unselected) and automatically paused whenever macOS Reduce Motion is enabled.
+    @Published var particlesEnabled: Bool = false {
         didSet { applyEffectsState() }
     }
     @Published private(set) var reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -684,7 +690,9 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
     private func applyEffectsState() {
         let effectiveTrails = trailsEnabled && !reduceMotion
+        let effectiveParticles = particlesEnabled && !reduceMotion
         renderer?.trailsEnabled = effectiveTrails
+        renderer?.particlesEnabled = effectiveParticles
         setTrailsOnWorker(effectiveTrails)
     }
 
@@ -696,6 +704,11 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             guard let handle = self.handleBox.ptr else { return }
             barz_mirror_set_trails(handle, enabled)
         }
+    }
+
+    /// Synchronous particles setter for `--selftest` (bypasses system Reduce Motion).
+    func setParticlesForSelfTest(_ enabled: Bool) {
+        renderer?.particlesEnabled = enabled
     }
 
     private func setTrailsOnWorker(_ enabled: Bool) {
