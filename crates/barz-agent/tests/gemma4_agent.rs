@@ -350,6 +350,9 @@ fn retrieved_ephemeral_context_answers_the_turn_and_rebuilds_only_the_tail_on_th
                 _ => Ok(Vec::new()),
             }
         }
+        fn expiry(&self) -> barz_agent::retrieval::Expiry {
+            barz_agent::retrieval::Expiry::NextTurn
+        }
     }
     let mut agent = built(Device::Cpu, 1024, None);
     agent.system("You are a terse assistant. Answer from the provided context in one short sentence.");

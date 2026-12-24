@@ -614,7 +614,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
                 }
                 (found, expiry)
             }
-            None => (Vec::new(), Expiry::NextTurn),
+            None => (Vec::new(), Expiry::default()),
         };
         let mut message = Message::text(Role::User, text);
         if !media.is_empty() || !passages.is_empty() {
@@ -793,7 +793,7 @@ impl<M: CausalLm, F: Format> Agent<M, F> {
     }
 
     fn push(&mut self, message: Message, media: Vec<Media>) {
-        self.push_with_expiry(message, media, Expiry::NextTurn);
+        self.push_with_expiry(message, media, Expiry::default());
     }
 
     fn push_with_expiry(&mut self, message: Message, media: Vec<Media>, expiry: Expiry) {
@@ -1358,6 +1358,19 @@ mod tests {
         }
     }
 
+    struct NextTurnRetriever<F>(F);
+    fn next_turn_retriever<F: FnMut(&str, &[Message]) -> Result<Vec<String>, String>>(f: F) -> NextTurnRetriever<F> {
+        NextTurnRetriever(f)
+    }
+    impl<F: FnMut(&str, &[Message]) -> Result<Vec<String>, String>> Retriever for NextTurnRetriever<F> {
+        fn retrieve(&mut self, query: &str, transcript: &[Message]) -> Result<Vec<String>, String> {
+            (self.0)(query, transcript)
+        }
+        fn expiry(&self) -> Expiry {
+            Expiry::NextTurn
+        }
+    }
+
     /// Toy format like `Bytes` that also puts past assistant messages back as the exact
     /// tokens `Echo` wrote (`Format::written`), as Qwen4 does on a non-rewindable cache.
     #[derive(Debug)]
@@ -1431,7 +1444,7 @@ mod tests {
         .unwrap();
         agent.system("system prompt");
         let mut turn_idx = 0usize;
-        agent.retriever(retriever_fn(move |_query, transcript| {
+        agent.retriever(next_turn_retriever(move |_query, transcript| {
             turn_idx += 1;
             if turn_idx == 1 {
                 assert!(transcript.is_empty());
@@ -1526,7 +1539,67 @@ mod tests {
     }
 
     #[test]
-    fn default_next_turn_expiry_drops_passages_on_non_rewindable_too() {
+    fn default_retriever_keeps_passages_until_overflow_and_drops_them_first() {
+        for rewindable in [true, false] {
+            let mut lm = Echo::new(80, vec![2, 3, 4]);
+            lm.rewindable = rewindable;
+            let mut agent = Agent::new(
+                lm,
+                WrittenBytes,
+                AgentOptions {
+                    max_tokens: 8,
+                    ..AgentOptions::default()
+                },
+            )
+            .unwrap();
+            let passage = "p".repeat(45);
+            let mut turn = 0;
+            // Uses plain Retriever::expiry() default (WhenFull).
+            agent.retriever(retriever_fn(move |_, _| {
+                turn += 1;
+                Ok(if turn == 1 { vec![passage.clone()] } else { Vec::new() })
+            }));
+
+            agent.send("first", &[], |_| ()).unwrap();
+            let mut t2_rebuilt = false;
+            agent
+                .send("second", &[], |e| {
+                    t2_rebuilt |= matches!(e, Event::ContextRebuilt { .. });
+                })
+                .unwrap();
+            assert!(
+                !t2_rebuilt,
+                "default retriever must not rebuild while fitting (rewindable={rewindable})"
+            );
+            assert!(
+                matches!(
+                    &agent.conversation().messages[0].content,
+                    Content::Parts(parts) if parts.iter().any(|p| matches!(p, Part::Ephemeral(t) if t.len() == 45))
+                ),
+                "default retriever must keep turn 1's passage on turn 2 (rewindable={rewindable})"
+            );
+
+            // Turn 3 overflows 80 positions: dropping only the 45-byte passage brings the
+            // prompt well under DropOldest's 65% target (52), so turn 1's user text stays.
+            let mut t3_reason = None;
+            agent
+                .send("third turn", &[], |e| {
+                    if let Event::ContextRebuilt { reason, .. } = e {
+                        t3_reason = Some(*reason);
+                    }
+                })
+                .unwrap();
+            assert_eq!(t3_reason, Some(Rebuild::Trimmed));
+            assert_eq!(
+                agent.conversation().messages[0].content,
+                Content::Parts(vec![Part::Text("first".into())]),
+                "overflow must drop earlier passage first while keeping turn 1's user text (rewindable={rewindable})"
+            );
+        }
+    }
+
+    #[test]
+    fn next_turn_expiry_drops_passages_on_non_rewindable_too() {
         let mut lm = Echo::new(140, vec![2, 3, 4]);
         lm.rewindable = false;
         let mut agent = Agent::new(
@@ -1539,7 +1612,7 @@ mod tests {
         )
         .unwrap();
         let mut turn = 0;
-        agent.retriever(retriever_fn(move |_, _| {
+        agent.retriever(next_turn_retriever(move |_, _| {
             turn += 1;
             Ok(if turn == 1 {
                 vec!["secret fact".into()]
@@ -1556,7 +1629,7 @@ mod tests {
                 }
             })
             .unwrap();
-        // Default Expiry::NextTurn drops turn 1's passage on a non-rewindable cache too,
+        // Explicit Expiry::NextTurn drops turn 1's passage on a non-rewindable cache too,
         // triggering a full rebuild (kept = 0, Rebuild::Changed).
         assert_eq!(rebuilt, Some((Rebuild::Changed, 0)));
         assert!(
@@ -1792,7 +1865,7 @@ mod tests {
                     Ok(if call == 1 { vec!["z".repeat(60)] } else { Vec::new() })
                 }));
             } else {
-                agent.retriever(retriever_fn(move |_, _| {
+                agent.retriever(next_turn_retriever(move |_, _| {
                     call += 1;
                     Ok(if call == 1 { vec!["z".repeat(60)] } else { Vec::new() })
                 }));
@@ -1833,7 +1906,7 @@ mod tests {
             },
         )
         .unwrap();
-        agent.retriever(retriever_fn(|_, _| Ok(vec!["turn1 ephemeral".into()])));
+        agent.retriever(next_turn_retriever(|_, _| Ok(vec!["turn1 ephemeral".into()])));
         agent.send("first", &[], |_| ()).unwrap();
         // Switch to WhenFull returning nothing.
         agent.retriever(when_full_retriever(|_, _| Ok(Vec::new())));
@@ -1848,7 +1921,7 @@ mod tests {
         // drop turn 3's passage while room remains.
         agent.retriever(when_full_retriever(|_, _| Ok(vec!["turn3 retained".into()])));
         agent.send("third", &[], |_| ()).unwrap();
-        agent.retriever(retriever_fn(|_, _| Ok(Vec::new())));
+        agent.retriever(next_turn_retriever(|_, _| Ok(Vec::new())));
         agent.send("fourth", &[], |_| ()).unwrap();
         assert!(
             matches!(
@@ -2011,7 +2084,7 @@ mod tests {
             },
         );
         let mut turn_num = 0usize;
-        agent.retriever(retriever_fn(move |_, _| {
+        agent.retriever(next_turn_retriever(move |_, _| {
             turn_num += 1;
             Ok(if turn_num == 1 {
                 vec!["ephemeral passage one".into()]
@@ -2070,10 +2143,10 @@ mod tests {
         assert_eq!(agent.session().lm().checkpoint_calls, cp_before);
 
         // Turn 4 after system change: falls back cleanly to kept == 0 full rebuild.
-        agent.retriever(retriever_fn(|_, _| Ok(vec!["short note".into()])));
+        agent.retriever(next_turn_retriever(|_, _| Ok(vec!["short note".into()])));
         agent.send("save again", &[], |_| ()).unwrap();
         assert!(agent.session().lm().checkpoint_position().is_some());
-        agent.retriever(retriever_fn(|_, _| Ok(Vec::new())));
+        agent.retriever(next_turn_retriever(|_, _| Ok(Vec::new())));
         agent.system("new system prompt");
         let mut rebuilt4 = None;
         agent
@@ -2144,7 +2217,7 @@ mod tests {
                 },
             )
             .unwrap();
-            a2.retriever(retriever_fn(|_, _| Ok(vec!["passage".into()])));
+            a2.retriever(next_turn_retriever(|_, _| Ok(vec!["passage".into()])));
             a2.send("hello", &[], |_| ()).unwrap();
 
             assert_eq!(a2.session().lm().checkpoint_calls, 0);
@@ -2172,7 +2245,7 @@ mod tests {
             )
             .unwrap();
             let mut step = 0;
-            agent.retriever(retriever_fn(move |_, _| {
+            agent.retriever(next_turn_retriever(move |_, _| {
                 step += 1;
                 Ok(if step == 1 { vec![passage.into()] } else { Vec::new() })
             }));

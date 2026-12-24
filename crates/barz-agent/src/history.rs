@@ -26,12 +26,12 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// An entry for `message` and `media` with default [`Expiry::NextTurn`].
+    /// An entry for `message` and `media` with default [`Expiry::WhenFull`].
     pub fn new(message: Message, media: Vec<Media>) -> Self {
         Entry {
             message,
             media,
-            expiry: Expiry::NextTurn,
+            expiry: Expiry::default(),
         }
     }
 }

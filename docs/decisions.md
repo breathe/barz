@@ -841,6 +841,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   first. It was found by reading, not seen to happen.
 - **2026-12-23 — Ephemeral retrieval passages expire on the next turn by default on every
   cache (`Expiry::NextTurn`), with `Expiry::WhenFull` as an explicit application choice.**
+  *(Superseded 2026-12-24 below: default changed to `Expiry::WhenFull`, with `Expiry::NextTurn`
+  kept as an explicit choice.)*
   Keeping past passages until overflow on a non-rewindable cache (Qwen4) avoids a full
   conversation rebuild on every retrieval turn, but causes the same application to behave
   differently on Gemma 4 and Qwen4 solely because of how their caches work. Measured on
@@ -1515,8 +1517,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   - At longer prompts (measured separately in the standalone experiment above), 4k restore
     TTFT is **128–312 ms** (vs `7.1–8.0 s` rebuild) and 16k is **155–415 ms** (vs
     `34.5–36.1 s` rebuild).
-  - `Expiry::NextTurn` remains the default on every cache; `Expiry::WhenFull` remains
-    available for non-checkpointing runtimes (LiteRT) or zero-replay workloads.
+  - `Expiry::WhenFull` is the default on every cache (see the next entry); `Expiry::NextTurn`
+    is an explicit choice, accelerated by pre-passage checkpoints on Qwen4 MLX.
   Measured at the commit adding this entry (`git log -S 'Adopted model-owned pre-passage' --
   docs/decisions.md`) on the M5 Mac, idle: `BARZ_RETRIEVAL=1 cargo run --release -p barz-agent
   --example history_bench -- BARZ_QWEN4_HF OUT 4 8192` (and `BARZ_THINKING=256` at `8448`;
@@ -1526,6 +1528,19 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `probe 8:withdrawn-2` for the 22-cut sweep); end-to-end GPU tests
   `provable run tests-gpu.barz-agent.qwen4_mlx_agent` and
   `provable run tests-gpu.barz-gen.qwen4_mlx`.
+- **2026-12-24 — `Expiry::WhenFull` is the default retrieval policy, with `Expiry::NextTurn`
+  as an explicit choice (supersedes 2026-12-23).** Dropping every retrieved passage on the
+  next turn also removes valid information the model may need in follow-up turns, and
+  re-retrieval only recovers it if the next query happens to retrieve the same passage again.
+  The 2026-12-23 `BARZ_RETRIEVAL=1` benchmark has a key limit in its `"withdrawn"` scenario:
+  Turn 2 simply retrieves nothing and the model is never told that anything was withdrawn, so
+  `when-full`'s `8/8` `"leaked"` is equally `8/8` correct recall if the passage is still
+  valid, and `next-turn`'s `8/8` `"abstained"` is `8/8` forgotten. The benchmark's evidence
+  for `NextTurn` comes from the contradictory-updates row alone (`16/16` right against
+  `12/16` with thinking on; a `16/16` tie without thinking). So `Expiry::WhenFull` is the
+  default (`Default` for `Expiry` and `Retriever::expiry`, keeping passages while the
+  conversation fits and dropping them first on overflow), while applications that want
+  single-turn expiry ask for `Expiry::NextTurn` explicitly.
 
 ## Quantization and conversion
 
@@ -1765,6 +1780,10 @@ is dropped. None is a gap in status.md until then.
   context — both with and without checkpoints (and in float32 unsplit). Decide whether
   replacing expired passages with a short line (such as `"notes shown for this turn have been
   removed"`) prevents unsupported retractions without hurting withdrawn-fact abstention.
+- **Explicit per-passage update and withdrawal.** Let an application identify a retrieved
+  passage and declare that it changed or was withdrawn so only that passage is removed from
+  the window while other passages stay. A benchmark for it needs follow-up questions on
+  passages that remain valid alongside updated and withdrawn ones.
 - **Canonical prefill scheduling (fixed absolute blocks with aligned saves, or padding
   remainders to fixed row counts).** Restoring at an arbitrary `K` changes prefill row counts
   and cache offsets relative to an unsplit rebuild (2026-12-24, above). To settle the cause

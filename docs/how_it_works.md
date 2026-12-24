@@ -588,19 +588,18 @@ the model family's reserved control and media tokens (`Tokenizer::special_in`, r
 match before the turn enters the transcript or window), attached to the user message as
 `Part::Ephemeral` parts, and rendered last in the message joined by `"\n\n"` so the cache
 prefix before them stays intact. The transcript keeps them verbatim. By default
-(`Expiry::NextTurn`), past turns' ephemeral parts are dropped from the window on the next
+(`Expiry::WhenFull`), past turns' ephemeral parts stay in the window while the conversation
+fits (~83–85 ms on Qwen4 MLX) and are dropped first on overflow (`history::drop_ephemeral`,
+`Rebuild::Trimmed`) by `DropOldest`, `ShortenResults`, and as a fallback in `Agent` for
+custom strategies. An application that wants single-turn passages may instead override
+`Retriever::expiry` to `Expiry::NextTurn`, dropping past turns' ephemeral parts on the next
 turn on every cache (`Rebuild::Changed`): a tail rebuild on Gemma 4; on Qwen4 MLX
 (`can_checkpoint() == true`), round 0 computes the common prefix `K` before the turn's
 ephemeral passages from the settled window (reusing cached vision rows) and asks `Session`
 to checkpoint at `K`, so the next turn restores `K` and replays only the tail (~169–219 ms
 at ~2.5k tokens instead of 4.0–6.0 s); on non-rewindable runtimes without cheap checkpoints
-(LiteRT's `BundleLm`), dropping them reads the conversation again. An application whose
-passages stay valid across turns
-may instead override `Retriever::expiry` to `Expiry::WhenFull`, keeping past passages in the
-window while the conversation fits (~83–85 ms on Qwen4 MLX) and dropping them first on
-overflow (`history::drop_ephemeral`, `Rebuild::Trimmed`) by `DropOldest`, `ShortenResults`,
-and as a fallback in `Agent` for custom strategies. Expiry removes a passage from later
-prompts, not from earlier model replies in the window or from the transcript.
+(LiteRT's `BundleLm`), dropping them reads the conversation again. Expiry removes a passage
+from later prompts, not from earlier model replies in the window or from the transcript.
 
 ### Thinking
 

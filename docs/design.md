@@ -101,11 +101,11 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
   system prompt, the tools and the turn in progress are always shown, and a window that breaks
   this, parts a tool's call from its result, or does not fit is refused, whoever made it.
 - **Retrieval (RAG), with ephemeral parts**: retrieved context is a transcript part marked
-  ephemeral and rendered last, next to the message it serves, so dropping it next turn
-  rebuilds only the tail of the cache (on a cache that cannot be cut back, it restores a
-  snapshot saved before the passages when the runtime can save one cheaply, and reads the
-  conversation again otherwise). An application may instead keep passages until the context
-  is full, when they are dropped first.
+  ephemeral and rendered last, next to the message it serves. Passages stay in the window
+  while the conversation fits and are dropped first when it does not; an application may
+  instead have them dropped on the next turn (rebuilding only the tail on a rewindable cache,
+  restoring a snapshot saved before the passages when a non-rewindable runtime can save one
+  cheaply, and reading the conversation again otherwise).
 - **Tools**: the model calls a tool when it chooses; from the call's opening token a grammar
   holds it to an offered tool and that tool's JSON Schema, and what a grammar cannot
   constrain fully is refused when it is built, not half-constrained. Tools reach an
