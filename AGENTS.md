@@ -15,8 +15,9 @@
 - `docs/decisions.md` holds the settled choices, each with its reason, dated, and what was
   tried and dropped; read a subject's entries before designing in it. A decision and the
   measurement behind it go there, and a measurement names the commit, the machine and the
-  command that reproduce it ("Measured at `<commit>` on <machine>: `<command>`"). Open
-  questions are listed at its end until they are decided.
+  command that reproduce it ("Measured at `<commit>` on <machine>: `<command>`"). A
+  benchmark a decision rests on is committed with it, as an example or a scenario of one
+  that exists, not thrown away. Open questions are listed at its end until they are decided.
 - Every command runs in the flake's development shell, as the flake has it then. In Claude
   Code the `SessionStart` hook in `.claude/settings.json` writes the line that loads it
   (`provable shell-env --deferred`) before each Bash command, so run `cargo`, `provable` and

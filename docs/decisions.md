@@ -913,13 +913,30 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   generic kernel (`score_rows::<R, 8>`), so 2 × 8 adds no second kernel over 1 × 8 while
   saving 0.67 ms. The iPhone 16 Pro's time is unknown until measured on the phone, and
   threads are held in reserve until then so matching does not compete with camera, encoder
-  and UI cores unless needed (`status.md`).
+  and UI cores unless needed (since measured: the next entry).
   Measured at the commit adding this entry (`git log -S 'packed channel-major in' --
   docs/decisions.md`) on the M5 Mac, idle: the variant table and margins are historical
   measurements from a temporary benchmark over `dc609e0` that was not kept; end-to-end
   `Tracker::follow` is measured by `BARZ_LIFTFEAT_TESTDATA=$(nix build --no-link
   --print-out-paths .#liftfeat-litert) cargo run --release -p barz-track --example
   liftfeat_bench -- cpu` and reference parity by `provable run tests.barz-track`.
+- **2026-12-23 — On the iPhone 16 Pro one thread is enough for LiftFeat's matching.** The
+  camera app's self-test with the old matching and with the new, turn about (new first, seven
+  runs of five frames, about 100 seconds' rest before each), what follows the network in a
+  frame, median (min–max):
+
+  | matching | after the network | the network |
+  |---|---|---|
+  | scalar f64 | 17.1 ms (16.4–22.4) | 24.7 ms (24.3–30.1) |
+  | 2 × 8 panels | 7.0 ms (6.4–9.0) | 25.0 ms (24.3–31.8) |
+
+  So 2.4 times faster, and about a fifth of a frame where it was two fifths; all frames had
+  the same 181 matches agree on the box. No threads are added. The phone slows at
+  times, both parts together, likely as it warms: of three runs of the old one without a
+  rest, the last took 48–62 ms and 42–46.
+  Measured at `dc609e0` (old) and `df82a25` (new) on the iPhone 16 Pro: `scripts/ios/app.sh
+  build`, `install DEVICE`, `selftest DEVICE coffee.png` (`match_ms` and `network_ms` of its
+  `track_frame` events).
 
 ## Correctness and references
 

@@ -137,8 +137,8 @@ fn drop_ephemeral_where(window: &mut [Entry], mut predicate: impl FnMut(&Entry) 
 }
 
 /// Drops the oldest turns once the next round does not fit, until it takes no more than
-/// `percent` of the context, so that the turns after are only added to it again. On a
-/// non-rewindable cache, past turns' ephemeral passages are dropped first.
+/// `percent` of the context, so that the turns after are only added to it again. Past
+/// turns' ephemeral passages that were kept ([`Expiry::WhenFull`]) are dropped first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropOldest {
     pub percent: usize,

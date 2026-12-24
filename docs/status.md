@@ -28,12 +28,6 @@ measurements behind an item are in decisions.md; how the code works today is
   checked only by hand (the self-test runs without a person; the keyboard does not show
   while a UI test types).
 
-## Local features and tracking
-
-- **LiftFeat's matching on the iPhone is not yet measured after vectorizing**, so whether
-  single-thread f64 keeps it a small part of a GPU frame there is unconfirmed
-  (decisions.md, 2026-12-23).
-
 ## Correctness
 
 - **Qwen4's bundle on LiteRT is not measured against its float reference**, only against
