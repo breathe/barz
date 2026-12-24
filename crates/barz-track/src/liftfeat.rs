@@ -144,8 +144,14 @@ impl LiftFeat {
         })
     }
 
-    /// An image's keypoints and descriptors, and the milliseconds the network took.
-    pub fn features(&mut self, rgb: &[u8], width: usize, height: usize, lie: Lie) -> Result<(Features, f64), String> {
+    fn extract(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        lie: Lie,
+        want_grid: bool,
+    ) -> Result<(Features, Option<Vec<f32>>, f64), String> {
         let input = Tensor::new(vec![1, 3, NET_HEIGHT, NET_WIDTH], net_input(rgb, width, height, lie))
             .map_err(|e| e.to_string())?;
         let start = Instant::now();
@@ -157,10 +163,28 @@ impl LiftFeat {
         let heat = out[self.heatmap_at]
             .as_slice::<f32>()
             .ok_or("the heatmap is not float32")?;
-        Ok((
-            Features::of(heat, grid, NET_CHANNELS, NET_HEIGHT, NET_WIDTH, &self.settings),
-            ms,
-        ))
+        let feats = Features::of(heat, grid, NET_CHANNELS, NET_HEIGHT, NET_WIDTH, &self.settings);
+        let raw_grid = want_grid.then(|| grid.to_vec());
+        Ok((feats, raw_grid, ms))
+    }
+
+    /// An image's keypoints, descriptors, and raw descriptor grid (`[channels, NET_HEIGHT/8,
+    /// NET_WIDTH/8]`), plus the milliseconds the network took.
+    pub fn features_with_grid(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        lie: Lie,
+    ) -> Result<(Features, Vec<f32>, f64), String> {
+        let (feats, grid, ms) = self.extract(rgb, width, height, lie, true)?;
+        Ok((feats, grid.expect("requested"), ms))
+    }
+
+    /// An image's keypoints and descriptors, and the milliseconds the network took.
+    pub fn features(&mut self, rgb: &[u8], width: usize, height: usize, lie: Lie) -> Result<(Features, f64), String> {
+        let (feats, _, ms) = self.extract(rgb, width, height, lie, false)?;
+        Ok((feats, ms))
     }
 }
 

@@ -416,6 +416,38 @@ pub struct Features {
 }
 
 impl Features {
+    /// From pre-extracted points and unit-length descriptors (`points.len() * channels` values).
+    pub fn from_points(points: Vec<Point>, descriptors: Vec<f64>, channels: usize) -> Features {
+        assert_eq!(
+            descriptors.len(),
+            points.len() * channels,
+            "descriptors must hold points.len() * channels values"
+        );
+        Features {
+            points,
+            descriptors,
+            channels,
+        }
+    }
+
+    /// A copy holding only the keypoints for which `keep` returns `true`.
+    pub fn retain(&self, mut keep: impl FnMut(Point) -> bool) -> Features {
+        let mut points = Vec::with_capacity(self.points.len());
+        let mut descriptors = Vec::with_capacity(self.descriptors.len());
+        for (i, &p) in self.points.iter().enumerate() {
+            if keep(p) {
+                points.push(p);
+                let start = i * self.channels;
+                descriptors.extend_from_slice(&self.descriptors[start..start + self.channels]);
+            }
+        }
+        Features {
+            points,
+            descriptors,
+            channels: self.channels,
+        }
+    }
+
     /// From the model's two outputs for an image of `height` by `width` pixels.
     pub fn of(
         heatmap: &[f32],

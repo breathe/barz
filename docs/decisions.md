@@ -1253,6 +1253,173 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   coffee.png,wide.png,tall.png,text.png --scale 1280x720 --duration 60 --hz 30 --click
   0.50,0.48 --snapshot mirror-selftest-snapshot-bright.png` (and `--check-resizes` for the
   720p/1080p `vImage` vs CPU resize table).
+- **2026-12-24 — Recorded-clips Step 1 (`examples/track_compare.rs`): tuning RANSAC
+  settings accounts for more than half of DINOv3's lead over production LiftFeat
+  (`+0.094` of `+0.155` meanIoU), while DINOv3 ViT-S/16 FP16 still beats matched
+  `LiftFeat-Tuned` by `+0.061` meanIoU (`25/30` clips) and cuts coarse moving-point error
+  and jitter sharply.**
+  Step 1 compares production `LiftFeat-Ref` (LiteRT GPU FP32, `0.8 / 6 px / 6`),
+  content-filtered `LF-Ref-Cropped` (`0.8 / 6 px / 6`), train-tuned content-filtered
+  `LiftFeat-Tuned`, and fixed `DINOv3-Ref` (MLX GPU FP16, Meta AI
+  `facebook/dinov3-vits16-pretrain-lvd1689m`, revision
+  `114c1379950215c8b35dfcd4e90a5c251dde0d32`, Meta DINOv3 License; Built with DINO) through
+  the exact same `barz_track::Tracker::follow` similarity RANSAC, alongside raw argmax
+  point matches with no renewal, no sub-cell refinement, and no hybrid.
+  - **Local-only dataset and primary-source licences:**
+    - **DAVIS 2017 TrainVal 480p**
+      (`https://data.vision.ee.ethz.ch/csergi/share/davis/DAVIS-2017-trainval-480p.zip`,
+      `832,766,765` bytes, sha256
+      `e3d0b5b77c3d031b000a19e0e25e3e2cac65d183755601bc2cf066df1a2aa492`): `DAVIS/README.md`
+      and `https://davischallenge.org/index.html` state *"The DAVIS dataset is released under
+      the Creative Commons Attribution-NonCommercial 4.0 International License (CC BY-NC 4.0)"*
+      (`http://creativecommons.org/licenses/by-nc/4.0`); videos remain owned by their
+      respective creators (`SOURCES.md`).
+    - **TAP-Vid-DAVIS**
+      (`https://storage.googleapis.com/dm-tapnet/tapvid_davis.zip`, `1,668,710,491` bytes,
+      sha256 `60eb6239c57a9877900c269d14637c2b6eece8fa280f59e4592324c6392031b6`):
+      `google-deepmind/tapnet` commit `ceedd60bb9f6c9f7c74796e4445aff6c6ddf7c9b` (`README.md`,
+      `tapvid_davis/README.md`) releases the TAP-Vid annotations under **CC BY 4.0**
+      (`https://creativecommons.org/licenses/by/4.0`), over the DAVIS 2017 val source videos.
+    - No DAVIS/TAP-Vid frames, masks, tracks, overlays, or DINOv3 weights enter Git, docs,
+      Nix checks, or the binary cache. `examples/track_compare.rs` has no gated data
+      dependency (it still enters the flake's `cargoFiles`).
+  - **Preparation and synthetic controls (`scripts/track/prepare_davis.py`, `--self-check`,
+    `--synthetic-gpu`):** All clips (`854×480`, `910×480`, `1152×480`) are letterboxed
+    preserving aspect ratio onto identical `480×640` RGB frames for both models. Frame-for-frame
+    alignment between DAVIS 480p JPEGs and `tapvid_davis.pkl` was verified across all 30 val
+    clips (first, mid, and last frames: max mean absolute pixel difference `0.96–1.44 / 255`).
+    `--self-check` verified the TAP-Vid `first`-mode scorer (excluding query and earlier
+    frames) against the official `google-deepmind/tapnet@ceedd60bb9f6c9f7c74796e4445aff6c6ddf7c9b`
+    golden fixture (`pts_within = [0.2, 0.4, 0.6, 0.6, 0.8]`, `d_avg = 0.52`), non-square
+    letterboxed `(scaled_w, scaled_h)` input-pixel scaling, the similarity oracle ceiling,
+    letterbox round-trips, and bootstrap CIs. `--synthetic-gpu` verified exact bit-identical
+    parity with `ImageTracker::follow` on both landscape (`transposed=false`, `IoU = 0.9992`,
+    `178` inliers) and portrait (`transposed=true`, `IoU = 0.9992`, `159` inliers) clips, and
+    `DINOv3-Ref` shifted `(+32, -24)` px at `480×640` (`IoU = 0.9748`, `141` inliers).
+  - **Train-only hyperparameter selection (`train_tune`, 6 DAVIS *train* clips):**
+    `val` was run twice: DINOv3's settings were chosen on `train_tune` and frozen before the
+    first `val` run, and `LiftFeat-Tuned` (plus `LF-Ref-Cropped`, like-for-like timing, and
+    letterbox keypoint counts) was added for the second `val` run, also chosen on `train_tune`
+    clips only.
+    - **`DINOv3-Ref`:** a 3×3×3 sweep (`min_sim ∈ {0.50, 0.60, 0.70}`, `inlier_px ∈ {16, 24,
+      32}`, `min_inliers ∈ {3, 4, 6}`) selected `min_sim = 0.60, inlier_px = 32.0,
+      min_inliers = 3` (`meanIoU = 0.5600`, tied with `min_sim = 0.50` and chosen as the
+      stricter similarity cutoff; initial `0.60 / 24.0 / 4` scored `0.5305`). Both
+      `inlier_px = 32.0` and `min_inliers = 3` were at the edge of that grid; DINOv3 was not
+      retuned after the first `val` run.
+    - **`LiftFeat-Tuned` (content-filtered):** added after the first `val` run; a matched
+      3×3×3 sweep (`min_sim ∈ {0.60, 0.70, 0.80}`, `inlier_px ∈ {6, 16, 32}`, `min_inliers ∈
+      {3, 4, 6}`) plus a 90-point widened edge-check (`min_sim ∈ {0.40..0.80}`, `inlier_px ∈
+      {6, 12, 16, 24, 32, 48}`, `min_inliers ∈ {3, 4, 6}`) on the exact same 6 train clips
+      independently selected the same settings `min_sim = 0.60, inlier_px = 32.0,
+      min_inliers = 3` (`meanIoU = 0.4942`, strictly interior in `inlier_px`: `24.0 → 0.4910`,
+      `32.0 → 0.4942`, `48.0 → 0.4893`; tied with `min_sim = 0.40/0.50` and chosen as
+      strictest, at the 3-inlier consensus floor above a 2-point similarity fit).
+  - **`val` results (all 30 DAVIS 2017 `val` clips, 1,999 frames, all 61 frame-0
+    objects — 0 objects missing frame 0 — and 650 TAP-Vid tracks; M5 Max GPU, idle,
+    `BarzMirror` closed; equal video weight, visible-frame abstention = 0 IoU, 95%
+    sequence-level bootstrap CIs with `B = 10,000`):**
+    - **Per-frame GPU extraction latency (`480×640`, `n = 1,999`, different post-processing scopes):**
+      **LiftFeat** (`net_input` + `model.run` + `Features::of` + raw grid copy)
+      `p50 = 5.96 ms / p95 = 8.62 ms` (`model.run` alone `4.20 / 6.39 ms`);
+      **DINOv3 FP16** (`preprocess` + `forward_nchw`, before CPU descriptor normalization and
+      `Features` construction) `p50 = 5.88 ms / p95 = 8.98 ms`.
+    - **LiftFeat letterbox border keypoints (`1,999` frames):** out of `2,046,976` keypoints,
+      only `5,692` (`0.28%`) fell outside the content rectangle (`55,066` / `2.69%` sat
+      inside within 8 px of a letterbox seam). Filtering outside-content keypoints left
+      `LiftFeat-Ref` unchanged (`LF-Ref-Cropped 0.4217` vs `LiftFeat-Ref 0.4218`,
+      `-0.0001 [-0.0012, +0.0009]`, not shown).
+
+    | Box arm | meanIoU | Succ@0.5 | cov | err med / p95 | occ_recov | absent_flsLk (4 objs, 2 clips) | Own / Whole % |
+    |---|---:|---:|---:|---:|---:|---:|---:|
+    | `SimCeiling` | 0.9358 | 100.0% | 100.0% | 0.000 / 0.000 | — | — | — |
+    | `NoMotion` | 0.3872 | 39.0% | 100.0% | 0.065 / 0.267 | 1/6 (17%) | 55/55 (100.0%) | 100% / 0% |
+    | `LiftFeat-Ref` | 0.4218 | 45.7% | 97.0% | 0.061 / 0.373 | 1/6 (17%) | 55/55 (100.0%) | 64% / 34% |
+    | `LiftFeat-OwnOnly` | 0.3904 | 44.7% | 67.2% | 0.027 / 0.264 | 1/6 (17%) | 1/55 (1.8%) | 64% / 0% |
+    | `LF-Ref-Cropped` | 0.4217 | 45.8% | 96.9% | 0.062 / 0.373 | 1/6 (17%) | 55/55 (100.0%) | 64% / 34% |
+    | `LiftFeat-Tuned` | 0.5157 | 57.7% | 100.0% | 0.034 / 0.304 | 1/6 (17%) | 55/55 (100.0%) | 94% / 6% |
+    | `LF-Tuned-OwnOnly` | 0.5138 | 57.6% | 95.3% | 0.031 / 0.258 | 1/6 (17%) | 50/55 (90.9%) | 94% / 0% |
+    | `DINOv3-Ref` | **0.5771** | **68.7%** | 100.0% | **0.024 / 0.238** | 1/6 (17%) | 55/55 (100.0%) | 92% / 8% |
+    | `DINOv3-OwnOnly` | 0.5748 | 68.7% | 92.0% | 0.022 / 0.167 | 1/6 (17%) | 34/55 (61.8%) | 92% / 0% |
+
+    Absent-object `OwnOnly` false locks rest on only 55 absent frames across 4 objects in
+    2 clips (`india` 43 frames, `kite-surf` 12 frames) and cannot be generalized to occlusions:
+    `LiftFeat-OwnOnly` `india 1/43, kite-surf 0/12`; at the same `0.6 / 32 px / 3` settings
+    and similar visible coverage (`95.3%` vs `92.0%`), `LF-Tuned-OwnOnly` locked on
+    `india 43/43, kite-surf 7/12` (`50/55 = 90.9%`) vs `DINOv3-OwnOnly` `india 33/43,
+    kite-surf 1/12` (`34/55 = 61.8%`).
+    - **Paired per-video box deltas (95% bootstrap CI):**
+      - `DINOv3-Ref − LiftFeat-Ref`: `dIoU = +0.1553 [+0.1063, +0.2118]` (`28/30`), `dSucc@0.5 = +23.0 pp [+15.9, +31.2]` (CI excludes 0).
+      - `DINOv3-Ref − LiftFeat-Tuned`: `dIoU = +0.0614 [+0.0336, +0.0973]` (`25/30`), `dSucc@0.5 = +11.0 pp [+6.0, +17.1]` (CI excludes 0).
+      - `DINOv3-OwnOnly − LF-Tuned-OwnOnly`: `dIoU = +0.0610 [+0.0331, +0.0972]` (`26/30`), `dSucc@0.5 = +11.1 pp [+6.1, +17.2]` (CI excludes 0).
+      - `LiftFeat-Tuned − LiftFeat-Ref`: `dIoU = +0.0939 [+0.0650, +0.1245]` (`25/30`), `dSucc@0.5 = +12.0 pp [+8.4, +15.7]` (CI excludes 0).
+      - `LiftFeat-Tuned − NoMotion`: `dIoU = +0.1285 [+0.0702, +0.1846]` (`26/30`), `dSucc@0.5 = +18.7 pp [+9.6, +27.6]` (CI excludes 0).
+      - `LF-Ref-Cropped − LiftFeat-Ref`: `dIoU = -0.0001 [-0.0012, +0.0009]` (`9/30`, **not shown**).
+      - `DINOv3-Ref − NoMotion`: `dIoU = +0.1899 [+0.1336, +0.2494]` (`29/30`), `dSucc@0.5 = +29.7 pp [+20.2, +39.8]` (CI excludes 0).
+      - `LiftFeat-Ref − NoMotion`: `dIoU = +0.0346 [-0.0281, +0.0919]` (`19/30`), `dSucc@0.5 = +6.7 pp [-3.7, +16.5]` (**not shown**, CI includes 0).
+    - **Descriptive GT-derived strata (meanIoU; small `n`, descriptive only, not decision
+      rules):** `small_object` (`n = 16`): Ceil `0.925`, NoMot `0.254`, LF `0.315`, LF-Tuned `0.442`, DINO `0.518`;
+      `rigid_large` (`n = 11`): Ceil `0.965`, NoMot `0.580`, LF `0.548`, LF-Tuned `0.615`, DINO `0.671`;
+      `has_occlusion` (`n = 2`): Ceil `0.951`, NoMot `0.418`, LF `0.618`, LF-Tuned `0.614`, DINO `0.616`;
+      `deforming_or_turning` (`n = 1`): Ceil `0.755`, NoMot `0.329`, LF `0.347`, LF-Tuned `0.411`, DINO `0.412`.
+
+    Point correspondence is scored in official TAP-Vid `first` mode (`256×256`, strict `<`)
+    plus actual letterboxed input pixels (`scaled_w × scaled_h`, where padding cancels on
+    coordinate differences) for `<=16 inpx`, `<=32 inpx`, and `jit_p95px`. Subsets are named
+    for what they select: `fg_displaced` (`is_fg` with image-plane displacement `> 5%` of
+    diagonal, including camera motion), `fg_low_disp` (`is_fg`, `<= 5%`), and `background`
+    (`!is_fg`, may still move under camera motion).
+
+    | Point subset (TAP-Vid `first`) | arm | `d_avg` | `<1%` | `<2%` | `<4%` | `<8%` | `<16@256` | `<=16inpx` | `<=32inpx` | `jit_p95px` |
+    |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+    | `all` (30 vid, 28,174 pts) | `NoMotion-Pt` | 15.46% | 4.10% | 6.60% | 10.91% | 19.05% | 36.63% | 19.95% | 38.21% | 14.12 |
+    | | `LiftFeat-Pt-Raw` | **43.72%** | 7.33% | 25.34% | 51.69% | 63.85% | 70.39% | 65.01% | 71.02% | 140.63 |
+    | | `DINOv3-Pt-Raw` | 35.19% | 2.06% | 7.89% | 27.07% | 58.53% | **80.42%** | 62.88% | **81.57%** | **62.88** |
+    | `fg_displaced` (30 vid, 20,879 pts) | `NoMotion-Pt` | 11.02% | 1.05% | 2.75% | 6.32% | 13.57% | 31.42% | 14.32% | 33.80% | 14.99 |
+    | | `LiftFeat-Pt-Raw` | 38.10% | 5.92% | 20.95% | 44.06% | 56.60% | 62.97% | 57.50% | 63.84% | 164.32 |
+    | | `DINOv3-Pt-Raw` | 34.26% | 1.96% | 7.61% | 25.86% | 56.54% | **79.32%** | 60.93% | **80.95%** | **54.50** |
+    | `fg_low_disp` (14 vid, 1,546 pts) | `LiftFeat-Pt-Raw` | **53.08%** | 9.87% | 28.84% | 63.66% | 77.86% | 85.14% | 79.39% | 84.80% | 60.45 |
+    | | `DINOv3-Pt-Raw` | 37.22% | 1.70% | 4.90% | 26.47% | 64.42% | 88.58% | 70.83% | 90.84% | 29.06 |
+    | `background` (16 vid, 5,749 pts) | `LiftFeat-Pt-Raw` | **43.48%** | 7.06% | 26.13% | 51.00% | 61.79% | 71.41% | **63.54%** | 72.04% | 106.80 |
+    | | `DINOv3-Pt-Raw` | 28.07% | 1.15% | 5.33% | 21.01% | 46.82% | 66.06% | 50.14% | 66.17% | 105.45 |
+
+    - **Paired per-video point deltas (`DINOv3-Pt-Raw − LiftFeat-Pt-Raw`, 95% bootstrap CI):**
+      - `all`: `d_avg = -8.53 pp [-12.52, -4.43]` (CI excludes 0), `<=16inpx = -2.13 pp [-7.56, +3.44]` (**not shown**), `<=32inpx = +10.54 pp [+5.52, +15.85]` (CI excludes 0).
+      - `fg_displaced`: `d_avg = -3.84 pp [-7.61, +0.01]` (**not shown**), `<=16inpx = +3.43 pp [-1.84, +9.07]` (**not shown**), `<=32inpx = +17.11 pp [+12.40, +22.21]` (CI excludes 0).
+      - `fg_low_disp`: `d_avg = -15.86 pp [-23.72, -7.46]` (CI excludes 0), `<=16inpx = -8.55 pp [-22.92, +4.85]` (**not shown**), `<=32inpx = +6.04 pp [-0.24, +13.19]` (**not shown**).
+      - `background`: `d_avg = -15.41 pp [-22.28, -8.75]` (CI excludes 0), `<=16inpx = -13.40 pp [-22.00, -4.89]` (CI excludes 0), `<=32inpx = -5.87 pp [-18.13, +7.03]` (**not shown**).
+  - **What this settles and its known limits:**
+    - **Production tracker finding for the camera app:** production `LiftFeat-Ref`
+      (`0.8 / 6 px / 6`) is **not shown to beat `NoMotion`** on these 30 DAVIS clips
+      (`+0.0346 [-0.0281, +0.0919]`), losing `By::Own` lock on 36% of frames. Simply
+      loosening LiftFeat's RANSAC settings to the train-tuned `0.6 / 32 px / 3`
+      (`LiftFeat-Tuned`) raises it by `+0.0939 [+0.0650, +0.1245]` to `0.5157` (`By::Own
+      94%`), well above `NoMotion`.
+    - **Fair model comparison (`0.6 / 32 px / 3`, content-filtered):** at identical matching
+      settings, `DINOv3-Ref` still beats `LiftFeat-Tuned` by `+0.0614 [+0.0336, +0.0973]`
+      meanIoU (`25/30` clips, `+11.0 pp` `Succ@0.5`), and matches that margin in `OwnOnly`
+      (`+0.0610 [+0.0331, +0.0972]`, `26/30`), with ~0.36 headroom left to `SimCeiling = 0.9358`.
+    - **Point correspondence and Mirror v2:** on `fg_displaced` in actual letterboxed input
+      pixels, `DINOv3-Pt-Raw` sits right at the pre-stated exploration marks of `60%` within
+      16 px (`60.93%`, `+3.43 pp [-1.84, +9.07]` vs LiftFeat, not shown) and `80%` within
+      32 px (`80.95%`, `+17.11 pp [+12.40, +22.21]`), but its `jit_p95 = 54.50 px` still
+      fails the low-jitter criterion. At sub-patch thresholds (`<1..4 px @ 256`, dominating
+      `d_avg`), raw 16 px DINOv3 patch centers hit an irreducible quantization floor where
+      LiftFeat's 8 px stride leads (`d_avg` `-8.53 pp` overall, `-15.41 pp` on `background`).
+      What the data supports for Mirror v2 is **region-level following**, not pins on single
+      points (pins with a jump filter remain a fair later experiment).
+    - **Known limits:** DAVIS clips last only a few seconds (`34–104` frames) and cannot
+      measure slow drift — the main risk of template renewal. Any renewing tracker needs
+      longer clips before shipping in the camera app. Absent-object false-lock counts come
+      from only 4 objects in 2 clips (mostly `india`).
+
+  Measured at the commit adding this entry (`git log -S 'Recorded-clips Step 1' --
+  docs/decisions.md`) on the M5 Max Mac, idle (`BarzMirror` closed):
+  `scripts/track/prepare_davis.py --davis-zip ... --tapvid-zip ... --out PREPARED_DIR`,
+  `cargo run --release -p barz-track --features litert,mlx --example track_compare --
+  --self-check`, `--synthetic-gpu LIFTFEAT_TFLITE DINOV3_DIR coffee.png`,
+  `--record PREPARED_DIR train_tune ... train_tune_lf.jsonl --sweep-train`,
+  `--record PREPARED_DIR val ... val_v2.jsonl`, and `--score val_v2.jsonl`.
 
 ## Correctness and references
 
@@ -1936,10 +2103,57 @@ is dropped. None is a gap in status.md until then.
   a C caller no way to ask it to. Wanted if so: something another thread may use without
   touching the assistant's handle, checked at each token and between rounds, and a rule for
   what the transcript keeps of a turn that was stopped.
-- **How a thing that itself moves is followed.** The design wants it. Every frame is matched
-  against the first, so a thing that turns, or has few features in its box, is lost.
-  Matching against a frame renewed as it goes, or a small model made for following one thing:
-  measure both on recorded clips.
+- **How a thing that itself moves is followed.** The design wants it. Step 1 on DAVIS 2017 /
+  TAP-Vid (2026-12-24, above) showed production `LiftFeat-Ref` (`0.8 / 6 px / 6`) is not
+  shown to beat `NoMotion` (`+0.035`), while tuning LiftFeat's RANSAC settings to
+  `0.6 / 32 px / 3` raises it by `+0.094` (`0.516`), and fixed-reference `DINOv3-Ref` at the
+  same settings still beats `LiftFeat-Tuned` by `+0.061` meanIoU (`0.577`, `25/30` clips)
+  and leads on coarse displaced-foreground point matching (`<=32` input px `+17.1 pp`, 3×
+  lower jitter), while LiftFeat's 8 px stride leads on fine sub-patch point accuracy
+  (`d_avg` `+8.5 pp`). Still open for Step 2: evaluating tuned RANSAC settings in the camera
+  app, sub-patch refinement on DINOv3, occlusion gating, template renewal (on longer clips
+  than DAVIS to catch slow drift), or a coarse-DINOv3 + fine-LiftFeat hybrid.
+- **`qwen4_long` float32 runtime variance and gate cadence.** On the 128 GiB M5 Max Mac,
+  `a_long_conversation_in_float32_on_the_gpu_follows_the_reference` (MLX peak `76.0 GiB`;
+  identical `top-1 0.986, KL mean 0.0030, 14/14 opened, 13/14 exact` on every completed run)
+  varied from `267 s` to `3,264 s` across recorded gate runs and alternated sharply in a
+  controlled check of `1abbd57` vs `8c6a54c` (plus `8c6a54c` with only
+  `mlx_set_cache_limit(..., KEPT)` removed; all three built with `8c6a54c`'s `nix develop
+  .#checks` linking the same `libmlxc.dylib`):
+
+  | run | commit | `BarzMirror` | wall (inference) | footprint (peak) | compressed | swap before → after |
+  |---|---|---|---:|---:|---:|---|
+  | `run1` | `1abbd57` | open | 306 s (295 s) | (unwatched) | — | — |
+  | `run2` | `8c6a54c` | open | 777 s (765 s) | (unwatched) | — | — |
+  | `run3` | `1abbd57` | open | 350 s (340 s) | (unwatched) | — | — |
+  | `run4` | `8c6a54c` | open | 1,489 s (1,477 s) | (unwatched) | — | — |
+  | `run5` | `8c6a54c` (no cap) | open | timeout 1,800 s | 102.5G (102.5G) | 65G | 4.02G → 11.25G |
+  | `w1` | `1abbd57` | closed | 584 s (576 s) | 102.5G (104.1G) | 65G | 2.97G → 4.94G |
+  | `w2` | `8c6a54c` | closed | timeout 720 s | 68.2G (73.8G) | 14G | 4.60G → 3.69G |
+  | `w3` | `1abbd57` | closed | timeout 720 s | 102.5G (102.6G) | 65G | 3.63G → 4.56G |
+
+  The same `1abbd57` binary ran in 301 s and then went past 720 s (stalling inside
+  `IOGPUMetalCommandQueue submitCommandBuffers:count:` / `mach_msg2_trap`, the same stack
+  seen in slow `8c6a54c` runs), so the comparison cannot blame a commit: it shows the Mac's
+  state is enough to cause the slowdown, not which state, nor that barz contributes nothing.
+  Meanwhile the 4-bit and 8-bit long-conversation tests in the same binary stayed steady at
+  60–90 s across three recorded gate runs, and a gate run had float32 slow (~13 min) with
+  swap flat at 656 MiB (so growing swap is not required; what stands out is float32's 76 GiB
+  MLX peak on a 128 GiB machine). One check remains for after the next Mac restart: run
+  `1abbd57` and `8c6a54c` once each, first thing. Open choice: whether a 76 GiB float32 check
+  should run on every landing that touches `barz-gen`, or on its own less often while keeping
+  the quantized long-conversation tests in the gate.
+  Measured at `1abbd57` and `8c6a54c` on the M5 Max Mac: `BARZ_GPU_REQUIRED=1
+  BARZ_QWEN4_HF=... BARZ_QWEN4_LONG_REFERENCE_TESTDATA=... qwen4_long
+  a_long_conversation_in_float32_on_the_gpu_follows_the_reference --exact --nocapture`
+  (binaries built with `nix develop .#checks -c cargo test --no-run -p barz-gen --features
+  mlx --test qwen4_long`).
+- **Region naming in the Mac visual mirror.** DINOv3 is self-supervised and has no words of
+  its own, so showing a short text description of what semantic meaning a clicked or
+  highlighted pixel region represents requires either asking Gemma 4 / Qwen4 in barz to name
+  the clicked region on request, or pairing DINOv3 with a text-aligned head (e.g. DINO.txt)
+  over a fixed vocabulary. Undecided; revisit after the recorded-clips comparison and Mirror
+  v2.
 - **References deeper still.** The long conversation reaches 25,852 tokens of the 131,072
   Gemma 4 E2B takes. Whether to measure at 64k and 128k, and what that costs (the reference
   on the CPU, the cache on a phone), is open.
