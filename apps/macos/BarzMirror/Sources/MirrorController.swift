@@ -36,6 +36,52 @@ func isValidWeightsDir(_ path: String) -> Bool {
         && fm.fileExists(atPath: (path as NSString).appendingPathComponent("model.safetensors"))
 }
 
+/// Validates that a local directory holds the Gemma 4 E2B MLX files needed by `barz_mirror_chat_open`.
+func isValidChatWeightsDir(_ path: String) -> Bool {
+    let fm = FileManager.default
+    return fm.fileExists(atPath: (path as NSString).appendingPathComponent("config.json"))
+        && fm.fileExists(atPath: (path as NSString).appendingPathComponent("tokenizer.json"))
+        && fm.fileExists(atPath: (path as NSString).appendingPathComponent("model.safetensors"))
+}
+
+/// Resolves the local Gemma 4 E2B MLX 4-bit weights directory in priority order:
+/// 1. `--chat-weights <dir>` CLI flag
+/// 2. `BARZ_GEMMA4_MLX_QAT` environment variable
+/// 3. `BARZ_GEMMA4_MLX` environment variable
+/// 4. User-selected path saved in UserDefaults
+/// 5. `~/Library/Application Support/BarzMirror/gemma-4-e2b-it-mlx-4bit`
+func resolveChatWeightsDir(explicitArg: String?) -> (found: String?, searched: [String]) {
+    var candidates: [String] = []
+    if let explicit = explicitArg, !explicit.isEmpty {
+        candidates.append((explicit as NSString).expandingTildeInPath)
+    }
+    if let env = ProcessInfo.processInfo.environment["BARZ_GEMMA4_MLX_QAT"], !env.isEmpty {
+        candidates.append((env as NSString).expandingTildeInPath)
+    }
+    if let env = ProcessInfo.processInfo.environment["BARZ_GEMMA4_MLX"], !env.isEmpty {
+        candidates.append((env as NSString).expandingTildeInPath)
+    }
+    if let saved = UserDefaults.standard.string(forKey: "barzMirrorChatWeightsDir"), !saved.isEmpty {
+        candidates.append((saved as NSString).expandingTildeInPath)
+    }
+    if let appSupport = FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+    ).first {
+        candidates.append(
+            appSupport
+                .appendingPathComponent("BarzMirror", isDirectory: true)
+                .appendingPathComponent("gemma-4-e2b-it-mlx-4bit", isDirectory: true)
+                .path
+        )
+    }
+    for path in candidates {
+        if isValidChatWeightsDir(path) {
+            return (path, candidates)
+        }
+    }
+    return (nil, candidates)
+}
+
 /// Resolves the local DINOv3 weights directory in priority order:
 /// 1. `--weights <dir>` CLI flag
 /// 2. `BARZ_DINOV3_VITS16` environment variable
@@ -129,6 +175,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     }
     @Published var hud = HudSnapshot()
     @Published var weightsPath: String?
+    @Published var chatMessages: [MirrorChatEntry] = []
+    @Published var chatActivity: MirrorChatActivity = .idle
+    @Published var chatModelLoaded: Bool = false
+    @Published var chatWeightsPath: String?
+    @Published var chatWeightsSearched: [String] = []
+    @Published var chatError: String?
 
     let displayedFrameSlot = LatestSlot<CapturedFrame>()
     let latestOverlaySlot = LatestSlot<OverlaySnapshot>()
@@ -138,15 +190,34 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     // Dedicated single OS thread exclusively owning `mirrorHandle`, `shrinker`, and `revision`
     // (required because MLX binds its GPU stream to one OS pthread).
     private let inferenceWorker = DedicatedWorkerThread(name: "org.barz.mirror.inference")
+    // Separate dedicated OS thread exclusively owning `chatHandle` (Gemma 4 E2B MLX 4-bit) so
+    // chat model loading and generation never block DINOv3's `inferenceWorker` or 60 Hz display.
+    private let chatWorker = DedicatedWorkerThread(name: "org.barz.mirror.chat")
     private let captureQueue = DispatchQueue(label: "org.barz.mirror.capture", qos: .userInteractive)
     private var reduceMotionObserver: NSObjectProtocol?
 
-    // Worker-thread-only handle box (allows `deinit` to close the handle on `inferenceWorker`
+    // Worker-thread-only handle box (allows `deinit` to close the handle on its worker thread
     // without forming a weak reference to `self` during deallocation).
     private final class HandleBox {
         var ptr: OpaquePointer?
     }
     private let handleBox = HandleBox()
+    private let chatHandleBox = HandleBox()
+    private let chatCancelBox = HandleBox() // engine request_id watermark (BarzMirrorChatCancel*)
+    private let uiCancelBox = HandleBox()   // main-thread uiSeq watermark (BarzMirrorChatCancel*)
+    private let begunIdLock = NSLock()
+    private var latestBegunChatRequestId: UInt64 = 0
+    private var nextUiChatSeq: UInt64 = 1           // main-thread-only
+    private var activeUiChatSeq: UInt64 = 0         // main-thread-only
+    private var activeUiChatRequestId: UInt64 = 0   // main-thread-only
+    private var chatTranscriptEpoch: UInt64 = 1     // main-thread-only; bumped on New Chat / stop
+
+    // Deterministic self-test hooks (nil in production).
+    var chatTurnRunnerOverrideForSelfTest: (
+        (BarzMirrorChatSnapshot, String) -> (code: Int32, result: BarzMirrorChatTurnResult, reply: String, filled: String, error: String)
+    )?
+    private(set) var chatDiscardCountForSelfTest: Int = 0
+    private(set) var chatAcceptCountForSelfTest: Int = 0
     private let shrinker = FrameShrinker()
     private var overlayRevision: UInt64 = 0
     private var staleClickCount: UInt64 = 0
@@ -161,9 +232,16 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private var nextFrameId: UInt64 = 1
     private var hudTimer: Timer?
     private let explicitWeightsArg: String?
+    private let explicitChatWeightsArg: String?
 
-    init(explicitWeightsArg: String?) {
+    init(explicitWeightsArg: String?, explicitChatWeightsArg: String? = nil) {
         self.explicitWeightsArg = explicitWeightsArg
+        self.explicitChatWeightsArg = explicitChatWeightsArg
+        self.chatCancelBox.ptr = barz_mirror_chat_cancel_new()
+        self.uiCancelBox.ptr = barz_mirror_chat_cancel_new()
+        let chatResolved = resolveChatWeightsDir(explicitArg: explicitChatWeightsArg)
+        self.chatWeightsPath = chatResolved.found
+        self.chatWeightsSearched = chatResolved.searched
         self.renderer = MirrorRenderer(
             displayedFrameSlot: displayedFrameSlot,
             latestOverlaySlot: latestOverlaySlot
@@ -190,14 +268,64 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession = nil
         mailbox.clear()
         displayedFrameSlot.set(nil)
+        if let u = uiCancelBox.ptr {
+            barz_mirror_chat_cancel_up_to(u, UInt64.max)
+        }
+        if let c = chatCancelBox.ptr {
+            barz_mirror_chat_cancel_up_to(c, UInt64.max)
+        }
         let box = handleBox
-        inferenceWorker.async {
+        inferenceWorker.sync {
             if let h = box.ptr {
                 barz_mirror_close(h)
                 box.ptr = nil
             }
         }
         inferenceWorker.stop()
+        let cbox = chatHandleBox
+        chatWorker.sync {
+            if let ch = cbox.ptr {
+                barz_mirror_chat_close(ch)
+                cbox.ptr = nil
+            }
+        }
+        chatWorker.stop()
+        if let c = chatCancelBox.ptr {
+            barz_mirror_chat_cancel_free(c)
+            chatCancelBox.ptr = nil
+        }
+        if let u = uiCancelBox.ptr {
+            barz_mirror_chat_cancel_free(u)
+            uiCancelBox.ptr = nil
+        }
+    }
+
+    private func readLatestBegunRequestId() -> UInt64 {
+        begunIdLock.lock()
+        defer { begunIdLock.unlock() }
+        return latestBegunChatRequestId
+    }
+
+    private func recordLatestBegunRequestId(_ id: UInt64) {
+        begunIdLock.lock()
+        if id > latestBegunChatRequestId {
+            latestBegunChatRequestId = id
+        }
+        begunIdLock.unlock()
+    }
+
+    private var lastAllocatedUiSeq: UInt64 {
+        nextUiChatSeq > 1 ? nextUiChatSeq - 1 : 0
+    }
+
+    private func bumpChatCancelWatermarks(uiSeqMark: UInt64, reqIdMark: UInt64) {
+        if uiSeqMark > 0, let u = uiCancelBox.ptr {
+            barz_mirror_chat_cancel_up_to(u, uiSeqMark)
+        }
+        let reqHigh = max(reqIdMark, readLatestBegunRequestId())
+        if reqHigh > 0, let c = chatCancelBox.ptr {
+            barz_mirror_chat_cancel_up_to(c, reqHigh)
+        }
     }
 
     func start() {
@@ -218,11 +346,38 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession = nil
         mailbox.clear()
         displayedFrameSlot.set(nil)
+        let resetUi = {
+            self.chatTranscriptEpoch &+= 1
+            let seqMark = self.lastAllocatedUiSeq
+            let reqMark = self.activeUiChatRequestId
+            self.bumpChatCancelWatermarks(uiSeqMark: seqMark, reqIdMark: reqMark)
+            self.activeUiChatSeq = 0
+            self.activeUiChatRequestId = 0
+            self.chatActivity = .idle
+            self.chatModelLoaded = false
+            self.chatError = nil
+        }
+        if Thread.isMainThread {
+            resetUi()
+        } else {
+            DispatchQueue.main.async(execute: resetUi)
+        }
         let box = handleBox
-        inferenceWorker.async {
+        let cancelBox = chatCancelBox
+        inferenceWorker.async { [weak self] in
+            if let last = self?.readLatestBegunRequestId(), last > 0, let c = cancelBox.ptr {
+                barz_mirror_chat_cancel_up_to(c, last)
+            }
             if let h = box.ptr {
                 barz_mirror_close(h)
                 box.ptr = nil
+            }
+        }
+        let cbox = chatHandleBox
+        chatWorker.async {
+            if let ch = cbox.ptr {
+                barz_mirror_chat_close(ch)
+                cbox.ptr = nil
             }
         }
     }
@@ -235,11 +390,34 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession = nil
         mailbox.clear()
         displayedFrameSlot.set(nil)
+        let resetUi = {
+            self.chatTranscriptEpoch &+= 1
+            let seqMark = self.lastAllocatedUiSeq
+            let reqMark = self.activeUiChatRequestId
+            self.bumpChatCancelWatermarks(uiSeqMark: seqMark, reqIdMark: reqMark)
+            self.activeUiChatSeq = 0
+            self.activeUiChatRequestId = 0
+            self.chatActivity = .idle
+            self.chatModelLoaded = false
+            self.chatError = nil
+        }
+        if Thread.isMainThread {
+            resetUi()
+        } else {
+            DispatchQueue.main.sync(execute: resetUi)
+        }
         let box = handleBox
         inferenceWorker.sync {
             if let h = box.ptr {
                 barz_mirror_close(h)
                 box.ptr = nil
+            }
+        }
+        let cbox = chatHandleBox
+        chatWorker.sync {
+            if let ch = cbox.ptr {
+                barz_mirror_chat_close(ch)
+                cbox.ptr = nil
             }
         }
     }
@@ -282,6 +460,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
     func flushWorkerSync() {
         inferenceWorker.flushSync()
+    }
+
+    func flushChatWorkerSync() {
+        chatWorker.flushSync()
     }
 
     func enqueueWorkerTask(_ block: @escaping () -> Void) {
@@ -354,9 +536,19 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     }
 
     func loadWeightsAndStartCamera(dir: String) {
-        DispatchQueue.main.async {
+        let cancelBeforeReload = {
+            self.chatTranscriptEpoch &+= 1
+            self.bumpChatCancelWatermarks(uiSeqMark: self.lastAllocatedUiSeq, reqIdMark: self.activeUiChatRequestId)
+            self.activeUiChatSeq = 0
+            self.activeUiChatRequestId = 0
+            self.chatActivity = .idle
             self.phase = .loadingWeights
             self.weightsPath = dir
+        }
+        if Thread.isMainThread {
+            cancelBeforeReload()
+        } else {
+            DispatchQueue.main.async(execute: cancelBeforeReload)
         }
         inferenceWorker.async { [weak self] in
             guard let self = self else { return }
@@ -868,6 +1060,572 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         inferenceWorker.async { [weak self] in
             guard let self = self, let handle = self.handleBox.ptr else { return }
             barz_mirror_set_reduce_motion(handle, rm)
+        }
+    }
+
+    // MARK: - Image-Free Gemma 4 E2B Chat (separate `chatWorker`, lazy load, atomic commit)
+
+    func refreshChatWeightsPath() {
+        let resolved = resolveChatWeightsDir(explicitArg: explicitChatWeightsArg)
+        chatWeightsPath = resolved.found
+        chatWeightsSearched = resolved.searched
+    }
+
+    func chooseChatWeightsFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Chat Model Folder"
+        panel.message = "Select the local folder holding config.json, tokenizer.json, and model.safetensors for Gemma 4 E2B MLX 4-bit."
+        if panel.runModal() == .OK, let url = panel.url {
+            let path = url.path
+            if isValidChatWeightsDir(path) {
+                UserDefaults.standard.set(path, forKey: "barzMirrorChatWeightsDir")
+                chatWeightsPath = path
+                chatError = nil
+                // Unload any previously open chat handle if switching folders.
+                unloadChatModel()
+            } else {
+                chatError = "Selected folder is missing config.json, tokenizer.json, or model.safetensors."
+            }
+        }
+    }
+
+    /// Sends one image-free control message to Gemma 4 E2B on `chatWorker`.
+    /// Strict one-request-at-a-time: marks busy synchronously before queueing `begin_request`.
+    /// Loads E2B lazily on first use, re-checks atomic cancellation watermarks right before
+    /// `begin_request`, before/after load, and right before `commit_action`, validates both active
+    /// request ID and submit revision on `inferenceWorker` before mutating anything, and keeps
+    /// cancelled/stale turns out of E2B retained history.
+    func sendChatMessage(_ rawText: String) {
+        guard !chatActivity.isBusy else { return }
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        let useOverride = (chatTurnRunnerOverrideForSelfTest != nil)
+        if !useOverride && (chatWeightsPath == nil || !(chatWeightsPath.map(isValidChatWeightsDir) ?? false)) {
+            refreshChatWeightsPath()
+        }
+        let weightsDir = chatWeightsPath ?? ""
+        if !useOverride && weightsDir.isEmpty {
+            chatError = "Choose a local Gemma 4 E2B MLX 4-bit folder first."
+            return
+        }
+
+        let uiSeq = nextUiChatSeq
+        nextUiChatSeq &+= 1
+        let epoch = chatTranscriptEpoch
+        chatError = nil
+        activeUiChatSeq = uiSeq
+        activeUiChatRequestId = 0
+        chatActivity = (chatModelLoaded || useOverride)
+            ? .thinking(requestId: uiSeq)
+            : .loadingModel(requestId: uiSeq)
+        chatMessages.append(MirrorChatEntry(role: .user, text: text))
+
+        let finishCancelledOnMain: () -> Void = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if epoch == self.chatTranscriptEpoch && self.activeUiChatSeq == uiSeq {
+                    self.chatActivity = .idle
+                    self.chatMessages.append(MirrorChatEntry(role: .status, text: "Cancelled"))
+                }
+            }
+        }
+
+        inferenceWorker.async { [weak self] in
+            guard let self = self,
+                  let uiCancelPtr = self.uiCancelBox.ptr,
+                  let chatCancelPtr = self.chatCancelBox.ptr
+            else { return }
+
+            // Honour a Cancel or New Chat pressed while `begin_request` was still queued.
+            if barz_mirror_chat_cancel_is_cancelled(uiCancelPtr, uiSeq) {
+                finishCancelledOnMain()
+                return
+            }
+            guard let mirrorHandle = self.handleBox.ptr else {
+                DispatchQueue.main.async {
+                    if epoch == self.chatTranscriptEpoch && self.activeUiChatSeq == uiSeq {
+                        self.chatError = "Mirror engine is not open."
+                        self.chatActivity = .idle
+                    }
+                }
+                return
+            }
+            var snap = BarzMirrorChatSnapshot()
+            guard barz_mirror_chat_begin_request(mirrorHandle, &snap) else {
+                DispatchQueue.main.async {
+                    if epoch == self.chatTranscriptEpoch && self.activeUiChatSeq == uiSeq {
+                        self.chatError = "Could not start chat request."
+                        self.chatActivity = .idle
+                    }
+                }
+                return
+            }
+            self.recordLatestBegunRequestId(snap.request_id)
+
+            // Re-check cancellation right after begin_request in case Cancel/New Chat raced.
+            if barz_mirror_chat_cancel_is_cancelled(uiCancelPtr, uiSeq)
+                || barz_mirror_chat_cancel_is_cancelled(chatCancelPtr, snap.request_id)
+            {
+                barz_mirror_chat_cancel_request(mirrorHandle, snap.request_id)
+                barz_mirror_chat_cancel_up_to(chatCancelPtr, snap.request_id)
+                finishCancelledOnMain()
+                return
+            }
+
+            DispatchQueue.main.async {
+                if epoch == self.chatTranscriptEpoch && self.activeUiChatSeq == uiSeq {
+                    self.activeUiChatRequestId = snap.request_id
+                }
+            }
+
+            self.chatWorker.async { [weak self] in
+                guard let self = self,
+                      let uiCancelPtr = self.uiCancelBox.ptr,
+                      let chatCancelPtr = self.chatCancelBox.ptr
+                else { return }
+                let isCancelled: () -> Bool = {
+                    barz_mirror_chat_cancel_is_cancelled(uiCancelPtr, uiSeq)
+                        || barz_mirror_chat_cancel_is_cancelled(chatCancelPtr, snap.request_id)
+                }
+                if isCancelled() {
+                    finishCancelledOnMain()
+                    return
+                }
+
+                let turnCode: Int32
+                let turnRes: BarzMirrorChatTurnResult
+                let replyStr: String
+                let filledStr: String
+                let turnErrStr: String
+
+                if let runner = self.chatTurnRunnerOverrideForSelfTest {
+                    let out = runner(snap, text)
+                    turnCode = out.code
+                    turnRes = out.result
+                    replyStr = out.reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                    filledStr = out.filled.trimmingCharacters(in: .whitespacesAndNewlines)
+                    turnErrStr = out.error
+                } else {
+                    // Lazy-load E2B on first use without blocking DINOv3 or the 60 Hz display.
+                    if self.chatHandleBox.ptr == nil {
+                        var openErr = [CChar](repeating: 0, count: 512)
+                        let opened: OpaquePointer? = weightsDir.withCString { cdir in
+                            barz_mirror_chat_open(cdir, &openErr, openErr.count)
+                        }
+                        guard let ch = opened else {
+                            let msg = String(cString: openErr)
+                            let errText = msg.isEmpty ? "Failed to open Gemma 4 E2B weights." : msg
+                            DispatchQueue.main.async {
+                                if epoch == self.chatTranscriptEpoch && self.activeUiChatSeq == uiSeq {
+                                    self.chatError = errText
+                                    self.chatActivity = .idle
+                                    self.chatMessages.append(MirrorChatEntry(role: .status, text: "Error: \(errText)"))
+                                }
+                            }
+                            return
+                        }
+                        self.chatHandleBox.ptr = ch
+                        DispatchQueue.main.async {
+                            self.chatModelLoaded = true
+                            if epoch == self.chatTranscriptEpoch && self.activeUiChatSeq == uiSeq,
+                               case .loadingModel = self.chatActivity {
+                                self.chatActivity = .thinking(requestId: uiSeq)
+                            }
+                        }
+                        // Honour a Cancel or New Chat pressed while loading finished.
+                        if isCancelled() {
+                            finishCancelledOnMain()
+                            return
+                        }
+                    }
+
+                    guard let chatHandle = self.chatHandleBox.ptr else { return }
+                    var snapCopy = snap
+                    var res = BarzMirrorChatTurnResult()
+                    var replyBuf = [CChar](repeating: 0, count: 4096)
+                    var filledBuf = [CChar](repeating: 0, count: 1024)
+                    var errBuf = [CChar](repeating: 0, count: 512)
+                    turnCode = text.withCString { ctext in
+                        barz_mirror_chat_run_turn(
+                            chatHandle,
+                            chatCancelPtr,
+                            &snapCopy,
+                            ctext,
+                            &res,
+                            &replyBuf,
+                            replyBuf.count,
+                            &filledBuf,
+                            filledBuf.count,
+                            &errBuf,
+                            errBuf.count
+                        )
+                    }
+                    turnRes = res
+                    replyStr = String(cString: replyBuf).trimmingCharacters(in: .whitespacesAndNewlines)
+                    filledStr = String(cString: filledBuf).trimmingCharacters(in: .whitespacesAndNewlines)
+                    turnErrStr = String(cString: errBuf)
+                }
+
+                if turnCode == BARZ_MIRROR_CHAT_TURN_CANCELLED {
+                    finishCancelledOnMain()
+                    return
+                }
+                if turnCode != BARZ_MIRROR_CHAT_TURN_OK {
+                    let errText = turnErrStr.isEmpty ? "Chat turn failed." : turnErrStr
+                    DispatchQueue.main.async {
+                        if epoch == self.chatTranscriptEpoch && self.activeUiChatSeq == uiSeq {
+                            self.chatError = errText
+                            self.chatActivity = .idle
+                            self.chatMessages.append(MirrorChatEntry(role: .status, text: "Error: \(errText)"))
+                        }
+                    }
+                    return
+                }
+
+                let actionCopy = turnRes.action
+                let totalMs = turnRes.total_ms
+
+                // Validate atomic cancel watermark, active request ID, and submit revision on
+                // inferenceWorker immediately before mutating anything.
+                self.inferenceWorker.async { [weak self] in
+                    guard let self = self,
+                          let mirrorHandle = self.handleBox.ptr,
+                          let uiCancelPtr = self.uiCancelBox.ptr,
+                          let chatCancelPtr = self.chatCancelBox.ptr
+                    else { return }
+
+                    // Check the atomic cancel watermark BEFORE committing so Cancel pressed
+                    // after decode finished cannot lose to this already-queued commit block.
+                    if barz_mirror_chat_cancel_is_cancelled(uiCancelPtr, uiSeq)
+                        || barz_mirror_chat_cancel_is_cancelled(chatCancelPtr, snap.request_id)
+                    {
+                        barz_mirror_chat_cancel_request(mirrorHandle, snap.request_id)
+                        self.chatWorker.async { [weak self] in
+                            guard let self = self else { return }
+                            self.chatDiscardCountForSelfTest += 1
+                            if let ch = self.chatHandleBox.ptr {
+                                barz_mirror_chat_discard_turn(ch, snap.request_id)
+                            }
+                        }
+                        finishCancelledOnMain()
+                        return
+                    }
+
+                    var actionVar = actionCopy
+                    var rawProg = BarzMirrorProgram()
+                    var rawOv = BarzMirrorOverlay()
+                    var hasOv = false
+                    var commitStatus: Int32 = Int32(BARZ_MIRROR_CHAT_COMMIT_ERROR)
+                    var commitErr = [CChar](repeating: 0, count: 512)
+                    let ok = barz_mirror_chat_commit_action(
+                        mirrorHandle,
+                        snap.request_id,
+                        snap.submit_revision,
+                        &actionVar,
+                        &rawProg,
+                        &rawOv,
+                        &hasOv,
+                        &commitStatus,
+                        &commitErr,
+                        commitErr.count
+                    )
+
+                    if ok && commitStatus == BARZ_MIRROR_CHAT_COMMIT_APPLIED {
+                        let appliedSnap = self.publishAppliedProgram(rawProg)
+                        if hasOv {
+                            self.overlayRevision &+= 1
+                            let ovSnap = copyOverlay(rawOv, revision: self.overlayRevision)
+                            if !ovSnap.hasQuery {
+                                self.renderer?.clearClick()
+                            }
+                            self.latestOverlaySlot.set(ovSnap)
+                        }
+                        self.chatWorker.async { [weak self] in
+                            guard let self = self else { return }
+                            self.chatAcceptCountForSelfTest += 1
+                            if let ch = self.chatHandleBox.ptr {
+                                _ = barz_mirror_chat_accept_turn(ch, snap.request_id)
+                            }
+                        }
+                        var detailParts: [String] = []
+                        if !filledStr.isEmpty {
+                            detailParts.append("filled: \(filledStr)")
+                        }
+                        detailParts.append(String(format: "%.0f ms", totalMs))
+                        let fallbackReply: String = {
+                            switch actionCopy.kind {
+                            case UInt32(BARZ_MIRROR_CHAT_ACTION_UNDO): return "Undid the last change."
+                            case UInt32(BARZ_MIRROR_CHAT_ACTION_RESET): return "Reset mirror settings to defaults."
+                            case UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM): return "Updated mirror settings."
+                            default: return "No settings changed."
+                            }
+                        }()
+                        let displayText = replyStr.isEmpty ? fallbackReply : replyStr
+                        let detailText = detailParts.joined(separator: "  ·  ")
+                        DispatchQueue.main.async {
+                            guard epoch == self.chatTranscriptEpoch else { return }
+                            // Tag with appliedSnap.controlRevision (never compare submit_revision
+                            // against self.program.controlRevision, because this patch itself
+                            // bumped the revision).
+                            self.chatMessages.append(
+                                MirrorChatEntry(
+                                    role: .assistant,
+                                    text: displayText,
+                                    detail: detailText,
+                                    appliedRevision: appliedSnap.controlRevision
+                                )
+                            )
+                            if self.activeUiChatSeq == uiSeq {
+                                self.chatActivity = .idle
+                            }
+                        }
+                    } else {
+                        self.chatWorker.async { [weak self] in
+                            guard let self = self else { return }
+                            self.chatDiscardCountForSelfTest += 1
+                            if let ch = self.chatHandleBox.ptr {
+                                barz_mirror_chat_discard_turn(ch, snap.request_id)
+                            }
+                        }
+                        let errMsg = String(cString: commitErr)
+                        DispatchQueue.main.async {
+                            guard epoch == self.chatTranscriptEpoch else { return }
+                            if self.activeUiChatSeq == uiSeq {
+                                self.chatActivity = .idle
+                            }
+                            if commitStatus == BARZ_MIRROR_CHAT_COMMIT_SUPERSEDED {
+                                self.chatMessages.append(MirrorChatEntry(role: .status, text: "Cancelled"))
+                            } else if commitStatus == BARZ_MIRROR_CHAT_COMMIT_STALE_REVISION {
+                                self.chatMessages.append(
+                                    MirrorChatEntry(
+                                        role: .status,
+                                        text: "Discarded: mirror controls changed while replying."
+                                    )
+                                )
+                            } else if commitStatus == BARZ_MIRROR_CHAT_COMMIT_ERROR {
+                                let msg = errMsg.isEmpty ? "Change rejected." : errMsg
+                                self.chatMessages.append(MirrorChatEntry(role: .status, text: "Rejected: \(msg)"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Cancels the active chat request. Honest UI: transitions to `.cancelling` ("Cancelling…
+    /// (discarding result)") until the worker exits or discards the queued commit.
+    func cancelChatRequest() {
+        let activeSeq = activeUiChatSeq
+        if activeSeq > 0 && chatActivity.isBusy {
+            chatActivity = .cancelling(requestId: activeSeq)
+        }
+        bumpChatCancelWatermarks(uiSeqMark: lastAllocatedUiSeq, reqIdMark: activeUiChatRequestId)
+        inferenceWorker.async { [weak self] in
+            guard let self = self else { return }
+            if let h = self.handleBox.ptr {
+                barz_mirror_chat_cancel_request(h, 0)
+            }
+            let last = self.readLatestBegunRequestId()
+            if last > 0, let cancelPtr = self.chatCancelBox.ptr {
+                barz_mirror_chat_cancel_up_to(cancelPtr, last)
+            }
+        }
+    }
+
+    /// Unconditionally cancels all outstanding chat work (including any queued `begin_request`),
+    /// invalidates every older UI callback via `chatTranscriptEpoch`, clears the transcript, and
+    /// clears E2B's retained conversation history ("New Chat").
+    func newChat() {
+        chatTranscriptEpoch &+= 1
+        bumpChatCancelWatermarks(uiSeqMark: lastAllocatedUiSeq, reqIdMark: activeUiChatRequestId)
+        activeUiChatSeq = 0
+        activeUiChatRequestId = 0
+        chatActivity = .idle
+        chatMessages.removeAll()
+        chatError = nil
+        inferenceWorker.async { [weak self] in
+            guard let self = self else { return }
+            if let h = self.handleBox.ptr {
+                barz_mirror_chat_cancel_request(h, 0)
+            }
+            let last = self.readLatestBegunRequestId()
+            if last > 0, let cancelPtr = self.chatCancelBox.ptr {
+                barz_mirror_chat_cancel_up_to(cancelPtr, last)
+            }
+        }
+        chatWorker.async { [weak self] in
+            guard let self = self, let ch = self.chatHandleBox.ptr else { return }
+            barz_mirror_chat_clear_history(ch)
+        }
+    }
+
+    /// Unloads Gemma 4 E2B from `chatWorker`, freeing its MLX memory while keeping DINOv3 live.
+    func unloadChatModel() {
+        if chatActivity.isBusy {
+            cancelChatRequest()
+        }
+        chatWorker.async { [weak self] in
+            guard let self = self else { return }
+            if let ch = self.chatHandleBox.ptr {
+                barz_mirror_chat_close(ch)
+                self.chatHandleBox.ptr = nil
+            }
+            DispatchQueue.main.async {
+                self.chatModelLoaded = false
+            }
+        }
+    }
+
+    // MARK: - Synchronous Chat Self-Test Helpers
+
+    func beginChatRequestSync() -> BarzMirrorChatSnapshot? {
+        inferenceWorker.sync {
+            guard let h = self.handleBox.ptr else { return nil }
+            var snap = BarzMirrorChatSnapshot()
+            guard barz_mirror_chat_begin_request(h, &snap) else { return nil }
+            self.recordLatestBegunRequestId(snap.request_id)
+            return snap
+        }
+    }
+
+    func resetChatTestCountersForSelfTest() {
+        chatWorker.sync {
+            self.chatDiscardCountForSelfTest = 0
+            self.chatAcceptCountForSelfTest = 0
+        }
+    }
+
+    func cancelChatRequestSync(_ requestId: UInt64) {
+        if let c = chatCancelBox.ptr, requestId > 0 {
+            barz_mirror_chat_cancel_up_to(c, requestId)
+        }
+        inferenceWorker.sync {
+            guard let h = self.handleBox.ptr else { return }
+            barz_mirror_chat_cancel_request(h, requestId)
+        }
+    }
+
+    func isChatCancelledSync(_ requestId: UInt64) -> Bool {
+        guard let c = chatCancelBox.ptr else { return false }
+        return barz_mirror_chat_cancel_is_cancelled(c, requestId)
+    }
+
+    func commitChatActionSync(
+        requestId: UInt64,
+        submitRevision: UInt64,
+        action: BarzMirrorChatAction
+    ) -> (ok: Bool, status: Int32, program: MirrorProgramSnapshot?, overlay: OverlaySnapshot?, error: String?) {
+        inferenceWorker.sync {
+            guard let h = self.handleBox.ptr else {
+                return (false, Int32(BARZ_MIRROR_CHAT_COMMIT_ERROR), nil, nil, "mirror engine is not open")
+            }
+            var actionVar = action
+            var rawProg = BarzMirrorProgram()
+            var rawOv = BarzMirrorOverlay()
+            var hasOv = false
+            var status: Int32 = Int32(BARZ_MIRROR_CHAT_COMMIT_ERROR)
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = barz_mirror_chat_commit_action(
+                h, requestId, submitRevision, &actionVar, &rawProg, &rawOv, &hasOv, &status, &errBuf, errBuf.count
+            )
+            guard ok else {
+                return (false, status, nil, nil, String(cString: errBuf))
+            }
+            let snap = self.publishAppliedProgram(rawProg)
+            var ovSnap: OverlaySnapshot? = nil
+            if hasOv {
+                self.overlayRevision &+= 1
+                let copied = copyOverlay(rawOv, revision: self.overlayRevision)
+                if !copied.hasQuery {
+                    self.renderer?.clearClick()
+                }
+                self.latestOverlaySlot.set(copied)
+                ovSnap = copied
+            }
+            return (true, status, snap, ovSnap, nil)
+        }
+    }
+
+    func openChatModelSync(dir: String) -> String? {
+        chatWorker.sync {
+            if let old = self.chatHandleBox.ptr {
+                barz_mirror_chat_close(old)
+                self.chatHandleBox.ptr = nil
+            }
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let opened: OpaquePointer? = dir.withCString { cdir in
+                barz_mirror_chat_open(cdir, &errBuf, errBuf.count)
+            }
+            guard let ch = opened else {
+                let msg = String(cString: errBuf)
+                return msg.isEmpty ? "Failed to open Gemma 4 E2B weights." : msg
+            }
+            self.chatHandleBox.ptr = ch
+            return nil
+        }
+    }
+
+    func closeChatModelSync() {
+        chatWorker.sync {
+            if let ch = self.chatHandleBox.ptr {
+                barz_mirror_chat_close(ch)
+                self.chatHandleBox.ptr = nil
+            }
+        }
+    }
+
+    func runChatTurnSync(
+        snapshot: BarzMirrorChatSnapshot,
+        userText: String
+    ) -> (code: Int32, result: BarzMirrorChatTurnResult, reply: String, filled: String, error: String) {
+        chatWorker.sync {
+            guard let ch = self.chatHandleBox.ptr, let cancelPtr = self.chatCancelBox.ptr else {
+                return (Int32(BARZ_MIRROR_CHAT_TURN_ERROR), BarzMirrorChatTurnResult(), "", "", "chat handle is not open")
+            }
+            var snapVar = snapshot
+            var res = BarzMirrorChatTurnResult()
+            var replyBuf = [CChar](repeating: 0, count: 4096)
+            var filledBuf = [CChar](repeating: 0, count: 1024)
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let code: Int32 = userText.withCString { ctext in
+                barz_mirror_chat_run_turn(
+                    ch, cancelPtr, &snapVar, ctext, &res,
+                    &replyBuf, replyBuf.count, &filledBuf, filledBuf.count, &errBuf, errBuf.count
+                )
+            }
+            return (code, res, String(cString: replyBuf), String(cString: filledBuf), String(cString: errBuf))
+        }
+    }
+
+    func acceptChatTurnSync(_ requestId: UInt64) -> Bool {
+        chatWorker.sync {
+            guard let ch = self.chatHandleBox.ptr else { return false }
+            return barz_mirror_chat_accept_turn(ch, requestId)
+        }
+    }
+
+    func discardChatTurnSync(_ requestId: UInt64) {
+        chatWorker.sync {
+            guard let ch = self.chatHandleBox.ptr else { return }
+            barz_mirror_chat_discard_turn(ch, requestId)
+        }
+    }
+
+    func clearChatHistorySync() {
+        chatWorker.sync {
+            guard let ch = self.chatHandleBox.ptr else { return }
+            barz_mirror_chat_clear_history(ch)
+        }
+    }
+
+    func chatRetainedTurnsSync() -> UInt32 {
+        chatWorker.sync {
+            guard let ch = self.chatHandleBox.ptr else { return 0 }
+            return barz_mirror_chat_retained_turns(ch)
         }
     }
 

@@ -1680,6 +1680,358 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         goldDr, goldDb, cyanDr, cyanDb, editVsClickDiff, resetVsBaseDiff, undo1VsResetDiff, undo2VsClickDiff, rmDiff
     ))
 
+    // --- Phase 2e: Commit B — Chat coordination, superseding, cancellation, undo isolation ---
+    do {
+        let (chatResetProg, _, chatResetErr) = controller.resetProgramSync()
+        guard chatResetErr == nil, let baseProg = chatResetProg else {
+            return fail("chat_phase initial reset failed: \(chatResetErr ?? "nil")")
+        }
+
+        // 1. Late A after B submitted at the same revision -> A superseded, B applies and bumps rev.
+        guard let snapA = controller.beginChatRequestSync(),
+              let snapB = controller.beginChatRequestSync(),
+              snapA.submit_revision == baseProg.controlRevision,
+              snapB.submit_revision == baseProg.controlRevision,
+              snapB.request_id > snapA.request_id
+        else {
+            return fail("chat_phase beginChatRequestSync failed for A/B at same revision")
+        }
+        var actGold = BarzMirrorChatAction()
+        actGold.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+        actGold.patch.has_trails_tint = true
+        actGold.patch.trails_tint = UInt32(BARZ_MIRROR_TINT_GOLD)
+        let resA = controller.commitChatActionSync(
+            requestId: snapA.request_id, submitRevision: snapA.submit_revision, action: actGold
+        )
+        guard !resA.ok, resA.status == BARZ_MIRROR_CHAT_COMMIT_SUPERSEDED else {
+            return fail("chat_phase late A was not rejected as SUPERSEDED: ok=\(resA.ok) status=\(resA.status)")
+        }
+
+        var actCyan = BarzMirrorChatAction()
+        actCyan.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+        actCyan.patch.has_trails_tint = true
+        actCyan.patch.trails_tint = UInt32(BARZ_MIRROR_TINT_CYAN)
+        let resB = controller.commitChatActionSync(
+            requestId: snapB.request_id, submitRevision: snapB.submit_revision, action: actCyan
+        )
+        guard resB.ok, resB.status == BARZ_MIRROR_CHAT_COMMIT_APPLIED,
+              let progB = resB.program,
+              progB.controlRevision > snapB.submit_revision,
+              progB.trailsEnabled, progB.trailsTint == .cyan,
+              renderer.program == progB
+        else {
+            return fail("chat_phase B commit failed: ok=\(resB.ok) status=\(resB.status) prog=\(String(describing: resB.program))")
+        }
+
+        // 2. Stale revision after hand edit -> STALE_REVISION, hand edit preserved.
+        guard let snapC = controller.beginChatRequestSync() else {
+            return fail("chat_phase begin C failed")
+        }
+        let (handProgOpt, _, handErr) = controller.applyProgramPatchSync(recordUndo: true) {
+            $0.has_blend = true
+            $0.blend = 0.25
+        }
+        guard handErr == nil, let handProg = handProgOpt, handProg.controlRevision > snapC.submit_revision else {
+            return fail("chat_phase hand edit failed: \(handErr ?? "nil")")
+        }
+        var actBlend90 = BarzMirrorChatAction()
+        actBlend90.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+        actBlend90.patch.has_blend = true
+        actBlend90.patch.blend = 0.90
+        let resC = controller.commitChatActionSync(
+            requestId: snapC.request_id, submitRevision: snapC.submit_revision, action: actBlend90
+        )
+        guard !resC.ok, resC.status == BARZ_MIRROR_CHAT_COMMIT_STALE_REVISION,
+              abs(renderer.program.blend - 0.25) < 1e-4
+        else {
+            return fail("chat_phase stale C was not rejected: ok=\(resC.ok) status=\(resC.status) blend=\(renderer.program.blend)")
+        }
+
+        // 3. Cancel before commit (e.g. during loading) -> cancel token trips and commit is SUPERSEDED.
+        guard let snapD = controller.beginChatRequestSync() else {
+            return fail("chat_phase begin D failed")
+        }
+        controller.cancelChatRequestSync(snapD.request_id)
+        guard controller.isChatCancelledSync(snapD.request_id) else {
+            return fail("chat_phase cancel token did not mark D cancelled")
+        }
+        var actReset = BarzMirrorChatAction()
+        actReset.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_RESET)
+        let resD = controller.commitChatActionSync(
+            requestId: snapD.request_id, submitRevision: snapD.submit_revision, action: actReset
+        )
+        guard !resD.ok, resD.status == BARZ_MIRROR_CHAT_COMMIT_SUPERSEDED else {
+            return fail("chat_phase cancelled D was not rejected as SUPERSEDED: status=\(resD.status)")
+        }
+
+        // 4. Hand <-> Chat Undo coalescing isolation (both directions within 1 s).
+        _ = controller.resetProgramSync() // blend = 0.55
+        let (_, _, eH1) = controller.applyProgramPatchSync(recordUndo: true) {
+            $0.has_blend = true
+            $0.blend = 0.40
+        }
+        guard eH1 == nil, let snapChat1 = controller.beginChatRequestSync() else {
+            return fail("chat_phase hand->chat setup failed")
+        }
+        var actBlend20 = BarzMirrorChatAction()
+        actBlend20.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+        actBlend20.patch.has_blend = true
+        actBlend20.patch.blend = 0.20
+        let resChat1 = controller.commitChatActionSync(
+            requestId: snapChat1.request_id, submitRevision: snapChat1.submit_revision, action: actBlend20
+        )
+        guard resChat1.ok, abs((resChat1.program?.blend ?? 0) - 0.20) < 1e-4 else {
+            return fail("chat_phase hand->chat commit failed")
+        }
+        let (u1Ok, u1Prog, _, u1Err) = controller.undoProgramSync()
+        let (u2Ok, u2Prog, _, u2Err) = controller.undoProgramSync()
+        guard u1Err == nil, u1Ok, abs((u1Prog?.blend ?? 0) - 0.40) < 1e-4,
+              u2Err == nil, u2Ok, abs((u2Prog?.blend ?? 0) - 0.55) < 1e-4
+        else {
+            return fail("chat_phase hand->chat undo coalesced unexpectedly: u1=\(String(describing: u1Prog?.blend)) u2=\(String(describing: u2Prog?.blend))")
+        }
+
+        // Reverse direction: Chat -> Hand within 1 s.
+        guard let snapChat2 = controller.beginChatRequestSync() else {
+            return fail("chat_phase chat->hand setup failed")
+        }
+        var actBlend25 = BarzMirrorChatAction()
+        actBlend25.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+        actBlend25.patch.has_blend = true
+        actBlend25.patch.blend = 0.25
+        let resChat2 = controller.commitChatActionSync(
+            requestId: snapChat2.request_id, submitRevision: snapChat2.submit_revision, action: actBlend25
+        )
+        guard resChat2.ok else { return fail("chat_phase chat->hand chat commit failed") }
+        let (_, _, eH2) = controller.applyProgramPatchSync(recordUndo: true) {
+            $0.has_blend = true
+            $0.blend = 0.80
+        }
+        guard eH2 == nil else { return fail("chat_phase chat->hand hand edit failed") }
+        let (u3Ok, u3Prog, _, u3Err) = controller.undoProgramSync()
+        let (u4Ok, u4Prog, _, u4Err) = controller.undoProgramSync()
+        guard u3Err == nil, u3Ok, abs((u3Prog?.blend ?? 0) - 0.25) < 1e-4,
+              u4Err == nil, u4Ok, abs((u4Prog?.blend ?? 0) - 0.55) < 1e-4
+        else {
+            return fail("chat_phase chat->hand undo coalesced unexpectedly: u3=\(String(describing: u3Prog?.blend)) u4=\(String(describing: u4Prog?.blend))")
+        }
+
+        // 5. Controlled queue-order tests through the real `sendChatMessage` / `cancelChatRequest`
+        //    / `newChat` path (Astra #1 & #2, Lander #1, #2, #6, #7, #8).
+        func pumpMain(timeoutSec: Double = 2.0, until done: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeoutSec)
+            while !done() && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+            }
+            return done()
+        }
+
+        // 5a. Cancel pressed AFTER decode finished while `inferenceWorker` is held so the commit
+        //     block is already queued ahead of Cancel's engine-side call: atomic watermark on
+        //     `inferenceWorker` must block the commit, discard the pending turn, and show "Cancelled".
+        _ = controller.resetProgramSync()
+        controller.newChat()
+        controller.resetChatTestCountersForSelfTest()
+        let decodeEntered = DispatchSemaphore(value: 0)
+        let allowDecodeReturn = DispatchSemaphore(value: 0)
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            decodeEntered.signal()
+            allowDecodeReturn.wait()
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+            res.action.patch.has_trails_tint = true
+            res.action.patch.trails_tint = UInt32(BARZ_MIRROR_TINT_GOLD)
+            res.tool_calls = 1
+            res.total_ms = 12.0
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "Gold trails enabled.", "trails_enabled=true", "")
+        }
+        controller.sendChatMessage("make trails gold")
+        guard controller.chatActivity.isBusy, controller.chatMessages.count == 1 else {
+            return fail("chat_phase 5a sendChatMessage did not mark busy synchronously")
+        }
+        // Strict one-request-at-a-time: a second Send while busy is ignored.
+        controller.sendChatMessage("ignored while busy")
+        guard controller.chatMessages.count == 1 else {
+            return fail("chat_phase 5a second sendChatMessage while busy was not ignored")
+        }
+        decodeEntered.wait()
+        // Hold inferenceWorker so the queued commit sits ahead of Cancel's engine call.
+        let workerHeld = DispatchSemaphore(value: 0)
+        let releaseWorker = DispatchSemaphore(value: 0)
+        controller.enqueueWorkerTask {
+            workerHeld.signal()
+            releaseWorker.wait()
+        }
+        workerHeld.wait()
+        // Finish mock decode -> commit block is now queued onto the held inferenceWorker.
+        allowDecodeReturn.signal()
+        controller.flushChatWorkerSync()
+        // Press Cancel while inferenceWorker is still held (engine cancel queues behind commit).
+        controller.cancelChatRequest()
+        guard controller.chatActivity.isCancelling else {
+            return fail("chat_phase 5a cancelChatRequest did not enter .cancelling state")
+        }
+        releaseWorker.signal()
+        controller.flushWorkerSync()
+        controller.flushChatWorkerSync()
+        guard pumpMain(until: { !controller.chatActivity.isBusy }) else {
+            return fail("chat_phase 5a UI never returned to .idle after late cancel")
+        }
+        guard !renderer.program.trailsEnabled,
+              controller.chatDiscardCountForSelfTest >= 1,
+              controller.chatAcceptCountForSelfTest == 0,
+              controller.chatMessages.last?.role == .status,
+              controller.chatMessages.last?.text == "Cancelled"
+        else {
+            return fail("chat_phase 5a late cancel lost to queued commit: trails=\(renderer.program.trailsEnabled) discards=\(controller.chatDiscardCountForSelfTest) accepts=\(controller.chatAcceptCountForSelfTest) last=\(String(describing: controller.chatMessages.last))")
+        }
+
+        // 5b. Send followed immediately by New Chat while `begin_request` is still queued on a
+        //     held inferenceWorker: New Chat must cancel the queued send so it never mutates the
+        //     mirror and never writes into the new transcript.
+        _ = controller.resetProgramSync()
+        controller.newChat()
+        controller.resetChatTestCountersForSelfTest()
+        var mockRunnerCalled = false
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            mockRunnerCalled = true
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+            res.action.patch.has_trails_tint = true
+            res.action.patch.trails_tint = UInt32(BARZ_MIRROR_TINT_CYAN)
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "Cyan trails.", "", "")
+        }
+        let hold2 = DispatchSemaphore(value: 0)
+        let release2 = DispatchSemaphore(value: 0)
+        controller.enqueueWorkerTask {
+            hold2.signal()
+            release2.wait()
+        }
+        hold2.wait()
+        controller.sendChatMessage("cyan trails before new chat")
+        controller.newChat()
+        release2.signal()
+        controller.flushWorkerSync()
+        controller.flushChatWorkerSync()
+        _ = pumpMain(timeoutSec: 0.05, until: { false })
+        guard !mockRunnerCalled,
+              !renderer.program.trailsEnabled,
+              controller.chatMessages.isEmpty,
+              controller.chatActivity == .idle
+        else {
+            return fail("chat_phase 5b immediate New Chat let queued Send run or leak: called=\(mockRunnerCalled) trails=\(renderer.program.trailsEnabled) msgs=\(controller.chatMessages.count)")
+        }
+
+        // 5c. Closing (`stopSync`) resets `chatModelLoaded` and `chatActivity`, and reopening the
+        //     DINOv3 engine after cancelled requests allocates fresh higher request IDs so chat
+        //     commits cleanly instead of failing as cancelled.
+        controller.chatModelLoaded = true
+        controller.stopSync()
+        guard !controller.chatModelLoaded, controller.chatActivity == .idle else {
+            return fail("chat_phase 5c stopSync did not reset chatModelLoaded/chatActivity")
+        }
+        if let reopenErr = controller.openWeightsForSelfTest(dir: weightsDir) {
+            return fail("chat_phase 5c reopen engine failed: \(reopenErr)")
+        }
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+            res.action.patch.has_trails_tint = true
+            res.action.patch.trails_tint = UInt32(BARZ_MIRROR_TINT_GOLD)
+            res.tool_calls = 1
+            res.total_ms = 8.0
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "Gold trails after reopen.", "trails_enabled=true", "")
+        }
+        controller.sendChatMessage("gold trails after reopen")
+        controller.flushWorkerSync()
+        controller.flushChatWorkerSync()
+        controller.flushWorkerSync()
+        controller.flushChatWorkerSync()
+        guard pumpMain(until: { !controller.chatActivity.isBusy }) else {
+            return fail("chat_phase 5c reopened chat never became idle")
+        }
+        guard renderer.program.trailsEnabled, renderer.program.trailsTint == .gold,
+              controller.chatMessages.last?.role == .assistant,
+              controller.chatMessages.last?.appliedRevision != nil
+        else {
+            return fail("chat_phase 5c reopened engine failed to chat: trails=\(renderer.program.trailsEnabled) tint=\(renderer.program.trailsTint) last=\(String(describing: controller.chatMessages.last))")
+        }
+        controller.chatTurnRunnerOverrideForSelfTest = nil
+        controller.newChat()
+
+        // 6. Optional live Gemma 4 E2B MLX 4-bit turn when `--chat-weights <dir>` is supplied.
+        var liveChatNote = "skipped (no --chat-weights)"
+        if let chatDir = args.chatWeightsDir {
+            if let openErr = controller.openChatModelSync(dir: chatDir) {
+                return fail("chat_phase live E2B open failed: \(openErr)")
+            }
+            defer { controller.closeChatModelSync() }
+            _ = controller.resetProgramSync()
+            guard let snapLive1 = controller.beginChatRequestSync() else {
+                return fail("chat_phase live begin 1 failed")
+            }
+            let turn1 = controller.runChatTurnSync(snapshot: snapLive1, userText: "make the trails gold")
+            guard turn1.code == BARZ_MIRROR_CHAT_TURN_OK,
+                  turn1.result.action.kind == BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM
+            else {
+                return fail("chat_phase live turn 1 failed: code=\(turn1.code) kind=\(turn1.result.action.kind) err=\(turn1.error) reply=\(turn1.reply)")
+            }
+            let c1 = controller.commitChatActionSync(
+                requestId: snapLive1.request_id, submitRevision: snapLive1.submit_revision, action: turn1.result.action
+            )
+            guard c1.ok, let p1 = c1.program, p1.trailsEnabled, p1.trailsTint == .gold,
+                  p1.controlRevision > snapLive1.submit_revision
+            else {
+                return fail("chat_phase live commit 1 failed: status=\(c1.status) prog=\(String(describing: c1.program))")
+            }
+            guard controller.acceptChatTurnSync(snapLive1.request_id),
+                  controller.chatRetainedTurnsSync() == 1
+            else {
+                return fail("chat_phase live accept 1 did not retain turn")
+            }
+
+            // Pre-cancelled turn must return CANCELLED and leave retained turns untouched.
+            guard let snapLiveCancel = controller.beginChatRequestSync() else {
+                return fail("chat_phase live cancel begin failed")
+            }
+            controller.cancelChatRequestSync(snapLiveCancel.request_id)
+            let turnCancel = controller.runChatTurnSync(snapshot: snapLiveCancel, userText: "reset everything")
+            guard turnCancel.code == BARZ_MIRROR_CHAT_TURN_CANCELLED,
+                  controller.chatRetainedTurnsSync() == 1
+            else {
+                return fail("chat_phase live cancel failed: code=\(turnCancel.code) retained=\(controller.chatRetainedTurnsSync())")
+            }
+
+            // Live undo turn restores trails=false.
+            guard let snapLive2 = controller.beginChatRequestSync() else {
+                return fail("chat_phase live begin 2 failed")
+            }
+            let turn2 = controller.runChatTurnSync(snapshot: snapLive2, userText: "undo")
+            guard turn2.code == BARZ_MIRROR_CHAT_TURN_OK else {
+                return fail("chat_phase live turn 2 (undo) failed: code=\(turn2.code) err=\(turn2.error)")
+            }
+            let c2 = controller.commitChatActionSync(
+                requestId: snapLive2.request_id, submitRevision: snapLive2.submit_revision, action: turn2.result.action
+            )
+            guard c2.ok, let p2 = c2.program, !p2.trailsEnabled else {
+                return fail("chat_phase live undo commit failed: status=\(c2.status) prog=\(String(describing: c2.program))")
+            }
+            _ = controller.acceptChatTurnSync(snapLive2.request_id)
+            controller.clearChatHistorySync()
+            guard controller.chatRetainedTurnsSync() == 0 else {
+                return fail("chat_phase clearChatHistorySync did not clear retained turns")
+            }
+            liveChatNote = String(
+                format: "ok (turn1=%.0fms pre=%.0fms dec=%.0fms, turn2=%.0fms, cancel_retained=1, cleared=0)",
+                turn1.result.total_ms, turn1.result.prefill_ms, turn1.result.decode_ms, turn2.result.total_ms
+            )
+        }
+        print("chat_check: superseded=ok stale_rev=ok cancel_prestart=ok hand_chat_undo_isolation=ok late_cancel_commit=ok new_chat_queued=ok reopen_chat=ok live_e2b=\(liveChatNote)")
+    }
+
     // Reset back to default state for the sustained loop check (app opens looking like v1).
     _ = controller.resetProgramSync()
     controller.resetColours()

@@ -166,6 +166,61 @@ struct MirrorProgramSnapshot: Equatable {
     }
 }
 
+/// One entry in the mirror's collapsible chat transcript (UI only; model history lives in Rust).
+struct MirrorChatEntry: Identifiable, Equatable {
+    enum Role: Equatable {
+        case user
+        case assistant
+        case status
+    }
+
+    let id = UUID()
+    let role: Role
+    let text: String
+    let detail: String?
+    let appliedRevision: UInt64?
+
+    init(role: Role, text: String, detail: String? = nil, appliedRevision: UInt64? = nil) {
+        self.role = role
+        self.text = text
+        self.detail = detail
+        self.appliedRevision = appliedRevision
+    }
+}
+
+/// Honest live status of the single active chat request.
+enum MirrorChatActivity: Equatable {
+    case idle
+    case loadingModel(requestId: UInt64)
+    case thinking(requestId: UInt64)
+    case cancelling(requestId: UInt64)
+
+    var isBusy: Bool {
+        self != .idle
+    }
+
+    var isCancelling: Bool {
+        if case .cancelling = self { return true }
+        return false
+    }
+
+    var activeRequestId: UInt64? {
+        switch self {
+        case .idle: return nil
+        case .loadingModel(let id), .thinking(let id), .cancelling(let id): return id
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .idle: return ""
+        case .loadingModel: return "Loading Gemma 4 E2B (~3.1 GB)…"
+        case .thinking: return "Thinking…"
+        case .cancelling: return "Cancelling… (discarding result)"
+        }
+    }
+}
+
 /// Bounded capacity-1 latest-frame mailbox.
 ///
 /// Overwrites any unconsumed waiting frame immediately so the inference worker always runs on
