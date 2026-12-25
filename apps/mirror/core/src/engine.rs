@@ -7,7 +7,8 @@
 //! newest overlay, while clicks older than the ring are explicitly refused as stale.
 
 use crate::program::{
-    CoalesceField, MAX_UNDO_HISTORY, ProgramError, ProgramUndoEntry, TargetKind, VisualProgram, VisualProgramPatch,
+    ChatAction, CoalesceField, EditOrigin, MAX_UNDO_HISTORY, ProgramError, ProgramUndoEntry, TargetKind, VisualProgram,
+    VisualProgramPatch,
 };
 use crate::state::{
     EmaBuffer, FEATURE_CHANGE_TARGET_GAP_NS, MAX_FEATURE_CHANGE_GAP_NS, Overlay, SelectOutcome, TARGET_PATCHES,
@@ -19,7 +20,15 @@ use barz_track::dinov3::mlx::{Dinov3Mlx, Dtype, GpuBasis};
 use barz_track::dinov3::{Error, Features, Result, Rgb8, pack_patches, preprocess};
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Process-wide monotonic chat request ID counter shared across all `MirrorEngine` lifetimes.
+/// Keeping the counter outside `MirrorEngine` ensures closing and reopening the window (or
+/// switching DINOv3 folders) never resets IDs below an existing `BarzMirrorChatCancel`
+/// high-water mark, and prevents a late commit from a closed engine from matching a new
+/// engine's request ID.
+static NEXT_CHAT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Bounded GPU feature ring capacity (4 frames × ~1,032 × 384 × 4 B ≈ 6.3 MiB total).
 pub const FEATURE_RING_CAPACITY: usize = 4;
@@ -52,6 +61,19 @@ struct CachedGrid {
     model_ms: f64,
 }
 
+/// Snapshot returned by [`MirrorEngine::begin_chat_request`] on the engine worker when a chat
+/// turn starts, pinning both the monotonic `request_id` and the submit-time `control_revision`
+/// along with the applied program state shown to the chat model (image-free).
+#[derive(Debug, Clone)]
+pub struct ChatRequestSnapshot {
+    pub request_id: u64,
+    pub submit_revision: u64,
+    pub program: VisualProgram,
+    pub has_active_click: bool,
+    pub can_undo: bool,
+    pub reduce_motion: bool,
+}
+
 /// Single-threaded DINOv3 MLX mirror engine.
 #[derive(Debug)]
 pub struct MirrorEngine {
@@ -68,6 +90,7 @@ pub struct MirrorEngine {
     reduce_motion: bool,
     effect_generation: u64,
     control_revision: u64,
+    active_chat_request_id: u64,
     undo_stack: Vec<ProgramUndoEntry<Array>>,
     last_coalesce: Option<(CoalesceField, Instant)>,
     ring: VecDeque<CachedGrid>,
@@ -100,6 +123,7 @@ impl MirrorEngine {
             reduce_motion: false,
             effect_generation: 1,
             control_revision: 1,
+            active_chat_request_id: 0,
             undo_stack: Vec::with_capacity(MAX_UNDO_HISTORY),
             last_coalesce: None,
             ring: VecDeque::with_capacity(FEATURE_RING_CAPACITY),
@@ -140,6 +164,90 @@ impl MirrorEngine {
 
     pub fn reduce_motion(&self) -> bool {
         self.reduce_motion
+    }
+
+    pub fn has_query(&self) -> bool {
+        self.query.is_some()
+    }
+
+    pub fn active_chat_request_id(&self) -> u64 {
+        self.active_chat_request_id
+    }
+
+    /// Starts a new chat request on the engine worker, superseding any earlier in-flight
+    /// request even when `control_revision` has not changed, and returns the exact applied
+    /// state snapshot to pass to the image-free chat model.
+    pub fn begin_chat_request(&mut self) -> ChatRequestSnapshot {
+        let id = NEXT_CHAT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        self.active_chat_request_id = id;
+        ChatRequestSnapshot {
+            request_id: id,
+            submit_revision: self.control_revision,
+            program: self.program.clone(),
+            has_active_click: self.query.is_some(),
+            can_undo: self.can_undo(),
+            reduce_motion: self.reduce_motion,
+        }
+    }
+
+    /// Marks `request_id` cancelled on the engine worker so any late finish from `chatWorker`
+    /// is guaranteed to be rejected as [`ProgramError::SupersededRequest`]. Passing `0` cancels
+    /// whichever request is currently active.
+    pub fn cancel_chat_request(&mut self, request_id: u64) {
+        if request_id == 0 || self.active_chat_request_id == request_id {
+            self.active_chat_request_id = 0;
+        }
+    }
+
+    /// Validates BOTH `active_chat_request_id == request_id` and
+    /// `control_revision == submit_revision` immediately before mutating anything on the engine
+    /// worker, then applies `action` atomically as a discrete [`EditOrigin::Chat`] command.
+    ///
+    /// Returns `Ok((applied_revision, updated_overlay))` so the caller uses `applied_revision`
+    /// for display (a successful patch bumps `control_revision` itself and must not look stale).
+    pub fn commit_chat_action(
+        &mut self,
+        request_id: u64,
+        submit_revision: u64,
+        action: &ChatAction,
+    ) -> std::result::Result<(u64, Option<Overlay>), ProgramError> {
+        self.commit_chat_action_at(request_id, submit_revision, action, Instant::now())
+    }
+
+    fn commit_chat_action_at(
+        &mut self,
+        request_id: u64,
+        submit_revision: u64,
+        action: &ChatAction,
+        now: Instant,
+    ) -> std::result::Result<(u64, Option<Overlay>), ProgramError> {
+        if request_id == 0 || self.active_chat_request_id != request_id {
+            return Err(ProgramError::SupersededRequest {
+                request_id,
+                active_request_id: self.active_chat_request_id,
+            });
+        }
+        if self.control_revision != submit_revision {
+            self.active_chat_request_id = 0;
+            return Err(ProgramError::StaleControlRevision {
+                expected: submit_revision,
+                current: self.control_revision,
+            });
+        }
+        let outcome = match action {
+            ChatAction::None => Ok((self.control_revision, None)),
+            ChatAction::SetProgram(patch) => self.apply_program_patch_at(patch, true, EditOrigin::Chat, now),
+            ChatAction::Undo => match self.undo_program() {
+                Ok(Some((rev, ov))) => Ok((rev, ov)),
+                Ok(None) => Ok((self.control_revision, None)),
+                Err(e) => Err(ProgramError::Runtime(e.to_string())),
+            },
+            ChatAction::Reset => self.reset_program().map_err(|e| ProgramError::Runtime(e.to_string())),
+        };
+        // Consume this active request ID whether the commit succeeds or fails so it can never
+        // be replayed a second time.
+        self.active_chat_request_id = 0;
+        outcome
     }
 
     /// Suppresses unselected `1 - cos` GPU feature-change computation while macOS Reduce Motion
@@ -587,13 +695,23 @@ impl MirrorEngine {
         patch: &VisualProgramPatch,
         record_undo: bool,
     ) -> std::result::Result<(u64, Option<Overlay>), ProgramError> {
-        self.apply_program_patch_at(patch, record_undo, Instant::now())
+        self.apply_program_patch_at(patch, record_undo, EditOrigin::Hand, Instant::now())
+    }
+
+    pub fn apply_program_patch_with_origin(
+        &mut self,
+        patch: &VisualProgramPatch,
+        record_undo: bool,
+        origin: EditOrigin,
+    ) -> std::result::Result<(u64, Option<Overlay>), ProgramError> {
+        self.apply_program_patch_at(patch, record_undo, origin, Instant::now())
     }
 
     fn apply_program_patch_at(
         &mut self,
         patch: &VisualProgramPatch,
         record_undo: bool,
+        origin: EditOrigin,
         now: Instant,
     ) -> std::result::Result<(u64, Option<Overlay>), ProgramError> {
         let mut next_program = self.program.clone();
@@ -635,19 +753,27 @@ impl MirrorEngine {
         };
 
         // All fallible work succeeded: commit atomically.
+        // Only hand slider edits coalesce within UNDO_COALESCE_WINDOW; discrete chat commands
+        // always get their own undo entry and clear `last_coalesce` so a subsequent hand slider
+        // edit within 1 s cannot absorb the chat edit either.
         let scalar_field = patch.single_scalar_field();
         if record_undo {
-            let should_coalesce = matches!(
-                (scalar_field, self.last_coalesce),
-                (Some(f), Some((prev_f, prev_at)))
-                    if f == prev_f
-                        && !self.undo_stack.is_empty()
-                        && now.saturating_duration_since(prev_at) <= UNDO_COALESCE_WINDOW
-            );
+            let should_coalesce = origin == EditOrigin::Hand
+                && matches!(
+                    (scalar_field, self.last_coalesce),
+                    (Some(f), Some((prev_f, prev_at)))
+                        if f == prev_f
+                            && !self.undo_stack.is_empty()
+                            && now.saturating_duration_since(prev_at) <= UNDO_COALESCE_WINDOW
+                );
             if !should_coalesce {
                 self.push_undo_snapshot();
             }
-            self.last_coalesce = scalar_field.map(|f| (f, now));
+            self.last_coalesce = if origin == EditOrigin::Hand {
+                scalar_field.map(|f| (f, now))
+            } else {
+                None
+            };
         } else {
             self.last_coalesce = None;
         }
@@ -1354,6 +1480,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                EditOrigin::Hand,
                 t0,
             )
             .unwrap();
@@ -1367,6 +1494,7 @@ mod tests {
                         ..Default::default()
                     },
                     true,
+                    EditOrigin::Hand,
                     t0 + Duration::from_millis(100 * (i as u64 + 1)),
                 )
                 .unwrap();
@@ -1381,6 +1509,7 @@ mod tests {
                     ..Default::default()
                 },
                 true,
+                EditOrigin::Hand,
                 t0 + Duration::from_secs(2),
             )
             .unwrap();
@@ -1390,6 +1519,176 @@ mod tests {
         assert!((engine.program().blend - 0.20).abs() < 1e-6);
         engine.undo_program().unwrap();
         assert!((engine.program().blend - 0.55).abs() < 1e-6);
+
+        // 10. Hand <-> Chat undo coalescing isolation (both directions within 100 ms):
+        //     a chat edit must never absorb a prior hand edit, and a hand edit must never absorb
+        //     a prior chat edit.
+        let t1 = t0 + Duration::from_secs(10);
+        let d_base = engine.undo_depth();
+        // Direction A: Hand slider (0.20) -> Chat command (0.80) within 100 ms.
+        engine
+            .apply_program_patch_at(
+                &VisualProgramPatch {
+                    blend: Some(0.20),
+                    ..Default::default()
+                },
+                true,
+                EditOrigin::Hand,
+                t1,
+            )
+            .unwrap();
+        let req_hc = engine.begin_chat_request();
+        engine
+            .commit_chat_action_at(
+                req_hc.request_id,
+                req_hc.submit_revision,
+                &ChatAction::SetProgram(VisualProgramPatch {
+                    blend: Some(0.80),
+                    ..Default::default()
+                }),
+                t1 + Duration::from_millis(100),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.undo_depth(),
+            d_base + 2,
+            "chat edit within 1 s must not coalesce into prior hand slider edit"
+        );
+        engine.undo_program().unwrap();
+        assert!((engine.program().blend - 0.20).abs() < 1e-6);
+        engine.undo_program().unwrap();
+        assert!((engine.program().blend - 0.55).abs() < 1e-6);
+
+        // Direction B: Chat command (0.80) -> Hand slider (0.20) within 100 ms.
+        let t2 = t1 + Duration::from_secs(5);
+        let d_base2 = engine.undo_depth();
+        let req_ch = engine.begin_chat_request();
+        engine
+            .commit_chat_action_at(
+                req_ch.request_id,
+                req_ch.submit_revision,
+                &ChatAction::SetProgram(VisualProgramPatch {
+                    blend: Some(0.80),
+                    ..Default::default()
+                }),
+                t2,
+            )
+            .unwrap();
+        engine
+            .apply_program_patch_at(
+                &VisualProgramPatch {
+                    blend: Some(0.20),
+                    ..Default::default()
+                },
+                true,
+                EditOrigin::Hand,
+                t2 + Duration::from_millis(100),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.undo_depth(),
+            d_base2 + 2,
+            "hand slider edit within 1 s must not coalesce into prior chat edit"
+        );
+        engine.undo_program().unwrap();
+        assert!((engine.program().blend - 0.80).abs() < 1e-6);
+        engine.undo_program().unwrap();
+        assert!((engine.program().blend - 0.55).abs() < 1e-6);
+
+        // 11. Request-ID + submit-revision validation:
+        //     - Late A after B submitted at the SAME control_revision -> SupersededRequest
+        //     - B commits and returns applied_revision == submit_revision + 1
+        //     - Cancelled request -> SupersededRequest
+        //     - Hand edit during in-flight request -> StaleControlRevision
+        let snap_a = engine.begin_chat_request();
+        let snap_b = engine.begin_chat_request();
+        assert_eq!(snap_a.submit_revision, snap_b.submit_revision);
+        assert_ne!(snap_a.request_id, snap_b.request_id);
+        let err_a = engine
+            .commit_chat_action(
+                snap_a.request_id,
+                snap_a.submit_revision,
+                &ChatAction::SetProgram(VisualProgramPatch {
+                    trails_tint: Some(TintKind::Magenta),
+                    ..Default::default()
+                }),
+            )
+            .unwrap_err();
+        assert!(matches!(err_a, ProgramError::SupersededRequest { .. }));
+        assert!(!engine.program().trails_enabled);
+
+        let (applied_rev_b, _) = engine
+            .commit_chat_action(
+                snap_b.request_id,
+                snap_b.submit_revision,
+                &ChatAction::SetProgram(VisualProgramPatch {
+                    trails_tint: Some(TintKind::Gold),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(applied_rev_b, snap_b.submit_revision + 1);
+        assert_eq!(applied_rev_b, engine.control_revision());
+        assert!(engine.program().trails_enabled);
+        assert_eq!(engine.program().trails_tint, TintKind::Gold);
+
+        // Cancel during in-flight request rejects commit.
+        let snap_c = engine.begin_chat_request();
+        engine.cancel_chat_request(snap_c.request_id);
+        let err_c = engine
+            .commit_chat_action(snap_c.request_id, snap_c.submit_revision, &ChatAction::Reset)
+            .unwrap_err();
+        assert!(matches!(err_c, ProgramError::SupersededRequest { .. }));
+        assert_eq!(engine.program().trails_tint, TintKind::Gold);
+
+        // Hand edit during in-flight request rejects commit with StaleControlRevision.
+        let snap_d = engine.begin_chat_request();
+        engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    blend: Some(0.35),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        let err_d = engine
+            .commit_chat_action(snap_d.request_id, snap_d.submit_revision, &ChatAction::Reset)
+            .unwrap_err();
+        assert!(matches!(err_d, ProgramError::StaleControlRevision { .. }));
+        assert!((engine.program().blend - 0.35).abs() < 1e-6);
+
+        // 12. Closing and reopening MirrorEngine allocates strictly higher request IDs so an
+        //     existing cancellation watermark never rejects the reopened engine's requests, and
+        //     a late commit from the old engine cannot match the new engine's request ID.
+        let prev_high_id = snap_d.request_id;
+        drop(engine);
+        let mut reopened = MirrorEngine::open(&dir, false).unwrap();
+        let snap_e = reopened.begin_chat_request();
+        assert!(
+            snap_e.request_id > prev_high_id,
+            "reopened engine must allocate request_id > prior high mark ({} <= {})",
+            snap_e.request_id,
+            prev_high_id
+        );
+        // Late commit from the closed engine is rejected by the reopened engine.
+        let err_old = reopened
+            .commit_chat_action(snap_d.request_id, 1, &ChatAction::Reset)
+            .unwrap_err();
+        assert!(matches!(err_old, ProgramError::SupersededRequest { .. }));
+        // The reopened engine's own request commits cleanly.
+        let (rev_e, _) = reopened
+            .commit_chat_action(
+                snap_e.request_id,
+                snap_e.submit_revision,
+                &ChatAction::SetProgram(VisualProgramPatch {
+                    trails_tint: Some(TintKind::Cyan),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(rev_e, snap_e.submit_revision + 1);
+        assert_eq!(reopened.program().trails_tint, TintKind::Cyan);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

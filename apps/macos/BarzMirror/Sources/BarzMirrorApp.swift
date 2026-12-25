@@ -4,6 +4,7 @@ import SwiftUI
 struct LaunchArgs {
     var selftest = false
     var weightsDir: String?
+    var chatWeightsDir: String?
     var imagePaths: [String] = []
     var durationSec: Double = 10.0
     var targetHz: Double = 30.0
@@ -28,6 +29,8 @@ struct LaunchArgs {
                 out.selftest = true
             case "--weights":
                 if i + 1 < args.count { i += 1; out.weightsDir = args[i] }
+            case "--chat-weights":
+                if i + 1 < args.count { i += 1; out.chatWeightsDir = args[i] }
             case "--images":
                 if i + 1 < args.count {
                     i += 1
@@ -90,7 +93,10 @@ struct BarzMirrorApp: App {
         }
         self.args = parsed
         _controller = StateObject(
-            wrappedValue: MirrorController(explicitWeightsArg: parsed.weightsDir)
+            wrappedValue: MirrorController(
+                explicitWeightsArg: parsed.weightsDir,
+                explicitChatWeightsArg: parsed.chatWeightsDir
+            )
         )
     }
 

@@ -185,9 +185,8 @@ impl VisualProgram {
     /// - setting `trails_tint`, `trails_half_life_s`, or `trails_intensity` turns `trails_enabled`
     ///   on (unless `trails_enabled` was explicitly set to `false` with default trail values);
     /// - setting `particles_tint` turns `particles_enabled` on (with the same rule);
-    /// - clearing `target_kind = None` turns `particles_enabled` off unless explicitly requested;
-    /// - requesting `ViewMode::Camera` while trails or particles are active switches to
-    ///   `ViewMode::Overlay` at `blend = 0.0` so effects render over raw camera video.
+    /// - requesting `ViewMode::Camera` while enabling or configuring trails or particles
+    ///   switches to `ViewMode::Overlay` at `blend = 0.0` so effects render over raw camera video.
     ///
     /// Returns descriptions of any auto-filled fields. On error, `self` is left untouched.
     pub fn apply_patch(
@@ -339,6 +338,29 @@ pub enum CoalesceField {
     TrailsIntensity,
 }
 
+/// Origin of a program mutation: controls whether consecutive edits to the same scalar slider
+/// within `UNDO_COALESCE_WINDOW` coalesce into one undo entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditOrigin {
+    /// Direct hand interaction (slider drag, toggle, picker). Single-scalar edits within
+    /// `UNDO_COALESCE_WINDOW` coalesce into one undo step.
+    Hand,
+    /// Discrete chat/model command. Always creates its own undo entry and never coalesces with
+    /// adjacent hand edits in either direction.
+    Chat,
+}
+
+/// Validated, staged action emitted by a chat turn, committed atomically on the mirror engine
+/// worker only if both the active request ID and submit-time `control_revision` still match.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum ChatAction {
+    #[default]
+    None,
+    SetProgram(VisualProgramPatch),
+    Undo,
+    Reset,
+}
+
 /// Optional flat patch applied to [`VisualProgram`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct VisualProgramPatch {
@@ -358,6 +380,61 @@ pub struct VisualProgramPatch {
 impl VisualProgramPatch {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Merges any `Some(_)` fields from `other` into `self` (used when a single chat turn
+    /// issues more than one `set_program` call so earlier fields are preserved).
+    pub fn merge_from(&mut self, other: &VisualProgramPatch) {
+        if other.view_mode.is_some() {
+            self.view_mode = other.view_mode;
+        }
+        if other.blend.is_some() {
+            self.blend = other.blend;
+        }
+        if other.smoothing.is_some() {
+            self.smoothing = other.smoothing;
+        }
+        if other.target_kind.is_some() {
+            self.target_kind = other.target_kind;
+        }
+        if other.dim_background.is_some() {
+            self.dim_background = other.dim_background;
+        }
+        if other.trails_enabled.is_some() {
+            self.trails_enabled = other.trails_enabled;
+        }
+        if other.trails_half_life_s.is_some() {
+            self.trails_half_life_s = other.trails_half_life_s;
+        }
+        if other.trails_intensity.is_some() {
+            self.trails_intensity = other.trails_intensity;
+        }
+        if other.trails_tint.is_some() {
+            self.trails_tint = other.trails_tint;
+        }
+        if other.particles_enabled.is_some() {
+            self.particles_enabled = other.particles_enabled;
+        }
+        if other.particles_tint.is_some() {
+            self.particles_tint = other.particles_tint;
+        }
+    }
+
+    /// Builds a patch setting every field explicitly to match `program`.
+    pub fn from_program(program: &VisualProgram) -> Self {
+        Self {
+            view_mode: Some(program.view_mode),
+            blend: Some(program.blend),
+            smoothing: Some(program.smoothing),
+            target_kind: Some(program.target_kind),
+            dim_background: Some(program.dim_background),
+            trails_enabled: Some(program.trails_enabled),
+            trails_half_life_s: Some(program.trails_half_life_s),
+            trails_intensity: Some(program.trails_intensity),
+            trails_tint: Some(program.trails_tint),
+            particles_enabled: Some(program.particles_enabled),
+            particles_tint: Some(program.particles_tint),
+        }
     }
 
     /// Returns `Some(field)` iff this patch sets strictly one continuous scalar field and
@@ -395,6 +472,7 @@ pub enum ProgramError {
     InvalidValue(String),
     InvalidCombination(String),
     StaleControlRevision { expected: u64, current: u64 },
+    SupersededRequest { request_id: u64, active_request_id: u64 },
     Runtime(String),
 }
 
@@ -407,6 +485,13 @@ impl fmt::Display for ProgramError {
             ProgramError::StaleControlRevision { expected, current } => write!(
                 f,
                 "mirror state changed while request was running (expected revision {expected}, current {current})"
+            ),
+            ProgramError::SupersededRequest {
+                request_id,
+                active_request_id,
+            } => write!(
+                f,
+                "chat request {request_id} was cancelled or superseded (active request {active_request_id})"
             ),
         }
     }

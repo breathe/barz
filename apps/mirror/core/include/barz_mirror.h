@@ -17,6 +17,8 @@ extern "C" {
 #endif
 
 typedef struct BarzMirror BarzMirror;
+typedef struct BarzMirrorChat BarzMirrorChat;
+typedef struct BarzMirrorChatCancel BarzMirrorChatCancel;
 
 // Result codes for barz_mirror_select.
 enum {
@@ -54,6 +56,29 @@ enum {
     BARZ_MIRROR_TINT_CYAN = 2,
     BARZ_MIRROR_TINT_MAGENTA = 3,
     BARZ_MIRROR_TINT_WHITE = 4,
+};
+
+// Action kinds emitted by a chat turn (BarzMirrorChatAction.kind).
+enum {
+    BARZ_MIRROR_CHAT_ACTION_NONE = 0,
+    BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM = 1,
+    BARZ_MIRROR_CHAT_ACTION_UNDO = 2,
+    BARZ_MIRROR_CHAT_ACTION_RESET = 3,
+};
+
+// Result status codes for barz_mirror_chat_commit_action.
+enum {
+    BARZ_MIRROR_CHAT_COMMIT_APPLIED = 0,
+    BARZ_MIRROR_CHAT_COMMIT_SUPERSEDED = 1,
+    BARZ_MIRROR_CHAT_COMMIT_STALE_REVISION = 2,
+    BARZ_MIRROR_CHAT_COMMIT_ERROR = -1,
+};
+
+// Result status codes for barz_mirror_chat_run_turn.
+enum {
+    BARZ_MIRROR_CHAT_TURN_OK = 0,
+    BARZ_MIRROR_CHAT_TURN_CANCELLED = 1,
+    BARZ_MIRROR_CHAT_TURN_ERROR = -1,
 };
 
 // Snapshot of the applied visualization program (the single source of truth for all mirror
@@ -101,6 +126,33 @@ typedef struct BarzMirrorProgramPatch {
     bool has_particles_tint;
     uint32_t particles_tint;
 } BarzMirrorProgramPatch;
+
+// Snapshot captured on the engine worker when a chat turn begins, pairing its monotonic
+// request_id and submit_revision with the applied image-free program state.
+typedef struct BarzMirrorChatSnapshot {
+    uint64_t request_id;
+    uint64_t submit_revision;
+    BarzMirrorProgram program;
+    bool has_active_click;
+    bool can_undo;
+    bool reduce_motion;
+} BarzMirrorChatSnapshot;
+
+// Validated action staged by one chat turn.
+typedef struct BarzMirrorChatAction {
+    uint32_t kind;
+    BarzMirrorProgramPatch patch;
+} BarzMirrorChatAction;
+
+// Timing and staged action returned by barz_mirror_chat_run_turn.
+typedef struct BarzMirrorChatTurnResult {
+    uint64_t request_id;
+    BarzMirrorChatAction action;
+    uint32_t tool_calls;
+    double prefill_ms;
+    double decode_ms;
+    double total_ms;
+} BarzMirrorChatTurnResult;
 
 // One processed overlay frame. `rgb` has `height_patches * width_patches * 3` bytes;
 // `similarity` has `height_patches * width_patches` bytes when `has_query` is true (else
@@ -275,6 +327,95 @@ bool barz_mirror_reset_program(
 // Informs the engine whether macOS Reduce Motion is currently active so unselected GPU
 // feature-change computation is skipped while paused without mutating program.trails_enabled.
 void barz_mirror_set_reduce_motion(BarzMirror *mirror, bool reduce_motion);
+
+// --- Chat request coordination on the mirror engine worker (BarzMirror*) ---
+
+// Begins a new chat request on the engine worker, superseding any earlier in-flight request
+// even when control_revision has not changed, and writes the applied state snapshot into
+// `*out_snapshot`.
+bool barz_mirror_chat_begin_request(
+    BarzMirror *mirror,
+    BarzMirrorChatSnapshot *out_snapshot
+);
+
+// Marks `request_id` cancelled on the engine worker (passing 0 cancels whichever request is
+// currently active) so any late commit from chatWorker is rejected as SUPERSEDED.
+void barz_mirror_chat_cancel_request(
+    BarzMirror *mirror,
+    uint64_t request_id
+);
+
+// Validates BOTH `active_chat_request_id == request_id` and `control_revision == submit_revision`
+// immediately before mutating anything on the engine worker, then applies `action` atomically as
+// a discrete Chat edit (never coalescing with hand slider undo entries in either direction).
+// Writes the status into `*out_status` (APPLIED / SUPERSEDED / STALE_REVISION / ERROR) and, on
+// APPLIED, writes the resulting program (with its new applied control_revision) into `*out_program`
+// and any rebuilt overlay into `*out_overlay`.
+bool barz_mirror_chat_commit_action(
+    BarzMirror *mirror,
+    uint64_t request_id,
+    uint64_t submit_revision,
+    const BarzMirrorChatAction *action,
+    BarzMirrorProgram *out_program,
+    BarzMirrorOverlay *out_overlay,
+    bool *out_has_overlay,
+    int32_t *out_status,
+    char *err_buf,
+    size_t err_cap
+);
+
+// --- Lock-free monotonic cancellation token (safe to call from any thread) ---
+
+BarzMirrorChatCancel *barz_mirror_chat_cancel_new(void);
+void barz_mirror_chat_cancel_free(BarzMirrorChatCancel *cancel);
+void barz_mirror_chat_cancel_up_to(const BarzMirrorChatCancel *cancel, uint64_t request_id);
+bool barz_mirror_chat_cancel_is_cancelled(const BarzMirrorChatCancel *cancel, uint64_t request_id);
+
+// --- Image-free Gemma 4 E2B chat worker (BarzMirrorChat*, single dedicated OS thread) ---
+
+// Opens Gemma 4 E2B MLX (stored 4-bit weights) from `weights_dir` on the Mac GPU. Must be
+// created, driven, and closed exclusively on its own dedicated OS thread (separate from
+// DINOv3's inferenceWorker). Returns NULL on failure.
+BarzMirrorChat *barz_mirror_chat_open(
+    const char *weights_dir,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Closes a handle returned by barz_mirror_chat_open. NULL is a no-op.
+void barz_mirror_chat_close(BarzMirrorChat *chat);
+
+// Runs one image-free chat turn for `snapshot->request_id`, checking `cancel` before starting,
+// on every generated token, and between rounds. Stages messages in pending_turn without
+// appending to retained history until the caller invokes barz_mirror_chat_accept_turn.
+// Returns BARZ_MIRROR_CHAT_TURN_OK, BARZ_MIRROR_CHAT_TURN_CANCELLED, or BARZ_MIRROR_CHAT_TURN_ERROR.
+int32_t barz_mirror_chat_run_turn(
+    BarzMirrorChat *chat,
+    const BarzMirrorChatCancel *cancel,
+    const BarzMirrorChatSnapshot *snapshot,
+    const char *user_text,
+    BarzMirrorChatTurnResult *out_result,
+    char *reply_buf,
+    size_t reply_cap,
+    char *filled_buf,
+    size_t filled_cap,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Commits the staged turn for `request_id` into retained chat history (call only after
+// barz_mirror_chat_commit_action returns APPLIED).
+bool barz_mirror_chat_accept_turn(BarzMirrorChat *chat, uint64_t request_id);
+
+// Discards any staged turn for `request_id` (passing 0 discards any pending turn) so cancelled,
+// superseded, or stale turns never enter retained history.
+void barz_mirror_chat_discard_turn(BarzMirrorChat *chat, uint64_t request_id);
+
+// Clears all retained and pending chat history (for "New Chat").
+void barz_mirror_chat_clear_history(BarzMirrorChat *chat);
+
+// Number of completed turns currently retained in E2B's working history.
+uint32_t barz_mirror_chat_retained_turns(const BarzMirrorChat *chat);
 
 // Current process physical memory footprint in bytes (0 if unavailable on this platform).
 uint64_t barz_mirror_memory_bytes(void);
