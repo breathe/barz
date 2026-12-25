@@ -10,11 +10,14 @@ use crate::state::{DisplayTransform, FitMode, PATCH_SIZE, TARGET_PATCHES, target
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "macos")]
+use crate::chat::{ChatError, ChatStateSnapshot, MirrorChat};
 #[cfg(target_os = "macos")]
 use crate::engine::MirrorEngine;
 #[cfg(target_os = "macos")]
-use crate::program::VisualProgramPatch;
+use crate::program::{ChatAction, ProgramError, VisualProgram, VisualProgramPatch};
 #[cfg(target_os = "macos")]
 use crate::state::{Overlay, SelectOutcome};
 
@@ -40,6 +43,20 @@ pub const BARZ_MIRROR_TINT_GOLD: u32 = TintKind::Gold as u32;
 pub const BARZ_MIRROR_TINT_CYAN: u32 = TintKind::Cyan as u32;
 pub const BARZ_MIRROR_TINT_MAGENTA: u32 = TintKind::Magenta as u32;
 pub const BARZ_MIRROR_TINT_WHITE: u32 = TintKind::White as u32;
+
+pub const BARZ_MIRROR_CHAT_ACTION_NONE: u32 = 0;
+pub const BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM: u32 = 1;
+pub const BARZ_MIRROR_CHAT_ACTION_UNDO: u32 = 2;
+pub const BARZ_MIRROR_CHAT_ACTION_RESET: u32 = 3;
+
+pub const BARZ_MIRROR_CHAT_COMMIT_APPLIED: i32 = 0;
+pub const BARZ_MIRROR_CHAT_COMMIT_SUPERSEDED: i32 = 1;
+pub const BARZ_MIRROR_CHAT_COMMIT_STALE_REVISION: i32 = 2;
+pub const BARZ_MIRROR_CHAT_COMMIT_ERROR: i32 = -1;
+
+pub const BARZ_MIRROR_CHAT_TURN_OK: i32 = 0;
+pub const BARZ_MIRROR_CHAT_TURN_CANCELLED: i32 = 1;
+pub const BARZ_MIRROR_CHAT_TURN_ERROR: i32 = -1;
 
 /// C-layout program snapshot matching `BarzMirrorProgram` in `include/barz_mirror.h`.
 #[repr(C)]
@@ -91,6 +108,33 @@ pub struct BarzMirrorProgramPatch {
 
 #[cfg(target_os = "macos")]
 impl BarzMirrorProgramPatch {
+    fn from_rust(patch: &VisualProgramPatch) -> Self {
+        Self {
+            has_view_mode: patch.view_mode.is_some(),
+            view_mode: patch.view_mode.map_or(0, |v| v as u32),
+            has_blend: patch.blend.is_some(),
+            blend: patch.blend.unwrap_or(0.0),
+            has_smoothing: patch.smoothing.is_some(),
+            smoothing: patch.smoothing.unwrap_or(false),
+            has_target_kind: patch.target_kind.is_some(),
+            target_kind: patch.target_kind.map_or(0, |t| t as u32),
+            has_dim_background: patch.dim_background.is_some(),
+            dim_background: patch.dim_background.unwrap_or(0.0),
+            has_trails_enabled: patch.trails_enabled.is_some(),
+            trails_enabled: patch.trails_enabled.unwrap_or(false),
+            has_trails_half_life_s: patch.trails_half_life_s.is_some(),
+            trails_half_life_s: patch.trails_half_life_s.unwrap_or(0.0),
+            has_trails_intensity: patch.trails_intensity.is_some(),
+            trails_intensity: patch.trails_intensity.unwrap_or(0.0),
+            has_trails_tint: patch.trails_tint.is_some(),
+            trails_tint: patch.trails_tint.map_or(0, |t| t as u32),
+            has_particles_enabled: patch.particles_enabled.is_some(),
+            particles_enabled: patch.particles_enabled.unwrap_or(false),
+            has_particles_tint: patch.particles_tint.is_some(),
+            particles_tint: patch.particles_tint.map_or(0, |t| t as u32),
+        }
+    }
+
     fn to_rust(self) -> Result<VisualProgramPatch, String> {
         let view_mode = if self.has_view_mode {
             Some(ViewMode::from_u32(self.view_mode).ok_or_else(|| format!("invalid view_mode {}", self.view_mode))?)
@@ -137,6 +181,95 @@ impl BarzMirrorProgramPatch {
     }
 }
 
+/// C-layout chat request snapshot matching `BarzMirrorChatSnapshot` in `include/barz_mirror.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BarzMirrorChatSnapshot {
+    pub request_id: u64,
+    pub submit_revision: u64,
+    pub program: BarzMirrorProgram,
+    pub has_active_click: bool,
+    pub can_undo: bool,
+    pub reduce_motion: bool,
+}
+
+/// C-layout staged chat action matching `BarzMirrorChatAction` in `include/barz_mirror.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BarzMirrorChatAction {
+    pub kind: u32,
+    pub patch: BarzMirrorProgramPatch,
+}
+
+#[cfg(target_os = "macos")]
+impl BarzMirrorChatAction {
+    fn from_rust(action: &ChatAction) -> Self {
+        match action {
+            ChatAction::None => Self {
+                kind: BARZ_MIRROR_CHAT_ACTION_NONE,
+                patch: BarzMirrorProgramPatch::default(),
+            },
+            ChatAction::SetProgram(p) => Self {
+                kind: BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM,
+                patch: BarzMirrorProgramPatch::from_rust(p),
+            },
+            ChatAction::Undo => Self {
+                kind: BARZ_MIRROR_CHAT_ACTION_UNDO,
+                patch: BarzMirrorProgramPatch::default(),
+            },
+            ChatAction::Reset => Self {
+                kind: BARZ_MIRROR_CHAT_ACTION_RESET,
+                patch: BarzMirrorProgramPatch::default(),
+            },
+        }
+    }
+
+    fn to_rust(self) -> Result<ChatAction, String> {
+        match self.kind {
+            BARZ_MIRROR_CHAT_ACTION_NONE => Ok(ChatAction::None),
+            BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM => Ok(ChatAction::SetProgram(self.patch.to_rust()?)),
+            BARZ_MIRROR_CHAT_ACTION_UNDO => Ok(ChatAction::Undo),
+            BARZ_MIRROR_CHAT_ACTION_RESET => Ok(ChatAction::Reset),
+            other => Err(format!("invalid chat action kind {other}")),
+        }
+    }
+}
+
+/// C-layout chat turn result matching `BarzMirrorChatTurnResult` in `include/barz_mirror.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BarzMirrorChatTurnResult {
+    pub request_id: u64,
+    pub action: BarzMirrorChatAction,
+    pub tool_calls: u32,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub total_ms: f64,
+}
+
+#[cfg(target_os = "macos")]
+impl BarzMirrorProgram {
+    fn to_rust_program(self) -> Result<VisualProgram, String> {
+        Ok(VisualProgram {
+            view_mode: ViewMode::from_u32(self.view_mode)
+                .ok_or_else(|| format!("invalid view_mode {}", self.view_mode))?,
+            blend: self.blend,
+            smoothing: self.smoothing,
+            target_kind: TargetKind::from_u32(self.target_kind)
+                .ok_or_else(|| format!("invalid target_kind {}", self.target_kind))?,
+            dim_background: self.dim_background,
+            trails_enabled: self.trails_enabled,
+            trails_half_life_s: self.trails_half_life_s,
+            trails_intensity: self.trails_intensity,
+            trails_tint: TintKind::from_u32(self.trails_tint)
+                .ok_or_else(|| format!("invalid trails_tint {}", self.trails_tint))?,
+            particles_enabled: self.particles_enabled,
+            particles_tint: TintKind::from_u32(self.particles_tint)
+                .ok_or_else(|| format!("invalid particles_tint {}", self.particles_tint))?,
+        })
+    }
+}
+
 /// C-layout overlay descriptor matching `BarzMirrorOverlay` in `include/barz_mirror.h`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -168,11 +301,24 @@ pub struct BarzMirrorOverlay {
     pub feature_change_len: usize,
 }
 
-/// Opaque handle exposed to Swift/C.
+/// Opaque handle exposed to Swift/C for the DINOv3 mirror engine.
 #[derive(Debug)]
 pub struct BarzMirror {
     #[cfg(target_os = "macos")]
     engine: MirrorEngine,
+}
+
+/// Opaque handle exposed to Swift/C for the Gemma 4 E2B chat worker (single OS thread).
+#[derive(Debug)]
+pub struct BarzMirrorChat {
+    #[cfg(target_os = "macos")]
+    chat: MirrorChat,
+}
+
+/// Thread-safe monotonic cancellation threshold exposed to Swift/C.
+#[derive(Debug)]
+pub struct BarzMirrorChatCancel {
+    cancelled_up_to: AtomicU64,
 }
 
 fn write_error(err_buf: *mut c_char, err_cap: usize, msg: &str) {
@@ -815,6 +961,468 @@ pub unsafe extern "C" fn barz_mirror_set_reduce_motion(mirror: *mut BarzMirror, 
     }));
 }
 
+/// Begins a new chat request on the mirror engine worker, superseding any earlier in-flight
+/// request even when `control_revision` has not changed.
+///
+/// # Safety
+/// `mirror` is a live handle; `out_snapshot` is a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_begin_request(
+    mirror: *mut BarzMirror,
+    out_snapshot: *mut BarzMirrorChatSnapshot,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(mirror) = (unsafe { mirror.as_mut() }) else {
+                return false;
+            };
+            if out_snapshot.is_null() {
+                return false;
+            }
+            let snap = mirror.engine.begin_chat_request();
+            let mut raw_prog = BarzMirrorProgram {
+                control_revision: snap.submit_revision,
+                view_mode: snap.program.view_mode as u32,
+                blend: snap.program.blend,
+                smoothing: snap.program.smoothing,
+                target_kind: snap.program.target_kind as u32,
+                dim_background: snap.program.dim_background,
+                trails_enabled: snap.program.trails_enabled,
+                trails_half_life_s: snap.program.trails_half_life_s,
+                trails_intensity: snap.program.trails_intensity,
+                trails_tint: snap.program.trails_tint as u32,
+                particles_enabled: snap.program.particles_enabled,
+                particles_tint: snap.program.particles_tint as u32,
+                can_undo: snap.can_undo,
+                undo_depth: mirror.engine.undo_depth() as u32,
+            };
+            fill_program(&mirror.engine, &mut raw_prog);
+            let out = BarzMirrorChatSnapshot {
+                request_id: snap.request_id,
+                submit_revision: snap.submit_revision,
+                program: raw_prog,
+                has_active_click: snap.has_active_click,
+                can_undo: snap.can_undo,
+                reduce_motion: snap.reduce_motion,
+            };
+            unsafe { out_snapshot.write(out) };
+            true
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (mirror, out_snapshot);
+            false
+        }
+    }))
+    .unwrap_or(false)
+}
+
+/// Cancels `request_id` on the mirror engine worker (`0` cancels whichever request is active).
+///
+/// # Safety
+/// `mirror` is null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_cancel_request(mirror: *mut BarzMirror, request_id: u64) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        if let Some(mirror) = unsafe { mirror.as_mut() } {
+            mirror.engine.cancel_chat_request(request_id);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (mirror, request_id);
+    }));
+}
+
+/// Atomically validates active request ID and submit revision on the mirror engine worker and
+/// commits `action` as a discrete `EditOrigin::Chat` command.
+///
+/// # Safety
+/// `mirror` is a live handle; `action` is non-null; output pointers are null or valid writable
+/// pointers; `err_buf` (if non-null) is writable for `err_cap` bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn barz_mirror_chat_commit_action(
+    mirror: *mut BarzMirror,
+    request_id: u64,
+    submit_revision: u64,
+    action: *const BarzMirrorChatAction,
+    out_program: *mut BarzMirrorProgram,
+    out_overlay: *mut BarzMirrorOverlay,
+    out_has_overlay: *mut bool,
+    out_status: *mut i32,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_has_overlay.is_null() {
+            unsafe { *out_has_overlay = false };
+        }
+        if !out_status.is_null() {
+            unsafe { *out_status = BARZ_MIRROR_CHAT_COMMIT_ERROR };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(mirror) = (unsafe { mirror.as_mut() }) else {
+                write_error(err_buf, err_cap, "mirror handle is null");
+                return false;
+            };
+            let Some(raw_action) = (unsafe { action.as_ref() }) else {
+                write_error(err_buf, err_cap, "action pointer is null");
+                return false;
+            };
+            let rust_action = match raw_action.to_rust() {
+                Ok(a) => a,
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
+                    return false;
+                }
+            };
+            match mirror
+                .engine
+                .commit_chat_action(request_id, submit_revision, &rust_action)
+            {
+                Ok((_applied_rev, ov_opt)) => {
+                    if !out_status.is_null() {
+                        unsafe { *out_status = BARZ_MIRROR_CHAT_COMMIT_APPLIED };
+                    }
+                    fill_program(&mirror.engine, out_program);
+                    if ov_opt.is_some()
+                        && let Some(ov) = mirror.engine.last_overlay()
+                    {
+                        fill_overlay(ov, out_overlay);
+                        if !out_has_overlay.is_null() {
+                            unsafe { *out_has_overlay = true };
+                        }
+                    }
+                    true
+                }
+                Err(ProgramError::SupersededRequest { .. }) => {
+                    if !out_status.is_null() {
+                        unsafe { *out_status = BARZ_MIRROR_CHAT_COMMIT_SUPERSEDED };
+                    }
+                    write_error(err_buf, err_cap, "request cancelled or superseded");
+                    false
+                }
+                Err(ProgramError::StaleControlRevision { expected, current }) => {
+                    if !out_status.is_null() {
+                        unsafe { *out_status = BARZ_MIRROR_CHAT_COMMIT_STALE_REVISION };
+                    }
+                    write_error(
+                        err_buf,
+                        err_cap,
+                        &format!("mirror state changed while replying (expected rev {expected}, current {current})"),
+                    );
+                    false
+                }
+                Err(e) => {
+                    if !out_status.is_null() {
+                        unsafe { *out_status = BARZ_MIRROR_CHAT_COMMIT_ERROR };
+                    }
+                    write_error(err_buf, err_cap, &e.to_string());
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (mirror, request_id, submit_revision, action, out_program, out_overlay);
+            write_error(err_buf, err_cap, "BarzMirror requires MLX on macOS");
+            false
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic in barz_mirror_chat_commit_action");
+        false
+    })
+}
+
+/// Creates a new lock-free monotonic cancellation threshold for chat requests.
+#[unsafe(no_mangle)]
+pub extern "C" fn barz_mirror_chat_cancel_new() -> *mut BarzMirrorChatCancel {
+    Box::into_raw(Box::new(BarzMirrorChatCancel {
+        cancelled_up_to: AtomicU64::new(0),
+    }))
+}
+
+/// Frees a cancellation handle returned by [`barz_mirror_chat_cancel_new`].
+///
+/// # Safety
+/// `cancel` must be null or a live handle not yet freed, with no concurrent readers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_cancel_free(cancel: *mut BarzMirrorChatCancel) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !cancel.is_null() {
+            drop(unsafe { Box::from_raw(cancel) });
+        }
+    }));
+}
+
+/// Marks every chat request with `id <= request_id` cancelled immediately (thread-safe).
+///
+/// # Safety
+/// `cancel` is null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_cancel_up_to(cancel: *const BarzMirrorChatCancel, request_id: u64) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(cancel) = unsafe { cancel.as_ref() } {
+            cancel.cancelled_up_to.fetch_max(request_id, Ordering::Release);
+        }
+    }));
+}
+
+/// Returns `true` if `request_id` has been cancelled (`cancelled_up_to >= request_id`).
+///
+/// # Safety
+/// `cancel` is null or a live handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_cancel_is_cancelled(
+    cancel: *const BarzMirrorChatCancel,
+    request_id: u64,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(cancel) = unsafe { cancel.as_ref() } {
+            cancel.cancelled_up_to.load(Ordering::Acquire) >= request_id
+        } else {
+            false
+        }
+    }))
+    .unwrap_or(false)
+}
+
+/// Opens the macOS Gemma 4 E2B MLX 4-bit chat worker from `weights_dir`.
+///
+/// # Safety
+/// `weights_dir` is a NUL-terminated UTF-8 path; `err_buf` (if non-null) is writable for
+/// `err_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_open(
+    weights_dir: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> *mut BarzMirrorChat {
+    catch_unwind(AssertUnwindSafe(|| {
+        if weights_dir.is_null() {
+            write_error(err_buf, err_cap, "weights_dir is null");
+            return ptr::null_mut();
+        }
+        let Ok(path) = unsafe { CStr::from_ptr(weights_dir) }.to_str() else {
+            write_error(err_buf, err_cap, "weights_dir is not valid UTF-8");
+            return ptr::null_mut();
+        };
+        #[cfg(target_os = "macos")]
+        {
+            match MirrorChat::open(std::path::Path::new(path)) {
+                Ok(chat) => Box::into_raw(Box::new(BarzMirrorChat { chat })),
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
+                    ptr::null_mut()
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = path;
+            write_error(err_buf, err_cap, "BarzMirrorChat requires MLX on macOS");
+            ptr::null_mut()
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic in barz_mirror_chat_open");
+        ptr::null_mut()
+    })
+}
+
+/// Closes a handle returned by [`barz_mirror_chat_open`].
+///
+/// # Safety
+/// `chat` must be null or a live handle not yet closed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_close(chat: *mut BarzMirrorChat) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !chat.is_null() {
+            drop(unsafe { Box::from_raw(chat) });
+            #[cfg(target_os = "macos")]
+            barz_mlx::clear_cache();
+        }
+    }));
+}
+
+/// Runs one image-free chat turn on the chat worker's dedicated OS thread.
+///
+/// # Safety
+/// `chat`, `cancel`, `snapshot`, and `user_text` must be valid live pointers; output pointers
+/// and buffers must be null or writable for their stated capacities.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn barz_mirror_chat_run_turn(
+    chat: *mut BarzMirrorChat,
+    cancel: *const BarzMirrorChatCancel,
+    snapshot: *const BarzMirrorChatSnapshot,
+    user_text: *const c_char,
+    out_result: *mut BarzMirrorChatTurnResult,
+    reply_buf: *mut c_char,
+    reply_cap: usize,
+    filled_buf: *mut c_char,
+    filled_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        write_error(reply_buf, reply_cap, "");
+        write_error(filled_buf, filled_cap, "");
+        #[cfg(target_os = "macos")]
+        {
+            let Some(chat) = (unsafe { chat.as_mut() }) else {
+                write_error(err_buf, err_cap, "chat handle is null");
+                return BARZ_MIRROR_CHAT_TURN_ERROR;
+            };
+            let Some(snap) = (unsafe { snapshot.as_ref() }) else {
+                write_error(err_buf, err_cap, "snapshot pointer is null");
+                return BARZ_MIRROR_CHAT_TURN_ERROR;
+            };
+            if user_text.is_null() {
+                write_error(err_buf, err_cap, "user_text is null");
+                return BARZ_MIRROR_CHAT_TURN_ERROR;
+            }
+            let Ok(prompt) = unsafe { CStr::from_ptr(user_text) }.to_str() else {
+                write_error(err_buf, err_cap, "user_text is not valid UTF-8");
+                return BARZ_MIRROR_CHAT_TURN_ERROR;
+            };
+            let program = match snap.program.to_rust_program() {
+                Ok(p) => p,
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
+                    return BARZ_MIRROR_CHAT_TURN_ERROR;
+                }
+            };
+            let state = ChatStateSnapshot {
+                program,
+                has_active_click: snap.has_active_click,
+                can_undo: snap.can_undo,
+                reduce_motion: snap.reduce_motion,
+            };
+            let fallback_cancel = AtomicU64::new(0);
+            let cancel_atomic = unsafe { cancel.as_ref() }.map_or(&fallback_cancel, |c| &c.cancelled_up_to);
+            match chat.chat.run_turn(snap.request_id, prompt, &state, cancel_atomic) {
+                Ok(out) => {
+                    write_error(reply_buf, reply_cap, &out.reply_text);
+                    write_error(filled_buf, filled_cap, &out.filled_in.join("; "));
+                    if !out_result.is_null() {
+                        unsafe {
+                            out_result.write(BarzMirrorChatTurnResult {
+                                request_id: out.request_id,
+                                action: BarzMirrorChatAction::from_rust(&out.action),
+                                tool_calls: out.tool_calls as u32,
+                                prefill_ms: out.prefill_ms,
+                                decode_ms: out.decode_ms,
+                                total_ms: out.total_ms,
+                            });
+                        }
+                    }
+                    BARZ_MIRROR_CHAT_TURN_OK
+                }
+                Err(ChatError::Cancelled) => {
+                    write_error(err_buf, err_cap, "cancelled");
+                    BARZ_MIRROR_CHAT_TURN_CANCELLED
+                }
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e.to_string());
+                    BARZ_MIRROR_CHAT_TURN_ERROR
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (chat, cancel, snapshot, user_text, out_result);
+            write_error(err_buf, err_cap, "BarzMirrorChat requires MLX on macOS");
+            BARZ_MIRROR_CHAT_TURN_ERROR
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic in barz_mirror_chat_run_turn");
+        BARZ_MIRROR_CHAT_TURN_ERROR
+    })
+}
+
+/// Accepts the staged turn for `request_id` into retained history.
+///
+/// # Safety
+/// `chat` is null or a live handle on the chat worker thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_accept_turn(chat: *mut BarzMirrorChat, request_id: u64) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(chat) = (unsafe { chat.as_mut() }) else {
+                return false;
+            };
+            chat.chat.accept_pending_turn(request_id)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (chat, request_id);
+            false
+        }
+    }))
+    .unwrap_or(false)
+}
+
+/// Discards any staged turn for `request_id` (`0` discards any pending turn).
+///
+/// # Safety
+/// `chat` is null or a live handle on the chat worker thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_discard_turn(chat: *mut BarzMirrorChat, request_id: u64) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        if let Some(chat) = unsafe { chat.as_mut() } {
+            chat.chat.discard_pending_turn(request_id);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (chat, request_id);
+    }));
+}
+
+/// Clears all retained and pending chat history (for "New Chat").
+///
+/// # Safety
+/// `chat` is null or a live handle on the chat worker thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_clear_history(chat: *mut BarzMirrorChat) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        if let Some(chat) = unsafe { chat.as_mut() } {
+            chat.chat.clear_history();
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = chat;
+    }));
+}
+
+/// Returns the number of completed turns retained in E2B's working history.
+///
+/// # Safety
+/// `chat` is null or a live handle on the chat worker thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_chat_retained_turns(chat: *const BarzMirrorChat) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(chat) = (unsafe { chat.as_ref() }) else {
+                return 0;
+            };
+            chat.chat.retained_turn_count() as u32
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = chat;
+            0
+        }
+    }))
+    .unwrap_or(0)
+}
+
 /// Current process physical memory footprint in bytes.
 #[unsafe(no_mangle)]
 pub extern "C" fn barz_mirror_memory_bytes() -> u64 {
@@ -944,6 +1552,35 @@ mod tests {
                 BARZ_MIRROR_SELECT_ERROR
             );
             assert!(!barz_mirror_clear_selection(ptr::null_mut(), ptr::null_mut()));
+
+            // Chat FFI null handling and lock-free monotonic cancel token.
+            let cancel = barz_mirror_chat_cancel_new();
+            assert!(!cancel.is_null());
+            assert!(!barz_mirror_chat_cancel_is_cancelled(cancel, 1));
+            barz_mirror_chat_cancel_up_to(cancel, 3);
+            assert!(barz_mirror_chat_cancel_is_cancelled(cancel, 1));
+            assert!(barz_mirror_chat_cancel_is_cancelled(cancel, 3));
+            assert!(!barz_mirror_chat_cancel_is_cancelled(cancel, 4));
+            barz_mirror_chat_cancel_free(cancel);
+            barz_mirror_chat_close(ptr::null_mut());
+            assert!(!barz_mirror_chat_begin_request(ptr::null_mut(), ptr::null_mut()));
+            barz_mirror_chat_cancel_request(ptr::null_mut(), 1);
+            assert!(!barz_mirror_chat_commit_action(
+                ptr::null_mut(),
+                1,
+                1,
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0
+            ));
+            assert!(!barz_mirror_chat_accept_turn(ptr::null_mut(), 1));
+            barz_mirror_chat_discard_turn(ptr::null_mut(), 1);
+            barz_mirror_chat_clear_history(ptr::null_mut());
+            assert_eq!(barz_mirror_chat_retained_turns(ptr::null()), 0);
 
             let mut w = 0usize;
             let mut h = 0usize;

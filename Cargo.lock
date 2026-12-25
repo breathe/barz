@@ -115,9 +115,11 @@ dependencies = [
 name = "barz-mirror"
 version = "0.0.1"
 dependencies = [
+ "barz-gen",
  "barz-mlx",
  "barz-track",
  "libc",
+ "serde_json",
 ]
 
 [[package]]

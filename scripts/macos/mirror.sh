@@ -81,8 +81,14 @@ run)
     build_app
   fi
   args=()
-  if [ -n "${1:-}" ]; then
-    args+=(--weights "$1")
+  if [ $# -gt 0 ]; then
+    if [[ "$1" != --* ]]; then
+      args+=(--weights "$1")
+      shift
+    fi
+    if [ $# -gt 0 ]; then
+      args+=("$@")
+    fi
   fi
   if [ ${#args[@]} -gt 0 ]; then
     exec open -n -W "$built" --args "${args[@]}"

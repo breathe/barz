@@ -4,6 +4,7 @@
 //! math live here in Rust behind `include/barz_mirror.h`; the macOS Swift/Metal shell only
 //! captures camera frames, owns the 1-slot latest-frame mailbox, and draws.
 
+pub mod chat;
 #[cfg(target_os = "macos")]
 pub mod engine;
 pub mod ffi;

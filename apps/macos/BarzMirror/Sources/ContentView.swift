@@ -3,6 +3,8 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var controller: MirrorController
     @State private var showAbout = false
+    @State private var showChat = false
+    @State private var chatDraft = ""
 
     private var viewModeBinding: Binding<MirrorViewMode> {
         Binding(
@@ -125,62 +127,282 @@ struct ContentView: View {
     }
 
     private var liveMirrorView: some View {
-        ZStack(alignment: .topLeading) {
-            if let renderer = controller.renderer {
-                MirrorMetalView(renderer: renderer) { x, y, w, h in
-                    controller.handleClick(viewX: x, viewY: y, viewWidth: w, viewHeight: h)
+        HStack(spacing: 0) {
+            ZStack(alignment: .topLeading) {
+                if let renderer = controller.renderer {
+                    MirrorMetalView(renderer: renderer) { x, y, w, h in
+                        controller.handleClick(viewX: x, viewY: y, viewWidth: w, viewHeight: h)
+                    }
+                    .ignoresSafeArea()
                 }
-                .ignoresSafeArea()
-            }
 
-            // Unobtrusive HUD separating display rate, model time, overlay age, and memory.
-            VStack(alignment: .leading, spacing: 3) {
-                Text(String(format: "Display %.0f Hz", controller.hud.displayHz))
-                Text(
-                    String(
-                        format: "Model %.1f / %.1f ms/img  (%@)",
-                        controller.hud.modelP50Ms,
-                        controller.hud.modelP95Ms,
-                        controller.hud.patchGrid
+                // Unobtrusive HUD separating display rate, model time, overlay age, and memory.
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(String(format: "Display %.0f Hz", controller.hud.displayHz))
+                    Text(
+                        String(
+                            format: "Model %.1f / %.1f ms/img  (%@)",
+                            controller.hud.modelP50Ms,
+                            controller.hud.modelP95Ms,
+                            controller.hud.patchGrid
+                        )
                     )
-                )
-                Text(
-                    String(
-                        format: "Overlay age %.1f / %.1f ms  ·  dropped %llu",
-                        controller.hud.overlayAgeP50Ms,
-                        controller.hud.overlayAgeP95Ms,
-                        controller.hud.droppedFrames
+                    Text(
+                        String(
+                            format: "Overlay age %.1f / %.1f ms  ·  dropped %llu",
+                            controller.hud.overlayAgeP50Ms,
+                            controller.hud.overlayAgeP95Ms,
+                            controller.hud.droppedFrames
+                        )
                     )
-                )
-                Text(
-                    String(
-                        format: "Memory %.0f MiB",
-                        controller.hud.memoryMiB
+                    Text(
+                        String(
+                            format: "Memory %.0f MiB",
+                            controller.hud.memoryMiB
+                        )
                     )
-                )
-                Text(controller.program.statusSummary(reduceMotion: controller.reduceMotion))
-                    .foregroundColor(.white.opacity(0.95))
-                Text("Built with DINO (Meta DINOv3 License)")
-                    .font(.system(size: 10, weight: .regular, design: .default))
-                    .foregroundColor(.white.opacity(0.65))
-            }
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
-            .foregroundColor(.white.opacity(0.92))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
-            .padding(14)
-
-            VStack(spacing: 8) {
-                Spacer()
-                if (controller.program.trailsEnabled || controller.program.particlesEnabled) && !controller.reduceMotion {
-                    effectsSubbar
+                    Text(controller.program.statusSummary(reduceMotion: controller.reduceMotion))
+                        .foregroundColor(.white.opacity(0.95))
+                    Text("Built with DINO (Meta DINOv3 License)")
+                        .font(.system(size: 10, weight: .regular, design: .default))
+                        .foregroundColor(.white.opacity(0.65))
                 }
-                toolbar
-                    .padding(.bottom, 14)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .foregroundColor(.white.opacity(0.92))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+                .padding(14)
+
+                VStack(spacing: 8) {
+                    Spacer()
+                    if (controller.program.trailsEnabled || controller.program.particlesEnabled) && !controller.reduceMotion {
+                        effectsSubbar
+                    }
+                    toolbar
+                        .padding(.bottom, 14)
+                }
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showChat {
+                Divider()
+                chatSidePanel
+                    .frame(width: 330)
+                    .transition(.move(edge: .trailing))
+            }
         }
+    }
+
+    private var chatSidePanel: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Mirror Chat")
+                        .font(.headline)
+                    Text("Gemma 4 E2B · controls only (no image sent)")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Button("New Chat") {
+                    controller.newChat()
+                }
+                .controlSize(.small)
+                .disabled(controller.chatMessages.isEmpty && !controller.chatActivity.isBusy)
+
+                if controller.chatModelLoaded {
+                    Button("Unload") {
+                        controller.unloadChatModel()
+                    }
+                    .controlSize(.small)
+                    .help("Unload Gemma 4 E2B (~3.1 GB) from memory.")
+                }
+
+                Button {
+                    showChat = false
+                } label: {
+                    Image(systemName: "xmark")
+                }
+                .buttonStyle(.borderless)
+                .help("Hide Chat panel")
+            }
+
+            // Status strip driven strictly by applied Rust program state + Undo/Reset.
+            VStack(alignment: .leading, spacing: 6) {
+                Text(controller.program.statusSummary(reduceMotion: controller.reduceMotion))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Undo") {
+                        controller.undoProgram()
+                    }
+                    .controlSize(.mini)
+                    .disabled(!controller.program.canUndo)
+
+                    Button("Reset") {
+                        controller.resetProgram()
+                    }
+                    .controlSize(.mini)
+
+                    Spacer()
+                    Text(controller.chatModelLoaded ? "E2B loaded" : "Loads on first Send (~3.1 GB)")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(8)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+            if controller.chatWeightsPath == nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Gemma 4 E2B MLX 4-bit weights not found")
+                        .font(.subheadline.weight(.medium))
+                    Text("Place config.json, tokenizer.json, and model.safetensors in ~/Library/Application Support/BarzMirror/gemma-4-e2b-it-mlx-4bit, pass --chat-weights, or choose a folder.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Button("Choose Chat Model Folder…") {
+                        controller.chooseChatWeightsFolder()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            if let err = controller.chatError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 8) {
+                        if controller.chatMessages.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Try asking:")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                ForEach(
+                                    [
+                                        "Gold trails",
+                                        "Camera with cyan trails",
+                                        "Longer trails and magenta particles",
+                                        "Undo",
+                                        "Reset"
+                                    ],
+                                    id: \.self
+                                ) { prompt in
+                                    Button(prompt) {
+                                        controller.sendChatMessage(prompt)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(controller.chatWeightsPath == nil || controller.chatActivity.isBusy)
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+
+                        ForEach(controller.chatMessages) { msg in
+                            chatBubble(msg)
+                                .id(msg.id)
+                        }
+
+                        if controller.chatActivity.isBusy {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(controller.chatActivity.label)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                            .id("chat-busy-row")
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .onChange(of: controller.chatMessages.count) { _, _ in
+                    if let last = controller.chatMessages.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+                .onChange(of: controller.chatActivity) { _, act in
+                    if act.isBusy {
+                        withAnimation { proxy.scrollTo("chat-busy-row", anchor: .bottom) }
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
+
+            HStack(spacing: 6) {
+                TextField("Describe a look or setting…", text: $chatDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(controller.chatWeightsPath == nil)
+                    .onSubmit {
+                        submitChatDraft()
+                    }
+
+                if controller.chatActivity.isBusy {
+                    Button("Cancel") {
+                        controller.cancelChatRequest()
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.chatActivity.isCancelling)
+                } else {
+                    Button("Send") {
+                        submitChatDraft()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(
+                        controller.chatWeightsPath == nil
+                            || chatDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+            }
+        }
+        .padding(12)
+        .background(Color(red: 0.10, green: 0.10, blue: 0.12))
+    }
+
+    private func chatBubble(_ msg: MirrorChatEntry) -> some View {
+        VStack(alignment: msg.role == .user ? .trailing : .leading, spacing: 3) {
+            Text(msg.text)
+                .font(msg.role == .status ? .caption : .callout)
+                .foregroundColor(msg.role == .status ? .secondary : .primary)
+                .textSelection(.enabled)
+                .padding(.horizontal, msg.role == .status ? 4 : 10)
+                .padding(.vertical, msg.role == .status ? 2 : 7)
+                .background(
+                    msg.role == .user
+                        ? Color.accentColor.opacity(0.28)
+                        : (msg.role == .assistant ? Color.white.opacity(0.09) : Color.clear),
+                    in: RoundedRectangle(cornerRadius: 10)
+                )
+            if let detail = msg.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.secondary)
+                    .padding(.horizontal, 4)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: msg.role == .user ? .trailing : .leading)
+    }
+
+    private func submitChatDraft() {
+        // Strict one-request-at-a-time: Return does nothing while busy, preserving the draft.
+        guard !controller.chatActivity.isBusy else { return }
+        let trimmed = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        chatDraft = ""
+        controller.sendChatMessage(trimmed)
     }
 
     private var effectsSubbar: some View {
@@ -301,6 +523,12 @@ struct ContentView: View {
             .keyboardShortcut(.escape, modifiers: [])
             .disabled(controller.program.targetKind == .none)
             .controlSize(.small)
+
+            Button(showChat ? "Hide Chat" : "Chat") {
+                showChat.toggle()
+            }
+            .controlSize(.small)
+            .help("Toggle the optional Gemma 4 E2B controls chat panel (loads model on first Send).")
 
             Button {
                 showAbout.toggle()
