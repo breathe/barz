@@ -139,6 +139,11 @@ one application is in barz's libraries.
   follows boxes through; a thing that itself moves is followed, not only a scene the camera
   moves through; the app's memory is measured in the app; its camera and screen are checked
   without a person.
+- **The Mac mirror app** runs live front-camera dense semantic features and visual effects
+  locally on macOS. All display settings live in Rust as one validated visualization program
+  with monotonic revisions, atomic updates, undo (restoring prior settings and target
+  selection together), and reset, so the UI controls and Metal renderer only reflect applied
+  state and report paused effects honestly under Reduce Motion.
 
 ## Local features and tracking
 

@@ -226,6 +226,57 @@ private func measureRenderedRGB(
     return (sum / denom, mx, Double(burnt) / denom)
 }
 
+/// Computes per-channel mean `(r, g, b)` in `[0, 1]` from a rendered `CGImage`.
+private func measureImageChannelMeans(_ image: CGImage) -> (r: Double, g: Double, b: Double) {
+    let w = image.width
+    let h = image.height
+    var bytes = [UInt8](repeating: 0, count: w * h * 4)
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let info = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    guard let ctx = CGContext(
+        data: &bytes, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+        space: cs, bitmapInfo: info
+    ) else {
+        return (0, 0, 0)
+    }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var sr: Double = 0
+    var sg: Double = 0
+    var sb: Double = 0
+    let n = w * h
+    for i in 0..<n {
+        sr += Double(bytes[i * 4]) / 255.0
+        sg += Double(bytes[i * 4 + 1]) / 255.0
+        sb += Double(bytes[i * 4 + 2]) / 255.0
+    }
+    let denom = Double(max(1, n))
+    return (sr / denom, sg / denom, sb / denom)
+}
+
+/// Computes mean absolute per-channel pixel difference in `[0, 1]` between two equal-sized `CGImage`s.
+private func measureImageMeanAbsDiff(_ a: CGImage, _ b: CGImage) -> Double {
+    guard a.width == b.width, a.height == b.height else { return 1.0 }
+    let w = a.width
+    let h = a.height
+    let cs = CGColorSpaceCreateDeviceRGB()
+    let info = CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+    var ba = [UInt8](repeating: 0, count: w * h * 4)
+    var bb = [UInt8](repeating: 0, count: w * h * 4)
+    guard let ca = CGContext(data: &ba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: info),
+          let cb = CGContext(data: &bb, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: info)
+    else { return 1.0 }
+    ca.draw(a, in: CGRect(x: 0, y: 0, width: w, height: h))
+    cb.draw(b, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var diff: Double = 0
+    let n = w * h
+    for i in 0..<n {
+        diff += abs(Double(ba[i * 4]) - Double(bb[i * 4]))
+        diff += abs(Double(ba[i * 4 + 1]) - Double(bb[i * 4 + 1]))
+        diff += abs(Double(ba[i * 4 + 2]) - Double(bb[i * 4 + 2]))
+    }
+    return diff / (Double(max(1, n)) * 3.0 * 255.0)
+}
+
 /// Tests the real Swift `FrameMailbox` drop/overwrite semantics under producer overrun.
 private func verifySwiftMailbox() -> Bool {
     let mb = FrameMailbox<Int>()
@@ -579,9 +630,9 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     }
 
     // Verify EMA toggle on/off and reset basis on real controller.
-    controller.smoothingEnabled = true
+    controller.setSmoothing(true)
     _ = enqueueAndWait(loadedFrames[0])
-    controller.smoothingEnabled = false
+    controller.setSmoothing(false)
     controller.resetColours()
     controller.clearSelection()
     controller.flushWorkerSync()
@@ -1291,9 +1342,346 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         gpuBoth.modelP50, gpuBoth.draws
     ))
 
-    // Turn both effects back OFF for the default-state sustained loop check (app opens looking like v1).
+    // --- Phase 2d: Commit A — Rust VisualProgram single source of truth, Tint/Decay, Undo, Reset, Reduce Motion ---
+    let (resetInitProg, resetInitOvOpt, resetInitErr) = controller.resetProgramSync()
+    guard resetInitErr == nil, let initProg = resetInitProg else {
+        return fail("program_phase initial reset failed: \(resetInitErr ?? "nil")")
+    }
+    let progT: UInt64 = 120_000_000_000
+    guard let ovProgBase = enqueueWithTime(baseFrame.pb, w: baseFrame.w, h: baseFrame.h, captureNs: progT) else {
+        return fail("program_phase base frame failed")
+    }
+    _ = resetInitOvOpt
+    let (okBaseDef, baseDefCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: baseFrame.pb, overlay: ovProgBase,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT
+    )
+    guard okBaseDef, let baseDefCg = baseDefCgOpt else {
+        return fail("program_phase default baseline render failed")
+    }
+
+    // 1. Click baseFrame -> updates Rust VisualProgram target_kind + control_revision.
+    let (pClickCode, pClickOvOpt) = selectSync(expectedFrameId: ovProgBase.frameId, u: args.clickU, v: args.clickV)
+    guard pClickCode == BARZ_MIRROR_SELECT_APPLIED, let ovProgClick = pClickOvOpt else {
+        return fail("program_phase click failed: code=\(pClickCode)")
+    }
+    let clickedProg = renderer.program
+    guard clickedProg.targetKind == .currentClick,
+          clickedProg.canUndo,
+          clickedProg.controlRevision > initProg.controlRevision
+    else {
+        return fail("program_phase click did not update VisualProgram: \(clickedProg)")
+    }
+    let (okClickDef, clickedDefCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: baseFrame.pb, overlay: ovProgClick,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT + 16_666_667
+    )
+    guard okClickDef, let clickedDefCg = clickedDefCgOpt else {
+        return fail("program_phase clicked baseline render failed")
+    }
+
+    // 2. Verify Metal trail tint overrides directly in the rendered wake over black (inject
+    //    `ovProgClick`, then advance to `ovProgShifted` so the trail glows unattenuated in the
+    //    wake behind the moved object, subtracting the trails-off baseline to isolate pure trail RGB).
+    let (goldOnlyProg, goldOnlyOvOpt, goldOnlyErr) = controller.applyProgramPatchSync(recordUndo: false) {
+        $0.has_blend = true; $0.blend = 0.0
+        $0.has_trails_tint = true; $0.trails_tint = UInt32(BARZ_MIRROR_TINT_GOLD)
+        $0.has_trails_half_life_s = true; $0.trails_half_life_s = 1.2
+    }
+    guard goldOnlyErr == nil, let gp = goldOnlyProg, gp.trailsEnabled, gp.trailsTint == .gold else {
+        return fail("program_phase gold trail patch failed: \(goldOnlyErr ?? "nil")")
+    }
+    guard let ovProgShifted = enqueueWithTime(shift2Pb, w: baseFrame.w, h: baseFrame.h, captureNs: progT + 40_000_000) else {
+        return fail("program_phase shifted frame failed")
+    }
+    let ovForTint = goldOnlyOvOpt ?? ovProgClick
+    // Baseline: trails OFF on `ovProgShifted` over black.
     controller.setTrailsForSelfTest(false)
-    controller.setParticlesForSelfTest(false)
+    let (okTintOff, tintOffCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: blackPb, overlay: ovProgShifted,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT + 50_000_000
+    )
+    guard okTintOff, let tintOffCg = tintOffCgOpt else {
+        return fail("program_phase trails-off tint baseline failed")
+    }
+    let tintOffCh = measureImageChannelMeans(tintOffCg)
+
+    // Gold trail wake: inject `ovForTint`, then render `ovProgShifted`.
+    let (_, _, goldReErr) = controller.applyProgramPatchSync(recordUndo: false) {
+        $0.has_trails_enabled = true; $0.trails_enabled = true
+        $0.has_trails_tint = true; $0.trails_tint = UInt32(BARZ_MIRROR_TINT_GOLD)
+    }
+    guard goldReErr == nil else { return fail("program_phase gold re-enable failed: \(goldReErr ?? "nil")") }
+    renderer.resetTrailsForSelfTest()
+    let (okGoldInj, _) = renderer.renderOffscreen(
+        cameraBuffer: blackPb, overlay: ovForTint,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: false,
+        ringAlpha: 0.0, nowNsOverride: progT + 60_000_000
+    )
+    let (okGoldWake, goldDarkCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: blackPb, overlay: ovProgShifted,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT + 76_666_667
+    )
+    guard okGoldInj, okGoldWake, let goldDarkCg = goldDarkCgOpt else {
+        return fail("program_phase gold trail wake render failed")
+    }
+    let goldCh = measureImageChannelMeans(goldDarkCg)
+    let goldDr = max(0.0, goldCh.r - tintOffCh.r)
+    let goldDb = max(0.0, goldCh.b - tintOffCh.b)
+    guard goldDr > 0.005, goldDr > goldDb * 1.8 else {
+        return fail("gold trail wake did not render warm gold over baseline: dR=\(goldDr) dB=\(goldDb)")
+    }
+
+    // Cyan trail wake: same frames with `trails_tint = .cyan`.
+    let (cyanOnlyProg, _, cyanOnlyErr) = controller.applyProgramPatchSync(recordUndo: false) {
+        $0.has_trails_tint = true; $0.trails_tint = UInt32(BARZ_MIRROR_TINT_CYAN)
+    }
+    guard cyanOnlyErr == nil, let cp = cyanOnlyProg, cp.trailsTint == .cyan else {
+        return fail("program_phase cyan trail patch failed: \(cyanOnlyErr ?? "nil")")
+    }
+    renderer.resetTrailsForSelfTest()
+    let (okCyanInj, _) = renderer.renderOffscreen(
+        cameraBuffer: blackPb, overlay: ovForTint,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: false,
+        ringAlpha: 0.0, nowNsOverride: progT + 100_000_000
+    )
+    let (okCyanWake, cyanDarkCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: blackPb, overlay: ovProgShifted,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT + 116_666_667
+    )
+    guard okCyanInj, okCyanWake, let cyanDarkCg = cyanDarkCgOpt else {
+        return fail("program_phase cyan trail wake render failed")
+    }
+    let cyanCh = measureImageChannelMeans(cyanDarkCg)
+    let cyanDr = max(0.0, cyanCh.r - tintOffCh.r)
+    let cyanDb = max(0.0, cyanCh.b - tintOffCh.b)
+    guard cyanDb > 0.005, cyanDb > cyanDr * 1.8 else {
+        return fail("cyan trail wake did not render cool cyan over baseline: dR=\(cyanDr) dB=\(cyanDb)")
+    }
+
+    // Re-step `baseFrame` so `latestOverlaySlot` is aligned with `baseFrame` before Undo/Reset cycle.
+    guard let ovProgBaseAgain = enqueueWithTime(baseFrame.pb, w: baseFrame.w, h: baseFrame.h, captureNs: progT + 140_000_000) else {
+        return fail("program_phase re-step baseFrame failed")
+    }
+    _ = ovProgBaseAgain
+
+    // Restore back to clicked default (without touching undo stack) before testing Undo/Reset cycle.
+    let (_, _, restoreErr) = controller.applyProgramPatchSync(recordUndo: false) {
+        $0.has_blend = true; $0.blend = 0.55
+        $0.has_trails_enabled = true; $0.trails_enabled = false
+        $0.has_trails_tint = true; $0.trails_tint = UInt32(BARZ_MIRROR_TINT_SEMANTIC)
+        $0.has_trails_half_life_s = true; $0.trails_half_life_s = 0.35
+    }
+    guard restoreErr == nil else {
+        return fail("program_phase restore before undo test failed: \(restoreErr ?? "nil")")
+    }
+    let revBeforeHandEdit = renderer.program.controlRevision
+
+    // 3. Hand edit via Rust VisualProgram (recorded for Undo): blend=0.0, gold trails (1.2s), cyan particles, dim=0.45.
+    let (editedProgOpt, editedOvOpt, editErr) = controller.applyProgramPatchSync(recordUndo: true) {
+        $0.has_blend = true; $0.blend = 0.0
+        $0.has_dim_background = true; $0.dim_background = 0.45
+        $0.has_trails_tint = true; $0.trails_tint = UInt32(BARZ_MIRROR_TINT_GOLD)
+        $0.has_trails_half_life_s = true; $0.trails_half_life_s = 1.2
+        $0.has_particles_tint = true; $0.particles_tint = UInt32(BARZ_MIRROR_TINT_CYAN)
+    }
+    guard editErr == nil, let editedProg = editedProgOpt,
+          editedProg.controlRevision > revBeforeHandEdit,
+          editedProg.blend == 0.0,
+          abs(editedProg.dimBackground - 0.45) < 1e-4,
+          editedProg.trailsEnabled, editedProg.trailsTint == .gold,
+          abs(editedProg.trailsHalfLifeS - 1.2) < 1e-4,
+          editedProg.particlesEnabled, editedProg.particlesTint == .cyan,
+          editedProg.canUndo,
+          renderer.program == editedProg
+    else {
+        return fail("program_phase hand edit state mismatch: err=\(editErr ?? "nil") prog=\(String(describing: editedProgOpt))")
+    }
+    let statusLive = editedProg.statusSummary(reduceMotion: false)
+    guard statusLive.contains("Overlay 0%"), statusLive.contains("gold"), statusLive.contains("cyan") else {
+        return fail("program_phase statusSummary unexpected: \(statusLive)")
+    }
+
+    // Render edited program over baseFrame (advancing 45 ticks so particles visibly populate).
+    let ovEdited = editedOvOpt ?? controller.latestOverlaySlot.get() ?? ovProgClick
+    renderer.resetTrailsForSelfTest()
+    renderer.resetParticlesForSelfTest()
+    var editedCgOpt: CGImage?
+    for tickIdx in 0..<45 {
+        let t = progT + 200_000_000 + UInt64(tickIdx) * 16_666_667
+        let (okE, cg) = renderer.renderOffscreen(
+            cameraBuffer: baseFrame.pb, overlay: ovEdited,
+            outputWidth: darkW, outputHeight: darkH,
+            readbackImage: (tickIdx == 44), ringAlpha: 0.0, nowNsOverride: t
+        )
+        guard okE else { return fail("program_phase edited render failed at tick \(tickIdx)") }
+        if tickIdx == 44 { editedCgOpt = cg }
+    }
+    guard let editedCg = editedCgOpt else {
+        return fail("program_phase edited CGImage readback returned nil")
+    }
+    let editVsClickDiff = measureImageMeanAbsDiff(editedCg, clickedDefCg)
+    guard editVsClickDiff > 0.03 else {
+        return fail("program_phase hand edit did not visibly change rendered picture: diff=\(editVsClickDiff)")
+    }
+    if let dirUrl = cutDirUrl {
+        // Render full 1280x720 (`outW x outH`) snapshot of the edited program for visual review.
+        let (okFullSnap, fullSnapCgOpt) = renderer.renderOffscreen(
+            cameraBuffer: baseFrame.pb, overlay: ovEdited,
+            outputWidth: outW, outputHeight: outH,
+            readbackImage: true, ringAlpha: 0.0, nowNsOverride: progT + 200_000_000 + 45 * 16_666_667
+        )
+        guard okFullSnap, let fullSnapCg = fullSnapCgOpt else {
+            return fail("program_phase 1280x720 snapshot render failed")
+        }
+        guard writePNG(fullSnapCg, to: dirUrl.appendingPathComponent("program-gold-trails-cyan-particles.png")) else {
+            return fail("program_phase failed to write 1280x720 snapshot PNG")
+        }
+    }
+
+    // 4. Reduce Motion honesty: status line states paused AND GPU matches effects-off exactly.
+    let statusRM = editedProg.statusSummary(reduceMotion: true)
+    guard statusRM.contains("Reduce Motion"), statusRM.contains("paused") else {
+        return fail("Reduce Motion statusSummary is not honest: \(statusRM)")
+    }
+    controller.setReduceMotionForSelfTest(true)
+    let (okRm, rmDarkCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: blackPb, overlay: ovEdited,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT + 1_200_000_000
+    )
+    guard okRm, let rmDarkCg = rmDarkCgOpt else {
+        return fail("program_phase Reduce Motion dark render failed")
+    }
+    // Render the exact same frame with Reduce Motion off and effects explicitly off (non-undo).
+    controller.setReduceMotionForSelfTest(false)
+    let (_, _, tmpOffErr) = controller.applyProgramPatchSync(recordUndo: false) {
+        $0.has_trails_enabled = true; $0.trails_enabled = false
+        $0.has_particles_enabled = true; $0.particles_enabled = false
+    }
+    guard tmpOffErr == nil else { return fail("program_phase effects-off baseline failed: \(tmpOffErr ?? "nil")") }
+    let (okRmBase, rmBaseCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: blackPb, overlay: ovEdited,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT + 1_220_000_000
+    )
+    guard okRmBase, let rmBaseCg = rmBaseCgOpt else {
+        return fail("program_phase Reduce Motion baseline render failed")
+    }
+    let rmDiff = measureImageMeanAbsDiff(rmDarkCg, rmBaseCg)
+    guard rmDiff < 1e-4 else {
+        return fail("Reduce Motion did not pause effects on GPU: diff_vs_off=\(rmDiff)")
+    }
+    // Restore edited flags (non-undo) so Reset + Undo verify the exact edited state.
+    let (reEditedOpt, _, reEditErr) = controller.applyProgramPatchSync(recordUndo: false) {
+        $0.has_trails_enabled = true; $0.trails_enabled = true
+        $0.has_particles_enabled = true; $0.particles_enabled = true
+    }
+    guard reEditErr == nil, let editedProgForReset = reEditedOpt else {
+        return fail("program_phase re-enable after RM check failed: \(reEditErr ?? "nil")")
+    }
+
+    // 5. Reset via Rust VisualProgram -> defaults restored in controls AND in rendered picture.
+    let (resetProgOpt, resetOvOpt, resetErr) = controller.resetProgramSync()
+    guard resetErr == nil, let resetProg = resetProgOpt,
+          resetProg.controlRevision > editedProgForReset.controlRevision,
+          resetProg.viewMode == .overlay,
+          abs(resetProg.blend - 0.55) < 1e-4,
+          !resetProg.trailsEnabled, !resetProg.particlesEnabled,
+          resetProg.targetKind == .none,
+          resetProg.canUndo,
+          renderer.program == resetProg,
+          let ovAfterReset = resetOvOpt, !ovAfterReset.hasQuery
+    else {
+        return fail("program_phase reset state mismatch: err=\(resetErr ?? "nil") prog=\(String(describing: resetProgOpt))")
+    }
+    let (okResetDraw, resetCgOpt) = renderer.renderOffscreen(
+        cameraBuffer: baseFrame.pb, overlay: ovAfterReset,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT + 1_300_000_000
+    )
+    guard okResetDraw, let resetCg = resetCgOpt else {
+        return fail("program_phase post-reset render failed")
+    }
+    let resetVsBaseDiff = measureImageMeanAbsDiff(resetCg, baseDefCg)
+    guard resetVsBaseDiff < 0.003 else {
+        return fail("program_phase post-reset picture did not return to default: diff=\(resetVsBaseDiff)")
+    }
+
+    // 6. Undo after Reset -> restores edited gold/cyan program AND exact prior query in controls AND picture.
+    let (didUndo1, undo1ProgOpt, undo1OvOpt, undo1Err) = controller.undoProgramSync()
+    guard undo1Err == nil, didUndo1, let undo1Prog = undo1ProgOpt,
+          undo1Prog.controlRevision > resetProg.controlRevision,
+          undo1Prog.blend == 0.0,
+          undo1Prog.trailsEnabled, undo1Prog.trailsTint == .gold,
+          abs(undo1Prog.trailsHalfLifeS - 1.2) < 1e-4,
+          undo1Prog.particlesEnabled, undo1Prog.particlesTint == .cyan,
+          undo1Prog.targetKind == .currentClick,
+          renderer.program == undo1Prog,
+          let ovAfterUndo1 = undo1OvOpt, ovAfterUndo1.hasQuery
+    else {
+        return fail("program_phase undo-after-reset mismatch: err=\(undo1Err ?? "nil") did=\(didUndo1) prog=\(String(describing: undo1ProgOpt))")
+    }
+    renderer.resetTrailsForSelfTest()
+    renderer.resetParticlesForSelfTest()
+    var undo1CgOpt: CGImage?
+    for tickIdx in 0..<45 {
+        let t = progT + 1_500_000_000 + UInt64(tickIdx) * 16_666_667
+        let (okU1, cg) = renderer.renderOffscreen(
+            cameraBuffer: baseFrame.pb, overlay: ovAfterUndo1,
+            outputWidth: darkW, outputHeight: darkH,
+            readbackImage: (tickIdx == 44), ringAlpha: 0.0, nowNsOverride: t
+        )
+        guard okU1 else { return fail("program_phase post-undo1 render failed at tick \(tickIdx)") }
+        if tickIdx == 44 { undo1CgOpt = cg }
+    }
+    guard let undo1Cg = undo1CgOpt else {
+        return fail("program_phase post-undo1 CGImage readback returned nil")
+    }
+    let undo1VsResetDiff = measureImageMeanAbsDiff(undo1Cg, resetCg)
+    guard undo1VsResetDiff > 0.03 else {
+        return fail("program_phase undo-after-reset did not visibly restore edited picture: diff=\(undo1VsResetDiff)")
+    }
+
+    // 7. Second Undo -> reverts hand edit back to clicked default in controls AND rendered picture.
+    let (didUndo2, undo2ProgOpt, undo2OvOpt, undo2Err) = controller.undoProgramSync()
+    guard undo2Err == nil, didUndo2, let undo2Prog = undo2ProgOpt,
+          undo2Prog.controlRevision > undo1Prog.controlRevision,
+          abs(undo2Prog.blend - 0.55) < 1e-4,
+          !undo2Prog.trailsEnabled, !undo2Prog.particlesEnabled,
+          undo2Prog.targetKind == .currentClick,
+          renderer.program == undo2Prog
+    else {
+        return fail("program_phase second undo mismatch: err=\(undo2Err ?? "nil") did=\(didUndo2) prog=\(String(describing: undo2ProgOpt))")
+    }
+    let ovAfterUndo2 = undo2OvOpt ?? controller.latestOverlaySlot.get() ?? ovProgClick
+    let (okU2, undo2CgOpt) = renderer.renderOffscreen(
+        cameraBuffer: baseFrame.pb, overlay: ovAfterUndo2,
+        outputWidth: darkW, outputHeight: darkH, readbackImage: true,
+        ringAlpha: 0.0, nowNsOverride: progT + 2_500_000_000
+    )
+    guard okU2, let undo2Cg = undo2CgOpt else {
+        return fail("program_phase post-undo2 render failed")
+    }
+    let undo2VsClickDiff = measureImageMeanAbsDiff(undo2Cg, clickedDefCg)
+    guard undo2VsClickDiff < 0.003 else {
+        return fail("program_phase second undo picture did not match clicked default: diff=\(undo2VsClickDiff)")
+    }
+    if let err = verifyAndResetRenderStats("program_phase") {
+        return fail(err)
+    }
+    print(String(
+        format: "program_check: gold_wake=(dR=%.3f,dB=%.3f) cyan_wake=(dR=%.3f,dB=%.3f) edit_diff=%.3f reset_diff=%.4f undo_restore_diff=%.3f undo2_click_diff=%.4f reduce_motion_diff=%.5f",
+        goldDr, goldDb, cyanDr, cyanDb, editVsClickDiff, resetVsBaseDiff, undo1VsResetDiff, undo2VsClickDiff, rmDiff
+    ))
+
+    // Reset back to default state for the sustained loop check (app opens looking like v1).
+    _ = controller.resetProgramSync()
     controller.resetColours()
     if !args.enableClick {
         controller.clearSelection()

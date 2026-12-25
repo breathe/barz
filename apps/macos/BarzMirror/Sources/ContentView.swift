@@ -4,6 +4,62 @@ struct ContentView: View {
     @ObservedObject var controller: MirrorController
     @State private var showAbout = false
 
+    private var viewModeBinding: Binding<MirrorViewMode> {
+        Binding(
+            get: { controller.program.viewMode },
+            set: { controller.setViewMode($0) }
+        )
+    }
+
+    private var blendBinding: Binding<Float> {
+        Binding(
+            get: { controller.program.blend },
+            set: { controller.setBlend($0) }
+        )
+    }
+
+    private var smoothingBinding: Binding<Bool> {
+        Binding(
+            get: { controller.program.smoothing },
+            set: { controller.setSmoothing($0) }
+        )
+    }
+
+    private var trailsEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { controller.program.trailsEnabled },
+            set: { controller.setTrailsEnabled($0) }
+        )
+    }
+
+    private var trailsTintBinding: Binding<MirrorTintKind> {
+        Binding(
+            get: { controller.program.trailsTint },
+            set: { controller.setTrailsTint($0) }
+        )
+    }
+
+    private var trailsHalfLifeBinding: Binding<Float> {
+        Binding(
+            get: { controller.program.trailsHalfLifeS },
+            set: { controller.setTrailsHalfLife($0) }
+        )
+    }
+
+    private var particlesEnabledBinding: Binding<Bool> {
+        Binding(
+            get: { controller.program.particlesEnabled },
+            set: { controller.setParticlesEnabled($0) }
+        )
+    }
+
+    private var particlesTintBinding: Binding<MirrorTintKind> {
+        Binding(
+            get: { controller.program.particlesTint },
+            set: { controller.setParticlesTint($0) }
+        )
+    }
+
     var body: some View {
         ZStack {
             Color(red: 0.06, green: 0.06, blue: 0.07).ignoresSafeArea()
@@ -98,11 +154,12 @@ struct ContentView: View {
                 )
                 Text(
                     String(
-                        format: "Memory %.0f MiB%@",
-                        controller.hud.memoryMiB,
-                        controller.hud.hasQuery ? "  ·  click active" : ""
+                        format: "Memory %.0f MiB",
+                        controller.hud.memoryMiB
                     )
                 )
+                Text(controller.program.statusSummary(reduceMotion: controller.reduceMotion))
+                    .foregroundColor(.white.opacity(0.95))
                 Text("Built with DINO (Meta DINOv3 License)")
                     .font(.system(size: 10, weight: .regular, design: .default))
                     .foregroundColor(.white.opacity(0.65))
@@ -114,8 +171,11 @@ struct ContentView: View {
             .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
             .padding(14)
 
-            VStack {
+            VStack(spacing: 8) {
                 Spacer()
+                if (controller.program.trailsEnabled || controller.program.particlesEnabled) && !controller.reduceMotion {
+                    effectsSubbar
+                }
                 toolbar
                     .padding(.bottom, 14)
             }
@@ -123,33 +183,79 @@ struct ContentView: View {
         }
     }
 
+    private var effectsSubbar: some View {
+        HStack(spacing: 14) {
+            if controller.program.trailsEnabled {
+                HStack(spacing: 6) {
+                    Text("Trail tint")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Picker("Trail tint", selection: trailsTintBinding) {
+                        ForEach(MirrorTintKind.allCases) { tint in
+                            Text(tint.label).tag(tint)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 96)
+
+                    Text(String(format: "Decay %.2fs", controller.program.trailsHalfLifeS))
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                    Slider(value: trailsHalfLifeBinding, in: 0.10...2.0)
+                        .frame(width: 90)
+                }
+            }
+
+            if controller.program.particlesEnabled {
+                HStack(spacing: 6) {
+                    Text("Particle tint")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Picker("Particle tint", selection: particlesTintBinding) {
+                        ForEach(MirrorTintKind.allCases) { tint in
+                            Text(tint.label).tag(tint)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 96)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+    }
+
     private var toolbar: some View {
-        HStack(spacing: 12) {
-            Picker("Mode", selection: $controller.viewMode) {
+        HStack(spacing: 10) {
+            Picker("Mode", selection: viewModeBinding) {
                 ForEach(MirrorViewMode.allCases) { mode in
                     Text(mode.label).tag(mode)
                 }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 220)
+            .frame(width: 210)
 
-            if controller.viewMode == .overlay {
+            if controller.program.viewMode == .overlay {
                 HStack(spacing: 6) {
                     Text("Blend")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    Slider(value: $controller.blend, in: 0...1)
-                        .frame(width: 90)
+                    Slider(value: blendBinding, in: 0...1)
+                        .frame(width: 84)
                 }
             }
 
-            Toggle("Smooth (0.4)", isOn: $controller.smoothingEnabled)
+            Toggle("Smooth (0.4)", isOn: smoothingBinding)
                 .toggleStyle(.checkbox)
                 .font(.caption)
                 .help("Temporal EMA smoothing (off by default for lowest lag).")
 
-            Toggle("Trails", isOn: $controller.trailsEnabled)
+            Toggle("Trails", isOn: trailsEnabledBinding)
                 .toggleStyle(.checkbox)
                 .font(.caption)
                 .disabled(controller.reduceMotion)
@@ -159,7 +265,7 @@ struct ContentView: View {
                         : "Fading afterglow driven by selected region similarity (or feature change when unselected)."
                 )
 
-            Toggle("Particles", isOn: $controller.particlesEnabled)
+            Toggle("Particles", isOn: particlesEnabledBinding)
                 .toggleStyle(.checkbox)
                 .font(.caption)
                 .disabled(controller.reduceMotion)
@@ -168,6 +274,20 @@ struct ContentView: View {
                         ? "Paused while System Settings → Accessibility → Reduce Motion is enabled."
                         : "Region-attracted particles over the clicked region (active only after a click; disperses when the region leaves)."
                 )
+
+            Button("Undo") {
+                controller.undoProgram()
+            }
+            .keyboardShortcut("z", modifiers: [.command])
+            .disabled(!controller.program.canUndo)
+            .controlSize(.small)
+            .help("Undo the last visualization or click change (⌘Z).")
+
+            Button("Reset") {
+                controller.resetProgram()
+            }
+            .controlSize(.small)
+            .help("Reset all visual settings and clear click (undoable).")
 
             Button("Reset Colours") {
                 controller.resetColours()
@@ -179,7 +299,7 @@ struct ContentView: View {
                 controller.clearSelection()
             }
             .keyboardShortcut(.escape, modifiers: [])
-            .disabled(!controller.hud.hasQuery)
+            .disabled(controller.program.targetKind == .none)
             .controlSize(.small)
 
             Button {
@@ -194,7 +314,7 @@ struct ContentView: View {
                         .font(.headline)
                     Text("Built with DINO (DINOv3 ViT-S/16, Meta DINOv3 License).")
                         .font(.caption)
-                    Text("Click any point in the picture to highlight patches with similar visual features as you move. Turn on Trails for a fading wake, or Particles to swarm over a clicked region. Press R to refit colours, Esc to clear.")
+                    Text("Click any point in the picture to highlight patches with similar visual features as you move. Turn on Trails (with tint and decay controls) for a fading wake, or Particles to swarm over a clicked region. Press ⌘Z to undo, R to refit colours, Esc to clear.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Text("All inference runs locally on this Mac. No video or images are recorded or sent anywhere.")
@@ -202,7 +322,7 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                 }
                 .padding(14)
-                .frame(width: 300)
+                .frame(width: 320)
             }
         }
         .padding(.horizontal, 14)

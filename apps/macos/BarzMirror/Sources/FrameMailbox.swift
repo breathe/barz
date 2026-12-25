@@ -44,6 +44,128 @@ struct OverlaySnapshot {
     let featureChange: [UInt8]
 }
 
+enum MirrorTargetKind: UInt32, Equatable {
+    case none = 0
+    case currentClick = 1
+    case detected = 2
+}
+
+enum MirrorTintKind: UInt32, CaseIterable, Identifiable, Equatable {
+    case semantic = 0
+    case gold = 1
+    case cyan = 2
+    case magenta = 3
+    case white = 4
+
+    var id: UInt32 { rawValue }
+
+    var label: String {
+        switch self {
+        case .semantic: return "Semantic"
+        case .gold: return "Gold"
+        case .cyan: return "Cyan"
+        case .magenta: return "Magenta"
+        case .white: return "White"
+        }
+    }
+
+    /// Reads the authoritative RGB palette from Rust (`barz_mirror_tint_rgb`), encoding `.w = 1`
+    /// when a named tint overrides semantic colour and `.w = 0` for `.semantic`.
+    func shaderVec4() -> SIMD4<Float> {
+        var r: Float = 0
+        var g: Float = 0
+        var b: Float = 0
+        if barz_mirror_tint_rgb(rawValue, &r, &g, &b) {
+            return SIMD4<Float>(r, g, b, 1.0)
+        }
+        return SIMD4<Float>(0, 0, 0, 0)
+    }
+}
+
+/// Immutable snapshot of Rust's `VisualProgram` (the single source of truth for all mirror
+/// settings), carrying the applied `controlRevision` and undo availability.
+struct MirrorProgramSnapshot: Equatable {
+    var controlRevision: UInt64 = 1
+    var viewMode: MirrorViewMode = .overlay
+    var blend: Float = 0.55
+    var smoothing: Bool = false
+    var targetKind: MirrorTargetKind = .none
+    var dimBackground: Float = 0.70
+    var trailsEnabled: Bool = false
+    var trailsHalfLifeS: Float = 0.35
+    var trailsIntensity: Float = 0.88
+    var trailsTint: MirrorTintKind = .semantic
+    var particlesEnabled: Bool = false
+    var particlesTint: MirrorTintKind = .semantic
+    var canUndo: Bool = false
+    var undoDepth: UInt32 = 0
+
+    static let defaults = MirrorProgramSnapshot()
+
+    init() {}
+
+    init(raw: BarzMirrorProgram) {
+        self.controlRevision = raw.control_revision
+        self.viewMode = MirrorViewMode(rawValue: raw.view_mode) ?? .overlay
+        self.blend = raw.blend
+        self.smoothing = raw.smoothing
+        self.targetKind = MirrorTargetKind(rawValue: raw.target_kind) ?? .none
+        self.dimBackground = raw.dim_background
+        self.trailsEnabled = raw.trails_enabled
+        self.trailsHalfLifeS = raw.trails_half_life_s
+        self.trailsIntensity = raw.trails_intensity
+        self.trailsTint = MirrorTintKind(rawValue: raw.trails_tint) ?? .semantic
+        self.particlesEnabled = raw.particles_enabled
+        self.particlesTint = MirrorTintKind(rawValue: raw.particles_tint) ?? .semantic
+        self.canUndo = raw.can_undo
+        self.undoDepth = raw.undo_depth
+    }
+
+    /// Honest status summary built strictly from applied Rust program state + system Reduce Motion.
+    func statusSummary(reduceMotion: Bool) -> String {
+        var parts: [String] = []
+        switch viewMode {
+        case .overlay:
+            parts.append("Overlay \(Int((blend * 100.0).rounded()))%")
+        case .semantic:
+            parts.append("Semantic")
+        case .camera:
+            parts.append("Camera")
+        }
+        if targetKind == .currentClick {
+            parts.append("Click active")
+        } else if targetKind == .detected {
+            parts.append("Region active")
+        }
+        if viewMode == .camera && (trailsEnabled || particlesEnabled) {
+            parts.append("Effects hidden (Camera)")
+        } else if reduceMotion && (trailsEnabled || particlesEnabled) {
+            if trailsEnabled && particlesEnabled {
+                parts.append("Trails & Particles paused (Reduce Motion)")
+            } else if trailsEnabled {
+                parts.append("Trails paused (Reduce Motion)")
+            } else {
+                parts.append("Particles paused (Reduce Motion)")
+            }
+        } else {
+            if trailsEnabled {
+                parts.append(String(format: "Trails (%@, %.2fs)", trailsTint.label.lowercased(), trailsHalfLifeS))
+            }
+            if particlesEnabled {
+                if targetKind == .none {
+                    parts.append("Particles (\(particlesTint.label.lowercased()), click to activate)")
+                } else {
+                    parts.append("Particles (\(particlesTint.label.lowercased()))")
+                }
+            }
+        }
+        if smoothing {
+            parts.append("Smooth")
+        }
+        return parts.joined(separator: "  ·  ")
+    }
+}
+
 /// Bounded capacity-1 latest-frame mailbox.
 ///
 /// Overwrites any unconsumed waiting frame immediately so the inference worker always runs on
@@ -204,16 +326,14 @@ final class DedicatedWorkerThread: @unchecked Sendable {
         cond.unlock()
     }
 
-    func sync<T>(_ work: () -> T) -> T {
+    func sync<T>(_ work: @escaping () -> T) -> T {
         let sem = DispatchSemaphore(value: 0)
         var result: T!
-        withoutActuallyEscaping(work) { escaping in
-            async {
-                result = escaping()
-                sem.signal()
-            }
-            sem.wait()
+        async {
+            result = work()
+            sem.signal()
         }
+        sem.wait()
         return result
     }
 

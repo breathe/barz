@@ -6,6 +6,9 @@
 //! features even when the worker is 1–3 frames ahead, applying the query immediately to the
 //! newest overlay, while clicks older than the ring are explicitly refused as stale.
 
+use crate::program::{
+    CoalesceField, MAX_UNDO_HISTORY, ProgramError, ProgramUndoEntry, TargetKind, VisualProgram, VisualProgramPatch,
+};
 use crate::state::{
     EmaBuffer, FEATURE_CHANGE_TARGET_GAP_NS, MAX_FEATURE_CHANGE_GAP_NS, Overlay, SelectOutcome, TARGET_PATCHES,
     feature_change_map_to_u8, has_usable_basis_variance, patch_center_uv, project_to_rgb_with_ema,
@@ -16,10 +19,14 @@ use barz_track::dinov3::mlx::{Dinov3Mlx, Dtype, GpuBasis};
 use barz_track::dinov3::{Error, Features, Result, Rgb8, pack_patches, preprocess};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Bounded GPU feature ring capacity (4 frames × ~1,032 × 384 × 4 B ≈ 6.3 MiB total).
 pub const FEATURE_RING_CAPACITY: usize = 4;
+
+/// Time window within which repeated edits to the same single scalar control (such as dragging
+/// Blend or adjusting Decay from the keyboard) coalesce into one Undo entry.
+pub const UNDO_COALESCE_WINDOW: Duration = Duration::from_secs(1);
 
 fn runtime(e: barz_mlx::Error) -> Error {
     Error::Runtime(e.to_string())
@@ -57,11 +64,17 @@ pub struct MirrorEngine {
     selected_uv: Option<(f32, f32)>,
     color_ema: EmaBuffer,
     sim_ema: EmaBuffer,
-    trails_enabled: bool,
+    program: VisualProgram,
+    reduce_motion: bool,
     effect_generation: u64,
+    control_revision: u64,
+    undo_stack: Vec<ProgramUndoEntry<Array>>,
+    last_coalesce: Option<(CoalesceField, Instant)>,
     ring: VecDeque<CachedGrid>,
     last_overlay: Option<Overlay>,
     target_patches: usize,
+    #[cfg(test)]
+    fail_next_overlay_rebuild: std::cell::Cell<bool>,
 }
 
 impl MirrorEngine {
@@ -83,11 +96,17 @@ impl MirrorEngine {
             selected_uv: None,
             color_ema: EmaBuffer::new(),
             sim_ema: EmaBuffer::new(),
-            trails_enabled: false,
+            program: VisualProgram::default(),
+            reduce_motion: false,
             effect_generation: 1,
+            control_revision: 1,
+            undo_stack: Vec::with_capacity(MAX_UNDO_HISTORY),
+            last_coalesce: None,
             ring: VecDeque::with_capacity(FEATURE_RING_CAPACITY),
             last_overlay: None,
             target_patches,
+            #[cfg(test)]
+            fail_next_overlay_rebuild: std::cell::Cell::new(false),
         }
     }
 
@@ -103,26 +122,53 @@ impl MirrorEngine {
         self.last_overlay.as_ref()
     }
 
+    pub fn program(&self) -> &VisualProgram {
+        &self.program
+    }
+
+    pub fn control_revision(&self) -> u64 {
+        self.control_revision
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
+    /// Suppresses unselected `1 - cos` GPU feature-change computation while macOS Reduce Motion
+    /// is active, without mutating `self.program.trails_enabled`.
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        self.reduce_motion = reduce_motion;
+    }
+
+    fn push_undo_snapshot(&mut self) {
+        if self.undo_stack.len() == MAX_UNDO_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(ProgramUndoEntry {
+            program: self.program.clone(),
+            query: self.query.clone(),
+            selected_patch: self.selected_patch,
+            selected_uv: self.selected_uv,
+        });
+    }
+
     /// Clears the locked semantic colour basis, resets colour EMA history, and bumps
-    /// `effect_generation` so the renderer clears trail/particle history atomically when the
-    /// next frame with the new palette is published.
+    /// `effect_generation` and `control_revision` so the renderer clears trail/particle history
+    /// atomically when the next frame with the new palette is published.
     pub fn reset_basis(&mut self) {
         self.basis = None;
         self.color_ema.clear();
+        self.last_coalesce = None;
         self.effect_generation = self.effect_generation.wrapping_add(1).max(1);
-    }
-
-    /// Enables or disables temporal EMA smoothing (off by default; `alpha = 0.4` when on).
-    /// Always starts from empty history on any state change.
-    pub fn set_smoothing(&mut self, enabled: bool) {
-        self.color_ema.set_enabled(enabled);
-        self.sim_ema.set_enabled(enabled);
-    }
-
-    /// Enables or disables GPU feature-change (`1 - cos`) computation for unselected trails.
-    /// Off by default so disabled trails incur zero extra GPU ops or readback.
-    pub fn set_trails(&mut self, enabled: bool) {
-        self.trails_enabled = enabled;
+        self.control_revision = self.control_revision.wrapping_add(1).max(1);
     }
 
     /// Runs one frame through DINOv3, updating the cached GPU patch grid and returning the
@@ -203,7 +249,7 @@ impl MirrorEngine {
         // `MAX_FEATURE_CHANGE_GAP_NS`. Picks the ring entry closest to ~100 ms back (about 3
         // frames at 30 Hz) so ordinary slow movement clears the 0.10 sensor-noise floor without
         // lowering the floor, while stopping at any grid/transpose change or >500 ms pause.
-        let prev_for_change = if self.trails_enabled && self.query.is_none() {
+        let prev_for_change = if self.program.trails_enabled && !self.reduce_motion && self.query.is_none() {
             self.ring
                 .iter()
                 .rev()
@@ -390,38 +436,51 @@ impl MirrorEngine {
         barz_mlx::eval(&[&query, &sim]).map_err(runtime)?;
         let sim_vals = self.encoder.read_f32(&sim)?;
 
+        let selected_uv = patch_center_uv(py, px, clicked.height_patches, clicked.width_patches);
+        let latest_frame_id = latest.frame_id;
+        let latest_capture_ns = latest.capture_ns;
+        let latest_src_width = latest.src_width;
+        let latest_src_height = latest.src_height;
+        let latest_hp = latest.height_patches;
+        let latest_wp = latest.width_patches;
+        let latest_mirrored = latest.mirrored;
+        let latest_basis_ready = latest.basis_ready;
+        let latest_model_ms = latest.model_ms;
+        let latest_rgb = latest.rgb.clone();
+
+        self.push_undo_snapshot();
+        self.last_coalesce = None;
         self.query = Some(query);
         self.selected_patch = Some((py, px));
         // Compute normalized UV from the *clicked* grid's dimensions so the fading ring stays
         // accurately positioned and in-bounds even if `latest` has a different grid shape.
-        self.selected_uv = Some(patch_center_uv(py, px, clicked.height_patches, clicked.width_patches));
+        self.selected_uv = Some(selected_uv);
         // A new query always restarts similarity smoothing and effect history atomically.
         self.sim_ema.clear();
         self.effect_generation = self.effect_generation.wrapping_add(1).max(1);
-        let smoothed = self
-            .sim_ema
-            .apply(&sim_vals, (latest.height_patches, latest.width_patches));
-        let (sim_bytes, peak_patch, peak_sim) =
-            similarity_map_to_u8(&smoothed, latest.height_patches, latest.width_patches);
+        self.control_revision = self.control_revision.wrapping_add(1).max(1);
+        self.program.target_kind = TargetKind::CurrentClick;
+        let smoothed = self.sim_ema.apply(&sim_vals, (latest_hp, latest_wp));
+        let (sim_bytes, peak_patch, peak_sim) = similarity_map_to_u8(&smoothed, latest_hp, latest_wp);
 
         let overlay = Overlay {
-            frame_id: latest.frame_id,
-            capture_ns: latest.capture_ns,
+            frame_id: latest_frame_id,
+            capture_ns: latest_capture_ns,
             effect_generation: self.effect_generation,
-            src_width: latest.src_width,
-            src_height: latest.src_height,
-            height_patches: latest.height_patches,
-            width_patches: latest.width_patches,
-            mirrored: latest.mirrored,
-            basis_ready: latest.basis_ready,
+            src_width: latest_src_width,
+            src_height: latest_src_height,
+            height_patches: latest_hp,
+            width_patches: latest_wp,
+            mirrored: latest_mirrored,
+            basis_ready: latest_basis_ready,
             has_query: true,
             has_feature_change: false,
             selected_patch: self.selected_patch,
             selected_uv: self.selected_uv,
             peak_patch,
             peak_sim,
-            model_ms: latest.model_ms,
-            rgb: latest.rgb.clone(),
+            model_ms: latest_model_ms,
+            rgb: latest_rgb,
             similarity: sim_bytes,
             feature_change: Vec::new(),
         };
@@ -430,13 +489,22 @@ impl MirrorEngine {
     }
 
     /// Clears any active click selection, resets similarity EMA history, and bumps
-    /// `effect_generation` so the renderer clears effect history atomically on this overlay.
+    /// `effect_generation` and `control_revision` so the renderer clears effect history
+    /// atomically on this overlay. Records an undo snapshot so Clear Click can be undone,
+    /// while leaving `particles_enabled` intact so a subsequent click resumes particles.
     pub fn clear_selection(&mut self) -> Option<&Overlay> {
+        if self.query.is_none() && self.program.target_kind == TargetKind::None {
+            return self.last_overlay.as_ref();
+        }
+        self.push_undo_snapshot();
+        self.last_coalesce = None;
         self.query = None;
         self.selected_patch = None;
         self.selected_uv = None;
         self.sim_ema.clear();
         self.effect_generation = self.effect_generation.wrapping_add(1).max(1);
+        self.control_revision = self.control_revision.wrapping_add(1).max(1);
+        self.program.target_kind = TargetKind::None;
         let latest = self.ring.back()?;
         let overlay = Overlay {
             frame_id: latest.frame_id,
@@ -503,6 +571,226 @@ impl MirrorEngine {
         let f_fast = self.encoder.forward_nchw(&nchw_fast, target_height, target_width)?;
         let cmp = barz_track::dinov3::compare_tokens(&f_cpu.patches, &f_fast.patches, f_cpu.width)?;
         Ok((cmp.mean_cos, cmp.min_cos, cpu_pre_ms))
+    }
+
+    /// Atomically validates and applies `patch` onto the engine's [`VisualProgram`], bumping
+    /// `control_revision` and returning `(applied_revision, updated_overlay)`.
+    ///
+    /// When `record_undo` is `true`, the prior `(program, query, selected_patch, selected_uv)`
+    /// is pushed onto the bounded undo stack before committing. Consecutive edits to the same
+    /// single continuous scalar control within [`UNDO_COALESCE_WINDOW`] (with no other commit
+    /// in between) coalesce into one undo entry so dragging or keyboard-nudging a slider undoes
+    /// back to the pre-adjustment value in one step. On any validation or overlay rebuild error,
+    /// all engine state (including the undo stack) is left completely untouched.
+    pub fn apply_program_patch(
+        &mut self,
+        patch: &VisualProgramPatch,
+        record_undo: bool,
+    ) -> std::result::Result<(u64, Option<Overlay>), ProgramError> {
+        self.apply_program_patch_at(patch, record_undo, Instant::now())
+    }
+
+    fn apply_program_patch_at(
+        &mut self,
+        patch: &VisualProgramPatch,
+        record_undo: bool,
+        now: Instant,
+    ) -> std::result::Result<(u64, Option<Overlay>), ProgramError> {
+        let mut next_program = self.program.clone();
+        let _filled = next_program.apply_patch(patch, self.query.is_some(), false)?;
+        if next_program == self.program {
+            return Ok((self.control_revision, None));
+        }
+
+        let (next_query, next_patch, next_uv) = match next_program.target_kind {
+            TargetKind::None => (None, None, None),
+            TargetKind::CurrentClick | TargetKind::Detected => {
+                (self.query.clone(), self.selected_patch, self.selected_uv)
+            }
+        };
+        let query_changed = next_query.is_some() != self.query.is_some();
+        let effects_toggled = next_program.trails_enabled != self.program.trails_enabled
+            || next_program.particles_enabled != self.program.particles_enabled;
+        let smoothing_changed = next_program.smoothing != self.program.smoothing;
+        let next_effect_gen = if query_changed || effects_toggled {
+            self.effect_generation.wrapping_add(1).max(1)
+        } else {
+            self.effect_generation
+        };
+
+        let needs_overlay_rebuild = query_changed || effects_toggled || smoothing_changed;
+        let rebuilt = if needs_overlay_rebuild {
+            Some(
+                self.build_candidate_overlay(
+                    next_query.as_ref(),
+                    next_program.smoothing,
+                    next_patch,
+                    next_uv,
+                    next_effect_gen,
+                )
+                .map_err(|e| ProgramError::Runtime(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+
+        // All fallible work succeeded: commit atomically.
+        let scalar_field = patch.single_scalar_field();
+        if record_undo {
+            let should_coalesce = matches!(
+                (scalar_field, self.last_coalesce),
+                (Some(f), Some((prev_f, prev_at)))
+                    if f == prev_f
+                        && !self.undo_stack.is_empty()
+                        && now.saturating_duration_since(prev_at) <= UNDO_COALESCE_WINDOW
+            );
+            if !should_coalesce {
+                self.push_undo_snapshot();
+            }
+            self.last_coalesce = scalar_field.map(|f| (f, now));
+        } else {
+            self.last_coalesce = None;
+        }
+        self.program = next_program;
+        self.query = next_query;
+        self.selected_patch = next_patch;
+        self.selected_uv = next_uv;
+        if smoothing_changed {
+            self.color_ema.set_enabled(self.program.smoothing);
+        }
+        self.effect_generation = next_effect_gen;
+        self.control_revision = self.control_revision.wrapping_add(1).max(1);
+        let out_overlay = if let Some((candidate_overlay, candidate_sim_ema)) = rebuilt {
+            self.sim_ema = candidate_sim_ema;
+            if let Some(ov) = candidate_overlay {
+                self.last_overlay = Some(ov.clone());
+                Some(ov)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok((self.control_revision, out_overlay))
+    }
+
+    /// Undoes the last committed program or selection change atomically, restoring both the
+    /// prior [`VisualProgram`] and the exact prior DINOv3 query vector and click UV.
+    ///
+    /// Returns `Ok(None)` when the undo stack is empty, or `Ok(Some((applied_revision, overlay)))`
+    /// on success. On any rebuild error, nothing is mutated and the top undo entry stays on the
+    /// stack.
+    pub fn undo_program(&mut self) -> Result<Option<(u64, Option<Overlay>)>> {
+        let Some(prev) = self.undo_stack.last() else {
+            return Ok(None);
+        };
+        let next_effect_gen = self.effect_generation.wrapping_add(1).max(1);
+        let (candidate_overlay, candidate_sim_ema) = self.build_candidate_overlay(
+            prev.query.as_ref(),
+            prev.program.smoothing,
+            prev.selected_patch,
+            prev.selected_uv,
+            next_effect_gen,
+        )?;
+        let prev = self.undo_stack.pop().expect("checked above");
+        self.last_coalesce = None;
+        self.program = prev.program;
+        self.query = prev.query;
+        self.selected_patch = prev.selected_patch;
+        self.selected_uv = prev.selected_uv;
+        self.color_ema.set_enabled(self.program.smoothing);
+        self.sim_ema = candidate_sim_ema;
+        self.effect_generation = next_effect_gen;
+        self.control_revision = self.control_revision.wrapping_add(1).max(1);
+        let out_overlay = if let Some(ov) = candidate_overlay {
+            self.last_overlay = Some(ov.clone());
+            Some(ov)
+        } else {
+            None
+        };
+        Ok(Some((self.control_revision, out_overlay)))
+    }
+
+    /// Resets the visualization program back to [`VisualProgram::default`] and clears any active
+    /// query atomically, pushing the prior state onto `undo_stack` so Reset itself can be undone.
+    /// Returns `(applied_revision, updated_overlay)`.
+    pub fn reset_program(&mut self) -> Result<(u64, Option<Overlay>)> {
+        let next_program = VisualProgram::default();
+        if self.program == next_program && self.query.is_none() {
+            return Ok((self.control_revision, None));
+        }
+        let next_effect_gen = self.effect_generation.wrapping_add(1).max(1);
+        let (candidate_overlay, candidate_sim_ema) =
+            self.build_candidate_overlay(None, next_program.smoothing, None, None, next_effect_gen)?;
+        self.push_undo_snapshot();
+        self.last_coalesce = None;
+        self.program = next_program;
+        self.query = None;
+        self.selected_patch = None;
+        self.selected_uv = None;
+        self.color_ema.set_enabled(self.program.smoothing);
+        self.sim_ema = candidate_sim_ema;
+        self.effect_generation = next_effect_gen;
+        self.control_revision = self.control_revision.wrapping_add(1).max(1);
+        let out_overlay = if let Some(ov) = candidate_overlay {
+            self.last_overlay = Some(ov.clone());
+            Some(ov)
+        } else {
+            None
+        };
+        Ok((self.control_revision, out_overlay))
+    }
+
+    /// Computes a candidate overlay for the newest cached frame using a fresh similarity EMA
+    /// without mutating any field on `self`.
+    fn build_candidate_overlay(
+        &self,
+        next_query: Option<&Array>,
+        next_smoothing: bool,
+        next_selected_patch: Option<(usize, usize)>,
+        next_selected_uv: Option<(f32, f32)>,
+        next_effect_gen: u64,
+    ) -> Result<(Option<Overlay>, EmaBuffer)> {
+        #[cfg(test)]
+        if self.fail_next_overlay_rebuild.replace(false) {
+            return Err(Error::Runtime("injected overlay rebuild failure".into()));
+        }
+        let mut next_sim_ema = EmaBuffer::new();
+        next_sim_ema.set_enabled(next_smoothing);
+        let Some(latest) = self.ring.back() else {
+            return Ok((None, next_sim_ema));
+        };
+        let (sim_bytes, peak_patch, peak_sim) = if let Some(query) = next_query {
+            let sim = self.stream.matmul(&latest.patches_unit, query).map_err(runtime)?;
+            sim.eval().map_err(runtime)?;
+            let sim_vals = self.encoder.read_f32(&sim)?;
+            let smoothed = next_sim_ema.apply(&sim_vals, (latest.height_patches, latest.width_patches));
+            similarity_map_to_u8(&smoothed, latest.height_patches, latest.width_patches)
+        } else {
+            (Vec::new(), None, 0.0)
+        };
+        let overlay = Overlay {
+            frame_id: latest.frame_id,
+            capture_ns: latest.capture_ns,
+            effect_generation: next_effect_gen,
+            src_width: latest.src_width,
+            src_height: latest.src_height,
+            height_patches: latest.height_patches,
+            width_patches: latest.width_patches,
+            mirrored: latest.mirrored,
+            basis_ready: latest.basis_ready,
+            has_query: next_query.is_some(),
+            has_feature_change: false,
+            selected_patch: next_selected_patch,
+            selected_uv: next_selected_uv,
+            peak_patch,
+            peak_sim,
+            model_ms: latest.model_ms,
+            rgb: latest.rgb.clone(),
+            similarity: sim_bytes,
+            feature_change: Vec::new(),
+        };
+        Ok((Some(overlay), next_sim_ema))
     }
 }
 
@@ -717,7 +1005,15 @@ mod tests {
 
             // Turning smoothing on + resetting basis + clearing selection bump effect_generation.
             let gen_before = engine.last_overlay().unwrap().effect_generation;
-            engine.set_smoothing(true);
+            engine
+                .apply_program_patch(
+                    &VisualProgramPatch {
+                        smoothing: Some(true),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
             engine.reset_basis();
             let gen_after_reset = engine.effect_generation;
             assert!(gen_after_reset > gen_before);
@@ -788,7 +1084,15 @@ mod tests {
         assert!(!ov1.has_feature_change && ov1.feature_change.is_empty());
 
         // Turn trails ON -> identical frame produces all-zero feature_change (clamped floor).
-        engine.set_trails(true);
+        engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    trails_enabled: Some(true),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
         let ov_same = engine.step(3, 166_000_000, &wide_a, 80, 48, 80, 48, false).unwrap();
         assert!(ov_same.has_feature_change);
         assert_eq!(ov_same.feature_change.len(), 15);
@@ -833,7 +1137,15 @@ mod tests {
         assert!(!ov_gap.has_feature_change && ov_gap.feature_change.is_empty());
 
         // Exact-product 90° transpose (3, 5) -> (5, 3) suppresses feature_change AND resets EMA.
-        engine.set_smoothing(true);
+        engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    smoothing: Some(true),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
         let _ = engine.step(7, 800_000_000, &wide_a, 80, 48, 80, 48, false).unwrap();
         let tall = textured_rgb(80, 48, 7);
         let ov_trans = engine.step(8, 833_000_000, &tall, 48, 80, 48, 80, false).unwrap();
@@ -845,16 +1157,239 @@ mod tests {
         // Verify EMA reset on transpose: next step with smoothing OFF on the same tall frame must
         // match `ov_trans.rgb` exactly (proving `ov_trans` had zero stale blend from the wide frame).
         let rgb_trans = ov_trans.rgb.clone();
-        engine.set_smoothing(false);
+        engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    smoothing: Some(false),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
         let ov_tall_raw = engine.step(9, 866_000_000, &tall, 48, 80, 48, 80, false).unwrap();
         assert_eq!(rgb_trans, ov_tall_raw.rgb, "transpose must reset color EMA history");
 
         // Fresh engine with trails ON suppresses on the very first frame.
         let enc2 = Dinov3Mlx::load(&dir, Device::Gpu, Dtype::Float16).unwrap();
         let mut fresh = MirrorEngine::from_encoder(enc2, 15);
-        fresh.set_trails(true);
+        fresh
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    trails_enabled: Some(true),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
         let ov_first = fresh.step(1, 100_000_000, &wide_a, 80, 48, 80, 48, false).unwrap();
         assert!(!ov_first.has_feature_change && ov_first.feature_change.is_empty());
+
+        // Reduce Motion suppresses unselected feature_change even when program.trails_enabled is true.
+        fresh.set_reduce_motion(true);
+        let ov_rm = fresh.step(2, 133_000_000, &wide_b, 80, 48, 80, 48, false).unwrap();
+        assert!(
+            !ov_rm.has_feature_change && ov_rm.feature_change.is_empty(),
+            "Reduce Motion must suppress GPU feature_change computation"
+        );
+        assert!(fresh.program().trails_enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mirror_gpu_program_patch_undo_reset_and_rebuild_failure_atomicity() {
+        use crate::program::{TintKind, ViewMode};
+
+        let dir = write_synthetic_model_dir();
+        let enc = Dinov3Mlx::load(&dir, Device::Gpu, Dtype::Float16).unwrap();
+        let mut engine = MirrorEngine::from_encoder(enc, 12);
+
+        let frame1 = textured_rgb(48, 64, 17);
+        let ov1 = engine.step(1, 1_000_000, &frame1, 64, 48, 64, 48, false).unwrap();
+        let fid1 = ov1.frame_id;
+        assert_eq!(engine.control_revision(), 1);
+        assert!(!engine.can_undo());
+
+        // 1. Click top-left patch -> pushes undo, bumps revision, sets target_kind = CurrentClick.
+        let SelectOutcome::Applied(ov_click) = engine.select(fid1, 0.1, 0.1).unwrap() else {
+            panic!("click must apply");
+        };
+        let rev_after_click = engine.control_revision();
+        let sim_click = ov_click.similarity.clone();
+        assert!(rev_after_click > 1);
+        assert_eq!(engine.program().target_kind, TargetKind::CurrentClick);
+        assert!(engine.can_undo());
+
+        // 2. Hand patch: gold trails + longer half-life + lower blend -> returns applied revision.
+        let (rev_gold, ov_gold) = engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    blend: Some(0.25),
+                    trails_tint: Some(TintKind::Gold),
+                    trails_half_life_s: Some(1.2),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(rev_gold, engine.control_revision());
+        assert!(rev_gold > rev_after_click);
+        assert!(ov_gold.is_some());
+        assert!(engine.program().trails_enabled);
+        assert_eq!(engine.program().trails_tint, TintKind::Gold);
+        assert!((engine.program().blend - 0.25).abs() < 1e-6);
+
+        // 3. Injected rebuild failure during apply_program_patch (clearing target) leaves EVERYTHING untouched.
+        let prog_before_fail = engine.program().clone();
+        let rev_before_fail = engine.control_revision();
+        let depth_before_fail = engine.undo_depth();
+        engine.fail_next_overlay_rebuild.set(true);
+        let err = engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    target_kind: Some(TargetKind::None),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ProgramError::Runtime(_)));
+        assert_eq!(engine.program(), &prog_before_fail);
+        assert_eq!(engine.control_revision(), rev_before_fail);
+        assert_eq!(engine.undo_depth(), depth_before_fail);
+
+        // 4. Reset program clears target & restores defaults, and is itself undoable.
+        let (rev_reset, ov_reset) = engine.reset_program().unwrap();
+        assert_eq!(rev_reset, engine.control_revision());
+        assert!(rev_reset > rev_before_fail);
+        assert_eq!(engine.program(), &VisualProgram::default());
+        assert!(!ov_reset.unwrap().has_query);
+
+        // Injected rebuild failure during undo leaves reset state & undo stack untouched.
+        let depth_pre_undo_fail = engine.undo_depth();
+        engine.fail_next_overlay_rebuild.set(true);
+        assert!(engine.undo_program().is_err());
+        assert_eq!(engine.program(), &VisualProgram::default());
+        assert_eq!(engine.undo_depth(), depth_pre_undo_fail);
+
+        // 5. Undo after reset restores BOTH the gold-trails program AND the exact prior query!
+        let (rev_undo1, ov_undo1) = engine.undo_program().unwrap().expect("undo must succeed");
+        assert_eq!(rev_undo1, engine.control_revision());
+        assert_eq!(engine.program(), &prog_before_fail);
+        let ov_undo1 = ov_undo1.expect("overlay rebuilt");
+        assert!(ov_undo1.has_query);
+        assert_eq!(ov_undo1.similarity, sim_click);
+
+        // 6. Second undo reverts gold-trails patch back to plain click state.
+        let (rev_undo2, _) = engine.undo_program().unwrap().expect("second undo");
+        assert!(rev_undo2 > rev_undo1);
+        assert!(!engine.program().trails_enabled);
+        assert_eq!(engine.program().view_mode, ViewMode::Overlay);
+        assert_eq!(engine.program().target_kind, TargetKind::CurrentClick);
+
+        // 7. Third undo reverts the initial click back to unselected default.
+        let (_, ov_undo3) = engine.undo_program().unwrap().expect("third undo");
+        assert_eq!(engine.program(), &VisualProgram::default());
+        assert!(!ov_undo3.unwrap().has_query);
+        assert!(!engine.can_undo());
+
+        // 8. Particles armed before click -> tint -> smooth -> click -> Esc (clear_selection)
+        //    keeps Particles armed -> new click brings particles right back!
+        engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    particles_enabled: Some(true),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    particles_tint: Some(TintKind::Cyan),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        engine
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    smoothing: Some(true),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(engine.program().particles_enabled);
+        assert_eq!(engine.program().particles_tint, TintKind::Cyan);
+        assert!(engine.program().smoothing);
+        let SelectOutcome::Applied(ov_c1) = engine.select(fid1, 0.2, 0.2).unwrap() else {
+            panic!("click after arming particles must apply");
+        };
+        assert!(ov_c1.has_query && engine.program().particles_enabled);
+        let ov_cleared = engine.clear_selection().expect("clear_selection overlay");
+        assert!(!ov_cleared.has_query);
+        assert_eq!(engine.program().target_kind, TargetKind::None);
+        assert!(
+            engine.program().particles_enabled,
+            "Esc / clear_selection must keep particles_enabled ticked"
+        );
+        let SelectOutcome::Applied(ov_c2) = engine.select(fid1, 0.8, 0.8).unwrap() else {
+            panic!("new click after Esc must apply");
+        };
+        assert!(ov_c2.has_query && engine.program().particles_enabled);
+
+        // 9. Rust-side slider undo coalescing: no-op first value + rapid moves within 1 s coalesce
+        //    to one undo entry; pause > 1 s or interleaved edit creates a separate undo entry.
+        engine.reset_program().unwrap();
+        let depth0 = engine.undo_depth();
+        let t0 = Instant::now();
+        // First value equals current default (0.55) -> no-op, must not spend or break coalescing!
+        engine
+            .apply_program_patch_at(
+                &VisualProgramPatch {
+                    blend: Some(0.55),
+                    ..Default::default()
+                },
+                true,
+                t0,
+            )
+            .unwrap();
+        assert_eq!(engine.undo_depth(), depth0);
+        // Rapid drag / keyboard nudges within 1 s -> 1 undo entry capturing 0.55.
+        for (i, b) in [0.50f32, 0.42, 0.30, 0.20].into_iter().enumerate() {
+            engine
+                .apply_program_patch_at(
+                    &VisualProgramPatch {
+                        blend: Some(b),
+                        ..Default::default()
+                    },
+                    true,
+                    t0 + Duration::from_millis(100 * (i as u64 + 1)),
+                )
+                .unwrap();
+        }
+        assert_eq!(engine.undo_depth(), depth0 + 1);
+        assert!((engine.program().blend - 0.20).abs() < 1e-6);
+        // Pause > 1 s -> next Blend edit pushes a second undo entry capturing 0.20.
+        engine
+            .apply_program_patch_at(
+                &VisualProgramPatch {
+                    blend: Some(0.85),
+                    ..Default::default()
+                },
+                true,
+                t0 + Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(engine.undo_depth(), depth0 + 2);
+        // First undo restores 0.20; second undo restores original 0.55!
+        engine.undo_program().unwrap();
+        assert!((engine.program().blend - 0.20).abs() < 1e-6);
+        engine.undo_program().unwrap();
+        assert!((engine.program().blend - 0.55).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -39,13 +39,14 @@ struct MirrorUniforms {
     var hasTrails: UInt32
     var trailIntensity: Float
     var hasChange: UInt32
-    var _pad0: UInt32 = 0
+    var dimBackground: Float
     var _pad1: UInt32 = 0
     var _pad2: UInt32 = 0
 }
 
-/// Layout-matched to `TrailUpdateUniforms` in `MirrorShaders.metal` (16 bytes).
+/// Layout-matched to `TrailUpdateUniforms` in `MirrorShaders.metal` (32 bytes, 16-byte aligned).
 struct TrailUpdateUniforms {
+    var trailTint: SIMD4<Float>
     var decay: Float
     var mode: UInt32
     var _pad0: UInt32 = 0
@@ -74,9 +75,10 @@ struct ParticleUpdateUniforms {
     var seedSalt: UInt32
 }
 
-/// Layout-matched to `ParticleDrawUniforms` in `MirrorShaders.metal` (32 bytes).
+/// Layout-matched to `ParticleDrawUniforms` in `MirrorShaders.metal` (48 bytes, 16-byte aligned).
 struct ParticleDrawUniforms {
     var drawRect: SIMD4<Float>
+    var particleTint: SIMD4<Float>
     var viewportSize: SIMD2<Float>
     var mirrored: UInt32
     var baseRadiusPx: Float
@@ -136,13 +138,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     static let particlePeakSimFloor: Float = 0.62
     static let particleMaxStepUV: Float = 0.025
 
-    // Render parameters updated from the main thread.
+    // Render parameters mirrored from Rust's applied `VisualProgram` (single source of truth).
     private let stateLock = NSLock()
-    private var _viewMode: MirrorViewMode = .overlay
-    private var _blend: Float = 0.55
-    private var _trailsEnabled: Bool = false
+    private var _program: MirrorProgramSnapshot = .defaults
+    private var _reduceMotion: Bool = false
     private var _trailsNeedReset: Bool = true
-    private var _particlesEnabled: Bool = false
     private var _particlesNeedReset: Bool = true
     private var _displayedMeta: DisplayedOverlayMeta?
     private var _clickTimeNs: UInt64 = 0
@@ -242,38 +242,38 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
-    var viewMode: MirrorViewMode {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _viewMode }
-        set { stateLock.lock(); _viewMode = newValue; stateLock.unlock() }
+    var program: MirrorProgramSnapshot {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _program
     }
 
-    var blend: Float {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _blend }
-        set { stateLock.lock(); _blend = newValue; stateLock.unlock() }
-    }
-
-    var trailsEnabled: Bool {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _trailsEnabled }
+    var reduceMotion: Bool {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _reduceMotion }
         set {
             stateLock.lock()
-            if _trailsEnabled != newValue {
-                _trailsEnabled = newValue
-                _trailsNeedReset = true
-            }
+            let oldTrails = _program.trailsEnabled && !_reduceMotion
+            let oldParticles = _program.particlesEnabled && !_reduceMotion
+            _reduceMotion = newValue
+            let newTrails = _program.trailsEnabled && !_reduceMotion
+            let newParticles = _program.particlesEnabled && !_reduceMotion
+            if oldTrails != newTrails { _trailsNeedReset = true }
+            if oldParticles != newParticles { _particlesNeedReset = true }
             stateLock.unlock()
         }
     }
 
-    var particlesEnabled: Bool {
-        get { stateLock.lock(); defer { stateLock.unlock() }; return _particlesEnabled }
-        set {
-            stateLock.lock()
-            if _particlesEnabled != newValue {
-                _particlesEnabled = newValue
-                _particlesNeedReset = true
-            }
-            stateLock.unlock()
-        }
+    /// Publishes an applied Rust `VisualProgram` snapshot to the Metal renderer atomically.
+    func applyProgram(_ next: MirrorProgramSnapshot) {
+        stateLock.lock()
+        let oldTrails = _program.trailsEnabled && !_reduceMotion
+        let oldParticles = _program.particlesEnabled && !_reduceMotion
+        _program = next
+        let newTrails = _program.trailsEnabled && !_reduceMotion
+        let newParticles = _program.particlesEnabled && !_reduceMotion
+        if oldTrails != newTrails { _trailsNeedReset = true }
+        if oldParticles != newParticles { _particlesNeedReset = true }
+        stateLock.unlock()
     }
 
     /// Test-only helper to start an independent `--selftest` trail sub-check from a blank slate
@@ -621,6 +621,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             }
             CVMetalTextureCacheFlush(cache, 0)
         }
+        let curProg = self.program
         // `cvMetalTex` is retained inside `cmd.addCompletedHandler` until GPU completion.
         _ = encodeDraw(
             renderPassDescriptor: rpd,
@@ -633,8 +634,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             cameraHeight: frame?.srcHeight ?? overlay?.srcHeight ?? 1,
             mirrored: frame?.mirrored ?? overlay?.mirrored ?? true,
             overlay: overlay,
-            viewMode: self.viewMode,
-            blend: self.blend,
+            program: curProg,
             ringAlpha: currentRingAlpha(nowNs: nowNs),
             nowNs: nowNs,
             waitUntilCompleted: false
@@ -644,12 +644,15 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     /// Runs the exact same Metal Catmull-Rom shader offscreen into a `bgra8Unorm` texture and
     /// optionally reads back a `CGImage` (for `--selftest --snapshot`).
     /// Returns `(submitted, image)` so callers never count aborted draws.
+    ///
+    /// When `viewMode` or `blend` are omitted, uses the renderer's currently applied Rust
+    /// `VisualProgram` directly.
     @discardableResult
     func renderOffscreen(
         cameraBuffer: CVPixelBuffer,
         overlay: OverlaySnapshot,
-        viewMode: MirrorViewMode,
-        blend: Float,
+        viewMode: MirrorViewMode? = nil,
+        blend: Float? = nil,
         outputWidth: Int,
         outputHeight: Int,
         readbackImage: Bool,
@@ -720,6 +723,10 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             CVMetalTextureCacheFlush(cache, 0)
         }
 
+        var effProgram = self.program
+        if let vm = viewMode { effProgram.viewMode = vm }
+        if let b = blend { effProgram.blend = b }
+
         let submitted = encodeDraw(
             renderPassDescriptor: rpd,
             drawable: nil,
@@ -731,8 +738,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             cameraHeight: overlay.srcHeight,
             mirrored: overlay.mirrored,
             overlay: overlay,
-            viewMode: viewMode,
-            blend: blend,
+            program: effProgram,
             ringAlpha: ringAlpha,
             nowNs: nowNs,
             waitUntilCompleted: readbackImage
@@ -808,8 +814,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         cameraHeight: Int,
         mirrored: Bool,
         overlay: OverlaySnapshot?,
-        viewMode: MirrorViewMode,
-        blend: Float,
+        program: MirrorProgramSnapshot,
         ringAlpha: Float,
         nowNs: UInt64,
         waitUntilCompleted: Bool
@@ -834,13 +839,20 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         let gridKey: String? = overlay.map { "\($0.heightPatches)x\($0.widthPatches)" }
 
         stateLock.lock()
-        let trailsOn = _trailsEnabled
+        let reduceMotionActive = _reduceMotion
         let needReset = _trailsNeedReset
         _trailsNeedReset = false
-        let particlesOn = _particlesEnabled
         let needParticleReset = _particlesNeedReset
         _particlesNeedReset = false
         stateLock.unlock()
+
+        let viewMode = program.viewMode
+        let blend = program.blend
+        let trailsOn = program.trailsEnabled && !reduceMotionActive
+        let particlesOn = program.particlesEnabled && !reduceMotionActive
+        let trailHalfLifeSec = max(0.10, Double(program.trailsHalfLifeS))
+        let trailTintVec = program.trailsTint.shaderVec4()
+        let particleTintVec = program.particlesTint.shaderVec4()
 
         guard let cmd = commandQueue.makeCommandBuffer() else {
             stateLock.lock()
@@ -876,7 +888,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                 lastTrailGeneration = ov.effectGeneration
             } else {
                 let dtClamped = min(rawDtSec, 0.05)
-                decay = dtClamped > 0.0 ? Float(exp2(-dtClamped / Self.trailHalfLifeSec)) : 1.0
+                decay = dtClamped > 0.0 ? Float(exp2(-dtClamped / trailHalfLifeSec)) : 1.0
             }
             lastTrailTickNs = nowNs
 
@@ -898,7 +910,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             let readTex = trailReadIsA ? texA : texB
             let writeTex = trailReadIsA ? texB : texA
             if let cenc = cmd.makeComputeCommandEncoder() {
-                var tu = TrailUpdateUniforms(decay: decay, mode: mode)
+                var tu = TrailUpdateUniforms(trailTint: trailTintVec, decay: decay, mode: mode)
                 cenc.setComputePipelineState(trailPipeline)
                 cenc.setBytes(&tu, length: MemoryLayout<TrailUpdateUniforms>.stride, index: 0)
                 cenc.setTexture(readTex, index: 0)
@@ -990,8 +1002,9 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             hasQuery: (overlay?.hasQuery == true && simTex != nil) ? 1 : 0,
             ringAlpha: ringAlpha,
             hasTrails: hasTrailsFlag,
-            trailIntensity: 0.88,
-            hasChange: (overlay?.hasFeatureChange == true && changeTex != nil) ? 1 : 0
+            trailIntensity: program.trailsIntensity,
+            hasChange: (overlay?.hasFeatureChange == true && changeTex != nil) ? 1 : 0,
+            dimBackground: program.dimBackground
         )
 
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else {
@@ -1014,6 +1027,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         if drawParticles, let pbuf = particleBuffer {
             var pdu = ParticleDrawUniforms(
                 drawRect: drawRect,
+                particleTint: particleTintVec,
                 viewportSize: SIMD2<Float>(Float(viewWidth), Float(viewHeight)),
                 mirrored: mirrored ? 1 : 0,
                 baseRadiusPx: max(3.0, Float(min(viewWidth, viewHeight)) * 0.0062)

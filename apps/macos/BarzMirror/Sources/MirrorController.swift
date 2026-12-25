@@ -118,31 +118,14 @@ func copyOverlay(_ raw: BarzMirrorOverlay, revision: UInt64) -> OverlaySnapshot 
 }
 
 /// Owns the camera capture session, bounded latest-frame mailbox, serial MLX inference worker,
-/// and Metal renderer. Never records video or images.
+/// and Metal renderer. Never records video or images. All visual settings live in Rust's
+/// `VisualProgram` as the single source of truth; Swift UI controls and the renderer reflect
+/// only the applied program snapshot returned by the worker.
 final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     @Published var phase: MirrorPhase = .loadingWeights
-    @Published var viewMode: MirrorViewMode = .overlay {
-        didSet { renderer?.viewMode = viewMode }
-    }
-    @Published var blend: Float = 0.55 {
-        didSet { renderer?.blend = blend }
-    }
-    /// Temporal smoothing is OFF by default; turning it on starts from empty history.
-    @Published var smoothingEnabled: Bool = false {
-        didSet { setSmoothingOnWorker(smoothingEnabled) }
-    }
-    /// Region-similarity / feature-change trails are OFF by default (zero extra GPU work while off)
-    /// and automatically paused whenever macOS Reduce Motion is enabled.
-    @Published var trailsEnabled: Bool = false {
-        didSet { applyEffectsState() }
-    }
-    /// Click-only region-attracted particles are OFF by default (zero extra GPU work while off or
-    /// unselected) and automatically paused whenever macOS Reduce Motion is enabled.
-    @Published var particlesEnabled: Bool = false {
-        didSet { applyEffectsState() }
-    }
+    @Published private(set) var program: MirrorProgramSnapshot = .defaults
     @Published private(set) var reduceMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-        didSet { applyEffectsState() }
+        didSet { syncReduceMotionState() }
     }
     @Published var hud = HudSnapshot()
     @Published var weightsPath: String?
@@ -186,6 +169,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             latestOverlaySlot: latestOverlaySlot
         )
         super.init()
+        self.renderer?.reduceMotion = self.reduceMotion
         reduceMotionObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
@@ -277,12 +261,17 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 return msg.isEmpty ? "Failed to open DINOv3 weights." : msg
             }
             self.handleBox.ptr = h
+            // Automated self-tests run deterministically with Reduce Motion off unless explicitly
+            // toggled via `setReduceMotionForSelfTest`.
+            barz_mirror_set_reduce_motion(h, false)
+            self.renderer?.reduceMotion = false
             self.overlayRevision = 0
             self.processedFrameCount = 0
             self.staleClickCount = 0
             self.modelMsStats.reset()
             self.vimageShrinkMsStats.reset()
             self.fullFrameWorkerMsStats.reset()
+            self.publishCurrentProgramFromWorker(h, forceReplace: true)
             return nil
         }
     }
@@ -387,8 +376,11 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 return
             }
             self.handleBox.ptr = h
+            let rm = self.renderer?.reduceMotion ?? false
+            barz_mirror_set_reduce_motion(h, rm)
             self.overlayRevision = 0
             self.modelMsStats.reset()
+            self.publishCurrentProgramFromWorker(h, forceReplace: true)
             DispatchQueue.main.async {
                 self.requestCameraAndStart()
             }
@@ -612,7 +604,31 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         latestOverlaySlot.set(snapshot)
     }
 
-    // MARK: - User Actions (all serialized onto `inferenceWorker`)
+    // MARK: - User Actions (all serialized onto `inferenceWorker` via Rust `VisualProgram`)
+
+    /// Reads the applied `BarzMirrorProgram` on `inferenceWorker` and publishes it to both the
+    /// Metal renderer (synchronously, preserving worker causal order) and SwiftUI (on main).
+    @discardableResult
+    private func publishAppliedProgram(_ raw: BarzMirrorProgram, forceReplace: Bool = false) -> MirrorProgramSnapshot {
+        let snap = MirrorProgramSnapshot(raw: raw)
+        renderer?.applyProgram(snap)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if forceReplace || snap.controlRevision >= self.program.controlRevision {
+                self.program = snap
+            }
+        }
+        return snap
+    }
+
+    @discardableResult
+    private func publishCurrentProgramFromWorker(_ handle: OpaquePointer, forceReplace: Bool = false) -> MirrorProgramSnapshot {
+        var rawProg = BarzMirrorProgram()
+        if barz_mirror_get_program(handle, &rawProg) {
+            return publishAppliedProgram(rawProg, forceReplace: forceReplace)
+        }
+        return .defaults
+    }
 
     func handleClick(viewX: Double, viewY: Double, viewWidth: Double, viewHeight: Double) {
         guard let meta = renderer?.displayedOverlayMeta else { return }
@@ -652,6 +668,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 let snap = copyOverlay(raw, revision: self.overlayRevision)
                 self.renderer?.noteClick()
                 self.latestOverlaySlot.set(snap)
+                self.publishCurrentProgramFromWorker(handle)
                 completion?(code, snap)
             } else {
                 if code == BARZ_MIRROR_SELECT_STALE_FRAME {
@@ -666,6 +683,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         inferenceWorker.async { [weak self] in
             guard let self = self, let handle = self.handleBox.ptr else { return }
             barz_mirror_reset_basis(handle)
+            self.publishCurrentProgramFromWorker(handle)
         }
     }
 
@@ -678,43 +696,301 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self.renderer?.clearClick()
                 self.latestOverlaySlot.set(copyOverlay(raw, revision: self.overlayRevision))
             }
+            self.publishCurrentProgramFromWorker(handle)
         }
     }
 
-    private func setSmoothingOnWorker(_ enabled: Bool) {
+    /// Applies a validated patch to Rust's `VisualProgram` on `inferenceWorker` and publishes the
+    /// resulting program (carrying its applied `controlRevision`) and any rebuilt overlay.
+    func applyProgramPatch(
+        recordUndo: Bool = true,
+        _ configure: @escaping (inout BarzMirrorProgramPatch) -> Void,
+        completion: ((MirrorProgramSnapshot?, String?) -> Void)? = nil
+    ) {
+        inferenceWorker.async { [weak self] in
+            guard let self = self, let handle = self.handleBox.ptr else {
+                completion?(nil, "mirror engine is not open")
+                return
+            }
+            var patch = BarzMirrorProgramPatch()
+            configure(&patch)
+            var rawProg = BarzMirrorProgram()
+            var rawOv = BarzMirrorOverlay()
+            var hasOv = false
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = barz_mirror_apply_program_patch(
+                handle, &patch, recordUndo, &rawProg, &rawOv, &hasOv, &errBuf, errBuf.count
+            )
+            if ok {
+                let snap = self.publishAppliedProgram(rawProg)
+                if hasOv {
+                    self.overlayRevision &+= 1
+                    let ovSnap = copyOverlay(rawOv, revision: self.overlayRevision)
+                    if !ovSnap.hasQuery {
+                        self.renderer?.clearClick()
+                    }
+                    self.latestOverlaySlot.set(ovSnap)
+                }
+                completion?(snap, nil)
+            } else {
+                let msg = String(cString: errBuf)
+                completion?(nil, msg.isEmpty ? "program patch rejected" : msg)
+            }
+        }
+    }
+
+    /// Atomically undoes the last program or selection change in Rust (restoring both settings
+    /// and any prior DINOv3 query vector) and publishes the applied state.
+    func undoProgram(completion: ((Bool, MirrorProgramSnapshot?, String?) -> Void)? = nil) {
+        inferenceWorker.async { [weak self] in
+            guard let self = self, let handle = self.handleBox.ptr else {
+                completion?(false, nil, "mirror engine is not open")
+                return
+            }
+            var rawProg = BarzMirrorProgram()
+            var rawOv = BarzMirrorOverlay()
+            var hasOv = false
+            var didUndo = false
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = barz_mirror_undo_program(
+                handle, &rawProg, &rawOv, &hasOv, &didUndo, &errBuf, errBuf.count
+            )
+            if ok {
+                let snap = self.publishAppliedProgram(rawProg)
+                if hasOv {
+                    self.overlayRevision &+= 1
+                    let ovSnap = copyOverlay(rawOv, revision: self.overlayRevision)
+                    if !ovSnap.hasQuery {
+                        self.renderer?.clearClick()
+                    }
+                    self.latestOverlaySlot.set(ovSnap)
+                }
+                completion?(didUndo, snap, nil)
+            } else {
+                let msg = String(cString: errBuf)
+                completion?(false, nil, msg.isEmpty ? "undo failed" : msg)
+            }
+        }
+    }
+
+    /// Atomically resets `VisualProgram` to defaults and clears any active selection (pushing the
+    /// prior state onto Rust's undo stack so Reset itself can be undone).
+    func resetProgram(completion: ((MirrorProgramSnapshot?, String?) -> Void)? = nil) {
+        inferenceWorker.async { [weak self] in
+            guard let self = self, let handle = self.handleBox.ptr else {
+                completion?(nil, "mirror engine is not open")
+                return
+            }
+            var rawProg = BarzMirrorProgram()
+            var rawOv = BarzMirrorOverlay()
+            var hasOv = false
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = barz_mirror_reset_program(
+                handle, &rawProg, &rawOv, &hasOv, &errBuf, errBuf.count
+            )
+            if ok {
+                let snap = self.publishAppliedProgram(rawProg)
+                if hasOv {
+                    self.overlayRevision &+= 1
+                    let ovSnap = copyOverlay(rawOv, revision: self.overlayRevision)
+                    self.renderer?.clearClick()
+                    self.latestOverlaySlot.set(ovSnap)
+                }
+                completion?(snap, nil)
+            } else {
+                let msg = String(cString: errBuf)
+                completion?(nil, msg.isEmpty ? "reset failed" : msg)
+            }
+        }
+    }
+
+    // Typed UI hand-control setters — every edit goes through Rust `VisualProgram`.
+
+    func setViewMode(_ mode: MirrorViewMode) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_view_mode = true
+            $0.view_mode = mode.rawValue
+        }
+    }
+
+    func setBlend(_ value: Float) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_blend = true
+            $0.blend = value
+        }
+    }
+
+    func setSmoothing(_ enabled: Bool) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_smoothing = true
+            $0.smoothing = enabled
+        }
+    }
+
+    func setTrailsEnabled(_ enabled: Bool) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_trails_enabled = true
+            $0.trails_enabled = enabled
+        }
+    }
+
+    func setTrailsTint(_ tint: MirrorTintKind) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_trails_tint = true
+            $0.trails_tint = tint.rawValue
+        }
+    }
+
+    func setTrailsHalfLife(_ halfLifeS: Float) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_trails_half_life_s = true
+            $0.trails_half_life_s = halfLifeS
+        }
+    }
+
+    func setParticlesEnabled(_ enabled: Bool) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_particles_enabled = true
+            $0.particles_enabled = enabled
+        }
+    }
+
+    func setParticlesTint(_ tint: MirrorTintKind) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_particles_tint = true
+            $0.particles_tint = tint.rawValue
+        }
+    }
+
+    private func syncReduceMotionState() {
+        let rm = reduceMotion
+        renderer?.reduceMotion = rm
         inferenceWorker.async { [weak self] in
             guard let self = self, let handle = self.handleBox.ptr else { return }
-            barz_mirror_set_smoothing(handle, enabled)
+            barz_mirror_set_reduce_motion(handle, rm)
         }
     }
 
-    private func applyEffectsState() {
-        let effectiveTrails = trailsEnabled && !reduceMotion
-        let effectiveParticles = particlesEnabled && !reduceMotion
-        renderer?.trailsEnabled = effectiveTrails
-        renderer?.particlesEnabled = effectiveParticles
-        setTrailsOnWorker(effectiveTrails)
+    // MARK: - Synchronous Self-Test Helpers (exact same Rust VisualProgram path as UI)
+
+    func applyProgramPatchSync(
+        recordUndo: Bool = true,
+        _ configure: (inout BarzMirrorProgramPatch) -> Void
+    ) -> (program: MirrorProgramSnapshot?, overlay: OverlaySnapshot?, error: String?) {
+        var patch = BarzMirrorProgramPatch()
+        configure(&patch)
+        return inferenceWorker.sync {
+            guard let handle = self.handleBox.ptr else {
+                return (nil, nil, "mirror engine is not open")
+            }
+            var rawProg = BarzMirrorProgram()
+            var rawOv = BarzMirrorOverlay()
+            var hasOv = false
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = barz_mirror_apply_program_patch(
+                handle, &patch, recordUndo, &rawProg, &rawOv, &hasOv, &errBuf, errBuf.count
+            )
+            guard ok else {
+                let msg = String(cString: errBuf)
+                return (nil, nil, msg.isEmpty ? "program patch rejected" : msg)
+            }
+            let snap = self.publishAppliedProgram(rawProg)
+            var ovSnap: OverlaySnapshot? = nil
+            if hasOv {
+                self.overlayRevision &+= 1
+                let copied = copyOverlay(rawOv, revision: self.overlayRevision)
+                if !copied.hasQuery {
+                    self.renderer?.clearClick()
+                }
+                self.latestOverlaySlot.set(copied)
+                ovSnap = copied
+            }
+            return (snap, ovSnap, nil)
+        }
     }
 
-    /// Synchronous trails setter for `--selftest` (bypasses system Reduce Motion so automated
-    /// self-tests always verify Trails deterministically).
+    func undoProgramSync() -> (didUndo: Bool, program: MirrorProgramSnapshot?, overlay: OverlaySnapshot?, error: String?) {
+        return inferenceWorker.sync {
+            guard let handle = self.handleBox.ptr else {
+                return (false, nil, nil, "mirror engine is not open")
+            }
+            var rawProg = BarzMirrorProgram()
+            var rawOv = BarzMirrorOverlay()
+            var hasOv = false
+            var didUndo = false
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = barz_mirror_undo_program(
+                handle, &rawProg, &rawOv, &hasOv, &didUndo, &errBuf, errBuf.count
+            )
+            guard ok else {
+                let msg = String(cString: errBuf)
+                return (false, nil, nil, msg.isEmpty ? "undo failed" : msg)
+            }
+            let snap = self.publishAppliedProgram(rawProg)
+            var ovSnap: OverlaySnapshot? = nil
+            if hasOv {
+                self.overlayRevision &+= 1
+                let copied = copyOverlay(rawOv, revision: self.overlayRevision)
+                if !copied.hasQuery {
+                    self.renderer?.clearClick()
+                }
+                self.latestOverlaySlot.set(copied)
+                ovSnap = copied
+            }
+            return (didUndo, snap, ovSnap, nil)
+        }
+    }
+
+    func resetProgramSync() -> (program: MirrorProgramSnapshot?, overlay: OverlaySnapshot?, error: String?) {
+        return inferenceWorker.sync {
+            guard let handle = self.handleBox.ptr else {
+                return (nil, nil, "mirror engine is not open")
+            }
+            var rawProg = BarzMirrorProgram()
+            var rawOv = BarzMirrorOverlay()
+            var hasOv = false
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let ok = barz_mirror_reset_program(
+                handle, &rawProg, &rawOv, &hasOv, &errBuf, errBuf.count
+            )
+            guard ok else {
+                let msg = String(cString: errBuf)
+                return (nil, nil, msg.isEmpty ? "reset failed" : msg)
+            }
+            let snap = self.publishAppliedProgram(rawProg)
+            var ovSnap: OverlaySnapshot? = nil
+            if hasOv {
+                self.overlayRevision &+= 1
+                let copied = copyOverlay(rawOv, revision: self.overlayRevision)
+                self.renderer?.clearClick()
+                self.latestOverlaySlot.set(copied)
+                ovSnap = copied
+            }
+            return (snap, ovSnap, nil)
+        }
+    }
+
+    /// Synchronous trails setter for `--selftest`, routed through Rust's `VisualProgram`.
     func setTrailsForSelfTest(_ enabled: Bool) {
-        renderer?.trailsEnabled = enabled
+        _ = applyProgramPatchSync(recordUndo: false) {
+            $0.has_trails_enabled = true
+            $0.trails_enabled = enabled
+        }
+    }
+
+    /// Synchronous particles setter for `--selftest`, routed through Rust's `VisualProgram`.
+    func setParticlesForSelfTest(_ enabled: Bool) {
+        _ = applyProgramPatchSync(recordUndo: false) {
+            $0.has_particles_enabled = true
+            $0.particles_enabled = enabled
+        }
+    }
+
+    func setReduceMotionForSelfTest(_ enabled: Bool) {
+        renderer?.reduceMotion = enabled
         inferenceWorker.sync {
             guard let handle = self.handleBox.ptr else { return }
-            barz_mirror_set_trails(handle, enabled)
-        }
-    }
-
-    /// Synchronous particles setter for `--selftest` (bypasses system Reduce Motion).
-    func setParticlesForSelfTest(_ enabled: Bool) {
-        renderer?.particlesEnabled = enabled
-    }
-
-    private func setTrailsOnWorker(_ enabled: Bool) {
-        inferenceWorker.async { [weak self] in
-            guard let self = self, let handle = self.handleBox.ptr else { return }
-            barz_mirror_set_trails(handle, enabled)
+            barz_mirror_set_reduce_motion(handle, enabled)
         }
     }
 

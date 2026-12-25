@@ -5,6 +5,7 @@
 //! whole workspace builds on Linux, iOS, and Android without pulling in MLX.
 
 use crate::memory;
+use crate::program::{TargetKind, TintKind, ViewMode};
 use crate::state::{DisplayTransform, FitMode, PATCH_SIZE, TARGET_PATCHES, target_pixel_size};
 use std::ffi::{CStr, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,6 +13,8 @@ use std::ptr;
 
 #[cfg(target_os = "macos")]
 use crate::engine::MirrorEngine;
+#[cfg(target_os = "macos")]
+use crate::program::VisualProgramPatch;
 #[cfg(target_os = "macos")]
 use crate::state::{Overlay, SelectOutcome};
 
@@ -23,6 +26,116 @@ pub const BARZ_MIRROR_SELECT_ERROR: i32 = -1;
 
 pub const BARZ_MIRROR_FIT: i32 = 0;
 pub const BARZ_MIRROR_FILL: i32 = 1;
+
+pub const BARZ_MIRROR_VIEW_OVERLAY: u32 = ViewMode::Overlay as u32;
+pub const BARZ_MIRROR_VIEW_SEMANTIC: u32 = ViewMode::Semantic as u32;
+pub const BARZ_MIRROR_VIEW_CAMERA: u32 = ViewMode::Camera as u32;
+
+pub const BARZ_MIRROR_TARGET_NONE: u32 = TargetKind::None as u32;
+pub const BARZ_MIRROR_TARGET_CURRENT_CLICK: u32 = TargetKind::CurrentClick as u32;
+pub const BARZ_MIRROR_TARGET_DETECTED: u32 = TargetKind::Detected as u32;
+
+pub const BARZ_MIRROR_TINT_SEMANTIC: u32 = TintKind::Semantic as u32;
+pub const BARZ_MIRROR_TINT_GOLD: u32 = TintKind::Gold as u32;
+pub const BARZ_MIRROR_TINT_CYAN: u32 = TintKind::Cyan as u32;
+pub const BARZ_MIRROR_TINT_MAGENTA: u32 = TintKind::Magenta as u32;
+pub const BARZ_MIRROR_TINT_WHITE: u32 = TintKind::White as u32;
+
+/// C-layout program snapshot matching `BarzMirrorProgram` in `include/barz_mirror.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BarzMirrorProgram {
+    pub control_revision: u64,
+    pub view_mode: u32,
+    pub blend: f32,
+    pub smoothing: bool,
+    pub target_kind: u32,
+    pub dim_background: f32,
+    pub trails_enabled: bool,
+    pub trails_half_life_s: f32,
+    pub trails_intensity: f32,
+    pub trails_tint: u32,
+    pub particles_enabled: bool,
+    pub particles_tint: u32,
+    pub can_undo: bool,
+    pub undo_depth: u32,
+}
+
+/// C-layout optional patch matching `BarzMirrorProgramPatch` in `include/barz_mirror.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BarzMirrorProgramPatch {
+    pub has_view_mode: bool,
+    pub view_mode: u32,
+    pub has_blend: bool,
+    pub blend: f32,
+    pub has_smoothing: bool,
+    pub smoothing: bool,
+    pub has_target_kind: bool,
+    pub target_kind: u32,
+    pub has_dim_background: bool,
+    pub dim_background: f32,
+    pub has_trails_enabled: bool,
+    pub trails_enabled: bool,
+    pub has_trails_half_life_s: bool,
+    pub trails_half_life_s: f32,
+    pub has_trails_intensity: bool,
+    pub trails_intensity: f32,
+    pub has_trails_tint: bool,
+    pub trails_tint: u32,
+    pub has_particles_enabled: bool,
+    pub particles_enabled: bool,
+    pub has_particles_tint: bool,
+    pub particles_tint: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl BarzMirrorProgramPatch {
+    fn to_rust(self) -> Result<VisualProgramPatch, String> {
+        let view_mode = if self.has_view_mode {
+            Some(ViewMode::from_u32(self.view_mode).ok_or_else(|| format!("invalid view_mode {}", self.view_mode))?)
+        } else {
+            None
+        };
+        let target_kind = if self.has_target_kind {
+            Some(
+                TargetKind::from_u32(self.target_kind)
+                    .ok_or_else(|| format!("invalid target_kind {}", self.target_kind))?,
+            )
+        } else {
+            None
+        };
+        let trails_tint = if self.has_trails_tint {
+            Some(
+                TintKind::from_u32(self.trails_tint)
+                    .ok_or_else(|| format!("invalid trails_tint {}", self.trails_tint))?,
+            )
+        } else {
+            None
+        };
+        let particles_tint = if self.has_particles_tint {
+            Some(
+                TintKind::from_u32(self.particles_tint)
+                    .ok_or_else(|| format!("invalid particles_tint {}", self.particles_tint))?,
+            )
+        } else {
+            None
+        };
+        Ok(VisualProgramPatch {
+            view_mode,
+            blend: self.has_blend.then_some(self.blend),
+            smoothing: self.has_smoothing.then_some(self.smoothing),
+            target_kind,
+            dim_background: self.has_dim_background.then_some(self.dim_background),
+            trails_enabled: self.has_trails_enabled.then_some(self.trails_enabled),
+            trails_half_life_s: self.has_trails_half_life_s.then_some(self.trails_half_life_s),
+            trails_intensity: self.has_trails_intensity.then_some(self.trails_intensity),
+            trails_tint,
+            particles_enabled: self.has_particles_enabled.then_some(self.particles_enabled),
+            particles_tint,
+        })
+    }
+}
 
 /// C-layout overlay descriptor matching `BarzMirrorOverlay` in `include/barz_mirror.h`.
 #[repr(C)]
@@ -73,6 +186,32 @@ fn write_error(err_buf: *mut c_char, err_cap: usize, msg: &str) {
         ptr::copy_nonoverlapping(bytes.as_ptr(), err_buf.cast::<u8>(), n);
         *err_buf.add(n) = 0;
     }
+}
+
+#[cfg(target_os = "macos")]
+fn fill_program(engine: &MirrorEngine, out: *mut BarzMirrorProgram) {
+    if out.is_null() {
+        return;
+    }
+    let p = engine.program();
+    let val = BarzMirrorProgram {
+        control_revision: engine.control_revision(),
+        view_mode: p.view_mode as u32,
+        blend: p.blend,
+        smoothing: p.smoothing,
+        target_kind: p.target_kind as u32,
+        dim_background: p.dim_background,
+        trails_enabled: p.trails_enabled,
+        trails_half_life_s: p.trails_half_life_s,
+        trails_intensity: p.trails_intensity,
+        trails_tint: p.trails_tint as u32,
+        particles_enabled: p.particles_enabled,
+        particles_tint: p.particles_tint as u32,
+        can_undo: engine.can_undo(),
+        undo_depth: engine.undo_depth() as u32,
+    };
+    // SAFETY: caller guarantees `out` is valid and aligned.
+    unsafe { out.write(val) };
 }
 
 #[cfg(target_os = "macos")]
@@ -406,35 +545,273 @@ pub unsafe extern "C" fn barz_mirror_reset_basis(mirror: *mut BarzMirror) {
     }));
 }
 
-/// Enables or disables temporal EMA smoothing (off by default), always clearing history.
+/// Writes the RGB colour in `[0, 1]^3` for `tint_kind` and returns `true` for named tints,
+/// or `false` for `BARZ_MIRROR_TINT_SEMANTIC` / unknown values.
 ///
 /// # Safety
-/// `mirror` is null or a live handle.
+/// `out_r`, `out_g`, and `out_b` must be null or valid writable pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn barz_mirror_set_smoothing(mirror: *mut BarzMirror, enabled: bool) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        #[cfg(target_os = "macos")]
-        if let Some(mirror) = unsafe { mirror.as_mut() } {
-            mirror.engine.set_smoothing(enabled);
+pub unsafe extern "C" fn barz_mirror_tint_rgb(
+    tint_kind: u32,
+    out_r: *mut f32,
+    out_g: *mut f32,
+    out_b: *mut f32,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some([r, g, b]) = TintKind::from_u32(tint_kind).and_then(TintKind::rgb) else {
+            return false;
+        };
+        if !out_r.is_null() {
+            unsafe { *out_r = r };
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (mirror, enabled);
-    }));
+        if !out_g.is_null() {
+            unsafe { *out_g = g };
+        }
+        if !out_b.is_null() {
+            unsafe { *out_b = b };
+        }
+        true
+    }))
+    .unwrap_or(false)
 }
 
-/// Enables or disables GPU feature-change (`1 - cos`) computation for unselected trails.
+/// Reads the currently applied [`VisualProgram`](crate::program::VisualProgram) snapshot.
+///
+/// # Safety
+/// `mirror` is a live handle; `out_program` is a valid writable pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_get_program(
+    mirror: *const BarzMirror,
+    out_program: *mut BarzMirrorProgram,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(mirror) = (unsafe { mirror.as_ref() }) else {
+                return false;
+            };
+            if out_program.is_null() {
+                return false;
+            }
+            fill_program(&mirror.engine, out_program);
+            true
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (mirror, out_program);
+            false
+        }
+    }))
+    .unwrap_or(false)
+}
+
+/// Atomically validates and applies `patch` onto the engine's `VisualProgram`.
+///
+/// # Safety
+/// `mirror` is a live handle; `patch` is non-null; output pointers are null or valid writable
+/// pointers; `err_buf` (if non-null) is writable for `err_cap` bytes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn barz_mirror_apply_program_patch(
+    mirror: *mut BarzMirror,
+    patch: *const BarzMirrorProgramPatch,
+    record_undo: bool,
+    out_program: *mut BarzMirrorProgram,
+    out_overlay: *mut BarzMirrorOverlay,
+    out_has_overlay: *mut bool,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_has_overlay.is_null() {
+            unsafe { *out_has_overlay = false };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(mirror) = (unsafe { mirror.as_mut() }) else {
+                write_error(err_buf, err_cap, "mirror handle is null");
+                return false;
+            };
+            let Some(raw_patch) = (unsafe { patch.as_ref() }) else {
+                write_error(err_buf, err_cap, "patch pointer is null");
+                return false;
+            };
+            let rust_patch = match raw_patch.to_rust() {
+                Ok(p) => p,
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
+                    return false;
+                }
+            };
+            match mirror.engine.apply_program_patch(&rust_patch, record_undo) {
+                Ok((_rev, ov_opt)) => {
+                    fill_program(&mirror.engine, out_program);
+                    if ov_opt.is_some()
+                        && let Some(ov) = mirror.engine.last_overlay()
+                    {
+                        fill_overlay(ov, out_overlay);
+                        if !out_has_overlay.is_null() {
+                            unsafe { *out_has_overlay = true };
+                        }
+                    }
+                    true
+                }
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e.to_string());
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (mirror, patch, record_undo, out_program, out_overlay);
+            write_error(err_buf, err_cap, "BarzMirror requires MLX on macOS");
+            false
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic in barz_mirror_apply_program_patch");
+        false
+    })
+}
+
+/// Atomically undoes the last program or selection change.
+///
+/// # Safety
+/// `mirror` is a live handle; output pointers are null or valid writable pointers; `err_buf`
+/// (if non-null) is writable for `err_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_undo_program(
+    mirror: *mut BarzMirror,
+    out_program: *mut BarzMirrorProgram,
+    out_overlay: *mut BarzMirrorOverlay,
+    out_has_overlay: *mut bool,
+    out_did_undo: *mut bool,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_has_overlay.is_null() {
+            unsafe { *out_has_overlay = false };
+        }
+        if !out_did_undo.is_null() {
+            unsafe { *out_did_undo = false };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(mirror) = (unsafe { mirror.as_mut() }) else {
+                write_error(err_buf, err_cap, "mirror handle is null");
+                return false;
+            };
+            match mirror.engine.undo_program() {
+                Ok(Some((_rev, ov_opt))) => {
+                    fill_program(&mirror.engine, out_program);
+                    if !out_did_undo.is_null() {
+                        unsafe { *out_did_undo = true };
+                    }
+                    if ov_opt.is_some()
+                        && let Some(ov) = mirror.engine.last_overlay()
+                    {
+                        fill_overlay(ov, out_overlay);
+                        if !out_has_overlay.is_null() {
+                            unsafe { *out_has_overlay = true };
+                        }
+                    }
+                    true
+                }
+                Ok(None) => {
+                    fill_program(&mirror.engine, out_program);
+                    true
+                }
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e.to_string());
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (mirror, out_program, out_overlay);
+            write_error(err_buf, err_cap, "BarzMirror requires MLX on macOS");
+            false
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic in barz_mirror_undo_program");
+        false
+    })
+}
+
+/// Atomically resets `VisualProgram` back to defaults and clears any active selection.
+///
+/// # Safety
+/// `mirror` is a live handle; output pointers are null or valid writable pointers; `err_buf`
+/// (if non-null) is writable for `err_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_reset_program(
+    mirror: *mut BarzMirror,
+    out_program: *mut BarzMirrorProgram,
+    out_overlay: *mut BarzMirrorOverlay,
+    out_has_overlay: *mut bool,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_has_overlay.is_null() {
+            unsafe { *out_has_overlay = false };
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Some(mirror) = (unsafe { mirror.as_mut() }) else {
+                write_error(err_buf, err_cap, "mirror handle is null");
+                return false;
+            };
+            match mirror.engine.reset_program() {
+                Ok((_rev, ov_opt)) => {
+                    fill_program(&mirror.engine, out_program);
+                    if ov_opt.is_some()
+                        && let Some(ov) = mirror.engine.last_overlay()
+                    {
+                        fill_overlay(ov, out_overlay);
+                        if !out_has_overlay.is_null() {
+                            unsafe { *out_has_overlay = true };
+                        }
+                    }
+                    true
+                }
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e.to_string());
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (mirror, out_program, out_overlay);
+            write_error(err_buf, err_cap, "BarzMirror requires MLX on macOS");
+            false
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic in barz_mirror_reset_program");
+        false
+    })
+}
+
+/// Informs the engine whether macOS Reduce Motion is active so unselected feature-change
+/// compute is skipped while paused without mutating `program.trails_enabled`.
 ///
 /// # Safety
 /// `mirror` is null or a live handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn barz_mirror_set_trails(mirror: *mut BarzMirror, enabled: bool) {
+pub unsafe extern "C" fn barz_mirror_set_reduce_motion(mirror: *mut BarzMirror, reduce_motion: bool) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         #[cfg(target_os = "macos")]
         if let Some(mirror) = unsafe { mirror.as_mut() } {
-            mirror.engine.set_trails(enabled);
+            mirror.engine.set_reduce_motion(reduce_motion);
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = (mirror, enabled);
+        let _ = (mirror, reduce_motion);
     }));
 }
 
@@ -529,8 +906,39 @@ mod tests {
         unsafe {
             barz_mirror_close(ptr::null_mut());
             barz_mirror_reset_basis(ptr::null_mut());
-            barz_mirror_set_smoothing(ptr::null_mut(), true);
-            barz_mirror_set_trails(ptr::null_mut(), true);
+            barz_mirror_set_reduce_motion(ptr::null_mut(), true);
+            assert!(!barz_mirror_get_program(ptr::null(), ptr::null_mut()));
+            assert!(!barz_mirror_apply_program_patch(
+                ptr::null_mut(),
+                ptr::null(),
+                true,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0
+            ));
+            assert!(!barz_mirror_undo_program(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0
+            ));
+            assert!(!barz_mirror_reset_program(
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0
+            ));
+            let (mut r, mut g, mut b) = (0.0f32, 0.0f32, 0.0f32);
+            assert!(!barz_mirror_tint_rgb(BARZ_MIRROR_TINT_SEMANTIC, &mut r, &mut g, &mut b));
+            assert!(barz_mirror_tint_rgb(BARZ_MIRROR_TINT_GOLD, &mut r, &mut g, &mut b));
+            assert!(r > 0.9 && g > 0.7 && b < 0.5);
             assert_eq!(
                 barz_mirror_select(ptr::null_mut(), 1, 0.5, 0.5, ptr::null_mut()),
                 BARZ_MIRROR_SELECT_ERROR

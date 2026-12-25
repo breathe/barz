@@ -26,12 +26,15 @@ struct MirrorUniforms {
     float trailIntensity;
     // 1 if current feature-change texture is bound (for wake attenuation in unselected trails).
     uint hasChange;
-    uint _pad0;
+    // Background brightness factor when a click/target selection is active, in [0.25, 1.0].
+    float dimBackground;
     uint _pad1;
     uint _pad2;
 };
 
 struct TrailUpdateUniforms {
+    // Optional RGB tint override in `.xyz`; `.w > 0.5` uses `.xyz`, else semantic colour.
+    float4 trailTint;
     // Frame-rate-independent exponential decay factor exp2(-dt / halfLife), or 0.0 to clear.
     float decay;
     // 0 = decay only (repeated/stalled/suppressed frame), 1 = inject similarity, 2 = inject feature_change.
@@ -144,7 +147,9 @@ kernel void trailUpdateKernel(
         }
         if (strength > 0.001) {
             float3 sem = sampleCatmullRom(semanticTex, uv).rgb;
-            float3 tint = mix(sem, float3(1.0, 0.96, 0.84), 0.30);
+            float3 tint = (u.trailTint.w > 0.5)
+                ? u.trailTint.rgb
+                : mix(sem, float3(1.0, 0.96, 0.84), 0.30);
             float3 srcColor = tint * strength;
             outVal = float4(max(prev.rgb, srcColor), max(prev.a, strength));
         }
@@ -183,10 +188,10 @@ fragment float4 mirrorFragment(
         float currentSim = 0.0;
         if (u.hasQuery != 0 && u.viewMode != 2) {
             currentSim = sampleCatmullRom(simTex, imgUV).r;
-            // Smoothstep highlight: gently dim non-matching regions (0.70) and light up matches.
+            // Smoothstep highlight: dim non-matching regions by `u.dimBackground` (default 0.70).
             float highlight = smoothstep(0.15, 0.85, currentSim);
             float3 glow = float3(1.0, 0.92, 0.35);
-            color = mix(color * 0.70, mix(color, glow, 0.50 * highlight), highlight);
+            color = mix(color * clamp(u.dimBackground, 0.25, 1.0), mix(color, glow, 0.50 * highlight), highlight);
 
             // Fading ring around the clicked patch center (fades out ~1 s after click).
             if (u.ringAlpha > 0.001) {
@@ -248,6 +253,8 @@ struct ParticleUpdateUniforms {
 
 struct ParticleDrawUniforms {
     float4 drawRect;
+    // Optional RGB tint override in `.xyz`; `.w > 0.5` uses `.xyz`, else semantic colour.
+    float4 particleTint;
     float2 viewportSize;
     uint mirrored;
     float baseRadiusPx;
@@ -473,10 +480,16 @@ vertex ParticleVertOut particleVertex(
     float radiusPx = u.baseRadiusPx * sizeScale * (0.65 + 0.35 * p.alpha);
     float2 ndcOffset = c * (2.0 * radiusPx / max(u.viewportSize, float2(1.0)));
 
-    // Keep most of each particle in the region's semantic colour (lifted slightly so darker
-    // hues stay crisp without burning out to white when particles overlap).
-    float3 sem = sampleCatmullRom(semanticTex, p.pos).rgb;
-    float3 bodyColor = clamp(mix(sem, max(sem, float3(0.22)) * 1.15, 0.35), 0.0, 0.88);
+    // Keep most of each particle in the region's semantic colour (or the active VisualProgram
+    // tint override), lifted/clamped cleanly so overlapping particles stay crisp without white
+    // burnout.
+    float3 bodyColor;
+    if (u.particleTint.w > 0.5) {
+        bodyColor = clamp(u.particleTint.rgb * 0.88, 0.0, 0.88);
+    } else {
+        float3 sem = sampleCatmullRom(semanticTex, p.pos).rgb;
+        bodyColor = clamp(mix(sem, max(sem, float3(0.22)) * 1.15, 0.35), 0.0, 0.88);
+    }
     out.position = float4(ndc + ndcOffset, 0.0, 1.0);
     out.quadUV = c;
     out.color = bodyColor;

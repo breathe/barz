@@ -1,0 +1,776 @@
+//! Typed visualization program state, patch validation, and undo history
+//! (`apps/mirror/core/src/program.rs`).
+//!
+//! Pure Rust with zero MLX, LiteRT, or camera dependencies so it compiles and tests on every
+//! platform (macOS, Linux, iOS, Android). Acts as the mirror application's single source of
+//! truth for all visual settings (view mode, blend, smoothing, target, background dim, trails,
+//! and particles); both hand controls and future chat tools mutate it exclusively through
+//! [`VisualProgram::apply_patch`].
+
+use std::fmt;
+
+/// Maximum number of undo entries retained in memory.
+pub const MAX_UNDO_HISTORY: usize = 10;
+
+/// Base view mode of the mirror display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ViewMode {
+    #[default]
+    Overlay = 0,
+    Semantic = 1,
+    Camera = 2,
+}
+
+impl ViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::Overlay => "overlay",
+            ViewMode::Semantic => "semantic",
+            ViewMode::Camera => "camera",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "overlay" => Some(ViewMode::Overlay),
+            "semantic" => Some(ViewMode::Semantic),
+            "camera" => Some(ViewMode::Camera),
+            _ => None,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(ViewMode::Overlay),
+            1 => Some(ViewMode::Semantic),
+            2 => Some(ViewMode::Camera),
+            _ => None,
+        }
+    }
+}
+
+/// How the active similarity target (if any) is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum TargetKind {
+    #[default]
+    None = 0,
+    CurrentClick = 1,
+    Detected = 2,
+}
+
+impl TargetKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TargetKind::None => "none",
+            TargetKind::CurrentClick => "current_click",
+            TargetKind::Detected => "detected",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(TargetKind::None),
+            "current_click" => Some(TargetKind::CurrentClick),
+            "detected" => Some(TargetKind::Detected),
+            _ => None,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(TargetKind::None),
+            1 => Some(TargetKind::CurrentClick),
+            2 => Some(TargetKind::Detected),
+            _ => None,
+        }
+    }
+}
+
+/// Effect tint palette shared by Trails and Particles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum TintKind {
+    #[default]
+    Semantic = 0,
+    Gold = 1,
+    Cyan = 2,
+    Magenta = 3,
+    White = 4,
+}
+
+impl TintKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TintKind::Semantic => "semantic",
+            TintKind::Gold => "gold",
+            TintKind::Cyan => "cyan",
+            TintKind::Magenta => "magenta",
+            TintKind::White => "white",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "semantic" => Some(TintKind::Semantic),
+            "gold" => Some(TintKind::Gold),
+            "cyan" => Some(TintKind::Cyan),
+            "magenta" => Some(TintKind::Magenta),
+            "white" => Some(TintKind::White),
+            _ => None,
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(TintKind::Semantic),
+            1 => Some(TintKind::Gold),
+            2 => Some(TintKind::Cyan),
+            3 => Some(TintKind::Magenta),
+            4 => Some(TintKind::White),
+            _ => None,
+        }
+    }
+
+    /// RGB colour in `[0, 1]^3`, or `None` for `Semantic` (use each patch's own PCA colour).
+    pub fn rgb(self) -> Option<[f32; 3]> {
+        match self {
+            TintKind::Semantic => None,
+            TintKind::Gold => Some([1.0, 0.84, 0.30]),
+            TintKind::Cyan => Some([0.32, 0.90, 1.0]),
+            TintKind::Magenta => Some([1.0, 0.36, 0.84]),
+            TintKind::White => Some([0.96, 0.96, 0.94]),
+        }
+    }
+}
+
+/// Typed visualization program: the mirror's single source of truth for display settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VisualProgram {
+    pub view_mode: ViewMode,
+    pub blend: f32,
+    pub smoothing: bool,
+    pub target_kind: TargetKind,
+    pub dim_background: f32,
+    pub trails_enabled: bool,
+    pub trails_half_life_s: f32,
+    pub trails_intensity: f32,
+    pub trails_tint: TintKind,
+    pub particles_enabled: bool,
+    pub particles_tint: TintKind,
+}
+
+impl Default for VisualProgram {
+    fn default() -> Self {
+        Self {
+            view_mode: ViewMode::Overlay,
+            blend: 0.55,
+            smoothing: false,
+            target_kind: TargetKind::None,
+            dim_background: 0.70,
+            trails_enabled: false,
+            trails_half_life_s: 0.35,
+            trails_intensity: 0.88,
+            trails_tint: TintKind::Semantic,
+            particles_enabled: false,
+            particles_tint: TintKind::Semantic,
+        }
+    }
+}
+
+impl VisualProgram {
+    /// Validates and applies `patch` onto a copy of `self`, auto-filling implied companion
+    /// settings:
+    /// - setting `trails_tint`, `trails_half_life_s`, or `trails_intensity` turns `trails_enabled`
+    ///   on (unless `trails_enabled` was explicitly set to `false` with default trail values);
+    /// - setting `particles_tint` turns `particles_enabled` on (with the same rule);
+    /// - clearing `target_kind = None` turns `particles_enabled` off unless explicitly requested;
+    /// - requesting `ViewMode::Camera` while trails or particles are active switches to
+    ///   `ViewMode::Overlay` at `blend = 0.0` so effects render over raw camera video.
+    ///
+    /// Returns descriptions of any auto-filled fields. On error, `self` is left untouched.
+    pub fn apply_patch(
+        &mut self,
+        patch: &VisualProgramPatch,
+        has_active_query: bool,
+        has_detected_box: bool,
+    ) -> Result<Vec<String>, ProgramError> {
+        let mut next = self.clone();
+        let mut filled_in: Vec<String> = Vec::new();
+
+        if let Some(vm) = patch.view_mode {
+            next.view_mode = vm;
+        }
+        if let Some(b) = patch.blend {
+            if !b.is_finite() || !(0.0..=1.0).contains(&b) {
+                return Err(ProgramError::InvalidValue(format!(
+                    "blend must be within 0.0..=1.0, got {b}"
+                )));
+            }
+            next.blend = b;
+        }
+        if let Some(sm) = patch.smoothing {
+            next.smoothing = sm;
+        }
+        if let Some(tk) = patch.target_kind {
+            next.target_kind = tk;
+        }
+        if let Some(dim) = patch.dim_background {
+            if !dim.is_finite() || !(0.25..=1.0).contains(&dim) {
+                return Err(ProgramError::InvalidValue(format!(
+                    "dim_background must be within 0.25..=1.0, got {dim}"
+                )));
+            }
+            next.dim_background = dim;
+        }
+        if let Some(te) = patch.trails_enabled {
+            next.trails_enabled = te;
+        }
+        if let Some(hl) = patch.trails_half_life_s {
+            if !hl.is_finite() || !(0.10..=2.0).contains(&hl) {
+                return Err(ProgramError::InvalidValue(format!(
+                    "trails_half_life_s must be within 0.10..=2.0 seconds, got {hl}"
+                )));
+            }
+            next.trails_half_life_s = hl;
+        }
+        if let Some(ti) = patch.trails_intensity {
+            if !ti.is_finite() || !(0.0..=1.0).contains(&ti) {
+                return Err(ProgramError::InvalidValue(format!(
+                    "trails_intensity must be within 0.0..=1.0, got {ti}"
+                )));
+            }
+            next.trails_intensity = ti;
+        }
+        if let Some(tt) = patch.trails_tint {
+            next.trails_tint = tt;
+        }
+        if let Some(pe) = patch.particles_enabled {
+            next.particles_enabled = pe;
+        }
+        if let Some(pt) = patch.particles_tint {
+            next.particles_tint = pt;
+        }
+
+        // Auto-fill implied companion fields instead of refusing recoverable omissions.
+        let configures_trails =
+            patch.trails_tint.is_some() || patch.trails_half_life_s.is_some() || patch.trails_intensity.is_some();
+        let trails_reset_to_default = patch.trails_enabled == Some(false)
+            && patch.trails_tint.is_none_or(|t| t == TintKind::Semantic)
+            && patch.trails_half_life_s.is_none_or(|h| (h - 0.35).abs() < 1e-4)
+            && patch.trails_intensity.is_none_or(|i| (i - 0.88).abs() < 1e-4);
+        if configures_trails && !next.trails_enabled {
+            if patch.trails_enabled == Some(false) {
+                if !trails_reset_to_default {
+                    return Err(ProgramError::InvalidCombination(
+                        "trails_enabled=false conflicts with non-default trail settings".into(),
+                    ));
+                }
+            } else {
+                next.trails_enabled = true;
+                filled_in.push("trails_enabled=true".into());
+            }
+        }
+
+        let configures_particles = patch.particles_tint.is_some();
+        let particles_reset_to_default =
+            patch.particles_enabled == Some(false) && patch.particles_tint.is_none_or(|t| t == TintKind::Semantic);
+        if configures_particles && !next.particles_enabled {
+            if patch.particles_enabled == Some(false) {
+                if !particles_reset_to_default {
+                    return Err(ProgramError::InvalidCombination(
+                        "particles_enabled=false conflicts with non-default particles_tint".into(),
+                    ));
+                }
+            } else {
+                next.particles_enabled = true;
+                filled_in.push("particles_enabled=true".into());
+            }
+        }
+
+        // Convert Camera mode into Overlay(blend=0.0) ONLY when this patch itself turns an
+        // effect on or configures one of its values — never on unrelated edits (like Smooth,
+        // Blend, or turning an effect off) while Camera is selected.
+        let enables_or_configures_effect = patch.trails_enabled == Some(true)
+            || patch.particles_enabled == Some(true)
+            || configures_trails
+            || configures_particles;
+        if next.view_mode == ViewMode::Camera
+            && (next.trails_enabled || next.particles_enabled)
+            && enables_or_configures_effect
+        {
+            next.view_mode = ViewMode::Overlay;
+            next.blend = 0.0;
+            filled_in.push("view_mode='overlay', blend=0.0 (effects over raw camera)".into());
+        }
+
+        match next.target_kind {
+            TargetKind::None => {
+                // Particles stay armed as a mode waiting for a click; nothing auto-disables them.
+            }
+            TargetKind::CurrentClick => {
+                if !has_active_query {
+                    return Err(ProgramError::InvalidCombination(
+                        "target_kind='current_click' requires an active click selection".into(),
+                    ));
+                }
+            }
+            TargetKind::Detected => {
+                if !has_detected_box && !has_active_query {
+                    return Err(ProgramError::InvalidCombination(
+                        "target_kind='detected' requires a detected region".into(),
+                    ));
+                }
+            }
+        }
+
+        *self = next;
+        Ok(filled_in)
+    }
+}
+
+/// Identifies a single continuous scalar control for time-windowed undo coalescing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoalesceField {
+    Blend,
+    DimBackground,
+    TrailsHalfLife,
+    TrailsIntensity,
+}
+
+/// Optional flat patch applied to [`VisualProgram`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VisualProgramPatch {
+    pub view_mode: Option<ViewMode>,
+    pub blend: Option<f32>,
+    pub smoothing: Option<bool>,
+    pub target_kind: Option<TargetKind>,
+    pub dim_background: Option<f32>,
+    pub trails_enabled: Option<bool>,
+    pub trails_half_life_s: Option<f32>,
+    pub trails_intensity: Option<f32>,
+    pub trails_tint: Option<TintKind>,
+    pub particles_enabled: Option<bool>,
+    pub particles_tint: Option<TintKind>,
+}
+
+impl VisualProgramPatch {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Returns `Some(field)` iff this patch sets strictly one continuous scalar field and
+    /// leaves every other field `None` (eligible for Rust-side undo coalescing during drags or
+    /// keyboard slider adjustments).
+    pub fn single_scalar_field(&self) -> Option<CoalesceField> {
+        if self.view_mode.is_some()
+            || self.smoothing.is_some()
+            || self.target_kind.is_some()
+            || self.trails_enabled.is_some()
+            || self.trails_tint.is_some()
+            || self.particles_enabled.is_some()
+            || self.particles_tint.is_some()
+        {
+            return None;
+        }
+        match (
+            self.blend.is_some(),
+            self.dim_background.is_some(),
+            self.trails_half_life_s.is_some(),
+            self.trails_intensity.is_some(),
+        ) {
+            (true, false, false, false) => Some(CoalesceField::Blend),
+            (false, true, false, false) => Some(CoalesceField::DimBackground),
+            (false, false, true, false) => Some(CoalesceField::TrailsHalfLife),
+            (false, false, false, true) => Some(CoalesceField::TrailsIntensity),
+            _ => None,
+        }
+    }
+}
+
+/// Validation or commit failure returned to callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgramError {
+    InvalidValue(String),
+    InvalidCombination(String),
+    StaleControlRevision { expected: u64, current: u64 },
+    Runtime(String),
+}
+
+impl fmt::Display for ProgramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProgramError::InvalidValue(m) | ProgramError::InvalidCombination(m) | ProgramError::Runtime(m) => {
+                write!(f, "{m}")
+            }
+            ProgramError::StaleControlRevision { expected, current } => write!(
+                f,
+                "mirror state changed while request was running (expected revision {expected}, current {current})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProgramError {}
+
+/// One Undo snapshot restoring both the prior [`VisualProgram`] and the exact prior query
+/// vector and click metadata.
+#[derive(Debug, Clone)]
+pub struct ProgramUndoEntry<Q> {
+    pub program: VisualProgram,
+    pub query: Option<Q>,
+    pub selected_patch: Option<(usize, usize)>,
+    pub selected_uv: Option<(f32, f32)>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_match_v2_mirror_behavior() {
+        let p = VisualProgram::default();
+        assert_eq!(p.view_mode, ViewMode::Overlay);
+        assert!((p.blend - 0.55).abs() < 1e-6);
+        assert!(!p.smoothing);
+        assert_eq!(p.target_kind, TargetKind::None);
+        assert!((p.dim_background - 0.70).abs() < 1e-6);
+        assert!(!p.trails_enabled);
+        assert!((p.trails_half_life_s - 0.35).abs() < 1e-6);
+        assert!((p.trails_intensity - 0.88).abs() < 1e-6);
+        assert_eq!(p.trails_tint, TintKind::Semantic);
+        assert!(!p.particles_enabled);
+        assert_eq!(p.particles_tint, TintKind::Semantic);
+    }
+
+    #[test]
+    fn patch_validation_autofill_and_range_rejection() {
+        let mut p = VisualProgram::default();
+
+        // Setting trails_tint auto-enables trails.
+        let filled = p
+            .apply_patch(
+                &VisualProgramPatch {
+                    trails_tint: Some(TintKind::Gold),
+                    trails_half_life_s: Some(0.9),
+                    ..Default::default()
+                },
+                false,
+                false,
+            )
+            .unwrap();
+        assert!(p.trails_enabled);
+        assert_eq!(p.trails_tint, TintKind::Gold);
+        assert!((p.trails_half_life_s - 0.9).abs() < 1e-6);
+        assert!(!filled.is_empty());
+
+        // Switching to Camera explicitly keeps Camera view mode (shader hides effects cleanly).
+        p.apply_patch(
+            &VisualProgramPatch {
+                view_mode: Some(ViewMode::Camera),
+                ..Default::default()
+            },
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(p.view_mode, ViewMode::Camera);
+
+        // Requesting effects while in Camera mode converts to Overlay blend=0.0.
+        let filled2 = p
+            .apply_patch(
+                &VisualProgramPatch {
+                    trails_tint: Some(TintKind::Cyan),
+                    ..Default::default()
+                },
+                false,
+                false,
+            )
+            .unwrap();
+        assert_eq!(p.view_mode, ViewMode::Overlay);
+        assert!((p.blend - 0.0).abs() < 1e-6);
+        assert_eq!(p.trails_tint, TintKind::Cyan);
+        assert!(filled2.iter().any(|s| s.contains("blend=0.0")));
+
+        // Out-of-range values leave state completely untouched.
+        let snapshot = p.clone();
+        assert!(matches!(
+            p.apply_patch(
+                &VisualProgramPatch {
+                    blend: Some(1.5),
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            Err(ProgramError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            p.apply_patch(
+                &VisualProgramPatch {
+                    trails_half_life_s: Some(0.05),
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            Err(ProgramError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            p.apply_patch(
+                &VisualProgramPatch {
+                    dim_background: Some(0.10),
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            Err(ProgramError::InvalidValue(_))
+        ));
+        assert!(matches!(
+            p.apply_patch(
+                &VisualProgramPatch {
+                    target_kind: Some(TargetKind::CurrentClick),
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+            Err(ProgramError::InvalidCombination(_))
+        ));
+        assert_eq!(p, snapshot);
+    }
+
+    #[test]
+    fn enum_u32_and_tint_rgb_roundtrip() {
+        for (i, vm) in [ViewMode::Overlay, ViewMode::Semantic, ViewMode::Camera]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(ViewMode::from_u32(i as u32), Some(vm));
+            assert_eq!(ViewMode::parse(vm.as_str()), Some(vm));
+        }
+        assert_eq!(ViewMode::from_u32(99), None);
+
+        for (i, tk) in [TargetKind::None, TargetKind::CurrentClick, TargetKind::Detected]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(TargetKind::from_u32(i as u32), Some(tk));
+            assert_eq!(TargetKind::parse(tk.as_str()), Some(tk));
+        }
+        assert_eq!(TargetKind::from_u32(99), None);
+
+        for (i, t) in [
+            TintKind::Semantic,
+            TintKind::Gold,
+            TintKind::Cyan,
+            TintKind::Magenta,
+            TintKind::White,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(TintKind::from_u32(i as u32), Some(t));
+            assert_eq!(TintKind::parse(t.as_str()), Some(t));
+            assert_eq!(t.rgb().is_some(), t != TintKind::Semantic);
+        }
+        assert_eq!(TintKind::from_u32(99), None);
+    }
+
+    #[test]
+    fn hand_control_sequences_change_only_named_fields_and_explicit_fill_ins() {
+        struct Step {
+            label: &'static str,
+            patch: VisualProgramPatch,
+            expect_fill_ins: usize,
+            expected: fn(&VisualProgram) -> VisualProgram,
+        }
+
+        // Sequence 1: Particles armed before clicking must survive Trails, Blend, Smooth, and Tint edits.
+        let seq_particles_before_click = [
+            Step {
+                label: "tick Particles before click",
+                patch: VisualProgramPatch {
+                    particles_enabled: Some(true),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    particles_enabled: true,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "pick Particle tint while Particles armed with no click",
+                patch: VisualProgramPatch {
+                    particles_tint: Some(TintKind::Cyan),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    particles_tint: TintKind::Cyan,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "toggle Smooth while Particles armed with no click",
+                patch: VisualProgramPatch {
+                    smoothing: Some(true),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    smoothing: true,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "tick Trails while Particles armed with no click",
+                patch: VisualProgramPatch {
+                    trails_enabled: Some(true),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    trails_enabled: true,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "move Blend while Particles armed with no click",
+                patch: VisualProgramPatch {
+                    blend: Some(0.30),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    blend: 0.30,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "explicitly clear target_kind=None still keeps Particles armed",
+                patch: VisualProgramPatch {
+                    target_kind: Some(TargetKind::None),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| p.clone(),
+            },
+            Step {
+                label: "explicit particles_enabled=false turns Particles off",
+                patch: VisualProgramPatch {
+                    particles_enabled: Some(false),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    particles_enabled: false,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "pick Gold particle tint fills in particles_enabled=true and keeps it on",
+                patch: VisualProgramPatch {
+                    particles_tint: Some(TintKind::Gold),
+                    ..Default::default()
+                },
+                expect_fill_ins: 1,
+                expected: |p| VisualProgram {
+                    particles_enabled: true,
+                    particles_tint: TintKind::Gold,
+                    ..p.clone()
+                },
+            },
+        ];
+
+        let mut prog = VisualProgram::default();
+        for step in seq_particles_before_click {
+            let expected = (step.expected)(&prog);
+            let filled = prog.apply_patch(&step.patch, false, false).unwrap();
+            assert_eq!(
+                filled.len(),
+                step.expect_fill_ins,
+                "step {:?}: filled={filled:?}",
+                step.label
+            );
+            assert_eq!(prog, expected, "step {:?} mutated unexpected fields", step.label);
+        }
+
+        // Sequence 2: Camera mode stays Camera on no-op patches, unrelated edits (Smooth), and
+        // turning off one of two effects; preserves Blend; converts to Overlay(blend=0.0) ONLY
+        // when enabling/configuring an effect.
+        let seq_camera_mode = [
+            Step {
+                label: "switch to Camera with Trails and Particles on (keeps blend 0.30)",
+                patch: VisualProgramPatch {
+                    view_mode: Some(ViewMode::Camera),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    view_mode: ViewMode::Camera,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "no-op empty patch in Camera mode stays Camera and keeps blend 0.30",
+                patch: VisualProgramPatch::default(),
+                expect_fill_ins: 0,
+                expected: |p| p.clone(),
+            },
+            Step {
+                label: "toggle Smooth off in Camera mode stays Camera and keeps blend 0.30",
+                patch: VisualProgramPatch {
+                    smoothing: Some(false),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    smoothing: false,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "untick Trails while Particles on in Camera mode stays Camera and keeps blend",
+                patch: VisualProgramPatch {
+                    trails_enabled: Some(false),
+                    ..Default::default()
+                },
+                expect_fill_ins: 0,
+                expected: |p| VisualProgram {
+                    trails_enabled: false,
+                    ..p.clone()
+                },
+            },
+            Step {
+                label: "re-tick Trails in Camera mode converts to Overlay blend=0.0",
+                patch: VisualProgramPatch {
+                    trails_enabled: Some(true),
+                    ..Default::default()
+                },
+                expect_fill_ins: 1,
+                expected: |p| VisualProgram {
+                    view_mode: ViewMode::Overlay,
+                    blend: 0.0,
+                    trails_enabled: true,
+                    ..p.clone()
+                },
+            },
+        ];
+
+        for step in seq_camera_mode {
+            let expected = (step.expected)(&prog);
+            let filled = prog.apply_patch(&step.patch, false, false).unwrap();
+            assert_eq!(
+                filled.len(),
+                step.expect_fill_ins,
+                "step {:?}: filled={filled:?}",
+                step.label
+            );
+            assert_eq!(prog, expected, "step {:?} mutated unexpected fields", step.label);
+        }
+    }
+}

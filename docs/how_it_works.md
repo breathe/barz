@@ -804,14 +804,16 @@ threaded C interface (`include/barz_mirror.h`): aspect-preserving target patch s
 `32×32` / `512×512`), view-to-image coordinate mapping accounting for aspect fit/fill and
 horizontal mirroring (`barz_mirror_view_to_uv`), variance gating so the fixed 3-channel
 semantic colour basis locks on the first non-degenerate frame (`has_usable_basis_variance`),
-optional temporal EMA smoothing (`α = 0.4`, off by default, keyed on `(hp, wp)` so an exact-product 90° transpose also resets it, and cleared on toggle, basis reset, query change or shape change), optional feature-change mapping (`1 − cos` against the ring frame closest to ~100 ms back with a `0.10..0.45` smoothstep noise floor, suppressed on the first frame, grid/transpose changes, and gaps >500 ms), a monotonic `effect_generation` bumped on select, clear, and basis reset so renderer effects reset atomically without racing, and process memory sampling (`barz_mirror_memory_bytes`).
+optional temporal EMA smoothing (`α = 0.4`, off by default, keyed on `(hp, wp)` so an exact-product 90° transpose also resets it, and cleared on toggle, basis reset, query change or shape change), optional feature-change mapping (`1 − cos` against the ring frame closest to ~100 ms back with a `0.10..0.45` smoothstep noise floor, suppressed on the first frame, grid/transpose changes, gaps >500 ms, and while macOS Reduce Motion is active), a monotonic `effect_generation` bumped on select, clear, effect toggles, undo/reset, and basis reset so renderer effects reset atomically without racing, a pure-Rust `VisualProgram` (`program.rs`: view mode, blend, smoothing, target kind, background dim, trails enabled/tint/half-life/intensity, particles enabled/tint) serving as the single source of truth with validated patches (`VisualProgram::apply_patch`, auto-filling implied companion fields and rejecting invalid ranges/combinations), a monotonic `control_revision` returned on every commit, a bounded 10-entry undo stack restoring both prior settings and the exact prior DINOv3 query vector (coalescing consecutive edits to the same single scalar control within 1 s into one undo step, while keeping `particles_enabled` armed across Clear Click / Esc so the next click resumes particles) (`barz_mirror_apply_program_patch`, `barz_mirror_undo_program`, `barz_mirror_reset_program`, `barz_mirror_get_program`, `barz_mirror_tint_rgb`, `barz_mirror_set_reduce_motion`), and process memory sampling (`barz_mirror_memory_bytes`).
 On macOS only (`cfg(target_os = "macos")`), `MirrorEngine` runs `barz_track::dinov3::mlx`
 in FP16 on the GPU, strips `config.prefix_tokens()` before indexing spatial patches, keeps
 a bounded 4-frame ring (~6 MiB GPU total) of L2-normalized `[N, hidden]` patch arrays so a
 click on the displayed overlay selects from that exact frame's features even when the worker
 is 1–3 frames ahead and applies the new query immediately to the newest overlay, evaluates
 `[N, 3]` colours, optional `[N, 1]` click cosine similarity, and (only when trails are on
-with no active query) `[N, 1]` feature change in one compact readback, and
+with no active query and Reduce Motion off) `[N, 1]` feature change in one compact readback,
+computes any candidate overlay rebuild before mutating program, query, revision, or undo
+state so failures stay atomic, and
 refuses clicks (`BARZ_MIRROR_SELECT_STALE_FRAME`) only when their `frame_id` has aged out
 of the 4-frame ring. Non-macOS targets build `barz-mirror` without MLX so iOS, Android and
 Linux workspace checks stay MLX-free.
@@ -829,15 +831,22 @@ every step/click/reset call and `barz_mirror_close` on one dedicated OS thread
 (`DedicatedWorkerThread`, not a GCD serial queue whose backing pthread can change, because
 MLX binds its GPU stream per OS thread), shrinks frames via Accelerate `vImage` before
 releasing the pixel buffer and calling `barz_mirror_step`, and composites the live camera
-with a 16-tap Catmull-Rom bicubic Metal shader (clamped edges, `[0, 1]` output, `0.70`
-background dimming on click selection, and a click ring that fades out over ~1 s). An
+with a 16-tap Catmull-Rom bicubic Metal shader driven strictly by the applied Rust
+`VisualProgram` snapshot (clamped edges, `[0, 1]` output, configurable `dim_background`
+defaulting to `0.70` on click selection, and a click ring that fades out over ~1 s). Every
+SwiftUI toolbar control (view mode, blend, smoothing, trails toggle/tint/decay, particles
+toggle/tint, Undo `⌘Z`, Reset, Reset Colours, Clear Click) mutates state exclusively through
+Rust on the inference worker and renders the applied `BarzMirrorProgram` snapshot (carrying
+its monotonic `control_revision`); the HUD status line is formatted directly from applied
+state and reports `"paused (Reduce Motion)"` whenever macOS Reduce Motion suspends effects. An
 optional **Trails** effect (off by default, disabled automatically when macOS Reduce Motion
 is active, zero GPU allocations or passes while off) maintains a ping-pong `320×240`
-`RGBA16Float` trail buffer updated on the display clock (`exp2(-dt / 0.35)` every tick, `dt`
-clamped to `50 ms`, clearing history on `effect_generation` change, grid change, toggle, or
+`RGBA16Float` trail buffer updated on the display clock (`exp2(-dt / trails_half_life_s)` every tick, default `0.35 s`, `dt`
+clamped to `50 ms`, using either the patch's semantic colour or the program's RGB tint from
+`barz_mirror_tint_rgb`, clearing history on `effect_generation` change, grid change, toggle, or
 >0.5 s pause while retaining `(frame_id, effect_generation)` across pauses so a frozen
-overlay never re-injects). Premultiplied trail RGB is composited once (exact `0.35 s` visual
-half-life) and attenuated over the currently matched object so the wake glows behind moving
+overlay never re-injects). Premultiplied trail RGB is composited once (`trails_intensity`,
+default `0.88`) and attenuated over the currently matched object so the wake glows behind moving
 objects without washing out the object itself. An optional **Particles** effect (off by
 default, active only after a click, disabled automatically under Reduce Motion, zero GPU
 allocations or passes while off or unselected) maintains a preallocated `64 KiB` GPU buffer
@@ -848,7 +857,7 @@ and periodic uniform rejection-sampled respawns (`s >= 0.45`) keep broad regions
 populated without collapsing to a central peak. Visibility is soft-gated on the post-EMA
 peak similarity (`smoothstep(0.58, 0.70, peak_sim)`, dispersing back to the home grid and
 fading out when absent) and local similarity, drawn as one instanced alpha-over pass in the
-region's semantic colour (holding brightness down where particles overlap) and reset cleanly
+region's semantic colour or the program's `particles_tint` (holding brightness down where particles overlap) and reset cleanly
 on toggle, `effect_generation` change, grid change, or >0.5 s pause. Each new
 overlay revision allocates fresh immutable small Metal textures (`wp × hp`), and each camera
 `CVMetalTexture` is retained until command-buffer completion so earlier GPU draws never race

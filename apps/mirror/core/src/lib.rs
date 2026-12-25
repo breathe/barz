@@ -8,4 +8,5 @@
 pub mod engine;
 pub mod ffi;
 pub mod memory;
+pub mod program;
 pub mod state;

@@ -33,6 +33,75 @@ enum {
     BARZ_MIRROR_FILL = 1,
 };
 
+// Base view modes for BarzMirrorProgram.view_mode.
+enum {
+    BARZ_MIRROR_VIEW_OVERLAY = 0,
+    BARZ_MIRROR_VIEW_SEMANTIC = 1,
+    BARZ_MIRROR_VIEW_CAMERA = 2,
+};
+
+// Target kinds for BarzMirrorProgram.target_kind.
+enum {
+    BARZ_MIRROR_TARGET_NONE = 0,
+    BARZ_MIRROR_TARGET_CURRENT_CLICK = 1,
+    BARZ_MIRROR_TARGET_DETECTED = 2,
+};
+
+// Effect tint kinds for BarzMirrorProgram.{trails_tint, particles_tint}.
+enum {
+    BARZ_MIRROR_TINT_SEMANTIC = 0,
+    BARZ_MIRROR_TINT_GOLD = 1,
+    BARZ_MIRROR_TINT_CYAN = 2,
+    BARZ_MIRROR_TINT_MAGENTA = 3,
+    BARZ_MIRROR_TINT_WHITE = 4,
+};
+
+// Snapshot of the applied visualization program (the single source of truth for all mirror
+// display settings) together with its monotonic `control_revision` and undo availability.
+typedef struct BarzMirrorProgram {
+    uint64_t control_revision;
+    uint32_t view_mode;
+    float blend;
+    bool smoothing;
+    uint32_t target_kind;
+    float dim_background;
+    bool trails_enabled;
+    float trails_half_life_s;
+    float trails_intensity;
+    uint32_t trails_tint;
+    bool particles_enabled;
+    uint32_t particles_tint;
+    bool can_undo;
+    uint32_t undo_depth;
+} BarzMirrorProgram;
+
+// Flat optional patch applied atomically through barz_mirror_apply_program_patch.
+// Zero-initialize and set only the `has_*` flags and values to change.
+typedef struct BarzMirrorProgramPatch {
+    bool has_view_mode;
+    uint32_t view_mode;
+    bool has_blend;
+    float blend;
+    bool has_smoothing;
+    bool smoothing;
+    bool has_target_kind;
+    uint32_t target_kind;
+    bool has_dim_background;
+    float dim_background;
+    bool has_trails_enabled;
+    bool trails_enabled;
+    bool has_trails_half_life_s;
+    float trails_half_life_s;
+    bool has_trails_intensity;
+    float trails_intensity;
+    bool has_trails_tint;
+    uint32_t trails_tint;
+    bool has_particles_enabled;
+    bool particles_enabled;
+    bool has_particles_tint;
+    uint32_t particles_tint;
+} BarzMirrorProgramPatch;
+
 // One processed overlay frame. `rgb` has `height_patches * width_patches * 3` bytes;
 // `similarity` has `height_patches * width_patches` bytes when `has_query` is true (else
 // NULL and `similarity_len == 0`); `feature_change` has `height_patches * width_patches`
@@ -142,16 +211,70 @@ int32_t barz_mirror_select(
 bool barz_mirror_clear_selection(BarzMirror *mirror, BarzMirrorOverlay *out_overlay);
 
 // Clears the locked semantic colour basis (and colour EMA history) so the next non-degenerate
-// frame fits and locks a fresh basis.
+// frame fits and locks a fresh basis. Also bumps control_revision and effect_generation.
 void barz_mirror_reset_basis(BarzMirror *mirror);
 
-// Enables or disables temporal EMA smoothing (off by default; alpha = 0.4 when enabled).
-// Always clears EMA history on any state change.
-void barz_mirror_set_smoothing(BarzMirror *mirror, bool enabled);
+// Writes the RGB colour in [0, 1]^3 for `tint_kind` and returns true for named tints (Gold,
+// Cyan, Magenta, White), or returns false for BARZ_MIRROR_TINT_SEMANTIC / unknown values.
+bool barz_mirror_tint_rgb(
+    uint32_t tint_kind,
+    float *out_r,
+    float *out_g,
+    float *out_b
+);
 
-// Enables or disables GPU feature-change (`1 - cos`) computation for unselected trails.
-// Off by default so disabled trails incur zero extra GPU work.
-void barz_mirror_set_trails(BarzMirror *mirror, bool enabled);
+// Reads the currently applied VisualProgram, its monotonic control_revision, and undo state.
+bool barz_mirror_get_program(
+    const BarzMirror *mirror,
+    BarzMirrorProgram *out_program
+);
+
+// Atomically validates and applies `patch` onto the engine's VisualProgram (the single source
+// of truth for all mirror settings). Writes the resulting program (including its applied
+// control_revision) into `*out_program` on success. When the patch rebuilds the overlay (e.g.
+// clearing a target or toggling effects/smoothing), writes `*out_overlay` and sets
+// `*out_has_overlay = true`; otherwise sets `*out_has_overlay = false`. On failure, leaves all
+// engine state untouched, writes a UTF-8 explanation into `err_buf`, and returns false.
+bool barz_mirror_apply_program_patch(
+    BarzMirror *mirror,
+    const BarzMirrorProgramPatch *patch,
+    bool record_undo,
+    BarzMirrorProgram *out_program,
+    BarzMirrorOverlay *out_overlay,
+    bool *out_has_overlay,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Atomically undoes the last program or selection change, restoring both VisualProgram and
+// the exact prior DINOv3 query vector. Sets `*out_did_undo = false` if the undo stack is
+// empty. Writes the applied program (with its new control_revision) into `*out_program` and
+// any rebuilt overlay into `*out_overlay` (`*out_has_overlay`).
+bool barz_mirror_undo_program(
+    BarzMirror *mirror,
+    BarzMirrorProgram *out_program,
+    BarzMirrorOverlay *out_overlay,
+    bool *out_has_overlay,
+    bool *out_did_undo,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Atomically resets VisualProgram back to defaults and clears any active selection (pushing
+// the prior state onto the undo stack so Reset itself can be undone). Writes the applied
+// program and any rebuilt overlay.
+bool barz_mirror_reset_program(
+    BarzMirror *mirror,
+    BarzMirrorProgram *out_program,
+    BarzMirrorOverlay *out_overlay,
+    bool *out_has_overlay,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Informs the engine whether macOS Reduce Motion is currently active so unselected GPU
+// feature-change computation is skipped while paused without mutating program.trails_enabled.
+void barz_mirror_set_reduce_motion(BarzMirror *mirror, bool reduce_motion);
 
 // Current process physical memory footprint in bytes (0 if unavailable on this platform).
 uint64_t barz_mirror_memory_bytes(void);
