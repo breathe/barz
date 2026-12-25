@@ -1904,6 +1904,93 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   default (`Default` for `Expiry` and `Retriever::expiry`, keeping passages while the
   conversation fits and dropping them first on overflow), while applications that want
   single-turn expiry ask for `Expiry::NextTurn` explicitly.
+- **2026-12-24 — Gemma 4 12B (`gemma4_unified`) text decoder on MLX, gated at 8 bits.**
+  `Gemma4Mlx` extends cleanly to `google/gemma-4-12B-it` (pinned revision `43c9d014b231474fa7212dbb48a762566c2b255d`,
+  Apache 2.0, 22.3 GiB BF16) by making per-layer inputs (`hidden_size_per_layer_input = 0`)
+  and KV sharing (`num_kv_shared_layers = 0`) optional, supporting per-layer KV head counts
+  (`num_key_value_heads = 8` on sliding, `num_global_key_value_heads = 1` on full), and
+  reusing raw `k_proj(x)` (before `k_norm` and RoPE) as `v_raw` on `attention_k_eq_v`
+  full-attention layers. All eight existing E2B `gemma4_mlx` GPU tests pass unchanged with
+  identical bounds. Against `transformers 5.27.1` eager float32 over the 7 reference texts
+  (3,090 decoded positions; `nix/testdata/gemma4-12b-reference.nix`) and a separate 1,314-token
+  sliding-window reference (`nix/testdata/gemma4-12b-sliding-reference.nix`):
+  - **Float32 (`Weights::Float32`, `MLX_ENABLE_TF32=0`, 48.4 GiB peak, 411 s):** `top-1
+    1.000` (all 7 texts), `KL mean 0.0000`, `KL max 0.000`, `ppl ratio 1.0000` (`82.72 vs
+    82.72`); prefill against decode at all 28 cuts: `top-1 1.000`, `KL mean 0.000000`, `KL max
+    0.000000`. Cut-back across all 7 cuts (`1..899` of 900) plus past-1,024 sliding-window
+    eviction (`82.8 s`, `48.7 GiB` peak): bit-exact across diverging tails (`assert_eq!`),
+    `KL <= 3.6e-9` against a fresh cache at every cut, and past `sliding_window = 1,024`
+    both single-token eviction (`1024..1088`, 64 positions) and batched prefill (`1250..1313`,
+    63 positions) score `top-1 1.000`, `KL mean 0.0000`, `KL max 0.0000` against transformers
+    float32. (Without `MLX_ENABLE_TF32=0`, M5 batched TF32 matmuls put float32
+    prefill-vs-decode at `top-1 1.000`, `KL mean 0.0011`, matching `qwen4_mlx.rs`.)
+  - **Unquantized BF16 (`Weights::Stored` on `BARZ_GEMMA4_12B_HF`, 181 s):** across all 3,090
+    decoded positions, `top-1 0.956`, `KL mean 0.0207`, `ppl ratio 0.9904` (`81.93 vs 82.72`);
+    prefill against decode at the 28 cuts: `top-1 0.929`, `KL mean 0.0270`, `KL max 0.2821`.
+  - **8-bit (`models/conversions/gemma-4-12b-it-mlx.nix`, `group_size = 64`, 12.0 GiB weights,
+    ~15.1 GiB peak, 117–139 s):** across all 3,090 decoded positions, `top-1 0.924`, `KL mean
+    0.0540`, `ppl ratio 0.9941` (`82.23 vs 82.72`); prefill against decode at the 28 cuts:
+    `top-1 0.929` (26/28), `KL mean 0.0312`, `KL max 0.3306`. Across the two 7-text runs,
+    BF16 vs float32 is `0.0207`, 8-bit vs float32 is `0.0540` (an observed increase of
+    `0.0333`, descriptive only since KL is not additive), and prefill-vs-decode mean KL is
+    `0.0270` in BF16 vs `0.0312` at 8 bits. Past `1,024`, 8-bit scores `top-1 0.750, KL mean
+    0.2491` on single-token eviction (`1024..1088`, 64 positions) and `top-1 0.825, KL mean
+    0.0939` on batched prefill (`1250..1313`, 63 positions) — those two rows score different
+    positions and do not compare batching. A single-token control across the same sliding text
+    shows no step at `1,024`: 8-bit mean KL against float32 sits near `~0.10` from position
+    `384` onward (`384..512` `0.101`, `640..768` `0.100`, `896..960` `0.109`, `960..1016`
+    `0.127`, `1024..1056` `0.187`, `1056..1088` `0.036`, `1088..1152` `0.098`, `1152..1216`
+    `0.073`, `1250..1313` `0.100`; BF16 `0.010`–`0.104` over the same ranges), with a few
+    isolated high-KL positions driving the `1024..1088` mean.
+  - **Cut-back short-prompt diagnosis (`diagnose_cut_back_against_float32_on_the_gpu`):** in
+    8-bit cut-back, diverging tails are bit-exact (`assert_eq!`) at all 7 cuts (`1..899`) and
+    past `1,024` (`700` and `1,030` of `1,150`), and KL against a fresh cache is `0.0` at
+    `513, 700, 899` and `1,030` (`0.116` at `700` of `1,150` between causal and windowed
+    masks), `8.2e-3` at `265`, `4.3e-2` at `511`, `0.46` at `40`, and `4.84` at `cut = 1`
+    (`<bos> " " Meanwhile...`). Comparing `fresh` and `cut_back` against float32 truth:
+
+    | model | cut | mean `KL(f32\|\|fresh)` (max, top-1) | mean `KL(f32\|\|cut)` (max, top-1) | max `KL(fresh\|\|cut)` |
+    |---|---:|---|---|---:|
+    | BF16 stored | 1 | `0.0042` (`0.0205`, `1.000`) | `0.0049` (`0.0156`, `1.000`) | `0.0331` |
+    | BF16 stored | 40 | `0.0505` (`0.3296`, `0.800`) | `0.0574` (`0.3830`, `0.900`) | `0.0227` |
+    | BF16 stored | 265 | `0.0079` (`0.0280`, `1.000`) | `0.0079` (`0.0280`, `1.000`) | `0.0000` |
+    | BF16 stored | 511 | `0.0555` (`0.5143`, `0.900`) | `0.0555` (`0.5143`, `0.900`) | `0.0000` |
+    | BF16 stored | 513 | `0.0065` (`0.0285`, `0.900`) | `0.0065` (`0.0285`, `0.900`) | `0.0000` |
+    | 8-bit stored | 1 | `0.0147` (`0.0394`, `1.000`) | `2.4514` (`4.8291`, `0.400`) | `4.8433` |
+    | 8-bit stored | 40 | `0.0055` (`0.0116`, `0.900`) | `0.0657` (`0.4326`, `0.700`) | `0.4552` |
+    | 8-bit stored | 265 | `0.0143` (`0.0396`, `1.000`) | `0.0135` (`0.0258`, `1.000`) | `0.0082` |
+    | 8-bit stored | 511 | `0.0676` (`0.4751`, `0.900`) | `0.0403` (`0.2422`, `1.000`) | `0.0433` |
+    | 8-bit stored | 513 | `0.0264` (`0.0996`, `0.900`) | `0.0264` (`0.0996`, `0.900`) | `0.0000` |
+
+    On a second continuation (`"The capital of France is Paris..."`), cutting back from
+    `len = 899` to `cut = 1` gives `KL = 0.0182` against a fresh `<bos>` cache. In exploratory
+    follow-up probes (not reproduced by a committed test), sweeping prefill length showed
+    8-bit `cut = 1` on `<bos> " " Meanwhile...` staying at `KL <= 0.0217` through `len = 128`
+    and jumping to `4.84` at `len = 129`, and splicing layers between `len = 128` and `len = 129`
+    pointed to a small BF16 shift in layer 10's `<bos>` KV (`max_dk = 0.0039`, `max_dv = 0.0312`,
+    with `~1.2%` relative error against float32 at `len = 1`, `128`, and `129`). Even with
+    bit-exact diverging tails, `cut = 1` exhibits material history dependence on 8-bit 12B on
+    the exact path `Session` takes when a long conversation is followed by an unrelated prompt
+    sharing only `<bos>` (tracked in [status.md](status.md) and open questions below). The gate
+    test keeps tight per-cut bounds (`1e-6` at `513/700/899/1,030`, `0.05` at `265`, `0.10` at
+    `511`, `0.75` at `40`, `6.0` on the `cut = 1` continuation) plus a `<= 0.05` `cut = 1` check
+    on the second continuation, and `cut_back` rejects non-finite logits or KL before taking
+    the max.
+  - **Gate choice:** `barz-gen.gemma4_12b_mlx` gates on the 8-bit conversion alone (three
+    tests: `7.0 s` / `12.4 GiB` peak for GPU-vs-CPU choice, `37.7 s` / `15.3 GiB` peak for
+    cut-back + past-1,024 sliding window + aside + embedding refusal, and `~117–139 s` /
+    `15.1 GiB` peak for the 7-text reference; `~160–185 s` combined via `cargo nextest run`)
+    to avoid adding another ~48 GiB float32 run to every gate; the whole-model float32 and
+    BF16 verification tests are `#[ignore]` for manual runs (`--ignored`). Vision (encoder-free
+    `48×48` patch embedder and block-bidirectional vision attention) is intentionally deferred
+    to a separate commit, and the decoder refuses `Input::Embedding` while
+    `use_bidirectional_attention == "vision"` is not yet implemented.
+  Measured at the commit adding this entry (`git log -S 'Gemma 4 12B (`gemma4_unified`) text
+  decoder on MLX' -- docs/decisions.md`) on the M5 Max Mac: `BARZ_GPU_REQUIRED=1
+  BARZ_GEMMA4_12B_MLX_8BIT=... BARZ_GEMMA4_12B_REFERENCE_TESTDATA=...
+  BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA=... cargo nextest run -p barz-gen --features mlx
+  --test gemma4_12b_mlx -- --nocapture`, and with `BARZ_GEMMA4_12B_HF=... -- --ignored
+  --nocapture` for float32, BF16, and the cut-back diagnosis.
 
 ## Quantization and conversion
 
@@ -2148,6 +2235,15 @@ is dropped. None is a gap in status.md until then.
   a_long_conversation_in_float32_on_the_gpu_follows_the_reference --exact --nocapture`
   (binaries built with `nix develop .#checks -c cargo test --no-run -p barz-gen --features
   mlx --test qwen4_long`).
+- **Gemma 4 12B 8-bit `<bos>` reuse after a long conversation (`cut = 1`).** Cutting an
+  899-token prefill back to `<bos>` (`cut = 1`) on 12B 8-bit leaves material history
+  dependence against a fresh `<bos>` cache (`KL 4.84`, top-1 `0.40` vs float32 on
+  `<bos> " " Meanwhile...`; `KL 0.0182` on a second continuation), which is the path
+  `Session` takes when a long conversation is followed by an unrelated prompt sharing only
+  `<bos>`. Before 12B is used in the mirror, measure a real `Session` running a long
+  conversation followed by several unrelated prompts (sharing only `<bos>`) against a fresh
+  session on 12B 8-bit and E2B; if divergence appears on real prompts, evaluate replaying
+  from `0` when only `<bos>` (`keep == 1`) is shared.
 - **Region naming in the Mac visual mirror.** DINOv3 is self-supervised and has no words of
   its own, so showing a short text description of what semantic meaning a clicked or
   highlighted pixel region represents requires either asking Gemma 4 / Qwen4 in barz to name

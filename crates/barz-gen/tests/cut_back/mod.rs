@@ -11,7 +11,23 @@ use barz_gen::tokenizer::Tokenizer;
 /// token's distribution is to be the same, to the bit, whatever stood past the cut: two texts
 /// of one length, alike up to there. And it is to be that of a cache given only what was kept,
 /// but for the rounding of what was kept, run there in a shorter piece: a KL of `most`.
+#[allow(dead_code)]
 pub fn assert_cut_back_leaves_no_trace(lm: &mut dyn CausalLm, tokenizer: &Tokenizer, most: f64) {
+    const LONG: usize = 900;
+    let cuts = [1, 40, 265, 511, 513, 700, LONG - 1];
+    let bounds: Vec<(usize, f64)> = cuts.into_iter().map(|c| (c, most)).collect();
+    assert_cut_back_leaves_no_trace_per_cut(lm, tokenizer, &bounds);
+}
+
+/// Like [`assert_cut_back_leaves_no_trace`], with an explicit KL bound per cut against a
+/// fresh cache that never held more. Rejects any non-finite logit or KL before taking the
+/// maximum.
+#[allow(dead_code)]
+pub fn assert_cut_back_leaves_no_trace_per_cut(
+    lm: &mut dyn CausalLm,
+    tokenizer: &Tokenizer,
+    cut_bounds: &[(usize, f64)],
+) {
     const LONG: usize = 900;
     let long = |sentence: &dyn Fn(usize) -> String| -> Vec<u32> {
         let text: String = (0..80).map(sentence).collect();
@@ -49,8 +65,10 @@ pub fn assert_cut_back_leaves_no_trace(lm: &mut dyn CausalLm, tokenizer: &Tokeni
         told.extend(decoded.iter().map(|&t| lm.decode(t).unwrap().to_vec()));
         told
     };
-    let (mut worst, mut traces) = (0f64, Vec::new());
-    for cut in [1, 40, 265, 511, 513, 700, LONG - 1] {
+    let mut traces = Vec::new();
+    let mut exceeded = Vec::new();
+    for &(cut, most) in cut_bounds {
+        assert!(cut > 0 && cut < LONG, "cut {cut} out of range 1..{LONG}");
         // The words gone on with begin by the token chosen just before the cut: one a runtime
         // that ran ahead has the logits of, after what is cut off.
         let mut first = None;
@@ -71,19 +89,35 @@ pub fn assert_cut_back_leaves_no_trace(lm: &mut dyn CausalLm, tokenizer: &Tokeni
         if one != other {
             traces.push(cut);
         }
-        let kl = fresh.iter().zip(&one).map(|(p, q)| kl(p, q)).fold(0f64, f64::max);
+        let mut max_kl = 0.0f64;
+        for (step, (p, q)) in fresh.iter().zip(&one).enumerate() {
+            assert!(
+                p.iter().all(|v| v.is_finite()) && q.iter().all(|v| v.is_finite()),
+                "cut back to {cut} step {step}: non-finite logits"
+            );
+            let k = kl(p, q);
+            assert!(k.is_finite(), "cut back to {cut} step {step}: non-finite KL {k}");
+            if k > max_kl {
+                max_kl = k;
+            }
+        }
         eprintln!(
-            "cut back to {cut} of {LONG}: {} whatever stood there, KL at most {kl:.1e} from a cache that never \
-             held more",
+            "cut back to {cut} of {LONG}: {} whatever stood there, KL at most {max_kl:.1e} from a cache that never \
+             held more (bound {most:.1e})",
             if one == other { "the same" } else { "NOT the same" }
         );
-        worst = worst.max(kl);
+        if max_kl > most {
+            exceeded.push((cut, max_kl, most));
+        }
     }
     assert!(
         traces.is_empty(),
         "what stood past the cut shows, cut back to {traces:?}"
     );
-    assert!(worst <= most, "KL {worst:.1e} > {most:.1e}");
+    assert!(
+        exceeded.is_empty(),
+        "cut-back KL exceeded bound against fresh cache: {exceeded:?}"
+    );
 }
 
 fn log_softmax(logits: &[f32]) -> Vec<f64> {

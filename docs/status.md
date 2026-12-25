@@ -14,9 +14,19 @@ measurements behind an item are in decisions.md; how the code works today is
   rounds its layers' inputs to 8 bits where a decode does not, and the model, trained with fixed
   8-bit steps, answers to smaller differences still (decisions.md, 2026-12-23). No setting makes
   the two agree; barz's own bundle, where they do, stays the default.
+- **Gemma 4 12B at 8 bits on MLX: cutting a long prefill back to `<bos>` (`cut = 1`) departs
+  from a fresh `<bos>` cache on some continuations.** Despite bit-exact diverging tails,
+  reusing `<bos>` from an 899-token prefill scored `KL 4.84` (top-1 `0.40` vs float32) on one
+  continuation and `KL 0.0182` on another (decisions.md, 2026-12-24). This is the path
+  `Session` takes when a long conversation is followed by an unrelated prompt sharing only
+  `<bos>`; measuring real `Session` prompts and deciding whether `keep == 1` should replay
+  from `0` is open in [decisions.md](decisions.md).
 
 ## Models and backends
 
+- **Gemma 4 12B on MLX runs text only.** Its encoder-free vision embedder (`48×48` patches)
+  and block-bidirectional attention over image spans are not yet implemented; image embeddings
+  are refused at the decoder.
 - **Qwen4 on MLX runs from the published weights alone.**
 
 ## Applications and the C interface

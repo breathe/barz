@@ -1,26 +1,31 @@
 //! Gemma 4 on MLX: its text decoder here, its vision models in [`vision`]. Both are written out: MLX has no file of a compiled graph as a
 //! LiteRT-LM bundle is, so the architecture is this code and the model is its weights, the
 //! safetensors Google publishes. It follows `mlx-lm`'s `gemma4_text.py` and transformers'
-//! `Gemma4TextModel`, for the models with per-layer inputs and no experts (E2B, E4B).
+//! `Gemma4TextModel`, for dense Gemma 4 models without experts: both per-layer-input models
+//! with KV sharing (E2B, E4B) and unified models without per-layer inputs or KV sharing and
+//! with `attention_k_eq_v` full-attention layers (12B).
 //!
 //! The decoder, for a run of new tokens at positions `P..`:
 //!
 //! - the tokens' embeddings, scaled by the root of the width;
-//! - a second, narrow embedding of each token for every layer (the per-layer inputs), added
-//!   to a projection of the first and normalized;
-//! - the layers. Each: attention, a gated feed-forward, then the layer's per-layer input
-//!   gated in, each with a residual and RMS norms around it, and a learned scalar at the
-//!   end. Every fifth layer attends to everything before (keys of 512, a quarter of them
-//!   rotated by position); the others to the last 512 positions;
-//! - only the first layers compute keys and values (15 of E2B's 35). A later layer reads
-//!   those of the last earlier layer of its own kind, so those are all the cache there is;
+//! - optionally (E2B, E4B), a second narrow embedding of each token for every layer (the
+//!   per-layer inputs), added to a projection of the first and normalized;
+//! - the layers. Each: attention, a gated feed-forward, optionally the layer's per-layer
+//!   input gated in, each with a residual and RMS norms around it, and a learned scalar at the
+//!   end. Full-attention layers attend to everything before (keys of 512, a quarter of them
+//!   rotated by position; when `attention_k_eq_v` is set, their values are the un-normed
+//!   `k_proj` output before `k_norm` and RoPE, with no separate `v_proj`); sliding layers
+//!   attend to the last `sliding_window` positions;
+//! - when `num_kv_shared_layers > 0` (E2B, E4B), only the first layers compute keys and
+//!   values, and later layers read those of the last earlier layer of their own kind; when
+//!   `num_kv_shared_layers == 0` (12B), every layer owns its own cache;
 //! - the last position's output, normalized, against the token embeddings again (they are
 //!   tied), and the logits capped softly at 30.
 //!
 //! The cache keeps every position's keys and values, whole: a sliding layer reads the last
-//! 512 of them. Each layer's are in one buffer, grown 256 positions at a time, and a token's
-//! are written into it in place. What is past the position is room, so the cache is cut back
-//! to any position ([`CausalLm::truncate`]) by moving the position.
+//! `sliding_window` of them. Each layer's are in one buffer, grown 256 positions at a time,
+//! and a token's are written into it in place. What is past the position is room, so the
+//! cache is cut back to any position ([`CausalLm::truncate`]) by moving the position.
 
 pub mod vision;
 
@@ -113,8 +118,18 @@ impl Matrix {
 #[derive(Debug)]
 struct KeysAndValues {
     k: Matrix,
-    v: Matrix,
+    /// `None` when `attention_k_eq_v` is set on a full-attention layer (values come from raw
+    /// `k_proj(x)` before `k_norm` and RoPE).
+    v: Option<Matrix>,
     k_norm: Array,
+}
+
+/// Per-layer input projection weights for one layer (present on E2B/E4B, absent on 12B).
+#[derive(Debug)]
+struct LayerPerLayer {
+    gate: Matrix,
+    projection: Matrix,
+    post_norm: Array,
 }
 
 #[derive(Debug)]
@@ -122,6 +137,7 @@ struct Layer {
     /// Attends to every earlier position, where the others attend to the last `window`.
     full: bool,
     head_dim: i32,
+    kv_heads: i32,
     /// The layer whose keys and values this one reads: itself, if it computes them.
     source: usize,
     input_norm: Array,
@@ -135,25 +151,23 @@ struct Layer {
     up: Matrix,
     down: Matrix,
     post_feedforward_norm: Array,
-    per_layer_gate: Matrix,
-    per_layer_projection: Matrix,
-    post_per_layer_norm: Array,
+    per_layer: Option<LayerPerLayer>,
     scalar: Array,
 }
 
-/// The numbers the decoder multiplies by, each an array in the type the arithmetic is done
-/// in (so that it widens nothing), made once: made where it is used, each would be an
-/// operation of its own on the GPU for every token.
+/// Model-wide per-layer input tables and scales (present when `hidden_size_per_layer_input > 0`).
 #[derive(Debug)]
-struct Numbers {
-    /// The root of the width, which scales the embeddings.
-    embedding: Array,
+struct PerLayerInputs {
+    width: i32,
+    embedding: Matrix,
+    model_projection: Matrix,
+    projection_norm: Array,
     /// The root of the per-layer width, which scales the per-layer embeddings.
-    per_layer_embedding: Array,
+    embedding_scale: Array,
     /// One over the root of the width, which scales the embeddings' projection.
-    projection: Array,
+    projection_scale: Array,
     /// One over the root of two, which scales the sum of the two per-layer inputs.
-    per_layer_sum: Array,
+    sum_scale: Array,
 }
 
 /// The decoder's runs of elementwise operations, each compiled by MLX into one kernel:
@@ -205,7 +219,7 @@ fn one(mut outputs: Vec<Array>) -> barz_mlx::Result<Array> {
         .ok_or_else(|| barz_mlx::Error("a compiled function returned nothing".into()))
 }
 
-/// A layer's keys and values, each `[1, 1, room, head_dim]`: the sequence's up to the
+/// A layer's keys and values, each `[1, kv_heads, room, head_dim]`: the sequence's up to the
 /// position, and past it room, of zeros or of keys no longer read (cut back, or of a token
 /// decoded ahead and not the next).
 type Cached = (Array, Array);
@@ -225,23 +239,23 @@ const STEP: i32 = 256;
 #[derive(Debug)]
 pub struct Gemma4Mlx {
     s: Stream,
-    numbers: Numbers,
+    /// The root of the width, which scales the token embeddings (in the model's compute dtype).
+    embedding_scale: Array,
     fused: Fused,
     layers: Vec<Layer>,
     embedding: Matrix,
-    per_layer_embedding: Matrix,
-    per_layer_model_projection: Matrix,
-    per_layer_projection_norm: Array,
+    per_layer: Option<PerLayerInputs>,
     norm: Array,
     /// The periods the full layers' keys and queries are rotated by.
     full_periods: Array,
     hidden: i32,
-    per_layer: i32,
     heads: i32,
     vocabulary: usize,
     window: usize,
     sliding_base: f32,
     eps: f32,
+    /// True when `text_config.use_bidirectional_attention == "vision"` (e.g. Gemma 4 12B).
+    bidirectional_vision: bool,
     max_positions: usize,
     /// For each layer that computes them, its keys and values. None while the cache is
     /// empty.
@@ -291,15 +305,42 @@ impl Gemma4Mlx {
                 .as_f64()
                 .ok_or_else(|| invalid(format!("config.json: {name} is not a number")))
         };
-        if text["enable_moe_block"].as_bool() == Some(true) || text["attention_k_eq_v"].as_bool() == Some(true) {
-            return Err(invalid(
-                "a Gemma 4 with experts or shared keys and values is not written here",
-            ));
+        if text["enable_moe_block"].as_bool() == Some(true) {
+            return Err(invalid("a Gemma 4 with experts is not written here"));
         }
+        let bidirectional_vision = match &text["use_bidirectional_attention"] {
+            serde_json::Value::Null => false,
+            serde_json::Value::String(s) if s == "vision" => true,
+            other => {
+                return Err(invalid(format!(
+                    "config.json: unsupported text_config.use_bidirectional_attention {other}"
+                )));
+            }
+        };
+        let k_eq_v = text["attention_k_eq_v"].as_bool().unwrap_or(false);
         let hidden = int("hidden_size")? as i32;
-        let per_layer = int("hidden_size_per_layer_input")? as i32;
+        let per_layer_width = text["hidden_size_per_layer_input"].as_i64().unwrap_or(0) as i32;
+        if per_layer_width < 0 {
+            return Err(invalid("config.json: negative hidden_size_per_layer_input"));
+        }
         let layer_count = int("num_hidden_layers")? as usize;
-        let first_shared = layer_count - int("num_kv_shared_layers")? as usize;
+        let shared_layers = text["num_kv_shared_layers"].as_i64().unwrap_or(0);
+        if shared_layers < 0 || shared_layers as usize >= layer_count {
+            return Err(invalid("config.json: invalid num_kv_shared_layers"));
+        }
+        let first_shared = layer_count - shared_layers as usize;
+        let heads = int("num_attention_heads")? as i32;
+        let sliding_kv_heads = int("num_key_value_heads")? as i32;
+        let full_kv_heads = match text["num_global_key_value_heads"].as_i64() {
+            Some(n) if n > 0 && k_eq_v => n as i32,
+            Some(n) if n <= 0 => return Err(invalid("config.json: invalid num_global_key_value_heads")),
+            _ => sliding_kv_heads,
+        };
+        if sliding_kv_heads <= 0 || heads % sliding_kv_heads != 0 || heads % full_kv_heads != 0 {
+            return Err(invalid(format!(
+                "config.json: heads ({heads}) must be divisible by sliding ({sliding_kv_heads}) and global ({full_kv_heads}) KV heads"
+            )));
+        }
         let full_head_dim = int("global_head_dim")? as i32;
         let kinds: Vec<bool> = text["layer_types"]
             .as_array()
@@ -307,9 +348,9 @@ impl Gemma4Mlx {
             .iter()
             .map(|kind| kind.as_str() == Some("full_attention"))
             .collect();
-        if kinds.len() != layer_count || per_layer == 0 || first_shared == 0 {
+        if kinds.len() != layer_count {
             return Err(invalid(
-                "config.json: not a Gemma 4 with per-layer inputs and shared keys",
+                "config.json: layer_types length does not match num_hidden_layers",
             ));
         }
         let rope = &text["rope_parameters"];
@@ -331,8 +372,8 @@ impl Gemma4Mlx {
             .collect();
 
         let s = Stream::new(options.device);
-        // A model `mlx-lm` converted says how it rounded its matrices, and names its arrays
-        // its own way; one as published says nothing.
+        // A model `mlx-lm` / our conversion quantized says how it rounded its matrices, and
+        // names its arrays its own way; one as published says nothing.
         let stored = &config["quantization"];
         let stored = match (stored["bits"].as_i64(), stored["group_size"].as_i64()) {
             (Some(bits), Some(group_size)) => Some((bits as i32, group_size as i32)),
@@ -343,12 +384,12 @@ impl Gemma4Mlx {
                 "the model's matrices are rounded already: they are taken as stored",
             ));
         }
-        let prefix = if stored.is_some() {
+        let arrays = RefCell::new(s.load_safetensors(&dir.join("model.safetensors")).map_err(runtime)?);
+        let prefix = if arrays.borrow().contains_key("language_model.model.embed_tokens.weight") {
             "language_model.model."
         } else {
             "model.language_model."
         };
-        let arrays = RefCell::new(s.load_safetensors(&dir.join("model.safetensors")).map_err(runtime)?);
         let float_type = match options.weights {
             Weights::Float32 => dtype::MLX_FLOAT32,
             Weights::Stored | Weights::Quantized { .. } => dtype::MLX_BFLOAT16,
@@ -387,12 +428,27 @@ impl Gemma4Mlx {
         for (index, &full) in kinds.iter().enumerate() {
             let named = |name: &str| vector(&format!("layers.{index}.{name}"));
             let matrix = |name: &str| matrix(&format!("layers.{index}.{name}"));
+            let kv_heads = if full { full_kv_heads } else { sliding_kv_heads };
             let own = if index < first_shared {
                 last_of_kind[full as usize] = index;
+                let v = if full && k_eq_v {
+                    None
+                } else {
+                    Some(matrix("self_attn.v_proj")?)
+                };
                 Some(KeysAndValues {
                     k: matrix("self_attn.k_proj")?,
-                    v: matrix("self_attn.v_proj")?,
+                    v,
                     k_norm: named("self_attn.k_norm.weight")?,
+                })
+            } else {
+                None
+            };
+            let per_layer = if per_layer_width > 0 {
+                Some(LayerPerLayer {
+                    gate: matrix("per_layer_input_gate")?,
+                    projection: matrix("per_layer_projection")?,
+                    post_norm: named("post_per_layer_input_norm.weight")?,
                 })
             } else {
                 None
@@ -401,6 +457,7 @@ impl Gemma4Mlx {
             layers.push(Layer {
                 full,
                 head_dim: q_norm.shape()[0],
+                kv_heads,
                 source: last_of_kind[full as usize],
                 input_norm: named("input_layernorm.weight")?,
                 q: matrix("self_attn.q_proj")?,
@@ -413,18 +470,24 @@ impl Gemma4Mlx {
                 up: matrix("mlp.up_proj")?,
                 down: matrix("mlp.down_proj")?,
                 post_feedforward_norm: named("post_feedforward_layernorm.weight")?,
-                per_layer_gate: matrix("per_layer_input_gate")?,
-                per_layer_projection: matrix("per_layer_projection")?,
-                post_per_layer_norm: named("post_per_layer_input_norm.weight")?,
+                per_layer,
                 scalar: named("layer_scalar")?,
             });
         }
         let number = |value: f32| s.astype(&Array::scalar(value), float_type).map_err(runtime);
-        let numbers = Numbers {
-            embedding: number((hidden as f32).sqrt())?,
-            per_layer_embedding: number((per_layer as f32).sqrt())?,
-            projection: number((hidden as f32).powf(-0.5))?,
-            per_layer_sum: number(2f32.powf(-0.5))?,
+        let embedding_scale = number((hidden as f32).sqrt())?;
+        let per_layer = if per_layer_width > 0 {
+            Some(PerLayerInputs {
+                width: per_layer_width,
+                embedding: matrix("embed_tokens_per_layer")?,
+                model_projection: matrix("per_layer_model_projection")?,
+                projection_norm: vector("per_layer_projection_norm.weight")?,
+                embedding_scale: number((per_layer_width as f32).sqrt())?,
+                projection_scale: number((hidden as f32).powf(-0.5))?,
+                sum_scale: number(2f32.powf(-0.5))?,
+            })
+        } else {
+            None
         };
         let fused = Fused::new(
             options.device,
@@ -432,17 +495,14 @@ impl Gemma4Mlx {
             float(&text["final_logit_softcapping"], "final_logit_softcapping")? as f32,
         )?;
         let model = Gemma4Mlx {
-            numbers,
+            embedding_scale,
             fused,
             embedding: matrix("embed_tokens")?,
-            per_layer_embedding: matrix("embed_tokens_per_layer")?,
-            per_layer_model_projection: matrix("per_layer_model_projection")?,
-            per_layer_projection_norm: vector("per_layer_projection_norm.weight")?,
+            per_layer,
             norm: vector("norm.weight")?,
             full_periods: Array::from_f32(&periods, &[periods.len() as i32]),
             hidden,
-            per_layer,
-            heads: int("num_attention_heads")? as i32,
+            heads,
             vocabulary: int("vocab_size")? as usize,
             window: int("sliding_window")? as usize,
             sliding_base: float(
@@ -450,6 +510,7 @@ impl Gemma4Mlx {
                 "the sliding layers' rope_theta",
             )? as f32,
             eps: float(&text["rms_norm_eps"], "rms_norm_eps")? as f32,
+            bidirectional_vision,
             max_positions: options.max_positions,
             cache: (0..first_shared).map(|_| None).collect(),
             position: 0,
@@ -470,22 +531,17 @@ impl Gemma4Mlx {
 
     /// Every array of the model's weights.
     fn weights(&self) -> Vec<&Array> {
-        let n = &self.numbers;
-        let mut all = vec![
-            &self.per_layer_projection_norm,
-            &self.norm,
-            &self.full_periods,
-            &n.embedding,
-            &n.per_layer_embedding,
-            &n.projection,
-            &n.per_layer_sum,
-        ];
-        for matrix in [
-            &self.embedding,
-            &self.per_layer_embedding,
-            &self.per_layer_model_projection,
-        ] {
-            all.extend(matrix.arrays());
+        let mut all = vec![&self.norm, &self.full_periods, &self.embedding_scale];
+        all.extend(self.embedding.arrays());
+        if let Some(pl) = &self.per_layer {
+            all.extend([
+                &pl.projection_norm,
+                &pl.embedding_scale,
+                &pl.projection_scale,
+                &pl.sum_scale,
+            ]);
+            all.extend(pl.embedding.arrays());
+            all.extend(pl.model_projection.arrays());
         }
         for layer in &self.layers {
             all.extend([
@@ -494,24 +550,22 @@ impl Gemma4Mlx {
                 &layer.post_attention_norm,
                 &layer.pre_feedforward_norm,
                 &layer.post_feedforward_norm,
-                &layer.post_per_layer_norm,
                 &layer.scalar,
             ]);
-            for matrix in [
-                &layer.q,
-                &layer.o,
-                &layer.gate,
-                &layer.up,
-                &layer.down,
-                &layer.per_layer_gate,
-                &layer.per_layer_projection,
-            ] {
+            for matrix in [&layer.q, &layer.o, &layer.gate, &layer.up, &layer.down] {
                 all.extend(matrix.arrays());
+            }
+            if let Some(pl) = &layer.per_layer {
+                all.push(&pl.post_norm);
+                all.extend(pl.gate.arrays());
+                all.extend(pl.projection.arrays());
             }
             if let Some(own) = &layer.own {
                 all.push(&own.k_norm);
                 all.extend(own.k.arrays());
-                all.extend(own.v.arrays());
+                if let Some(v) = &own.v {
+                    all.extend(v.arrays());
+                }
             }
         }
         all
@@ -527,6 +581,11 @@ impl Gemma4Mlx {
         }
         let mut given = None;
         if inputs.iter().any(|i| i.token().is_none()) {
+            if self.bidirectional_vision {
+                return Err(invalid(
+                    "Gemma 4 unified bidirectional vision attention is not implemented yet",
+                ));
+            }
             let width = self.hidden as usize;
             let mut rows = vec![0.0; inputs.len() * width];
             let mut there = vec![0; inputs.len()];
@@ -585,20 +644,20 @@ impl Gemma4Mlx {
         Ok(())
     }
 
-    /// `cached` with `new` (`[1, 1, count, width]`) written at positions `start..`, grown
+    /// `cached` with `new` (`[1, kv_heads, count, width]`) written at positions `start..`, grown
     /// first if there is not room. The cache it replaces must be let go before it is
     /// computed, for MLX to write into that and not copy it.
     fn written(&self, cached: Option<&Array>, new: &Array, start: i32) -> barz_mlx::Result<Array> {
         let s = &self.s;
         let shape = new.shape();
-        let (count, width) = (shape[2], shape[3]);
+        let (kv_heads, count, width) = (shape[1], shape[2], shape[3]);
         let total = start + count;
         let room = cached.map_or(0, |c| c.shape()[2]);
         let cached = if total > room {
             let grown = ((total + STEP - 1) / STEP * STEP)
                 .min(self.max_positions as i32)
                 .max(total);
-            let zeros = s.zeros(&[1, 1, grown - room, width], new.dtype())?;
+            let zeros = s.zeros(&[1, kv_heads, grown - room, width], new.dtype())?;
             match cached {
                 Some(cached) => s.concatenate(&[cached, &zeros], 2)?,
                 None => zeros,
@@ -606,7 +665,7 @@ impl Gemma4Mlx {
         } else {
             cached.expect("there is room").clone()
         };
-        s.slice_update(cached, new, &[0, 0, start, 0], &[1, 1, total, width])
+        s.slice_update(cached, new, &[0, 0, start, 0], &[1, kv_heads, total, width])
     }
 
     /// The decoder over `read` at positions `start..`: every caching layer's keys and values
@@ -618,34 +677,25 @@ impl Gemma4Mlx {
         let total = start as i32 + count;
         let layer_count = self.layers.len() as i32;
 
-        let mut h = s.multiply(&self.embedding.rows(s, ids)?, &self.numbers.embedding)?;
+        let mut h = s.multiply(&self.embedding.rows(s, ids)?, &self.embedding_scale)?;
         if let Some((there, rows)) = &read.given {
             // As they are: only a token's embedding is scaled.
             h = s.select(
                 &s.astype(there, dtype::MLX_BOOL)?,
-                &s.astype(rows, self.numbers.embedding.dtype())?,
+                &s.astype(rows, self.embedding_scale.dtype())?,
                 &h,
             )?;
         }
-        // The per-layer inputs: each token's own, and a projection of its embedding.
-        let split = [1, count, layer_count, self.per_layer];
-        let own = s.multiply(
-            &self.per_layer_embedding.rows(s, ids)?,
-            &self.numbers.per_layer_embedding,
-        )?;
-        let projected = s.multiply(
-            &self.per_layer_model_projection.linear(s, &h)?,
-            &self.numbers.projection,
-        )?;
-        let projected = s.rms_norm(
-            &s.reshape(&projected, &split)?,
-            Some(&self.per_layer_projection_norm),
-            self.eps,
-        )?;
-        let per_layer = s.multiply(
-            &s.add(&projected, &s.reshape(&own, &split)?)?,
-            &self.numbers.per_layer_sum,
-        )?;
+        // Optional per-layer inputs (E2B, E4B): each token's own, and a projection of its embedding.
+        let per_layer_inputs = if let Some(pl) = &self.per_layer {
+            let split = [1, count, layer_count, pl.width];
+            let own = s.multiply(&pl.embedding.rows(s, ids)?, &pl.embedding_scale)?;
+            let projected = s.multiply(&pl.model_projection.linear(s, &h)?, &pl.projection_scale)?;
+            let projected = s.rms_norm(&s.reshape(&projected, &split)?, Some(&pl.projection_norm), self.eps)?;
+            Some(s.multiply(&s.add(&projected, &s.reshape(&own, &split)?)?, &pl.sum_scale)?)
+        } else {
+            None
+        };
 
         // What a sliding layer may read once there is more than a window: the last window
         // of positions for one new token, and for several a mask of each one's own window.
@@ -676,9 +726,13 @@ impl Gemma4Mlx {
             let q = heads(&layer.q.linear(s, &x)?, self.heads)?;
             let q = rotate(&by_head(&s.rms_norm(&q, Some(&layer.q_norm), self.eps)?)?)?;
             if let Some(own) = &layer.own {
-                let k = heads(&own.k.linear(s, &x)?, 1)?;
-                let k = rotate(&by_head(&s.rms_norm(&k, Some(&own.k_norm), self.eps)?)?)?;
-                let v = by_head(&s.rms_norm(&heads(&own.v.linear(s, &x)?, 1)?, None, self.eps)?)?;
+                let k_raw = heads(&own.k.linear(s, &x)?, layer.kv_heads)?;
+                let k = rotate(&by_head(&s.rms_norm(&k_raw, Some(&own.k_norm), self.eps)?)?)?;
+                let v_raw = match &own.v {
+                    Some(v_proj) => heads(&v_proj.linear(s, &x)?, layer.kv_heads)?,
+                    None => k_raw,
+                };
+                let v = by_head(&s.rms_norm(&v_raw, None, self.eps)?)?;
                 let cached = self.cache[index].as_ref();
                 caches.push((
                     self.written(cached.map(|(keys, _)| keys), &k, start as i32)?,
@@ -692,7 +746,7 @@ impl Gemma4Mlx {
             } else {
                 0
             };
-            let read = |x: &Array| s.slice(x, &[0, 0, first, 0], &[1, 1, total, layer.head_dim]);
+            let read = |x: &Array| s.slice(x, &[0, 0, first, 0], &[1, layer.kv_heads, total, layer.head_dim]);
             let mask = match &windowed {
                 _ if first > 0 => Mask::All,
                 Some(mask) if !layer.full => Mask::Array(mask),
@@ -711,17 +765,21 @@ impl Gemma4Mlx {
             let fed = layer.down.linear(s, &gated)?;
             h = s.add(&h, &s.rms_norm(&fed, Some(&layer.post_feedforward_norm), self.eps)?)?;
 
-            let input = s.reshape(
-                &s.slice(
-                    &per_layer,
-                    &[0, 0, index as i32, 0],
-                    &[1, count, index as i32 + 1, self.per_layer],
-                )?,
-                &[1, count, self.per_layer],
-            )?;
-            let gate = one(self.fused.gated.call(&[&layer.per_layer_gate.linear(s, &h)?, &input])?)?;
-            let gate = layer.per_layer_projection.linear(s, &gate)?;
-            h = s.add(&h, &s.rms_norm(&gate, Some(&layer.post_per_layer_norm), self.eps)?)?;
+            if let (Some(per_layer_all), Some(pl_meta), Some(pl)) =
+                (&per_layer_inputs, &self.per_layer, &layer.per_layer)
+            {
+                let input = s.reshape(
+                    &s.slice(
+                        per_layer_all,
+                        &[0, 0, index as i32, 0],
+                        &[1, count, index as i32 + 1, pl_meta.width],
+                    )?,
+                    &[1, count, pl_meta.width],
+                )?;
+                let gate = one(self.fused.gated.call(&[&pl.gate.linear(s, &h)?, &input])?)?;
+                let gate = pl.projection.linear(s, &gate)?;
+                h = s.add(&h, &s.rms_norm(&gate, Some(&pl.post_norm), self.eps)?)?;
+            }
             h = s.multiply(&h, &layer.scalar)?;
         }
 

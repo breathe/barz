@@ -88,9 +88,12 @@ pub struct Gemma4MlxVision {
 /// were put beside its text (models/conversions/gemma-4-e2b-it-mlx.nix).
 pub fn present(dir: &Path) -> Result<bool> {
     // The names alone: MLX reads an array when it is computed with.
+    // Check both the projection and the E2B/E4B vision tower prefix so Gemma 4 unified models
+    // (which carry `model.vision_embedder.*`, not `model.vision_tower.*`) open text-only until
+    // unified vision is implemented.
     let s = Stream::new(Device::Cpu);
     let arrays = s.load_safetensors(&dir.join("model.safetensors")).map_err(runtime)?;
-    Ok(arrays.contains_key(PROJECTION))
+    Ok(arrays.contains_key(PROJECTION) && arrays.keys().any(|k| k.starts_with(TOWER)))
 }
 
 impl Gemma4MlxVision {

@@ -99,6 +99,14 @@ which MLX's 4 bits hold exactly. `models/conversions/qat_exact.py`
 `mlx-lm`'s conversion again from them, the step as the scale and the lowest level as the
 bias, checks it by dequantizing (`exact.json`), and fails if a group is off the grid.
 
+Gemma 4 12B (`models/sources/gemma-4-12b-it.nix`, `gemma4_unified`, 22.3 GiB BF16) is
+quantized in a pure offline build by `models/conversions/quantize_gemma4_unified.py`
+(`models/conversions/gemma-4-12b-it-mlx.nix`, `packages.gemma-4-12b-it-mlx-8bit`) over
+nixpkgs' CPU MLX: all 329 2D text decoder matrices are affine-quantized to 8 bits in groups
+of 64 under `language_model.model.*`, norms and `layer_scalar` stay bfloat16, the 10 vision
+embedder and projection tensors (`model.vision_embedder.*`, `model.embed_vision.*`) stay
+bfloat16 under their published names, and audio weights are omitted.
+
 ### LiteRT, built from source
 
 LiteRT is built from source with CMake (`nix/litert/`), every dependency its build would
@@ -208,13 +216,17 @@ for all).
 
 `barz_gen::models::gemma4::mlx` (barz-gen's `mlx` feature, macOS only) is Gemma 4's text
 decoder, the architecture in Rust, after `mlx-lm`'s `gemma4_text.py` and transformers'
-`Gemma4TextModel`, as a `CausalLm` like any other, its weights read from safetensors. MLX
-has no file of a compiled graph as LiteRT has; a model is its weights and code. It reads the
-weights as Google publishes them or as `mlx-lm` converts them (the exact conversion
-included), held as stored, widened to float32 (the float reference's arithmetic), or
-quantized at load. An image's rows go in where tokens would, unscaled, with `<pad>` standing
-for each in the per-layer embedding. Its vision models are written out the same way
-(`mlx::vision::Gemma4MlxVision`, after transformers' `Gemma4VisionModel`).
+`Gemma4TextModel`, as a `CausalLm` like any other, its weights read from safetensors. MLX has no file of a compiled graph as LiteRT has; a model is its weights and
+code. It reads both per-layer-input / KV-sharing models (E2B, E4B) and unified models without
+per-layer inputs or KV sharing and with `attention_k_eq_v` full-attention layers
+(`num_global_key_value_heads = 1`, `num_key_value_heads = 8`, 48 layers: Gemma 4 12B), as
+Google publishes them or as converted to quantized MLX weights, held as stored, widened to
+float32 (the float reference's arithmetic), or quantized at load. For E2B/E4B, an image's
+rows go in where tokens would, unscaled, with `<pad>` standing for each in the per-layer
+embedding, and its vision models are written out the same way
+(`mlx::vision::Gemma4MlxVision`, after transformers' `Gemma4VisionModel`). For unified models
+with `use_bidirectional_attention == "vision"` (12B), the text decoder currently refuses
+image embeddings until unified vision and block-bidirectional attention are implemented.
 
 ### The assistant, opened
 

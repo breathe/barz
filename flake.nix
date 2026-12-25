@@ -213,6 +213,22 @@
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it-qat.nix { };
           };
+          # Gemma 4 12B (`gemma4_unified`): Google's published weights (22.3 GiB BF16), our
+          # 8-bit MLX conversion (~12 GiB), and transformers' float32 distributions over the
+          # reference texts.
+          BARZ_GEMMA4_12B_HF = self.packages.${system pkgs}.gemma-4-12b-it-hf;
+          BARZ_GEMMA4_12B_MLX_8BIT = self.packages.${system pkgs}.gemma-4-12b-it-mlx-8bit;
+          BARZ_GEMMA4_12B_REFERENCE_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-12b-reference.nix {
+            qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
+            gemma-4-12b-it-hf = self.packages.${system pkgs}.gemma-4-12b-it-hf;
+          };
+          # Separate derivation for positions past 12B's 1,024 sliding window (~1,315 tokens).
+          BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA =
+            pkgs.callPackage ./nix/testdata/gemma4-12b-sliding-reference.nix
+              {
+                qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
+                gemma-4-12b-it-hf = self.packages.${system pkgs}.gemma-4-12b-it-hf;
+              };
           # Qwen4-35B-A3B as Alibaba publishes it (114 GB), read by barz on MLX, and
           # transformers' distributions on it in float32 over the reference texts, with the
           # residual streams after each layer for the first text's first tokens.
@@ -305,6 +321,13 @@
                 "BARZ_GEMMA4_QAT_HF"
                 "BARZ_GEMMA4_QAT_REFERENCE_TESTDATA"
                 "BARZ_GEMMA4_REFERENCE_TESTDATA"
+              ];
+              # Gate runs 8-bit only (~15.2 GiB peak); whole-model float32 (~48 GiB) is #[ignore]
+              # and run by hand with BARZ_GEMMA4_12B_HF.
+              "barz-gen.gemma4_12b_mlx" = mac [
+                "BARZ_GEMMA4_12B_MLX_8BIT"
+                "BARZ_GEMMA4_12B_REFERENCE_TESTDATA"
+                "BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA"
               ];
               "barz-gen.gemma4_reference" = [
                 "BARZ_GEMMA4_BUNDLE"
@@ -456,6 +479,10 @@
           "BARZ_GEMMA4_MLX_QAT"
           "BARZ_GEMMA4_QAT_HF"
           "BARZ_GEMMA4_QAT_REFERENCE_TESTDATA"
+          "BARZ_GEMMA4_12B_HF"
+          "BARZ_GEMMA4_12B_MLX_8BIT"
+          "BARZ_GEMMA4_12B_REFERENCE_TESTDATA"
+          "BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA"
           # 29 GB, and a model no phone runs.
           "BARZ_QWEN4_BUNDLE"
         ];
@@ -488,6 +515,12 @@
                 groupSize = 32;
               };
             };
+          # Gemma 4 12B (`gemma4_unified`) quantized to 8 bits (groups of 64) for barz on MLX,
+          # keeping the 10 vision embedder/projection tensors in bfloat16 and omitting audio.
+          gemma-4-12b-it-mlx-8bit = pkgs.callPackage ./models/conversions/gemma-4-12b-it-mlx.nix {
+            name = "gemma-4-12b-it-mlx-8bit";
+            source = pkgs.callPackage ./models/sources/gemma-4-12b-it.nix { };
+          };
           # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
           # (scripts/ios). A stable toolchain from fenix, pinned by the lock.
           rust-ios =
@@ -513,6 +546,8 @@
           gemma-4-e2b-it-litertlm-google =
             pkgs.callPackage ./models/sources/gemma-4-e2b-it-litertlm-google.nix
               { };
+          # Gemma 4 12B (`gemma4_unified`) as Google publishes it (22.3 GiB BF16, Apache 2.0).
+          gemma-4-12b-it-hf = pkgs.callPackage ./models/sources/gemma-4-12b-it.nix { };
           # Qwen4-35B-A3B as Alibaba publishes it: its weights (114 GB), tokenizer and settings.
           qwen4-35b-a3b-hf = pkgs.callPackage ./models/sources/qwen4-35b-a3b.nix { };
           # Qwen4-35B-A3B as published for LiteRT-LM: the second family, on a laptop.
@@ -788,6 +823,8 @@
           "gemma-4-e2b-it-mlx-4bit"
           "gemma-4-e2b-it-qat-hf"
           "gemma-4-e2b-it-qat-mlx-4bit"
+          "gemma-4-12b-it-hf"
+          "gemma-4-12b-it-mlx-8bit"
           "qwen4-35b-a3b-hf"
           "qwen4-35b-a3b-litertlm-google"
           "liftfeat-litert"
@@ -821,6 +858,8 @@
             mlx
             gemma-4-e2b-it-mlx-4bit
             gemma-4-e2b-it-qat-mlx-4bit
+            gemma-4-12b-it-hf
+            gemma-4-12b-it-mlx-8bit
             qwen4-35b-a3b-hf
             ;
           litert-ios-source = (litert pkgs).iosSource;
