@@ -462,7 +462,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   docs/decisions.md`) on the M5 Mac: `provable run tests-gpu.barz-gen.qwen4_reference`,
   `provable run tests-gpu.barz-gen.qwen4_litert_long`, `provable run
   tests-gpu.barz-gen.qwen4_long`, and for the manual CPU run `provable run
-  tests.barz-gen.qwen4_reference -- bash -c 'bin=$(ls
+  tests-gpu.barz-gen.qwen4_reference -- bash -c 'bin=$(ls
   ../item/barz-gen.qwen4_reference/target/*/deps/qwen4_reference-* | grep -v "\.d$");
   "$bin" --ignored --nocapture next_token_distributions_on_the_cpu_match_the_reference'`.
 
