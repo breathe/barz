@@ -883,9 +883,13 @@ not Camera mode, Reduce Motion off). At `0%` it performs zero LiftFeat work and 
 motion is identical to region-only mode; when active, the smoothed `RG32Float` UV gradient
 field is uploaded as an immutable texture per revision, validated on activation epoch,
 source dimensions, and `<= 250 ms` DINO/LiftFeat capture-timestamp skew, and applied gently
-strictly inside the clicked DINOv3 region while keeping uniform respawns active. Toggling
-off, clearing the click, or returning the slider to `0%` bumps the activation epoch, discards
-any in-flight detail map, resets temporal smoothing, and stops LiftFeat immediately. Visibility is soft-gated on the post-EMA
+strictly inside the clicked DINOv3 region while keeping uniform respawns active. Toggling off, clearing the click, or returning the slider to `0%` bumps the activation epoch,
+discards any in-flight detail map, resets temporal smoothing, and stops LiftFeat inference
+immediately (retaining the loaded LiteRT handle, ~226 MiB measured footprint, until `stop()`
+so re-enabling avoids Metal reinitialization). On an open or step failure, the controller
+invalidates the detail field, halts repeated failing work, surfaces the error or
+`"unavailable"` beside the Detail slider and in the applied status summary, and allows
+recovery via an explicit **Retry** button or `stop()`/`start()`. Visibility is soft-gated on the post-EMA
 peak similarity (`smoothstep(0.58, 0.70, peak_sim)`, dispersing back to the home grid and
 fading out when absent) and local similarity, drawn as one instanced alpha-over pass in the
 region's semantic colour or the program's `particles_tint` (holding brightness down where particles overlap) and reset cleanly
@@ -927,9 +931,10 @@ a live E2B MLX 4-bit turn, cancel, undo, and history clear when `--chat-weights`
 LiftFeat detail-pull checks (zero-pull bit parity, flat-region ridge pull without collapse,
 moving-ridge tracking at 30 Hz and 15 Hz, and when `--liftfeat` is passed: lazy-off before
 click, portrait `60×80` un-transposed pull direction and zero border pull, in-flight map
-discard across disable/re-enable, zero work when returned to `0%`, paced 30 Hz app-level
+discard across disable/re-enable, zero work when returned to `0%`, step-failure and
+invalid-model error halting with Retry recovery, paced 30 Hz app-level
 overlay age and DINO/LiftFeat timestamp skew, and DINOv3 + LiftFeat + live E2B running
-concurrently), sustained memory, and optional rendered PNG
+concurrently with bound detail draws), sustained memory, and optional rendered PNG
 snapshots (`--snapshot`, `--trails-snapshot`, `--particles-snapshot`, `--detail-snapshot`, `--cutout-dir`).
 
 ### iOS

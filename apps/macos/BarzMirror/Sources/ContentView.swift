@@ -168,7 +168,13 @@ struct ContentView: View {
                             controller.hud.memoryMiB
                         )
                     )
-                    Text(controller.program.statusSummary(reduceMotion: controller.reduceMotion))
+                    Text(
+                        controller.program.statusSummary(
+                            reduceMotion: controller.reduceMotion,
+                            detailAvailable: controller.liftfeatModelPath != nil,
+                            detailError: controller.detailError
+                        )
+                    )
                         .foregroundColor(.white.opacity(0.95))
                     Text("Built with DINO (Meta DINOv3 License)")
                         .font(.system(size: 10, weight: .regular, design: .default))
@@ -238,7 +244,13 @@ struct ContentView: View {
 
             // Status strip driven strictly by applied Rust program state + Undo/Reset.
             VStack(alignment: .leading, spacing: 6) {
-                Text(controller.program.statusSummary(reduceMotion: controller.reduceMotion))
+                Text(
+                    controller.program.statusSummary(
+                        reduceMotion: controller.reduceMotion,
+                        detailAvailable: controller.liftfeatModelPath != nil,
+                        detailError: controller.detailError
+                    )
+                )
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundColor(.primary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -463,6 +475,21 @@ struct ContentView: View {
                                 ? "LiftFeat model (liftfeat_480x640.tflite) not found. Launch with --liftfeat <path>."
                                 : "Pull particles gently toward LiftFeat fine detail inside the clicked region (0% = off)."
                         )
+                    if let err = controller.detailError {
+                        Text("Detail error")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                            .help(err)
+                        Button("Retry") {
+                            controller.retryDetailModel()
+                        }
+                        .controlSize(.mini)
+                    } else if controller.liftfeatModelPath == nil {
+                        Text("unavailable")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                            .help("LiftFeat model (liftfeat_480x640.tflite) not found. Launch with --liftfeat <path>.")
+                    }
                 }
             }
         }

@@ -1484,11 +1484,14 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       (`+226.2 MiB`; `1,075.8 → 1,325.8 MiB` / `+250.0 MiB` on an adjacent run) upon lazy load.
       Verified `0` loads when slider `> 0` without a click, `720×1280` portrait `60×80` pull
       direction and zero border pull, in-flight stale map discard across disable → re-enable,
-      and `0` LiftFeat work after returning the slider to `0.0`. Paced 30 Hz with rendering:
+      `0` LiftFeat inference work after returning the slider to `0.0` (the loaded LiteRT handle
+      stays resident until `stop()` so sliding back up avoids Metal reinitialization), and
+      halted open/step failures with Retry recovery. Paced 30 Hz with rendering:
       displayed overlay age `p50 33.3 / p95 38.1 ms`, LiftFeat `7.8 / 9.4 ms`, DINO/LiftFeat
       capture-timestamp skew `0.0 / 0.0 ms` (`90/90` bound draws, `0` stale rejections, `0`
       errors). All three concurrently (DINOv3 + LiftFeat Detail + live Gemma 4 E2B chat turn):
-      E2B `254 ms`, displayed overlay age `33.3 / 43.4 ms`, display step `33.3 / 43.3 ms`,
+      E2B `251 ms` over `8` ticks (`8/8` bound detail draws; p95 of 8 samples is effectively
+      the max), displayed overlay age `33.3 / 43.3 ms`, display step `33.3 / 43.3 ms`,
       skew `0.0 / 0.0 ms`, `0` DINO drops, `0` LiftFeat drops, `0` errors. Image-free E2B
       control suite (`barz-mirror`) stayed `15/15` with `particle_detail_pull` in the schema.
   Measured at the commit adding this entry (`git log -S 'strict active-only gating' --
