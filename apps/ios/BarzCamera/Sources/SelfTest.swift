@@ -53,8 +53,128 @@ final class SelfTest {
         return desc
     }
 
+    func runEvents() {
+        let failure = Self.verifyTrackFramePresentation()
+        let verdict = failure.map { "selftest-events: FAILED: \($0)" } ?? "selftest-events: ok"
+        print(verdict)
+        fflush(stdout)
+        self.verdict = verdict
+        exit(failure == nil ? 0 : 1)
+    }
+
+    private static func syntheticEvent(seq: Int, name: String, fields: [String: Any]) -> BarzEvent {
+        var all = fields
+        all["seq"] = seq
+        all["ms"] = Double(seq * 33)
+        all["event"] = name
+        let data = (try? JSONSerialization.data(withJSONObject: all)) ?? Data()
+        let line = String(data: data, encoding: .utf8) ?? "{}"
+        return BarzEvent(seq: seq, ms: Double(seq * 33), name: name, fields: all, line: line)
+    }
+
+    /// Synthetic-event verification of `track_frame` UI, status line, and `EventLog` consistency:
+    /// first-frame `whole` (no prior `own`), immediate `own -> whole -> none -> own` transitions
+    /// with zero hold, mixed multi-box frames, and empty-label edge cases.
+    static func verifyTrackFramePresentation() -> String? {
+        let corners: [[Double]] = [[0.2, 0.2], [0.5, 0.2], [0.5, 0.6], [0.2, 0.6]]
+        func trackEvent(seq: Int, boxes: [[String: Any]]) -> BarzEvent {
+            syntheticEvent(
+                seq: seq, name: "track_frame",
+                fields: ["keypoints": 512, "network_ms": 25.0, "match_ms": 17.0, "boxes": boxes])
+        }
+
+        // Case 1: First-frame `whole` with no prior `own`.
+        let firstWhole = AppModel()
+        firstWhole.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
+        let ev1 = trackEvent(
+            seq: 2,
+            boxes: [["label": "cup", "found": true, "by": "whole", "agreed": 42, "corners": corners]])
+        firstWhole.heard(ev1)
+        guard firstWhole.phase == .following else { return "first-frame whole: phase was \(firstWhole.phase)" }
+        guard firstWhole.followed.count == 1 else { return "first-frame whole: expected 1 box, got \(firstWhole.followed.count)" }
+        let b1 = firstWhole.followed[0]
+        guard !b1.byItsOwn, b1.style == .estimated else { return "first-frame whole: box was not demoted to estimated" }
+        guard b1.displayLabel == "cup · estimated" else {
+            return "first-frame whole: displayLabel was \(b1.displayLabel.debugDescription)"
+        }
+        let sum1 = EventLog.summary(of: ev1)
+        let wantSum1 = "0 of 1 matched, 1 estimated, network 25 ms, matching 17 ms"
+        guard sum1 == wantSum1, !sum1.contains("found") else { return "first-frame whole: summary was \(sum1.debugDescription)" }
+        guard firstWhole.activity == "Following: \(wantSum1)", !firstWhole.activity.contains("found") else {
+            return "first-frame whole: activity was \(firstWhole.activity.debugDescription)"
+        }
+        guard firstWhole.log.rows.last?.summary == wantSum1 else {
+            return "first-frame whole: EventLog row was \(firstWhole.log.rows.last?.summary.debugDescription ?? "nil")"
+        }
+
+        // Case 2: Own -> Whole -> none -> Own (immediate demotion, no hold).
+        let seqModel = AppModel()
+        seqModel.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
+
+        let evOwn1 = trackEvent(
+            seq: 2,
+            boxes: [["label": "cup", "found": true, "by": "own", "agreed": 18, "corners": corners]])
+        seqModel.heard(evOwn1)
+        guard seqModel.followed.count == 1, seqModel.followed[0].byItsOwn, seqModel.followed[0].style == .confirmed,
+            seqModel.followed[0].displayLabel == "cup"
+        else { return "own1: box was not confirmed" }
+        let wantOwn = "1 of 1 matched, network 25 ms, matching 17 ms"
+        guard EventLog.summary(of: evOwn1) == wantOwn, seqModel.activity == "Following: \(wantOwn)",
+            seqModel.log.rows.last?.summary == wantOwn
+        else { return "own1: unexpected status \(seqModel.activity.debugDescription)" }
+
+        let evWhole = trackEvent(
+            seq: 3,
+            boxes: [["label": "cup", "found": true, "by": "whole", "agreed": 67, "corners": corners]])
+        seqModel.heard(evWhole)
+        guard seqModel.followed.count == 1, !seqModel.followed[0].byItsOwn, seqModel.followed[0].style == .estimated,
+            seqModel.followed[0].displayLabel == "cup · estimated"
+        else { return "own->whole: box was not demoted immediately" }
+        guard EventLog.summary(of: evWhole) == wantSum1, seqModel.activity == "Following: \(wantSum1)",
+            seqModel.log.rows.last?.summary == wantSum1, !seqModel.activity.contains("found")
+        else { return "own->whole: unexpected status \(seqModel.activity.debugDescription)" }
+
+        let evNone = trackEvent(seq: 4, boxes: [["label": "cup", "found": false]])
+        seqModel.heard(evNone)
+        guard seqModel.followed.isEmpty else { return "whole->none: expected 0 boxes, got \(seqModel.followed.count)" }
+        let wantNone = "0 of 1 matched, network 25 ms, matching 17 ms"
+        guard EventLog.summary(of: evNone) == wantNone, seqModel.activity == "Following: \(wantNone)",
+            seqModel.log.rows.last?.summary == wantNone, !seqModel.activity.contains("estimated"),
+            !seqModel.activity.contains("found")
+        else { return "whole->none: unexpected status \(seqModel.activity.debugDescription)" }
+
+        let evOwn2 = trackEvent(
+            seq: 5,
+            boxes: [["label": "cup", "found": true, "by": "own", "agreed": 14, "corners": corners]])
+        seqModel.heard(evOwn2)
+        guard seqModel.followed.count == 1, seqModel.followed[0].byItsOwn, seqModel.followed[0].style == .confirmed,
+            seqModel.followed[0].displayLabel == "cup", seqModel.activity == "Following: \(wantOwn)"
+        else { return "none->own: box did not recover to confirmed" }
+
+        // Case 3: Mixed multi-box frame (1 own + 1 whole + 1 none) and empty-label estimated box.
+        let evMixed = trackEvent(
+            seq: 6,
+            boxes: [
+                ["label": "cup", "found": true, "by": "own", "agreed": 12, "corners": corners],
+                ["label": "", "found": true, "by": "whole", "agreed": 30, "corners": corners],
+                ["label": "book", "found": false],
+            ])
+        seqModel.heard(evMixed)
+        guard seqModel.followed.count == 2,
+            seqModel.followed[0].style == .confirmed, seqModel.followed[0].displayLabel == "cup",
+            seqModel.followed[1].style == .estimated, seqModel.followed[1].displayLabel == "estimated"
+        else { return "mixed: unexpected followed boxes" }
+        let wantMixed = "1 of 3 matched, 1 estimated, network 25 ms, matching 17 ms"
+        guard EventLog.summary(of: evMixed) == wantMixed, seqModel.activity == "Following: \(wantMixed)",
+            seqModel.log.rows.last?.summary == wantMixed
+        else { return "mixed: unexpected status \(seqModel.activity.debugDescription)" }
+
+        return nil
+    }
+
     /// Nil if the session did all it should; else what it did not.
     private func session(image name: String, frames frameCount: Int) -> String? {
+        if let bad = Self.verifyTrackFramePresentation() { return "event presentation: \(bad)" }
         guard let image = RGBImage(file: Files.documents.appendingPathComponent(name)) else {
             return "no image \(name) in Documents"
         }

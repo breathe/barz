@@ -91,9 +91,14 @@ final class EventLog {
             return "off: \(event.string("reason") ?? "stopped")"
         case "track_frame":
             let boxes = (event.fields["boxes"] as? [[String: Any]]) ?? []
-            let found = boxes.filter { $0["found"] as? Bool == true }.count
+            let matched = boxes.filter { $0["found"] as? Bool == true && $0["by"] as? String == "own" }.count
+            let estimated = boxes.filter { $0["found"] as? Bool == true && $0["by"] as? String != "own" }.count
+            let counts =
+                estimated > 0
+                ? String(format: "%d of %d matched, %d estimated", matched, boxes.count, estimated)
+                : String(format: "%d of %d matched", matched, boxes.count)
             return String(
-                format: "%d of %d found, network %.0f ms, matching %.0f ms", found, boxes.count,
+                format: "%@, network %.0f ms, matching %.0f ms", counts,
                 event.number("network_ms") ?? 0, event.number("match_ms") ?? 0)
         case "memory":
             let at = event.string("at") ?? "?"

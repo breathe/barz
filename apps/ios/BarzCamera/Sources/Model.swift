@@ -11,6 +11,15 @@ struct DrawnBox: Identifiable {
     let rect: CGRect
 }
 
+/// How a followed box is presented on screen.
+enum FollowedBoxStyle: Equatable {
+    /// Placed by matches inside the box itself (`By::Own`): solid green outline and pill.
+    case confirmed
+    /// Projected only from the whole scene (`By::Whole`): faded dashed outline, muted pill,
+    /// and `· estimated` suffix; never counted as matched.
+    case estimated
+}
+
 /// A box where it is in a live frame: its four corners, in fractions of the frame.
 struct FollowedBox: Identifiable {
     let id = UUID()
@@ -18,6 +27,15 @@ struct FollowedBox: Identifiable {
     let corners: [CGPoint]
     /// Placed by the matches inside it, not the whole frame's.
     let byItsOwn: Bool
+
+    var style: FollowedBoxStyle { byItsOwn ? .confirmed : .estimated }
+
+    var displayLabel: String {
+        switch style {
+        case .confirmed: label
+        case .estimated: label.isEmpty ? "estimated" : "\(label) · estimated"
+        }
+    }
 }
 
 struct ChatLine: Identifiable {
@@ -213,7 +231,7 @@ final class AppModel {
     }
 
     /// One event, on the main thread: into the log, and into what the screen shows.
-    private func heard(_ event: BarzEvent) {
+    func heard(_ event: BarzEvent) {
         log.add(event)
         let said = EventLog.summary(of: event)
         switch event.name {

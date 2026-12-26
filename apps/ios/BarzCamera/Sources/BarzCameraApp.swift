@@ -18,13 +18,19 @@ struct BarzCameraApp: App {
         return (CommandLine.arguments[at + 1], frames)
     }()
 
+    private let selfTestEvents = CommandLine.arguments.contains("--selftest-events")
+
     init() {
-        if let selfTest { SelfTest.shared.run(image: selfTest.image, frames: selfTest.frames) }
+        if selfTestEvents {
+            SelfTest.shared.runEvents()
+        } else if let selfTest {
+            SelfTest.shared.run(image: selfTest.image, frames: selfTest.frames)
+        }
     }
 
     var body: some Scene {
         WindowGroup {
-            if selfTest != nil { SelfTestView() } else { ContentView() }
+            if selfTestEvents || selfTest != nil { SelfTestView() } else { ContentView() }
         }
     }
 }

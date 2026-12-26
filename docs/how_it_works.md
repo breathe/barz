@@ -827,8 +827,12 @@ prints what each did.
 **The app** (`apps/ios/BarzCamera`, SwiftUI made into an Xcode project by XcodeGen, built,
 installed and run by `scripts/ios/app.sh`): `Assistant.swift` wraps the calls, `Model.swift`
 turns events into what the screen shows, `Camera.swift` gives upright 480 by 640 frames, and
-the photo is one of them, so what is followed is what was photographed. Its App ID is its
-own, `org.barz.camera`, with the two kernel capabilities; the models are copied once into
+the photo is one of them, so what is followed is what was photographed. While following,
+`ContentView.swift` draws `By::Own` boxes as solid green outlines with solid green label pills
+and immediately demotes `By::Whole` scene-only projections to faded dashed yellow outlines
+labelled `<label> · estimated` on a dark pill; `EventLog.swift` and the status bar count
+`By::Own` as matched and `By::Whole` separately as estimated (never as found/matched). Its
+App ID is its own, `org.barz.camera`, with the two kernel capabilities; the models are copied
 its Documents folder, where each session's record is kept too. `app.sh selftest` runs a
 session on an image file through the same Swift class, without camera or screen, and prints
 every event: how the app is checked from a terminal. `app.sh screens` checks the screen

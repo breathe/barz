@@ -1904,6 +1904,42 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `cargo run --release -p barz-track --features litert --example camera_track_eval -- --extract
   LIFTFEAT_TFLITE DIR/SPLIT CACHE.bin`, `--tune tune_cache.bin`, and
   `--eval heldout_cache.bin --val-cache val_cache.bin --testdata LIFTFEAT_TESTDATA_DIR`.
+- **2026-12-26 — `BarzCamera` immediately demotes `By::Whole` boxes to faded dashed
+  `"<label> · estimated"` outlines and stops counting them as matched.**
+  - **Why UI-only first (`apps/ios/BarzCamera` only, zero changes to `barz-track` or
+    `apps/camera/core`):** existing data shows `By::Whole` behaves very differently on moving
+    scenes vs still desks:
+    - On moving DAVIS 2017 scenes, `By::Whole` rarely passes when present (`val_v2.jsonl`,
+      30 clips, `3,868` present object-frames: `1,334` `By::Whole` frames at `meanIoU 0.1007`
+      and `Succ@0.5 = 47/1,334 = 3.5%`, only `2.7%` of all `1,730` passing frames;
+      `train_tune_lf.jsonl`, 8 clips, `580` present object-frames: `237` `By::Whole` frames at
+      `meanIoU 0.1069` and `Succ@0.5 = 13/237 = 5.5%`), while firing on `70.4%` (`355/504`,
+      max streak `57`) of held-out absent object-frames and `11.92%` (`31/260`) of unrelated
+      cross-scene pairs.
+    - On stationary small or smooth objects where only the camera moves, `By::Whole` still
+      does real work: `1/3` boxes on `BARZ_LIFTFEAT_TESTDATA` (`box 2`, `67` whole-image
+      inliers) and `8/42` (`19.0%`) present static frames on `sharper_photo_eval
+      --track-parity` (`0.965–0.986` IoU, e.g. `o10` wall clock `3/3` at `0.972` IoU). Hiding
+      `By::Whole` completely would make those stationary boxes disappear as soon as the camera
+      moves.
+  - **What changes and what does not:** `ContentView.swift` draws `By::Own` solid green and
+    demotes `By::Whole` immediately (no multi-frame hold initially, to avoid adding state or
+    delaying the signal) to a faded dashed yellow outline with a dark pill labelled
+    `"<label> · estimated"` (`"estimated"` rather than `"last seen"` because `Tracker::follow`
+    projects from the reference box via the whole-scene transform even on frame 1 with no
+    prior `By::Own`). `EventLog.swift` and the status bar report `matched` (`By::Own`) and
+    `estimated` (`By::Whole`) separately instead of counting `By::Whole` as `"found"`.
+  - **Honest scope:** this does **not** detect that an object has gone and does **not** change
+    how often a box is drawn (`77.6%` of held-out absent object-frames still display a box);
+    it stops the app from claiming the object is confirmed (`77.6% -> 7.1%` confirmed boxes on
+    held-out absent object-frames, max confirmed streak `57 -> 7`; `12.69% -> 0.77%` on
+    unrelated cross-scene pairs). Tightening `By::Whole` matching (e.g. a separate higher
+    `min_whole_inliers` threshold against cross-scene stray boxes, or an in-box presence
+    check) stays separate and requires fresh unseen clips beyond DAVIS 2017 `trainval`.
+  Verified at the commit adding this entry
+  (`git log -S 'immediately demotes' -- docs/decisions.md`) via `BarzCamera --selftest-events`
+  (synthetic `first-frame whole`, `own -> whole -> none -> own`, mixed multi-box, and
+  empty-label cases) and `provable run ios-build`.
 
 ## Correctness and references
 
@@ -2817,8 +2853,11 @@ is dropped. None is a gap in status.md until then.
   `19`, `Own` `0.0%`) on the 30 `val` clips. Across unrelated cross-scene pairs (any-box lock),
   strict `By::Whole` locked on **`31/260` (`11.92%`)** of held-out pairs (combined `33/260 =
   12.69%` `[8.85%, 16.92%]`, `Own` `2/260 = 0.77%`), `6/56` (`10.71%`, `Own` `0/56`) on `tune`,
-  and `31/150` (`20.67%`, `Own` `0/150`) on `val`. Undecided whether to change `By::Whole` or
-  keep it as today's scene-motion fallback.
+  and `31/150` (`20.67%`, `Own` `0/150`) on `val`. `BarzCamera` now demotes `By::Whole`
+  visually to a faded dashed `"estimated"` outline and no longer counts it as matched
+  (2026-12-26, above; confirmed boxes on absent frames `77.6% -> 7.1%`, cross-scene
+  `12.69% -> 0.77%`). Still undecided whether to change `By::Whole` matching itself (e.g. a
+  higher `min_whole_inliers` threshold for unrelated scenes, or an in-box presence check).
 - **`qwen4_long` float32 runtime variance and gate cadence.** On the 128 GiB M5 Max Mac,
   `a_long_conversation_in_float32_on_the_gpu_follows_the_reference` (MLX peak `76.0 GiB`;
   identical `top-1 0.986, KL mean 0.0030, 14/14 opened, 13/14 exact` on every completed run)

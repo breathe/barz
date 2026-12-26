@@ -49,12 +49,20 @@ struct Boxes: View {
             ZStack(alignment: .topLeading) {
                 if following {
                     ForEach(followed) { box in
-                        Path { path in
+                        let path = Path { path in
                             path.addLines(box.corners.map(place))
                             path.closeSubpath()
                         }
-                        .stroke(box.byItsOwn ? Color.green : Color.yellow, lineWidth: 3)
-                        label(box.label, at: place(box.corners.first ?? .zero), in: frame)
+                        switch box.style {
+                        case .confirmed:
+                            path.stroke(Color.green, lineWidth: 3)
+                            label(box.displayLabel, confirmed: true, at: place(box.corners.first ?? .zero), in: frame)
+                        case .estimated:
+                            path.stroke(
+                                Color.yellow.opacity(0.65),
+                                style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                            label(box.displayLabel, confirmed: false, at: place(box.corners.first ?? .zero), in: frame)
+                        }
                     }
                 } else {
                     ForEach(drawn) { box in
@@ -63,7 +71,7 @@ struct Boxes: View {
                             .stroke(Color.green, lineWidth: 3)
                             .frame(width: box.rect.width * frame.width, height: box.rect.height * frame.height)
                             .offset(x: origin.x, y: origin.y)
-                        label(box.label, at: origin, in: frame)
+                        label(box.label, confirmed: true, at: origin, in: frame)
                     }
                 }
             }
@@ -76,19 +84,19 @@ struct Boxes: View {
 
     /// A box's name: above its corner where the picture has room, else just inside the box,
     /// and never left of or above the picture.
-    private func label(_ text: String, at point: CGPoint, in frame: CGRect) -> some View {
+    private func label(_ text: String, confirmed: Bool, at point: CGPoint, in frame: CGRect) -> some View {
         let height: CGFloat = 18
         let above = point.y - height
         let y = above >= frame.minY ? above : max(frame.minY, point.y) + 2
         return Text(text)
-            .font(.caption.bold())
+            .font(confirmed ? .caption.bold() : .caption)
             .lineLimit(1)
             .padding(.horizontal, 4)
             .frame(height: height)
             // No further than the name itself: a colour as a background otherwise runs on
             // under the status bar when it touches the top of the screen.
-            .background(Color.green, ignoresSafeAreaEdges: [])
-            .foregroundStyle(.black)
+            .background(confirmed ? Color.green : Color.black.opacity(0.6), ignoresSafeAreaEdges: [])
+            .foregroundStyle(confirmed ? Color.black : Color.yellow.opacity(0.9))
             .offset(x: max(frame.minX, point.x), y: y)
     }
 }
