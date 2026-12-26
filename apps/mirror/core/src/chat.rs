@@ -476,7 +476,10 @@ fn execute_staged_tool(
                 })
             } else {
                 *staged_action = ChatAction::DescribeClick;
-                json!({ "ok": true, "status": "the answer was shown to the user" })
+                json!({
+                    "ok": true,
+                    "status": "passed to the vision model, which replies to the user directly",
+                })
             }
         }
         other => json!({

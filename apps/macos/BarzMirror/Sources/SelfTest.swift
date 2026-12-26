@@ -3057,6 +3057,199 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         controller.describeRunnerOverrideForSelfTest = nil
         controller.chatTurnRunnerOverrideForSelfTest = nil
 
+        // C1g. Astra #1: Cancel pressed AFTER describeWorker finished its last check and queued
+        //      main-thread success, BEFORE main runs it. Must restore `.idle` (never stick in
+        //      `.cancelling`) and post "Description cancelled" without printing the answer.
+        let selSemG = DispatchSemaphore(value: 0)
+        controller.submitSelect(expectedFrameId: fidN2, u: 0.45, v: 0.55) { _, _ in selSemG.signal() }
+        selSemG.wait()
+        guard let stillG = controller.getPinnedStillSync(), stillG.frameId == fidN2 else {
+            return fail("describe_phase C1g failed to pin fidN2")
+        }
+        _ = pumpMain(0.2) { controller.hasPinnedClickStill && controller.activeClickId == stillG.clickId }
+        controller.newChat()
+        controller.setDescribeModel(.qwen4Mlx4Bit)
+        var gCalls = 0
+        controller.describeRunnerOverrideForSelfTest = { _, model, still, _ in
+            gCalls += 1
+            var res = BarzMirrorDescribeResult()
+            res.model_kind = model.rawValue
+            res.total_ms = 12.0
+            return (Int32(BARZ_MIRROR_DESCRIBE_OK), res, "Should be discarded \(still.frameId)", "")
+        }
+        controller.describeCurrentClick()
+        // Flush BOTH workers while main thread stays blocked right here (before pumping RunLoop),
+        // so `finishDescribeOnMain` with `.answer(...)` is already queued on main!
+        controller.flushWorkerSync()
+        controller.flushDescribeWorkerSync()
+        guard gCalls == 1 else {
+            return fail("describe_phase C1g worker did not run before late cancel")
+        }
+        controller.cancelDescribeRequest()
+        guard controller.describeActivity.isCancelling else {
+            return fail("describe_phase C1g expected .cancelling before main pump")
+        }
+        guard pumpMain(1.0, { !controller.describeActivity.isBusy }) else {
+            return fail("describe_phase C1g Cancel stuck in .cancelling after queued worker success!")
+        }
+        guard controller.chatMessages.contains(where: { $0.text == "Description cancelled" }),
+              !controller.chatMessages.contains(where: { $0.text.contains("Should be discarded") })
+        else {
+            return fail("describe_phase C1g unexpected messages after late cancel: \(controller.chatMessages.map(\.text))")
+        }
+
+        // C1h. Astra #2: (i) Held E2B routing -> Unload -> release E2B must NOT silently reopen
+        //      or run describer; (ii) Direct "What's this?" button pressed while E2B is still
+        //      routing beats the older E2B handoff.
+        var hOpenCount = 0
+        var hRunCount = 0
+        var hLastQuestion = ""
+        controller.onDescribeLoadForSelfTest = { hOpenCount += 1 }
+        controller.describeRunnerOverrideForSelfTest = { _, model, _, q in
+            hRunCount += 1
+            hLastQuestion = q
+            var res = BarzMirrorDescribeResult()
+            res.model_kind = model.rawValue
+            res.total_ms = 10.0
+            return (Int32(BARZ_MIRROR_DESCRIBE_OK), res, "Answer for \(q.isEmpty ? "default" : q)", "")
+        }
+        // (i) Warm model is currently loaded from C1g; hold E2B, press Unload, release E2B.
+        let hGate = DispatchSemaphore(value: 0)
+        let hRelease = DispatchSemaphore(value: 0)
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            hGate.signal()
+            hRelease.wait()
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK)
+            res.tool_calls = 1
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "", "", "")
+        }
+        controller.sendChatMessage("what is this after unload?")
+        guard hGate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1h(i) held E2B did not start")
+        }
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        _ = pumpMain(0.2) { !controller.describeModelLoaded }
+        hRelease.signal()
+        controller.flushWorkerSync()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(1.0, { !controller.chatActivity.isBusy && !controller.describeActivity.isBusy }) else {
+            return fail("describe_phase C1h(i) did not settle after E2B release")
+        }
+        guard hOpenCount == 0, hRunCount == 0, !controller.describeModelLoaded,
+              controller.chatMessages.contains(where: { $0.text.contains("unloaded or changed while routing") })
+        else {
+            return fail("describe_phase C1h(i) Unload during E2B routing reopened model: opens=\(hOpenCount) runs=\(hRunCount) loaded=\(controller.describeModelLoaded)")
+        }
+
+        // (ii) Direct button pressed while an older E2B question is routing wins over E2B.
+        let h2Gate = DispatchSemaphore(value: 0)
+        let h2Release = DispatchSemaphore(value: 0)
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            h2Gate.signal()
+            h2Release.wait()
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK)
+            res.tool_calls = 1
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "", "", "")
+        }
+        controller.sendChatMessage("stale e2b question")
+        guard h2Gate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1h(ii) held E2B did not start")
+        }
+        controller.describeCurrentClick(question: "direct button wins")
+        guard pumpMain(1.0, { !controller.describeActivity.isBusy && hRunCount == 1 }) else {
+            return fail("describe_phase C1h(ii) direct button did not complete")
+        }
+        h2Release.signal()
+        controller.flushWorkerSync()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(1.0, { !controller.chatActivity.isBusy && !controller.describeActivity.isBusy }) else {
+            return fail("describe_phase C1h(ii) older E2B did not settle")
+        }
+        guard hRunCount == 1 && hLastQuestion == "direct button wins" else {
+            return fail("describe_phase C1h(ii) older E2B overwrote direct button: runs=\(hRunCount) lastQ=\(hLastQuestion)")
+        }
+
+        // C1i. Lander #1 & #2: (i) Clicking elsewhere while busy posts an explicit status line
+        //      instead of silently dropping the question; (ii) Request B queued while A is still
+        //      loading transitions B's activity from `.loadingModel` -> `.describing` once B runs.
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        _ = pumpMain(0.2) { !controller.describeModelLoaded }
+        controller.newChat()
+        let loadAGate = DispatchSemaphore(value: 0)
+        let loadARelease = DispatchSemaphore(value: 0)
+        controller.onDescribeLoadForSelfTest = {
+            loadAGate.signal()
+            loadARelease.wait()
+        }
+        let runBGate = DispatchSemaphore(value: 0)
+        let runBRelease = DispatchSemaphore(value: 0)
+        var iRunCount = 0
+        controller.describeRunnerOverrideForSelfTest = { _, model, _, q in
+            iRunCount += 1
+            runBGate.signal()
+            runBRelease.wait()
+            var res = BarzMirrorDescribeResult()
+            res.model_kind = model.rawValue
+            res.total_ms = 11.0
+            return (Int32(BARZ_MIRROR_DESCRIBE_OK), res, "Completed \(q)", "")
+        }
+        // Queue A (starts loading), then queue B while A is STILL loading (so B starts in
+        // `.loadingModel` and posts "Stopped: replaced by newer question").
+        controller.describeCurrentClick(question: "first question A")
+        guard loadAGate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1i load A did not start")
+        }
+        controller.describeCurrentClick(question: "second question B")
+        guard controller.chatMessages.contains(where: { $0.text == "Stopped: replaced by newer question" }) else {
+            return fail("describe_phase C1i missing replaced status line")
+        }
+        if case .loadingModel = controller.describeActivity {
+            // Expected before A finishes loading.
+        } else {
+            return fail("describe_phase C1i expected B to start in .loadingModel, got \(controller.describeActivity)")
+        }
+        // Release A's load -> B enters runner -> pump main -> B MUST transition to `.describing`!
+        loadARelease.signal()
+        guard runBGate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1i B did not reach runner after A loaded")
+        }
+        guard pumpMain(0.5, {
+            if case .describing = controller.describeActivity { return true }
+            return false
+        }) else {
+            return fail("describe_phase C1i queued B stuck on Loading instead of .describing: \(controller.describeActivity)")
+        }
+        // While B is actively describing, click elsewhere (`fidN1`): must post explicit
+        // "Stopped: click changed" status line and settle to `.idle`!
+        let clickAwaySem = DispatchSemaphore(value: 0)
+        controller.submitSelect(expectedFrameId: fidN1, u: 0.25, v: 0.25) { _, _ in clickAwaySem.signal() }
+        clickAwaySem.wait()
+        guard pumpMain(0.5, {
+            !controller.describeActivity.isBusy
+                && controller.chatMessages.contains(where: { $0.text == "Stopped: click changed" })
+        }) else {
+            return fail("describe_phase C1i clicking elsewhere while busy did not post status line: \(controller.chatMessages.map(\.text))")
+        }
+        runBRelease.signal()
+        controller.flushDescribeWorkerSync()
+        _ = pumpMain(0.2) { true }
+        guard !controller.chatMessages.contains(where: { $0.text.contains("Completed second question B") }) else {
+            return fail("describe_phase C1i clicked-away B unexpectedly printed answer")
+        }
+
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        controller.setDescribeModel(.off)
+        controller.onDescribeLoadForSelfTest = nil
+        controller.describeRunnerOverrideForSelfTest = nil
+        controller.chatTurnRunnerOverrideForSelfTest = nil
+
         // C2. Live Qwen4 4-bit cold load, cold answer, warm answer, optional chunked-prefill test,
         //     and unload + post-clear_cache() DINOv3 step & presentation-gap measurement (60 Hz
         //     offscreen Metal draws + 30 Hz DINOv3 running continuously).
@@ -3276,7 +3469,7 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             )
             _ = (mlxActBefore, mlxCacheBefore)
         }
-        print("describe_check: pin_N_vs_N2=ok stale_preserve=ok off_default=ok cancel_load_keeps_weights=ok control_no_cancel=ok warm_badge=ok undo_clears_still=ok deinit_worker=ok e2b_route=ok live=\(liveDescribeNote)")
+        print("describe_check: pin_N_vs_N2=ok stale_preserve=ok off_default=ok cancel_load_keeps_weights=ok control_no_cancel=ok warm_badge=ok undo_clears_still=ok deinit_worker=ok e2b_route=ok late_cancel_idle=ok unload_blocks_e2b_reopen=ok queued_loading_to_describing=ok click_away_status=ok live=\(liveDescribeNote)")
     }
 
     // Reset back to default state for the sustained loop check (app opens looking like v1).
