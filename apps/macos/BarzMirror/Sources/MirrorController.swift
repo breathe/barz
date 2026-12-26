@@ -293,10 +293,17 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     let displayedFrameSlot = LatestSlot<CapturedFrame>()
     let latestOverlaySlot = LatestSlot<OverlaySnapshot>()
     let latestDetailSlot = LatestSlot<DetailFieldSnapshot>()
+    let latestMotionSlot = LatestSlot<MotionCarrySnapshot>()
+    let overlayMaskRing = OverlayMaskRing(capacity: 4)
+    private let latestOverlayGenLock = NSLock()
+    private var _latestEffectGeneration: UInt64 = 0
     let mailbox = FrameMailbox<CapturedFrame>()
     private struct DetailJob {
         let frame: CapturedFrame
-        let epoch: UInt64
+        let detailEpoch: UInt64
+        let motionEpoch: UInt64
+        let wantDetail: Bool
+        let wantMotion: Bool
     }
     private let detailMailbox = FrameMailbox<DetailJob>()
     let renderer: MirrorRenderer?
@@ -350,7 +357,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private var _latestActiveClickId: UInt64 = 0
     private let detailStateLock = NSLock()
     private var _detailActive: Bool = false
+    private var _detailWantDetail: Bool = false
+    private var _detailWantMotion: Bool = false
     private var _detailEpoch: UInt64 = 1
+    private var _motionEpoch: UInt64 = 1
     private var _detailModelPath: String?
     private var _detailModelFailed: Bool = false
     private var _detailOpenAttempts: UInt64 = 0
@@ -358,8 +368,15 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private var _detailProcessedCount: UInt64 = 0
     private var _detailDiscardedCount: UInt64 = 0
     private var _detailRevision: UInt64 = 0
+    private var _motionRevision: UInt64 = 0
+    private var _motionProcessedCount: UInt64 = 0
+    private var _motionEmittedCount: UInt64 = 0
+    private var _motionDiscardedCount: UInt64 = 0
+    private var motionLastCaptureNs: UInt64 = 0 // detailWorker-only
     private let detailShrinker = FrameShrinker()
     let detailModelMsStats = RollingStats(capacity: 2000)
+    let detailNetworkMsStats = RollingStats(capacity: 2000)
+    let motionCpuMsStats = RollingStats(capacity: 2000)
     var failNextDetailStepForSelfTest: Bool = false
     private let chatCancelBox = CancelBox() // engine request_id watermark (BarzMirrorChatCancel*)
     private let uiCancelBox = CancelBox()   // main-thread uiSeq watermark (BarzMirrorChatCancel*)
@@ -421,10 +438,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         self.renderer = MirrorRenderer(
             displayedFrameSlot: displayedFrameSlot,
             latestOverlaySlot: latestOverlaySlot,
-            latestDetailSlot: latestDetailSlot
+            latestDetailSlot: latestDetailSlot,
+            latestMotionSlot: latestMotionSlot
         )
         super.init()
         self.renderer?.setActiveDetailEpoch(1)
+        self.renderer?.setActiveMotionEpoch(1)
         self.renderer?.reduceMotion = self.reduceMotion
         reduceMotionObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
@@ -448,9 +467,14 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         detailMailbox.clear()
         displayedFrameSlot.set(nil)
         latestDetailSlot.set(nil)
+        latestMotionSlot.set(nil)
+        overlayMaskRing.clear()
         detailStateLock.lock()
         _detailActive = false
+        _detailWantDetail = false
+        _detailWantMotion = false
         _detailEpoch &+= 1
+        _motionEpoch &+= 1
         detailStateLock.unlock()
         if let u = uiCancelBox.ptr {
             barz_mirror_chat_cancel_up_to(u, UInt64.max)
@@ -797,30 +821,63 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         return (p, d, detailMailbox.droppedCount, oa, sf, f, isLoaded, a, e)
     }
 
+    func motionTelemetry() -> (
+        processed: UInt64,
+        emitted: UInt64,
+        discarded: UInt64,
+        wantDetail: Bool,
+        wantMotion: Bool,
+        detailEpoch: UInt64,
+        motionEpoch: UInt64
+    ) {
+        detailStateLock.lock()
+        defer { detailStateLock.unlock() }
+        return (
+            _motionProcessedCount,
+            _motionEmittedCount,
+            _motionDiscardedCount,
+            _detailWantDetail,
+            _detailWantMotion,
+            _detailEpoch,
+            _motionEpoch
+        )
+    }
+
     func resetDetailStatsForSelfTest() {
         detailMailbox.resetCounts()
         detailModelMsStats.reset()
+        detailNetworkMsStats.reset()
+        motionCpuMsStats.reset()
         detailStateLock.lock()
         _detailProcessedCount = 0
         _detailDiscardedCount = 0
         _detailOpenAttempts = 0
         _detailStepFailures = 0
+        _motionProcessedCount = 0
+        _motionEmittedCount = 0
+        _motionDiscardedCount = 0
         detailStateLock.unlock()
     }
 
-    /// Explicitly retries LiftFeat detail loading/stepping after an open or step failure: clears
-    /// the error latch, closes any broken handle on `detailWorker`, and re-evaluates activation
-    /// against the applied Rust `VisualProgram`.
+    /// Explicitly retries LiftFeat detail/motion loading/stepping after an open or step failure:
+    /// clears the error latch, closes any broken handle on `detailWorker`, and re-evaluates
+    /// activation against the applied Rust `VisualProgram`.
     func retryDetailModel() {
         detailStateLock.lock()
         _detailModelFailed = false
         _detailActive = false
+        _detailWantDetail = false
+        _detailWantMotion = false
         _detailEpoch &+= 1
-        let newEpoch = _detailEpoch
+        _motionEpoch &+= 1
+        let newDetailEpoch = _detailEpoch
+        let newMotionEpoch = _motionEpoch
         detailStateLock.unlock()
         detailMailbox.clear()
         latestDetailSlot.set(nil)
-        renderer?.setActiveDetailEpoch(newEpoch)
+        latestMotionSlot.set(nil)
+        renderer?.setActiveDetailEpoch(newDetailEpoch)
+        renderer?.setActiveMotionEpoch(newMotionEpoch)
         let clearUi = {
             self.detailError = nil
             self.detailModelLoaded = false
@@ -831,7 +888,8 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             DispatchQueue.main.async(execute: clearUi)
         }
         let dbox = detailHandleBox
-        detailWorker.async {
+        detailWorker.async { [weak self] in
+            self?.motionLastCaptureNs = 0
             if let dh = dbox.ptr {
                 barz_mirror_detail_close(dh)
                 dbox.ptr = nil
@@ -854,13 +912,20 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         _detailModelPath = path
         _detailModelFailed = false
         _detailActive = false
+        _detailWantDetail = false
+        _detailWantMotion = false
         _detailEpoch &+= 1
-        let newEpoch = _detailEpoch
+        _motionEpoch &+= 1
+        let newDetailEpoch = _detailEpoch
+        let newMotionEpoch = _motionEpoch
         detailStateLock.unlock()
         detailMailbox.clear()
         latestDetailSlot.set(nil)
-        renderer?.setActiveDetailEpoch(newEpoch)
+        latestMotionSlot.set(nil)
+        renderer?.setActiveDetailEpoch(newDetailEpoch)
+        renderer?.setActiveMotionEpoch(newMotionEpoch)
         detailWorker.sync {
+            self.motionLastCaptureNs = 0
             if let dh = self.detailHandleBox.ptr {
                 barz_mirror_detail_close(dh)
                 self.detailHandleBox.ptr = nil
@@ -1170,14 +1235,24 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self?.drainLatestFrame()
             }
         }
-        // Only dispatch to the LiftFeat detail worker while particles are truly active (particles
-        // on, a target clicked, detail pull > 0, not Camera mode, Reduce Motion off).
+        // Only dispatch to the LiftFeat worker while particles are truly active (particles on,
+        // a target clicked, Detail > 0 or Motion > 0, not Camera mode, Reduce Motion off).
         detailStateLock.lock()
-        let runDetail = _detailActive
-        let epoch = _detailEpoch
+        let runLiftFeat = _detailActive
+        let detailEpoch = _detailEpoch
+        let motionEpoch = _motionEpoch
+        let wantDetail = _detailWantDetail
+        let wantMotion = _detailWantMotion
         detailStateLock.unlock()
-        if runDetail {
-            if !detailMailbox.put(DetailJob(frame: frame, epoch: epoch)) {
+        if runLiftFeat {
+            let job = DetailJob(
+                frame: frame,
+                detailEpoch: detailEpoch,
+                motionEpoch: motionEpoch,
+                wantDetail: wantDetail,
+                wantMotion: wantMotion
+            )
+            if !detailMailbox.put(job) {
                 detailWorker.async { [weak self] in
                     self?.drainLatestDetailFrame()
                 }
@@ -1188,17 +1263,25 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private func deactivateDetailWorker(clearFailureLatch: Bool = false) {
         detailStateLock.lock()
         _detailActive = false
+        _detailWantDetail = false
+        _detailWantMotion = false
         if clearFailureLatch {
             _detailModelFailed = false
         }
         _detailEpoch &+= 1
-        let newEpoch = _detailEpoch
+        _motionEpoch &+= 1
+        let newDetailEpoch = _detailEpoch
+        let newMotionEpoch = _motionEpoch
         detailStateLock.unlock()
         detailMailbox.clear()
         latestDetailSlot.set(nil)
-        renderer?.setActiveDetailEpoch(newEpoch)
+        latestMotionSlot.set(nil)
+        overlayMaskRing.clear()
+        renderer?.setActiveDetailEpoch(newDetailEpoch)
+        renderer?.setActiveMotionEpoch(newMotionEpoch)
         let dbox = detailHandleBox
-        detailWorker.async {
+        detailWorker.async { [weak self] in
+            self?.motionLastCaptureNs = 0
             if let dh = dbox.ptr {
                 barz_mirror_detail_reset(dh)
             }
@@ -1206,32 +1289,51 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     }
 
     /// Halts repeated LiftFeat work after an open or step failure, invalidates any published
-    /// detail field, bumps the epoch so in-flight draws stop using stale gradients, and surfaces
-    /// the error message to the UI (recoverable via `retryDetailModel()` or `stop()`/`start()`).
-    /// Ignores failures belonging to an older `epoch` so a job that started before `stop()` or
+    /// detail/motion fields, bumps both epochs so in-flight draws stop using stale data, and
+    /// surfaces the error message to the UI (recoverable via `retryDetailModel()` or `stop()`/`start()`).
+    /// Ignores failures belonging to older epochs so a job that started before `stop()` or
     /// `retryDetailModel()` cannot re-set the latch or error after they were cleared.
-    private func recordDetailFailure(_ message: String, epoch: UInt64, isStepFailure: Bool) {
+    private func recordDetailFailure(
+        _ message: String,
+        detailEpoch: UInt64,
+        motionEpoch: UInt64,
+        wantDetail: Bool,
+        wantMotion: Bool,
+        isStepFailure: Bool
+    ) {
         detailStateLock.lock()
-        guard epoch == _detailEpoch else {
+        let detailMatches = wantDetail && detailEpoch == _detailEpoch
+        let motionMatches = wantMotion && motionEpoch == _motionEpoch
+        guard detailMatches || motionMatches else {
             _detailDiscardedCount &+= 1
             detailStateLock.unlock()
             return
         }
         _detailModelFailed = true
         _detailActive = false
+        _detailWantDetail = false
+        _detailWantMotion = false
         if isStepFailure {
             _detailStepFailures &+= 1
         }
         _detailEpoch &+= 1
-        let newEpoch = _detailEpoch
+        _motionEpoch &+= 1
+        let newDetailEpoch = _detailEpoch
+        let newMotionEpoch = _motionEpoch
         detailStateLock.unlock()
         detailMailbox.clear()
         latestDetailSlot.set(nil)
-        renderer?.setActiveDetailEpoch(newEpoch)
+        latestMotionSlot.set(nil)
+        renderer?.setActiveDetailEpoch(newDetailEpoch)
+        renderer?.setActiveMotionEpoch(newMotionEpoch)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.detailStateLock.lock()
-            let stillCurrent = (self._detailEpoch == newEpoch && self._detailModelFailed)
+            let stillCurrent = (
+                self._detailEpoch == newDetailEpoch
+                    && self._motionEpoch == newMotionEpoch
+                    && self._detailModelFailed
+            )
             self.detailStateLock.unlock()
             if stillCurrent {
                 self.detailError = message
@@ -1242,52 +1344,109 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
-    /// Synchronizes LiftFeat detail-worker activation strictly with the applied Rust program and
-    /// Reduce Motion state. Bumps `_detailEpoch` on every transition so any in-flight map from
-    /// before a disable/re-enable is discarded before publication and rejected by the renderer.
+    /// Synchronizes LiftFeat worker activation strictly with the applied Rust program and Reduce
+    /// Motion state. Detail and Motion track independent epochs so toggling Motion `0 -> on`
+    /// while Detail keeps the worker alive resets Motion cleanly without disrupting Detail.
     private func syncDetailActivation(for snap: MirrorProgramSnapshot, reduceMotion rm: Bool) {
         detailStateLock.lock()
-        let shouldRun = snap.particlesEnabled
+        let baseActive = snap.particlesEnabled
             && snap.targetKind != .none
-            && snap.particleDetailPull > 0.001
             && snap.viewMode != .camera
             && !rm
             && _detailModelPath != nil
             && !_detailModelFailed
-        let wasRunning = _detailActive
-        var epochToPublish: UInt64? = nil
-        if shouldRun != wasRunning {
-            _detailActive = shouldRun
+        let wantDetail = baseActive && snap.particleDetailPull > 0.001
+        let wantMotion = baseActive && snap.particleMotionCarry > 0.001
+        let shouldRun = wantDetail || wantMotion
+        var newDetailEpoch: UInt64? = nil
+        var newMotionEpoch: UInt64? = nil
+        if wantDetail != _detailWantDetail {
+            _detailWantDetail = wantDetail
             _detailEpoch &+= 1
-            epochToPublish = _detailEpoch
+            newDetailEpoch = _detailEpoch
         }
+        if wantMotion != _detailWantMotion {
+            _detailWantMotion = wantMotion
+            _motionEpoch &+= 1
+            newMotionEpoch = _motionEpoch
+        }
+        _detailActive = shouldRun
         detailStateLock.unlock()
 
-        if let newEpoch = epochToPublish {
+        if !shouldRun {
             detailMailbox.clear()
+        }
+        let dbox = detailHandleBox
+        if let de = newDetailEpoch {
             latestDetailSlot.set(nil)
-            renderer?.setActiveDetailEpoch(newEpoch)
-            let dbox = detailHandleBox
+            renderer?.setActiveDetailEpoch(de)
             detailWorker.async {
                 if let dh = dbox.ptr {
-                    barz_mirror_detail_reset(dh)
+                    barz_mirror_detail_reset_detail(dh)
+                }
+            }
+        }
+        if let me = newMotionEpoch {
+            latestMotionSlot.set(nil)
+            renderer?.setActiveMotionEpoch(me)
+            detailWorker.async { [weak self] in
+                self?.motionLastCaptureNs = 0
+                if let dh = dbox.ptr {
+                    barz_mirror_detail_reset_motion(dh)
                 }
             }
         }
     }
 
+    private func withOptionalSimMask<R>(
+        _ entry: OverlayMaskEntry?,
+        _ body: (UnsafePointer<BarzMirrorSimMask>?) -> R
+    ) -> R {
+        guard let e = entry else { return body(nil) }
+        return e.similarity.withUnsafeBufferPointer { buf in
+            var raw = BarzMirrorSimMask(
+                width_patches: e.widthPatches,
+                height_patches: e.heightPatches,
+                capture_ns: e.captureNs,
+                effect_generation: e.effectGeneration,
+                similarity: buf.baseAddress,
+                similarity_len: buf.count
+            )
+            return withUnsafePointer(to: &raw) { body($0) }
+        }
+    }
+
     /// Runs on `detailWorker` only. Lazily opens LiftFeat on first active frame, shrinks the
     /// latest `CVPixelBuffer` to 640×480 (or 480×640 for portrait) and releases it before running
-    /// LiteRT Metal GPU, then re-checks the activation epoch right before publishing.
+    /// LiteRT Metal GPU ONCE per frame:
+    /// 1. When Detail is active, publishes `DetailFieldSnapshot` immediately BEFORE running
+    ///    Motion matching so Motion never adds latency to Detail.
+    /// 2. When Motion is active, looks up timestamp-matched previous/current DINOv3 masks from
+    ///    `overlayMaskRing`, computes robust in-region translation from the same LiftFeat pass,
+    ///    and publishes composable cumulative `MotionCarrySnapshot`.
     private func drainLatestDetailFrame() {
-        let taken: (fid: UInt64, captureNs: UInt64, srcW: Int, srcH: Int, tw: Int, th: Int, epoch: UInt64, rgb: [UInt8])? = {
+        let taken: (
+            fid: UInt64,
+            captureNs: UInt64,
+            srcW: Int,
+            srcH: Int,
+            tw: Int,
+            th: Int,
+            detailEpoch: UInt64,
+            motionEpoch: UInt64,
+            runDetail: Bool,
+            runMotion: Bool,
+            rgb: [UInt8]
+        )? = {
             guard let job = detailMailbox.take() else { return nil }
             detailStateLock.lock()
             let activeBefore = _detailActive
-            let epochBefore = _detailEpoch
             let alreadyFailed = _detailModelFailed
-            if !activeBefore || job.epoch != epochBefore || alreadyFailed {
-                _detailDiscardedCount &+= 1
+            let runDetail = job.wantDetail && _detailWantDetail && job.detailEpoch == _detailEpoch
+            let runMotion = job.wantMotion && _detailWantMotion && job.motionEpoch == _motionEpoch
+            if !activeBefore || alreadyFailed || (!runDetail && !runMotion) {
+                if job.wantDetail { _detailDiscardedCount &+= 1 }
+                if job.wantMotion { _motionDiscardedCount &+= 1 }
                 detailStateLock.unlock()
                 return nil
             }
@@ -1299,7 +1458,19 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             guard let rgb = detailShrinker.shrinkBGRAtoRGB(
                 job.frame.pixelBuffer, targetWidth: tw, targetHeight: th
             ) else { return nil }
-            return (job.frame.frameId, job.frame.captureNs, srcW, srcH, tw, th, job.epoch, rgb)
+            return (
+                job.frame.frameId,
+                job.frame.captureNs,
+                srcW,
+                srcH,
+                tw,
+                th,
+                job.detailEpoch,
+                job.motionEpoch,
+                runDetail,
+                runMotion,
+                rgb
+            )
         }()
         // `job.frame.pixelBuffer` is already released above before LiftFeat loads or runs.
         guard let item = taken else { return }
@@ -1318,7 +1489,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 let msg = String(cString: errBuf)
                 recordDetailFailure(
                     msg.isEmpty ? "Failed to open LiftFeat detail model." : msg,
-                    epoch: item.epoch,
+                    detailEpoch: item.detailEpoch,
+                    motionEpoch: item.motionEpoch,
+                    wantDetail: item.runDetail,
+                    wantMotion: item.runMotion,
                     isStepFailure: false
                 )
                 return
@@ -1334,15 +1508,25 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
         if failNextDetailStepForSelfTest {
             failNextDetailStepForSelfTest = false
-            recordDetailFailure("injected LiftFeat detail step failure", epoch: item.epoch, isStepFailure: true)
+            recordDetailFailure(
+                "injected LiftFeat detail step failure",
+                detailEpoch: item.detailEpoch,
+                motionEpoch: item.motionEpoch,
+                wantDetail: item.runDetail,
+                wantMotion: item.runMotion,
+                isStepFailure: true
+            )
             return
         }
 
-        var raw = BarzMirrorDetailField()
+        // 1. Run LiftFeat GPU ONCE per frame.
+        var rawDetail = BarzMirrorDetailField()
+        var hasDetail = false
+        var networkMs: Double = 0
         var errBuf = [CChar](repeating: 0, count: 256)
         let ok: Bool = item.rgb.withUnsafeBufferPointer { ptr in
             guard let base = ptr.baseAddress else { return false }
-            return barz_mirror_detail_step(
+            return barz_mirror_detail_step_frame(
                 handle,
                 item.fid,
                 item.captureNs,
@@ -1351,51 +1535,188 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 item.th,
                 item.srcW,
                 item.srcH,
-                &raw,
+                item.runDetail,
+                item.runMotion,
+                &rawDetail,
+                &hasDetail,
+                &networkMs,
                 &errBuf,
                 errBuf.count
             )
         }
-        guard ok, let gradPtr = raw.grad_xy, raw.grad_xy_len == raw.field_w * raw.field_h * 2 else {
+        guard ok else {
             let msg = String(cString: errBuf)
             recordDetailFailure(
-                msg.isEmpty ? "LiftFeat detail step failed." : msg,
-                epoch: item.epoch,
+                msg.isEmpty ? "LiftFeat step failed." : msg,
+                detailEpoch: item.detailEpoch,
+                motionEpoch: item.motionEpoch,
+                wantDetail: item.runDetail,
+                wantMotion: item.runMotion,
                 isStepFailure: true
             )
             return
         }
+        detailNetworkMsStats.add(networkMs)
 
-        // Re-check activation and epoch AFTER LiftFeat finishes so an in-flight map from before
-        // disable/re-enable, clear, or slider-to-zero is discarded instead of published.
-        detailStateLock.lock()
-        let activeAfter = _detailActive
-        let epochAfter = _detailEpoch
-        if !activeAfter || item.epoch != epochAfter {
-            _detailDiscardedCount &+= 1
-            detailStateLock.unlock()
-            return
+        // 2. Publish Detail IMMEDIATELY before Motion matching runs (zero added Detail lag).
+        if item.runDetail {
+            guard hasDetail,
+                  let gradPtr = rawDetail.grad_xy,
+                  rawDetail.grad_xy_len == rawDetail.field_w * rawDetail.field_h * 2
+            else {
+                recordDetailFailure(
+                    "LiftFeat detail field missing after step.",
+                    detailEpoch: item.detailEpoch,
+                    motionEpoch: item.motionEpoch,
+                    wantDetail: item.runDetail,
+                    wantMotion: item.runMotion,
+                    isStepFailure: true
+                )
+                return
+            }
+            detailStateLock.lock()
+            let detailStillValid = _detailWantDetail && item.detailEpoch == _detailEpoch
+            if detailStillValid {
+                _detailRevision &+= 1
+                let rev = _detailRevision
+                _detailProcessedCount &+= 1
+                detailStateLock.unlock()
+
+                let gradXY = Array(UnsafeBufferPointer(start: gradPtr, count: rawDetail.grad_xy_len))
+                detailModelMsStats.add(rawDetail.model_ms)
+                let snap = DetailFieldSnapshot(
+                    revision: rev,
+                    epoch: item.detailEpoch,
+                    frameId: rawDetail.frame_id,
+                    captureNs: rawDetail.capture_ns,
+                    srcWidth: rawDetail.src_width,
+                    srcHeight: rawDetail.src_height,
+                    fieldW: rawDetail.field_w,
+                    fieldH: rawDetail.field_h,
+                    modelMs: rawDetail.model_ms,
+                    gradXY: gradXY
+                )
+                latestDetailSlot.set(snap)
+            } else {
+                _detailDiscardedCount &+= 1
+                detailStateLock.unlock()
+            }
         }
-        _detailRevision &+= 1
-        let rev = _detailRevision
-        _detailProcessedCount &+= 1
-        detailStateLock.unlock()
 
-        let gradXY = Array(UnsafeBufferPointer(start: gradPtr, count: raw.grad_xy_len))
-        detailModelMsStats.add(raw.model_ms)
-        let snap = DetailFieldSnapshot(
-            revision: rev,
-            epoch: item.epoch,
-            frameId: raw.frame_id,
-            captureNs: raw.capture_ns,
-            srcWidth: raw.src_width,
-            srcHeight: raw.src_height,
-            fieldW: raw.field_w,
-            fieldH: raw.field_h,
-            modelMs: raw.model_ms,
-            gradXY: gradXY
-        )
-        latestDetailSlot.set(snap)
+        // 3. Run in-region Motion matching from the SAME LiftFeat pass, pairing each endpoint
+        //    with its timestamp-matched DINOv3 similarity mask.
+        if item.runMotion {
+            detailStateLock.lock()
+            let motionStillValidBefore = _detailWantMotion && item.motionEpoch == _motionEpoch
+            if !motionStillValidBefore {
+                _motionDiscardedCount &+= 1
+                detailStateLock.unlock()
+                return
+            }
+            detailStateLock.unlock()
+
+            latestOverlayGenLock.lock()
+            let curEffectGen = _latestEffectGeneration
+            latestOverlayGenLock.unlock()
+            guard curEffectGen != 0 else { return }
+
+            let maxSkewNs: UInt64 = 250_000_000
+            let prevMaskEntry = overlayMaskRing.closest(
+                to: motionLastCaptureNs,
+                effectGeneration: curEffectGen,
+                maxSkewNs: maxSkewNs
+            )
+            let curMaskEntry = overlayMaskRing.closest(
+                to: item.captureNs,
+                effectGeneration: curEffectGen,
+                maxSkewNs: maxSkewNs
+            )
+
+            var rawMotion = BarzMirrorMotionStep()
+            var motionErrBuf = [CChar](repeating: 0, count: 256)
+            let mOk: Bool = withOptionalSimMask(prevMaskEntry) { prevPtr in
+                withOptionalSimMask(curMaskEntry) { curPtr in
+                    barz_mirror_detail_compute_motion(
+                        handle,
+                        curEffectGen,
+                        prevPtr,
+                        curPtr,
+                        &rawMotion,
+                        &motionErrBuf,
+                        motionErrBuf.count
+                    )
+                }
+            }
+            guard mOk else {
+                let msg = String(cString: motionErrBuf)
+                recordDetailFailure(
+                    msg.isEmpty ? "LiftFeat motion step failed." : msg,
+                    detailEpoch: item.detailEpoch,
+                    motionEpoch: item.motionEpoch,
+                    wantDetail: item.runDetail,
+                    wantMotion: item.runMotion,
+                    isStepFailure: true
+                )
+                return
+            }
+            motionLastCaptureNs = item.captureNs
+            motionCpuMsStats.add(rawMotion.motion_ms)
+
+            detailStateLock.lock()
+            let motionStillValidAfter = _detailWantMotion && item.motionEpoch == _motionEpoch
+            if !motionStillValidAfter {
+                _motionDiscardedCount &+= 1
+                detailStateLock.unlock()
+                return
+            }
+            _motionProcessedCount &+= 1
+            if rawMotion.emitted {
+                _motionRevision &+= 1
+                let mrev = _motionRevision
+                _motionEmittedCount &+= 1
+                detailStateLock.unlock()
+
+                let mSnap = MotionCarrySnapshot(
+                    revision: mrev,
+                    motionEpoch: item.motionEpoch,
+                    effectGeneration: rawMotion.effect_generation,
+                    frameId: rawMotion.frame_id,
+                    prevCaptureNs: rawMotion.prev_capture_ns,
+                    captureNs: rawMotion.capture_ns,
+                    motionSeq: rawMotion.motion_seq,
+                    stepDu: rawMotion.step_du,
+                    stepDv: rawMotion.step_dv,
+                    cumDu: rawMotion.cum_du,
+                    cumDv: rawMotion.cum_dv,
+                    inliers: rawMotion.inliers,
+                    regionMatches: rawMotion.region_matches,
+                    emitted: rawMotion.emitted,
+                    motionMs: rawMotion.motion_ms
+                )
+                latestMotionSlot.set(mSnap)
+            } else {
+                detailStateLock.unlock()
+            }
+        }
+    }
+
+    /// Publishes an immutable `OverlaySnapshot` to the Metal renderer and updates the bounded
+    /// timestamped DINOv3 mask ring used by LiftFeat Motion.
+    private func publishOverlaySnapshot(_ snapshot: OverlaySnapshot) {
+        latestOverlayGenLock.lock()
+        let prevGen = _latestEffectGeneration
+        _latestEffectGeneration = snapshot.effectGeneration
+        latestOverlayGenLock.unlock()
+        if !snapshot.hasQuery {
+            overlayMaskRing.clear()
+            latestMotionSlot.set(nil)
+        } else {
+            if prevGen != 0 && prevGen != snapshot.effectGeneration {
+                latestMotionSlot.set(nil)
+            }
+            overlayMaskRing.push(snapshot)
+        }
+        latestOverlaySlot.set(snapshot)
     }
 
     /// Runs on `inferenceWorker` only. Takes the single latest frame from the mailbox once,
@@ -1443,7 +1764,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         vimageShrinkMsStats.add(Double(t1 - t0) / 1_000_000.0)
         modelMsStats.add(snapshot.modelMs)
         fullFrameWorkerMsStats.add(Double(t2 - t0) / 1_000_000.0)
-        latestOverlaySlot.set(snapshot)
+        publishOverlaySnapshot(snapshot)
     }
 
     // MARK: - User Actions (all serialized onto `inferenceWorker` via Rust `VisualProgram`)
@@ -1572,7 +1893,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self.overlayRevision &+= 1
                 let snap = copyOverlay(raw, revision: self.overlayRevision)
                 self.renderer?.noteClick()
-                self.latestOverlaySlot.set(snap)
+                self.publishOverlaySnapshot(snap)
                 self.publishCurrentProgramFromWorker(handle)
                 completion?(code, snap)
             } else {
@@ -1599,7 +1920,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             if barz_mirror_clear_selection(handle, &raw) {
                 self.overlayRevision &+= 1
                 self.renderer?.clearClick()
-                self.latestOverlaySlot.set(copyOverlay(raw, revision: self.overlayRevision))
+                self.publishOverlaySnapshot(copyOverlay(raw, revision: self.overlayRevision))
             }
             self.publishCurrentProgramFromWorker(handle)
         }
@@ -1635,7 +1956,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     if !ovSnap.hasQuery {
                         self.renderer?.clearClick()
                     }
-                    self.latestOverlaySlot.set(ovSnap)
+                    self.publishOverlaySnapshot(ovSnap)
                 }
                 completion?(snap, nil)
             } else {
@@ -1670,7 +1991,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     if !ovSnap.hasQuery {
                         self.renderer?.clearClick()
                     }
-                    self.latestOverlaySlot.set(ovSnap)
+                    self.publishOverlaySnapshot(ovSnap)
                 }
                 completion?(didUndo, snap, nil)
             } else {
@@ -1702,7 +2023,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     self.overlayRevision &+= 1
                     let ovSnap = copyOverlay(rawOv, revision: self.overlayRevision)
                     self.renderer?.clearClick()
-                    self.latestOverlaySlot.set(ovSnap)
+                    self.publishOverlaySnapshot(ovSnap)
                 }
                 completion?(snap, nil)
             } else {
@@ -1774,6 +2095,13 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         applyProgramPatch(recordUndo: true) {
             $0.has_particle_detail_pull = true
             $0.particle_detail_pull = value
+        }
+    }
+
+    func setParticleMotionCarry(_ value: Float) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_particle_motion_carry = true
+            $0.particle_motion_carry = value
         }
     }
 
@@ -2072,7 +2400,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                             if !ovSnap.hasQuery {
                                 self.renderer?.clearClick()
                             }
-                            self.latestOverlaySlot.set(ovSnap)
+                            self.publishOverlaySnapshot(ovSnap)
                         }
                         self.chatWorker.async { [weak self] in
                             guard let self = self else { return }
@@ -2103,6 +2431,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                                 guard self.latestDescribeIntentSeq == sendDescribeIntentSeq else {
                                     // A newer direct "What's this?" button press or Send superseded
                                     // this older routed question.
+                                    self.chatMessages.append(
+                                        MirrorChatEntry(
+                                            role: .status,
+                                            text: "Stopped: replaced by newer question"
+                                        )
+                                    )
                                     return
                                 }
                                 self.describeCurrentClick(
@@ -2943,7 +3277,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 if !copied.hasQuery {
                     self.renderer?.clearClick()
                 }
-                self.latestOverlaySlot.set(copied)
+                self.publishOverlaySnapshot(copied)
                 ovSnap = copied
             }
             return (true, status, snap, ovSnap, nil)
@@ -3061,7 +3395,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 if !copied.hasQuery {
                     self.renderer?.clearClick()
                 }
-                self.latestOverlaySlot.set(copied)
+                self.publishOverlaySnapshot(copied)
                 ovSnap = copied
             }
             return (snap, ovSnap, nil)
@@ -3094,7 +3428,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 if !copied.hasQuery {
                     self.renderer?.clearClick()
                 }
-                self.latestOverlaySlot.set(copied)
+                self.publishOverlaySnapshot(copied)
                 ovSnap = copied
             }
             return (didUndo, snap, ovSnap, nil)
@@ -3124,7 +3458,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self.overlayRevision &+= 1
                 let copied = copyOverlay(rawOv, revision: self.overlayRevision)
                 self.renderer?.clearClick()
-                self.latestOverlaySlot.set(copied)
+                self.publishOverlaySnapshot(copied)
                 ovSnap = copied
             }
             return (snap, ovSnap, nil)
@@ -3152,6 +3486,14 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         applyProgramPatchSync(recordUndo: recordUndo) {
             $0.has_particle_detail_pull = true
             $0.particle_detail_pull = value
+        }.program
+    }
+
+    @discardableResult
+    func setParticleMotionCarrySyncForSelfTest(_ value: Float, recordUndo: Bool = false) -> MirrorProgramSnapshot? {
+        applyProgramPatchSync(recordUndo: recordUndo) {
+            $0.has_particle_motion_carry = true
+            $0.particle_motion_carry = value
         }.program
     }
 

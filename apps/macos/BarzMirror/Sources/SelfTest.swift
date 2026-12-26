@@ -3170,8 +3170,10 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         guard pumpMain(1.0, { !controller.chatActivity.isBusy && !controller.describeActivity.isBusy }) else {
             return fail("describe_phase C1h(ii) older E2B did not settle")
         }
-        guard hRunCount == 1 && hLastQuestion == "direct button wins" else {
-            return fail("describe_phase C1h(ii) older E2B overwrote direct button: runs=\(hRunCount) lastQ=\(hLastQuestion)")
+        guard hRunCount == 1 && hLastQuestion == "direct button wins",
+              controller.chatMessages.contains(where: { $0.text == "Stopped: replaced by newer question" })
+        else {
+            return fail("describe_phase C1h(ii) older E2B overwrote direct button or missed replaced status: runs=\(hRunCount) lastQ=\(hLastQuestion) msgs=\(controller.chatMessages.map(\.text))")
         }
 
         // C1i. Lander #1 & #2: (i) Clicking elsewhere while busy posts an explicit status line
@@ -3470,6 +3472,510 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             _ = (mlxActBefore, mlxCacheBefore)
         }
         print("describe_check: pin_N_vs_N2=ok stale_preserve=ok off_default=ok cancel_load_keeps_weights=ok control_no_cancel=ok warm_badge=ok undo_clears_still=ok deinit_worker=ok e2b_route=ok late_cancel_idle=ok unload_blocks_e2b_reopen=ok queued_loading_to_describing=ok click_away_status=ok live=\(liveDescribeNote)")
+    }
+
+    // --- Phase M: LiftFeat Step 2 — In-Region Motion Carry (zero parity, composable missed-tick
+    //     carry + reset-while-published, 30/60 Hz parity, narrow translating patch + Detail
+    //     resampling with 1-frame-behind overlay, independent 0->on Motion reset, and live
+    //     single-pass Detail+Motion + counter-moving background rejection when --liftfeat given) ---
+    do {
+        let mw = 32
+        let mh = 24
+        func makePatchSim(centerU: Float, centerV: Float, halfW: Float, halfH: Float) -> [UInt8] {
+            var s = [UInt8](repeating: 0, count: mw * mh)
+            for y in 0..<mh {
+                let v = (Float(y) + 0.5) / Float(mh)
+                for x in 0..<mw {
+                    let u = (Float(x) + 0.5) / Float(mw)
+                    if abs(u - centerU) <= halfW && abs(v - centerV) <= halfH {
+                        s[y * mw + x] = 240
+                    }
+                }
+            }
+            return s
+        }
+
+        // M1a. motion_carry == 0.0 bit-identical parity (even when a nonzero delta is passed).
+        let simM0 = makePatchSim(centerU: 0.45, centerV: 0.50, halfW: 0.16, halfH: 0.16)
+        guard renderer.stepSyntheticParticlesForSelfTest(
+            simValues: simM0, width: mw, height: mh, peakSim: 0.90,
+            ticks: 24, dtSec: 1.0 / 30.0, resetFirst: true,
+            seedSalt: 0x5A17_9001, motionCarryDelta: .zero, motionCarryWeight: 0.0
+        ) else { return fail("motion_phase M1a baseline synthetic step failed") }
+        let m1aBase = renderer.readParticleBoxStatsForSelfTest(uMin: 0.0, uMax: 1.0, vMin: 0.0, vMax: 1.0)
+        guard renderer.stepSyntheticParticlesForSelfTest(
+            simValues: simM0, width: mw, height: mh, peakSim: 0.90,
+            ticks: 24, dtSec: 1.0 / 30.0, resetFirst: true,
+            seedSalt: 0x5A17_9001, motionCarryDelta: SIMD2<Float>(0.10, -0.05), motionCarryWeight: 0.0
+        ) else { return fail("motion_phase M1a zero-weight synthetic step failed") }
+        let m1aZero = renderer.readParticleBoxStatsForSelfTest(uMin: 0.0, uMax: 1.0, vMin: 0.0, vMax: 1.0)
+        guard m1aBase.count == m1aZero.count
+            && abs(m1aBase.meanU - m1aZero.meanU) < 1e-9
+            && abs(m1aBase.meanV - m1aZero.meanV) < 1e-9
+            && m1aZero.nanCount == 0 && m1aZero.oobCount == 0
+        else {
+            return fail("motion_phase M1a zero-weight parity mismatch: base=\(m1aBase) zero=\(m1aZero)")
+        }
+
+        // M1b. Composable missed-tick carry (10 -> 11 -> 12 with no draw at 11), repeated draws
+        //      at 12 (60 Hz), reset while 12 is still published (pre-reset delta NEVER replayed),
+        //      and stale displacement rejection through the real MirrorRenderer.renderOffscreen path.
+        _ = controller.resetProgramSync()
+        controller.setParticlesForSelfTest(true)
+        _ = controller.setParticleMotionCarrySyncForSelfTest(1.0)
+        let mGen: UInt64 = 777
+        let mEpoch: UInt64 = 42
+        let mBaseNs: UInt64 = 10_000_000_000
+        let synthOv = OverlaySnapshot(
+            revision: 99_001,
+            frameId: 99_001,
+            captureNs: mBaseNs,
+            effectGeneration: mGen,
+            srcWidth: 640,
+            srcHeight: 360,
+            heightPatches: mh,
+            widthPatches: mw,
+            mirrored: false,
+            basisReady: true,
+            hasQuery: true,
+            hasFeatureChange: false,
+            selectedPy: mh / 2,
+            selectedPx: mw / 2,
+            selectedU: 0.5,
+            selectedV: 0.5,
+            peakPy: mh / 2,
+            peakPx: mw / 2,
+            peakSim: 0.90,
+            modelMs: 4.0,
+            rgb: [UInt8](repeating: 140, count: mw * mh * 3),
+            similarity: simM0,
+            featureChange: []
+        )
+        func makeOvAt(_ capNs: UInt64, rev: UInt64) -> OverlaySnapshot {
+            OverlaySnapshot(
+                revision: rev, frameId: rev, captureNs: capNs, effectGeneration: mGen,
+                srcWidth: 640, srcHeight: 360, heightPatches: mh, widthPatches: mw,
+                mirrored: false, basisReady: true, hasQuery: true, hasFeatureChange: false,
+                selectedPy: mh / 2, selectedPx: mw / 2, selectedU: 0.5, selectedV: 0.5,
+                peakPy: mh / 2, peakPx: mw / 2, peakSim: 0.90, modelMs: 4.0,
+                rgb: synthOv.rgb, similarity: simM0, featureChange: []
+            )
+        }
+        func publishMotion(seq: UInt64, cumDu: Double, cumDv: Double, capNs: UInt64, epoch: UInt64 = mEpoch) {
+            controller.latestMotionSlot.set(MotionCarrySnapshot(
+                revision: seq, motionEpoch: epoch, effectGeneration: mGen, frameId: seq,
+                prevCaptureNs: capNs > 33_333_333 ? (capNs - 33_333_333) : 0,
+                captureNs: capNs, motionSeq: seq,
+                stepDu: Float(cumDu), stepDv: Float(cumDv),
+                cumDu: cumDu, cumDv: cumDv,
+                inliers: 24, regionMatches: 28, emitted: true, motionMs: 0.7
+            ))
+        }
+        controller.latestMotionSlot.set(nil)
+        renderer.setActiveMotionEpoch(mEpoch)
+        renderer.resetParticlesForSelfTest()
+        renderer.resetRenderStats()
+
+        // Tick 0: initial reset draw establishes baseline (0, 0).
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(mBaseNs, rev: 99_001),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: mBaseNs
+        )
+        // Seq 10 (+0.03), draw once -> applied=1, sumU=0.03.
+        publishMotion(seq: 10, cumDu: 0.03, cumDv: 0.0, capNs: mBaseNs + 33_000_000)
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(mBaseNs + 33_000_000, rev: 99_002),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: mBaseNs + 33_000_000
+        )
+        // Seq 11 (+0.06) missed (no draw), overwritten by Seq 12 (+0.09), then draw -> composed +0.06!
+        publishMotion(seq: 11, cumDu: 0.06, cumDv: 0.0, capNs: mBaseNs + 66_000_000)
+        publishMotion(seq: 12, cumDu: 0.09, cumDv: 0.0, capNs: mBaseNs + 99_000_000)
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(mBaseNs + 99_000_000, rev: 99_003),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: mBaseNs + 99_000_000
+        )
+        let st12 = renderer.motionRenderStats()
+        guard st12.applied == 2, abs(st12.appliedSumU - 0.09) < 1e-4 else {
+            return fail("motion_phase M1b missed-tick 10->11->12 composition failed: \(st12)")
+        }
+        // Two repeated draws at Seq 12 (60 Hz) -> applied stays 2, skippedDup >= 2.
+        for k in 1...2 {
+            let t = mBaseNs + 99_000_000 + UInt64(k) * 16_000_000
+            _ = renderer.renderOffscreen(
+                cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(mBaseNs + 99_000_000, rev: 99_003),
+                outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: t
+            )
+        }
+        let stDup = renderer.motionRenderStats()
+        guard stDup.applied == 2, stDup.skippedDup >= 2, abs(stDup.appliedSumU - 0.09) < 1e-4 else {
+            return fail("motion_phase M1b repeated draws at 12 double-applied: \(stDup)")
+        }
+        // Reset WHILE Seq 12 (cumDu=0.09) is still published -> pre-reset delta must NEVER replay!
+        renderer.resetParticlesForSelfTest()
+        let tAfterReset = mBaseNs + 150_000_000
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(tAfterReset, rev: 99_004),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: tAfterReset
+        )
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(tAfterReset + 16_000_000, rev: 99_005),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: tAfterReset + 16_000_000
+        )
+        let stReset = renderer.motionRenderStats()
+        guard stReset.applied == 2, abs(stReset.appliedSumU - 0.09) < 1e-4 else {
+            return fail("motion_phase M1b reset while 12 published replayed pre-reset delta: \(stReset)")
+        }
+        // Seq 13 (+0.11) after reset -> applies ONLY post-reset +0.02!
+        let t13 = tAfterReset + 33_000_000
+        publishMotion(seq: 13, cumDu: 0.11, cumDv: 0.0, capNs: t13)
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(t13, rev: 99_006),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: t13
+        )
+        let st13 = renderer.motionRenderStats()
+        guard st13.applied == 3, abs(st13.appliedSumU - 0.11) < 1e-4 else {
+            return fail("motion_phase M1b post-reset seq 13 delta wrong: \(st13)")
+        }
+        // Stale Seq 14 (>250 ms old) -> rejected AND advances baseline so Seq 15 only adds its own +0.02!
+        let t14Draw = t13 + 33_000_000
+        publishMotion(seq: 14, cumDu: 0.19, cumDv: 0.0, capNs: 1_000_000)
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(t14Draw, rev: 99_007),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: t14Draw
+        )
+        let stStale = renderer.motionRenderStats()
+        guard stStale.applied == 3, stStale.rejectedStale >= 1, abs(stStale.appliedSumU - 0.11) < 1e-4 else {
+            return fail("motion_phase M1b stale seq 14 was not rejected: \(stStale)")
+        }
+        let t15Draw = t14Draw + 33_000_000
+        publishMotion(seq: 15, cumDu: 0.21, cumDv: 0.0, capNs: t15Draw)
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(t15Draw, rev: 99_008),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: t15Draw
+        )
+        let st15 = renderer.motionRenderStats()
+        guard st15.applied == 4, abs(st15.appliedSumU - 0.13) < 1e-4 else {
+            return fail("motion_phase M1b seq 15 after stale rejection replayed stale jump: \(st15)")
+        }
+        controller.latestMotionSlot.set(nil)
+        renderer.waitForInFlightDraws()
+        if let err = verifyAndResetRenderStats("motion_phase_M1b") { return fail(err) }
+
+        // M1c. 30 Hz vs 60 Hz identical carry distance across 4 steps of +0.04 UV (0.34 -> 0.50).
+        func runMovingCarryParity(ticksPerStep: Int, weight: Float) -> Double {
+            let dt = Float(1.0 / Double(30 * ticksPerStep))
+            let sim0 = makePatchSim(centerU: 0.34, centerV: 0.50, halfW: 0.07, halfH: 0.14)
+            _ = renderer.stepSyntheticParticlesForSelfTest(
+                simValues: sim0, width: mw, height: mh, peakSim: 0.90,
+                ticks: 30 * ticksPerStep, dtSec: dt, resetFirst: true,
+                seedSalt: 0x5A17_9002, motionCarryDelta: .zero, motionCarryWeight: 0.0
+            )
+            for s in 1...4 {
+                let uC: Float = 0.34 + 0.04 * Float(s)
+                let simS = makePatchSim(centerU: uC, centerV: 0.50, halfW: 0.07, halfH: 0.14)
+                _ = renderer.stepSyntheticParticlesForSelfTest(
+                    simValues: simS, width: mw, height: mh, peakSim: 0.90,
+                    ticks: ticksPerStep, dtSec: dt, resetFirst: false,
+                    seedSalt: 0x5A17_9002,
+                    motionCarryDelta: SIMD2<Float>(0.04, 0.0),
+                    motionCarryWeight: weight,
+                    applyMotionOnFirstTickOnly: true
+                )
+            }
+            let box = renderer.readParticleBoxStatsForSelfTest(uMin: 0.20, uMax: 0.70, vMin: 0.25, vMax: 0.75)
+            return box.meanU
+        }
+        let uNoCarry = runMovingCarryParity(ticksPerStep: 1, weight: 0.0)
+        let u30Hz = runMovingCarryParity(ticksPerStep: 1, weight: 1.0)
+        let u60Hz = runMovingCarryParity(ticksPerStep: 2, weight: 1.0)
+        guard abs(u30Hz - u60Hz) < 0.015, u30Hz > uNoCarry + 0.04, u30Hz > 0.45 else {
+            return fail(String(format: "motion_phase M1c 30/60Hz parity failed: noCarry=%.4f u30=%.4f u60=%.4f", uNoCarry, u30Hz, u60Hz))
+        }
+
+        // M1d. Narrow translating patch with almost zero overlap, DINOv3 overlay 1 frame behind,
+        //      and Detail ridge located at the NEW carried position (resampled after carry!).
+        let simOld = makePatchSim(centerU: 0.32, centerV: 0.50, halfW: 0.045, halfH: 0.14)
+        let simNew = makePatchSim(centerU: 0.41, centerV: 0.50, halfW: 0.045, halfH: 0.14)
+        // Build Detail gradient pulling upward (dv = -0.9) ONLY inside the NEW strip u in [0.36, 0.46].
+        let dfw = 40
+        let dfh = 30
+        var detailNewOnly = [Float](repeating: 0.0, count: dfw * dfh * 2)
+        for y in 0..<dfh {
+            for x in 0..<dfw {
+                let u = (Float(x) + 0.5) / Float(dfw)
+                if u >= 0.36 && u <= 0.46 {
+                    detailNewOnly[(y * dfw + x) * 2] = 0.0
+                    detailNewOnly[(y * dfw + x) * 2 + 1] = -0.95
+                }
+            }
+        }
+        // (i) Overlay 1 frame behind (`simOld`) + carry (+0.09, 0) + Detail at new strip:
+        _ = renderer.stepSyntheticParticlesForSelfTest(
+            simValues: simOld, width: mw, height: mh, peakSim: 0.90,
+            ticks: 35, dtSec: 1.0 / 30.0, resetFirst: true, seedSalt: 0x5A17_9003
+        )
+        let beforeNarrow = renderer.readParticleBoxStatsForSelfTest(uMin: 0.25, uMax: 0.50, vMin: 0.30, vMax: 0.70)
+        _ = renderer.stepSyntheticParticlesForSelfTest(
+            simValues: simOld, width: mw, height: mh, peakSim: 0.90,
+            ticks: 1, dtSec: 1.0 / 30.0, resetFirst: false, seedSalt: 0x5A17_9003,
+            detailGradXY: detailNewOnly, detailWidth: dfw, detailHeight: dfh, detailPull: 1.0,
+            motionCarryDelta: SIMD2<Float>(0.09, 0.0), motionCarryWeight: 1.0
+        )
+        let afterCarryLag = renderer.readParticleBoxStatsForSelfTest(uMin: 0.25, uMax: 0.50, vMin: 0.30, vMax: 0.70)
+        // Compare against Detail=0 with the same carry to verify Detail WAS sampled at the carried position!
+        _ = renderer.stepSyntheticParticlesForSelfTest(
+            simValues: simOld, width: mw, height: mh, peakSim: 0.90,
+            ticks: 35, dtSec: 1.0 / 30.0, resetFirst: true, seedSalt: 0x5A17_9003
+        )
+        _ = renderer.stepSyntheticParticlesForSelfTest(
+            simValues: simOld, width: mw, height: mh, peakSim: 0.90,
+            ticks: 1, dtSec: 1.0 / 30.0, resetFirst: false, seedSalt: 0x5A17_9003,
+            detailGradXY: detailNewOnly, detailWidth: dfw, detailHeight: dfh, detailPull: 0.0,
+            motionCarryDelta: SIMD2<Float>(0.09, 0.0), motionCarryWeight: 1.0
+        )
+        let afterCarryNoDetail = renderer.readParticleBoxStatsForSelfTest(uMin: 0.25, uMax: 0.50, vMin: 0.30, vMax: 0.70)
+        // (ii) Overlay already at `simNew` while particles are still at `simOld`: `max(s0, sCarried)` carries cleanly!
+        _ = renderer.stepSyntheticParticlesForSelfTest(
+            simValues: simOld, width: mw, height: mh, peakSim: 0.90,
+            ticks: 35, dtSec: 1.0 / 30.0, resetFirst: true, seedSalt: 0x5A17_9003
+        )
+        _ = renderer.stepSyntheticParticlesForSelfTest(
+            simValues: simNew, width: mw, height: mh, peakSim: 0.90,
+            ticks: 1, dtSec: 1.0 / 30.0, resetFirst: false, seedSalt: 0x5A17_9003,
+            motionCarryDelta: SIMD2<Float>(0.09, 0.0), motionCarryWeight: 1.0
+        )
+        let afterCarryNewOv = renderer.readParticleBoxStatsForSelfTest(uMin: 0.25, uMax: 0.50, vMin: 0.30, vMax: 0.70)
+        guard afterCarryLag.meanU > beforeNarrow.meanU + 0.05,
+              afterCarryLag.meanV < afterCarryNoDetail.meanV - 0.0002,
+              afterCarryNewOv.meanU > beforeNarrow.meanU + 0.05
+        else {
+            return fail(String(
+                format: "motion_phase M1d narrow-patch/Detail-at-carried failed: before=(%.4f,%.4f) lagCarry=(%.4f,%.4f) noDet=(%.4f,%.4f) newOv=%.4f",
+                beforeNarrow.meanU, beforeNarrow.meanV,
+                afterCarryLag.meanU, afterCarryLag.meanV,
+                afterCarryNoDetail.meanU, afterCarryNoDetail.meanV,
+                afterCarryNewOv.meanU
+            ))
+        }
+
+        // M1e. Independent Motion 0 -> on reset while Detail keeps detailWorker alive, plus
+        //      Reduce Motion pausing both Detail and Motion.
+        if controller.liftfeatModelPath != nil {
+            _ = controller.resetProgramSync()
+            let fidE = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: fidE, captureNs: monotonicNowNs(),
+                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+            ))
+            controller.flushWorkerSync()
+            let selE = DispatchSemaphore(value: 0)
+            controller.submitSelect(expectedFrameId: fidE, u: args.clickU, v: args.clickV) { _, _ in selE.signal() }
+            selE.wait()
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.6)
+            _ = controller.setParticleMotionCarrySyncForSelfTest(0.0)
+            let mt0 = controller.motionTelemetry()
+            _ = controller.setParticleMotionCarrySyncForSelfTest(0.8)
+            let mt1 = controller.motionTelemetry()
+            guard mt0.wantDetail && !mt0.wantMotion,
+                  mt1.wantDetail && mt1.wantMotion,
+                  mt1.detailEpoch == mt0.detailEpoch,
+                  mt1.motionEpoch == mt0.motionEpoch + 1
+            else {
+                return fail("motion_phase M1e independent 0->on Motion reset failed: mt0=\(mt0) mt1=\(mt1)")
+            }
+            controller.setReduceMotionForSelfTest(true)
+            let mtRm = controller.motionTelemetry()
+            controller.setReduceMotionForSelfTest(false)
+            guard !mtRm.wantDetail && !mtRm.wantMotion else {
+                return fail("motion_phase M1e Reduce Motion did not pause Detail and Motion: \(mtRm)")
+            }
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.0)
+            _ = controller.setParticleMotionCarrySyncForSelfTest(0.0)
+        }
+
+        // M2. Live LiftFeat single-pass Detail+Motion + counter-moving background rejection +
+        //     paced 30 Hz DINOv3 + Detail + Motion concurrency check (when --liftfeat provided).
+        var liveMotionNote = "skipped (no --liftfeat)"
+        if args.liftfeatModelPath != nil {
+            // Helper to render a 640x360 BGRA frame with a rich-textured bright box moving right
+            // (+16 px/frame) over a rich-textured dark/teal striped background moving left (-16 px/frame).
+            func makeCounterMovingFrame(step: Int) -> CVPixelBuffer? {
+                let w = 640
+                let h = 360
+                var pb: CVPixelBuffer?
+                let attrs: [String: Any] = [
+                    kCVPixelBufferCGImageCompatibilityKey as String: true,
+                    kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+                    kCVPixelBufferMetalCompatibilityKey as String: true,
+                    kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+                ]
+                guard CVPixelBufferCreate(
+                    kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb
+                ) == kCVReturnSuccess, let buf = pb else { return nil }
+                CVPixelBufferLockBaseAddress(buf, [])
+                defer { CVPixelBufferUnlockBaseAddress(buf, []) }
+                guard let base = CVPixelBufferGetBaseAddress(buf) else { return nil }
+                let bpr = CVPixelBufferGetBytesPerRow(buf)
+                let boxX0 = 120 + step * 16
+                let boxX1 = boxX0 + 180
+                let boxY0 = 90
+                let boxY1 = 270
+                let bgShift = -step * 16
+                for y in 0..<h {
+                    let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
+                    for x in 0..<w {
+                        let r: UInt8
+                        let g: UInt8
+                        let b: UInt8
+                        if x >= boxX0 && x < boxX1 && y >= boxY0 && y < boxY1 {
+                            let lx = x - boxX0
+                            let ly = y - boxY0
+                            // Distinct high-contrast checkerboard + corner dots on the foreground box.
+                            let c1 = ((lx / 18) + (ly / 18)) % 2 == 0
+                            let c2 = ((lx % 18) < 5 && (ly % 18) < 5)
+                            r = c2 ? 250 : (c1 ? 235 : 195)
+                            g = c2 ? 90 : (c1 ? 180 : 65)
+                            b = c2 ? 40 : (c1 ? 45 : 30)
+                        } else {
+                            // Counter-moving dark blue/teal textured background.
+                            let bx = ((x - bgShift) % 640 + 640) % 640
+                            let c1 = ((bx / 22) + (y / 22)) % 2 == 0
+                            let c2 = ((bx % 22) < 4 && (y % 22) < 4)
+                            r = c2 ? 30 : (c1 ? 24 : 42)
+                            g = c2 ? 120 : (c1 ? 56 : 86)
+                            b = c2 ? 165 : (c1 ? 92 : 128)
+                        }
+                        row[x * 4] = b
+                        row[x * 4 + 1] = g
+                        row[x * 4 + 2] = r
+                        row[x * 4 + 3] = 255
+                    }
+                }
+                return buf
+            }
+
+            _ = controller.resetProgramSync()
+            controller.resetDetailStatsForSelfTest()
+            controller.resetStatsForSelfTest()
+            guard let f0 = makeCounterMovingFrame(step: 0) else {
+                return fail("motion_phase M2 failed to synthesize frame 0")
+            }
+            let t0 = monotonicNowNs()
+            let fid0 = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: fid0, captureNs: t0, pixelBuffer: f0, srcWidth: 640, srcHeight: 360, mirrored: false
+            ))
+            controller.flushWorkerSync()
+            // Click directly in the center of the foreground box at step 0: (210/640, 180/360) = (0.328, 0.50).
+            let selM2 = DispatchSemaphore(value: 0)
+            var selM2Code: Int32 = -1
+            controller.submitSelect(expectedFrameId: fid0, u: 210.0 / 640.0, v: 0.50) { code, _ in
+                selM2Code = code
+                selM2.signal()
+            }
+            selM2.wait()
+            guard selM2Code == BARZ_MIRROR_SELECT_APPLIED else {
+                return fail("motion_phase M2 select on moving box failed: \(selM2Code)")
+            }
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.6)
+            _ = controller.setParticleMotionCarrySyncForSelfTest(1.0)
+            controller.resetDetailStatsForSelfTest()
+
+            var lastSnap: MotionCarrySnapshot?
+            for step in 0..<8 {
+                guard let pb = makeCounterMovingFrame(step: step) else {
+                    return fail("motion_phase M2 failed to synthesize step \(step)")
+                }
+                let capNs = t0 + UInt64(step + 1) * 33_333_333
+                let fid = nextFid; nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: capNs, pixelBuffer: pb, srcWidth: 640, srcHeight: 360, mirrored: false
+                ))
+                controller.flushWorkerSync()
+                controller.flushDetailWorkerSync()
+                if let ov = controller.latestOverlaySlot.get() {
+                    _ = renderer.renderOffscreen(
+                        cameraBuffer: pb, overlay: ov,
+                        outputWidth: 640, outputHeight: 360,
+                        readbackImage: false, nowNsOverride: capNs + 5_000_000
+                    )
+                }
+                if let ms = controller.latestMotionSlot.get() {
+                    lastSnap = ms
+                }
+            }
+            renderer.waitForInFlightDraws()
+            let dTel = controller.detailTelemetry()
+            let mTel = controller.motionTelemetry()
+            let mRen = renderer.motionRenderStats()
+            let netMsP = controller.detailNetworkMsStats.percentiles()
+            let motMsP = controller.motionCpuMsStats.percentiles()
+            guard dTel.processed == 8, mTel.processed == 8, mTel.emitted >= 4,
+                  let snap = lastSnap, snap.cumDu > 0.08, abs(snap.cumDv) < 0.05,
+                  mRen.applied >= 4
+            else {
+                return fail("motion_phase M2 counter-moving single-pass check failed: dTel=\(dTel) mTel=\(mTel) mRen=\(mRen) lastSnap=\(String(describing: lastSnap))")
+            }
+            // Anti-collapse check on the moving box at step 7: box covers x in [232..412]/640 = [0.36..0.64], y in [0.25..0.75].
+            let mGrid = renderer.readParticleRegionGridForSelfTest(
+                uMin: 0.36, uMax: 0.64, vMin: 0.25, vMax: 0.75, cols: 4, rows: 4
+            )
+            guard mGrid.occupiedCells >= 12, mGrid.nanCount == 0, mGrid.oobCount == 0 else {
+                return fail("motion_phase M2 moving cloud collapsed or NaN: \(mGrid)")
+            }
+            if let err = verifyAndResetRenderStats("motion_phase_M2_seq") { return fail(err) }
+
+            // Paced 30 Hz concurrency check with DINOv3 + Detail + Motion all running (60 ticks = 2 s).
+            controller.resetDetailStatsForSelfTest()
+            controller.resetStatsForSelfTest()
+            let pPeriod: UInt64 = 33_333_333
+            let pStart = monotonicNowNs()
+            for k in 0..<60 {
+                let now = monotonicNowNs()
+                let item = loadedFrames[k % loadedFrames.count]
+                let fid = nextFid; nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: now,
+                    pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                ))
+                if let ov = controller.latestOverlaySlot.get() {
+                    let (ok, _) = renderer.renderOffscreen(
+                        cameraBuffer: item.pb, overlay: ov,
+                        outputWidth: 640, outputHeight: 360, readbackImage: false
+                    )
+                    if !ok { return fail("motion_phase M2 paced render failed at tick \(k)") }
+                }
+                let nextDl = pStart &+ UInt64(k + 1) &* pPeriod
+                let after = monotonicNowNs()
+                if nextDl > after { usleep(UInt32((nextDl - after) / 1_000)) }
+            }
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            renderer.waitForInFlightDraws()
+            let pAge = renderer.overlayAgeMsStats.percentiles()
+            let pNet = controller.detailNetworkMsStats.percentiles()
+            let pMot = controller.motionCpuMsStats.percentiles()
+            let pDinoDrop = controller.mailbox.droppedCount
+            let pLfDrop = controller.detailTelemetry().dropped
+            let pBound = renderer.detailRenderStats().boundDraws
+            if let err = verifyAndResetRenderStats("motion_phase_M2_paced") { return fail(err) }
+            guard pDinoDrop == 0, pBound > 0 else {
+                return fail("motion_phase M2 paced concurrency regressed: dinoDrop=\(pDinoDrop) bound=\(pBound)")
+            }
+            liveMotionNote = String(
+                format: "ok (single_pass=%llu/%llu cumDu=%+.3f cumDv=%+.3f spread=%d/16 net=%.2f/%.2fms motCpu=%.2f/%.2fms | 30hz_both: age=%.1f/%.1fms net=%.2f/%.2fms mot=%.2f/%.2fms dinoDrop=%llu lfDrop=%llu bound=%llu)",
+                dTel.processed, mTel.processed, snap.cumDu, snap.cumDv, mGrid.occupiedCells,
+                netMsP.median, netMsP.p95, motMsP.median, motMsP.p95,
+                pAge.median, pAge.p95, pNet.median, pNet.p95, pMot.median, pMot.p95,
+                pDinoDrop, pLfDrop, pBound
+            )
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.0)
+            _ = controller.setParticleMotionCarrySyncForSelfTest(0.0)
+        }
+        print(String(
+            format: "motion_check: zero_parity=ok compose_10_11_12_reset_stale=ok hz30_vs_60=%.3f/%.3f(off=%.3f) narrow_lag_detail=ok live=%@",
+            u30Hz, u60Hz, uNoCarry, liveMotionNote
+        ))
     }
 
     // Reset back to default state for the sustained loop check (app opens looking like v1).

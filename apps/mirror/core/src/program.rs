@@ -160,9 +160,12 @@ pub struct VisualProgram {
     pub particles_enabled: bool,
     pub particles_tint: TintKind,
     /// LiftFeat fine-detail gradient pull strength inside the clicked DINOv3 region (`0.0..=1.0`,
-    /// default `0.0`). When `0.0`, LiftFeat does not run and particles behave identically to
-    /// region-only mode.
+    /// default `0.0`). When `0.0`, LiftFeat detail does not run and particles behave identically
+    /// to region-only mode.
     pub particle_detail_pull: f32,
+    /// LiftFeat in-region motion carry strength (`0.0..=1.0`, default `0.0`). When `0.0`,
+    /// LiftFeat keypoint matching does not run and particles behave identically to today.
+    pub particle_motion_carry: f32,
 }
 
 impl Default for VisualProgram {
@@ -180,6 +183,7 @@ impl Default for VisualProgram {
             particles_enabled: false,
             particles_tint: TintKind::Semantic,
             particle_detail_pull: 0.0,
+            particle_motion_carry: 0.0,
         }
     }
 }
@@ -264,6 +268,14 @@ impl VisualProgram {
             }
             next.particle_detail_pull = dp;
         }
+        if let Some(mc) = patch.particle_motion_carry {
+            if !mc.is_finite() || !(0.0..=1.0).contains(&mc) {
+                return Err(ProgramError::InvalidValue(format!(
+                    "particle_motion_carry must be within 0.0..=1.0, got {mc}"
+                )));
+            }
+            next.particle_motion_carry = mc;
+        }
 
         // Auto-fill implied companion fields instead of refusing recoverable omissions.
         let configures_trails =
@@ -285,11 +297,13 @@ impl VisualProgram {
             }
         }
 
-        let configures_particles =
-            patch.particles_tint.is_some() || patch.particle_detail_pull.is_some_and(|v| v > 0.0);
+        let configures_particles = patch.particles_tint.is_some()
+            || patch.particle_detail_pull.is_some_and(|v| v > 0.0)
+            || patch.particle_motion_carry.is_some_and(|v| v > 0.0);
         let particles_reset_to_default = patch.particles_enabled == Some(false)
             && patch.particles_tint.is_none_or(|t| t == TintKind::Semantic)
-            && patch.particle_detail_pull.is_none_or(|v| v.abs() < 1e-4);
+            && patch.particle_detail_pull.is_none_or(|v| v.abs() < 1e-4)
+            && patch.particle_motion_carry.is_none_or(|v| v.abs() < 1e-4);
         if configures_particles && !next.particles_enabled {
             if patch.particles_enabled == Some(false) {
                 if !particles_reset_to_default {
@@ -352,6 +366,7 @@ pub enum CoalesceField {
     TrailsHalfLife,
     TrailsIntensity,
     ParticleDetailPull,
+    ParticleMotionCarry,
 }
 
 /// Origin of a program mutation: controls whether consecutive edits to the same scalar slider
@@ -395,6 +410,7 @@ pub struct VisualProgramPatch {
     pub particles_enabled: Option<bool>,
     pub particles_tint: Option<TintKind>,
     pub particle_detail_pull: Option<f32>,
+    pub particle_motion_carry: Option<f32>,
 }
 
 impl VisualProgramPatch {
@@ -441,6 +457,9 @@ impl VisualProgramPatch {
         if other.particle_detail_pull.is_some() {
             self.particle_detail_pull = other.particle_detail_pull;
         }
+        if other.particle_motion_carry.is_some() {
+            self.particle_motion_carry = other.particle_motion_carry;
+        }
     }
 
     /// Builds a patch setting every field explicitly to match `program`.
@@ -458,6 +477,7 @@ impl VisualProgramPatch {
             particles_enabled: Some(program.particles_enabled),
             particles_tint: Some(program.particles_tint),
             particle_detail_pull: Some(program.particle_detail_pull),
+            particle_motion_carry: Some(program.particle_motion_carry),
         }
     }
 
@@ -481,12 +501,14 @@ impl VisualProgramPatch {
             self.trails_half_life_s.is_some(),
             self.trails_intensity.is_some(),
             self.particle_detail_pull.is_some(),
+            self.particle_motion_carry.is_some(),
         ) {
-            (true, false, false, false, false) => Some(CoalesceField::Blend),
-            (false, true, false, false, false) => Some(CoalesceField::DimBackground),
-            (false, false, true, false, false) => Some(CoalesceField::TrailsHalfLife),
-            (false, false, false, true, false) => Some(CoalesceField::TrailsIntensity),
-            (false, false, false, false, true) => Some(CoalesceField::ParticleDetailPull),
+            (true, false, false, false, false, false) => Some(CoalesceField::Blend),
+            (false, true, false, false, false, false) => Some(CoalesceField::DimBackground),
+            (false, false, true, false, false, false) => Some(CoalesceField::TrailsHalfLife),
+            (false, false, false, true, false, false) => Some(CoalesceField::TrailsIntensity),
+            (false, false, false, false, true, false) => Some(CoalesceField::ParticleDetailPull),
+            (false, false, false, false, false, true) => Some(CoalesceField::ParticleMotionCarry),
             _ => None,
         }
     }

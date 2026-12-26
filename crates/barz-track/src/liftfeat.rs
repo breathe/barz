@@ -216,6 +216,24 @@ impl LiftFeat {
         height: usize,
         lie: Lie,
     ) -> Result<(Vec<f32>, usize, usize, f64), String> {
+        let out = self.run_for_mirror(rgb, width, height, lie, true, false)?;
+        let (pooled, fw, fh) = out.pooled_heatmap.expect("requested");
+        Ok((pooled, fw, fh, out.network_ms))
+    }
+
+    /// Runs LiftFeat **once** on `rgb` for BarzMirror, optionally producing the `8×8`-pooled
+    /// heatmap in source orientation (`want_pooled_heatmap`) and/or retaining the raw output
+    /// tensors (`want_raw_for_features`) so the caller can publish Detail immediately BEFORE
+    /// running `Features::of` and Motion matching on the same frame's outputs.
+    pub fn run_for_mirror(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        lie: Lie,
+        want_pooled_heatmap: bool,
+        want_raw_for_features: bool,
+    ) -> Result<MirrorLiftFeatRaw, String> {
         if !sized(rgb, width, height) {
             return Err(format!(
                 "an image of {} bytes is not {width} by {height} RGB",
@@ -226,13 +244,39 @@ impl LiftFeat {
             .map_err(|e| e.to_string())?;
         let start = Instant::now();
         let out = self.model.run(0, &[input]).map_err(|e| e.to_string())?;
-        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let network_ms = start.elapsed().as_secs_f64() * 1e3;
         let heat = out[self.heatmap_at]
             .as_slice::<f32>()
             .ok_or("the heatmap is not float32")?;
-        let (pooled, fw, fh) = pool_heatmap_8x8(heat, lie);
-        Ok((pooled, fw, fh, ms))
+        let pooled_heatmap = want_pooled_heatmap.then(|| pool_heatmap_8x8(heat, lie));
+        let raw_for_features = if want_raw_for_features {
+            let grid = out[self.descriptors_at]
+                .as_slice::<f32>()
+                .ok_or("descriptors are not float32")?;
+            Some((heat.to_vec(), grid.to_vec()))
+        } else {
+            None
+        };
+        Ok(MirrorLiftFeatRaw {
+            pooled_heatmap,
+            raw_for_features,
+            network_ms,
+        })
     }
+
+    /// Extracts LiftFeat keypoints and descriptors from raw `(heat, grid)` tensors previously
+    /// produced by [`Self::run_for_mirror`], using this model's settings.
+    pub fn features_from_raw(&self, heat: &[f32], grid: &[f32]) -> Features {
+        Features::of(heat, grid, NET_CHANNELS, NET_HEIGHT, NET_WIDTH, &self.settings)
+    }
+}
+
+/// Output of a single LiftFeat GPU pass for BarzMirror ([`LiftFeat::run_for_mirror`]).
+#[derive(Debug)]
+pub struct MirrorLiftFeatRaw {
+    pub pooled_heatmap: Option<(Vec<f32>, usize, usize)>,
+    pub raw_for_features: Option<(Vec<f32>, Vec<f32>)>,
+    pub network_ms: f64,
 }
 
 /// Average-pools LiftFeat's `[NET_HEIGHT, NET_WIDTH]` (`480×640`) keypoint heatmap in `8×8`

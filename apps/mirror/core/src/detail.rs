@@ -17,9 +17,13 @@
 //! FP32) using `pooled_heatmap` so keypoint NMS and descriptor extraction are skipped.
 
 #[cfg(target_os = "macos")]
+use crate::motion::{MotionStepOutput, MotionTracker, SimMaskRef};
+#[cfg(target_os = "macos")]
 use barz_track::liftfeat::{Lie, LiftFeat};
 #[cfg(target_os = "macos")]
 use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 /// Exponential smoothing time constant (seconds) on still / low-change regions.
 pub const DETAIL_TAU_STILL_S: f32 = 0.11;
@@ -285,12 +289,26 @@ fn interior_percentile_95(vals: &[f32], w: usize, h: usize) -> f32 {
     s[idx]
 }
 
-/// Dedicated macOS LiftFeat detail worker state (single-threaded per handle).
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct PendingMotionRaw {
+    frame_id: u64,
+    capture_ns: u64,
+    src_width: usize,
+    src_height: usize,
+    heat: Vec<f32>,
+    grid: Vec<f32>,
+}
+
+/// Dedicated macOS LiftFeat worker state feeding both Detail and Motion from one LiftFeat pass
+/// per frame (single-threaded per handle).
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub struct LiftFeatDetailEngine {
     lf: LiftFeat,
     smoother: DetailFieldSmoother,
+    motion: MotionTracker,
+    pending_motion: Option<PendingMotionRaw>,
 }
 
 #[cfg(target_os = "macos")]
@@ -301,16 +319,117 @@ impl LiftFeatDetailEngine {
         Ok(Self {
             lf,
             smoother: DetailFieldSmoother::new(),
+            motion: MotionTracker::new(),
+            pending_motion: None,
         })
     }
 
-    /// Resets temporal smoothing state (call on disable/re-enable, camera switch, or rotation).
+    /// Resets both Detail smoothing and Motion tracking state (call on disable/re-enable,
+    /// camera switch, rotation, or stop).
     pub fn reset(&mut self) {
+        self.smoother.reset();
+        self.motion.reset();
+        self.pending_motion = None;
+    }
+
+    /// Resets only Detail smoothing state (leaves Motion untouched).
+    pub fn reset_detail(&mut self) {
         self.smoother.reset();
     }
 
-    /// Runs LiftFeat's pooled-heatmap fast path on one RGB8 frame (`width × height`) and updates
-    /// the capture-time-smoothed, border-tapered, aspect-corrected UV gradient field.
+    /// Resets only Motion tracking & cumulative displacement state (call on Motion `0 -> on`
+    /// while Detail keeps the worker alive).
+    pub fn reset_motion(&mut self) {
+        self.motion.reset();
+        self.pending_motion = None;
+    }
+
+    /// Runs LiftFeat **once** on `rgb` (`width × height`):
+    /// - When `want_detail` is `true`, updates the capture-time-smoothed Detail UV gradient
+    ///   field immediately and returns it so the caller can publish Detail BEFORE running
+    ///   Motion matching.
+    /// - When `want_motion` is `true`, retains the raw `(heat, grid)` tensors from this same
+    ///   inference pass for the immediately following [`Self::compute_motion`] call.
+    /// - When `want_detail == true && want_motion == false`, skips `Features::of` and raw-tensor
+    ///   copies completely (identical fast path to Detail-only).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_frame(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        src_width: usize,
+        src_height: usize,
+        frame_id: u64,
+        capture_ns: u64,
+        want_detail: bool,
+        want_motion: bool,
+    ) -> Result<(Option<DetailFieldRef<'_>>, f64), String> {
+        self.pending_motion = None;
+        let lie = Lie::of(width, height);
+        let raw = self
+            .lf
+            .run_for_mirror(rgb, width, height, lie, want_detail, want_motion)?;
+        let model_ms = raw.network_ms;
+        if let Some((heat, grid)) = raw.raw_for_features {
+            self.pending_motion = Some(PendingMotionRaw {
+                frame_id,
+                capture_ns,
+                src_width,
+                src_height,
+                heat,
+                grid,
+            });
+        }
+        let detail = if let Some((pooled, field_w, field_h)) = raw.pooled_heatmap {
+            let grad_xy = self
+                .smoother
+                .update(&pooled, field_w, field_h, src_width, src_height, capture_ns)?;
+            Some(DetailFieldRef {
+                frame_id,
+                capture_ns,
+                src_width,
+                src_height,
+                field_w,
+                field_h,
+                model_ms,
+                grad_xy,
+            })
+        } else {
+            None
+        };
+        Ok((detail, model_ms))
+    }
+
+    /// Runs `Features::of` and consecutive-frame in-region [`MotionTracker`] matching on the
+    /// raw outputs stashed by the preceding [`Self::step_frame`] call (zero second GPU pass).
+    /// Returns `(output, motion_cpu_ms)`.
+    pub fn compute_motion(
+        &mut self,
+        effect_generation: u64,
+        prev_mask: Option<SimMaskRef<'_>>,
+        cur_mask: Option<SimMaskRef<'_>>,
+    ) -> Result<(MotionStepOutput, f64), String> {
+        let Some(pending) = self.pending_motion.take() else {
+            return Err("compute_motion called without pending LiftFeat frame".into());
+        };
+        let t0 = Instant::now();
+        let features = self.lf.features_from_raw(&pending.heat, &pending.grid);
+        let out = self.motion.update(
+            pending.frame_id,
+            pending.capture_ns,
+            pending.src_width,
+            pending.src_height,
+            effect_generation,
+            features,
+            prev_mask,
+            cur_mask,
+        );
+        let motion_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok((out, motion_ms))
+    }
+
+    /// Convenience Detail-only wrapper (identical to `step_frame(..., want_detail=true, want_motion=false)`).
     #[allow(clippy::too_many_arguments)]
     pub fn step_rgb(
         &mut self,
@@ -322,21 +441,10 @@ impl LiftFeatDetailEngine {
         frame_id: u64,
         capture_ns: u64,
     ) -> Result<DetailFieldRef<'_>, String> {
-        let lie = Lie::of(width, height);
-        let (pooled, field_w, field_h, model_ms) = self.lf.pooled_heatmap(rgb, width, height, lie)?;
-        let grad_xy = self
-            .smoother
-            .update(&pooled, field_w, field_h, src_width, src_height, capture_ns)?;
-        Ok(DetailFieldRef {
-            frame_id,
-            capture_ns,
-            src_width,
-            src_height,
-            field_w,
-            field_h,
-            model_ms,
-            grad_xy,
-        })
+        let (detail, _) = self.step_frame(
+            rgb, width, height, src_width, src_height, frame_id, capture_ns, true, false,
+        )?;
+        detail.ok_or_else(|| "missing detail field".into())
     }
 }
 

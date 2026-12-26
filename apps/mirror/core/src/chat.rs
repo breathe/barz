@@ -164,6 +164,10 @@ pub fn mirror_chat_tools() -> Vec<Tool> {
                         "particle_detail_pull": {
                             "type": "number",
                             "description": "Strength (0.0 to 1.0) of LiftFeat fine-detail attraction pulling particles toward edges and texture inside the clicked region."
+                        },
+                        "particle_motion_carry": {
+                            "type": "number",
+                            "description": "Strength (0.0 to 1.0) of LiftFeat matched-point motion carry moving particles along with the clicked object as it moves."
                         }
                     }
                 }
@@ -221,9 +225,10 @@ pub fn format_user_turn(user_text: &str, state: &ChatStateSnapshot) -> String {
     };
     let particles = if p.particles_enabled {
         format!(
-            "on (tint={}, detail_pull={:.2})",
+            "on (tint={}, detail_pull={:.2}, motion_carry={:.2})",
             p.particles_tint.as_str(),
-            p.particle_detail_pull
+            p.particle_detail_pull,
+            p.particle_motion_carry
         )
     } else {
         "off".to_string()
@@ -330,6 +335,12 @@ pub fn parse_set_program_args(args: &Map<String, Value>) -> Result<VisualProgram
                     .ok_or_else(|| ("particle_detail_pull must be a number".into(), "particle_detail_pull"))?;
                 patch.particle_detail_pull = Some(n as f32);
             }
+            "particle_motion_carry" => {
+                let n = v
+                    .as_f64()
+                    .ok_or_else(|| ("particle_motion_carry must be a number".into(), "particle_motion_carry"))?;
+                patch.particle_motion_carry = Some(n as f32);
+            }
             other => {
                 return Err((format!("unknown parameter '{other}'"), "parameters"));
             }
@@ -350,6 +361,7 @@ fn error_field_hint(err: &crate::program::ProgramError) -> &'static str {
         "trails_enabled",
         "particles_enabled",
         "particle_detail_pull",
+        "particle_motion_carry",
         "target_kind",
         "view_mode",
     ] {

@@ -21,6 +21,8 @@ use crate::detail::LiftFeatDetailEngine;
 #[cfg(target_os = "macos")]
 use crate::engine::MirrorEngine;
 #[cfg(target_os = "macos")]
+use crate::motion::SimMaskRef;
+#[cfg(target_os = "macos")]
 use crate::program::{ChatAction, ProgramError, VisualProgram, VisualProgramPatch};
 #[cfg(target_os = "macos")]
 use crate::state::{Overlay, SelectOutcome};
@@ -88,6 +90,7 @@ pub struct BarzMirrorProgram {
     pub particles_enabled: bool,
     pub particles_tint: u32,
     pub particle_detail_pull: f32,
+    pub particle_motion_carry: f32,
     pub can_undo: bool,
     pub undo_depth: u32,
 }
@@ -120,6 +123,8 @@ pub struct BarzMirrorProgramPatch {
     pub particles_tint: u32,
     pub has_particle_detail_pull: bool,
     pub particle_detail_pull: f32,
+    pub has_particle_motion_carry: bool,
+    pub particle_motion_carry: f32,
 }
 
 #[cfg(target_os = "macos")]
@@ -150,6 +155,8 @@ impl BarzMirrorProgramPatch {
             particles_tint: patch.particles_tint.map_or(0, |t| t as u32),
             has_particle_detail_pull: patch.particle_detail_pull.is_some(),
             particle_detail_pull: patch.particle_detail_pull.unwrap_or(0.0),
+            has_particle_motion_carry: patch.particle_motion_carry.is_some(),
+            particle_motion_carry: patch.particle_motion_carry.unwrap_or(0.0),
         }
     }
 
@@ -196,6 +203,7 @@ impl BarzMirrorProgramPatch {
             particles_enabled: self.has_particles_enabled.then_some(self.particles_enabled),
             particles_tint,
             particle_detail_pull: self.has_particle_detail_pull.then_some(self.particle_detail_pull),
+            particle_motion_carry: self.has_particle_motion_carry.then_some(self.particle_motion_carry),
         })
     }
 }
@@ -292,6 +300,7 @@ impl BarzMirrorProgram {
             particles_tint: TintKind::from_u32(self.particles_tint)
                 .ok_or_else(|| format!("invalid particles_tint {}", self.particles_tint))?,
             particle_detail_pull: self.particle_detail_pull,
+            particle_motion_carry: self.particle_motion_carry,
         })
     }
 }
@@ -347,6 +356,37 @@ pub struct BarzMirrorDetailField {
     pub model_ms: f64,
     pub grad_xy: *const f32,
     pub grad_xy_len: usize,
+}
+
+/// C-layout borrowed DINOv3 similarity mask matching `BarzMirrorSimMask` in `include/barz_mirror.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BarzMirrorSimMask {
+    pub width_patches: usize,
+    pub height_patches: usize,
+    pub capture_ns: u64,
+    pub effect_generation: u64,
+    pub similarity: *const u8,
+    pub similarity_len: usize,
+}
+
+/// C-layout composable motion step matching `BarzMirrorMotionStep` in `include/barz_mirror.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BarzMirrorMotionStep {
+    pub frame_id: u64,
+    pub prev_capture_ns: u64,
+    pub capture_ns: u64,
+    pub effect_generation: u64,
+    pub motion_seq: u64,
+    pub step_du: f32,
+    pub step_dv: f32,
+    pub cum_du: f64,
+    pub cum_dv: f64,
+    pub inliers: u32,
+    pub region_matches: u32,
+    pub emitted: bool,
+    pub motion_ms: f64,
 }
 
 /// Opaque handle exposed to Swift/C for the LiftFeat detail worker (single OS thread).
@@ -439,6 +479,7 @@ fn fill_program(engine: &MirrorEngine, out: *mut BarzMirrorProgram) {
         particles_enabled: p.particles_enabled,
         particles_tint: p.particles_tint as u32,
         particle_detail_pull: p.particle_detail_pull,
+        particle_motion_carry: p.particle_motion_carry,
         can_undo: engine.can_undo(),
         undo_depth: engine.undo_depth() as u32,
     };
@@ -1081,6 +1122,7 @@ pub unsafe extern "C" fn barz_mirror_chat_begin_request(
                 particles_enabled: snap.program.particles_enabled,
                 particles_tint: snap.program.particles_tint as u32,
                 particle_detail_pull: snap.program.particle_detail_pull,
+                particle_motion_carry: snap.program.particle_motion_carry,
                 can_undo: snap.can_undo,
                 undo_depth: mirror.engine.undo_depth() as u32,
             };
@@ -1934,7 +1976,7 @@ pub unsafe extern "C" fn barz_mirror_detail_close(detail: *mut BarzMirrorDetail)
     }));
 }
 
-/// Resets temporal smoothing history on a [`BarzMirrorDetail`] handle.
+/// Resets temporal smoothing history and motion tracking on a [`BarzMirrorDetail`] handle.
 ///
 /// # Safety
 /// `detail` must be NULL or a live pointer owned by the calling thread.
@@ -1954,6 +1996,250 @@ pub unsafe extern "C" fn barz_mirror_detail_reset(detail: *mut BarzMirrorDetail)
             let _ = detail;
         }
     }));
+}
+
+/// Resets only Detail temporal smoothing on a [`BarzMirrorDetail`] handle.
+///
+/// # Safety
+/// `detail` must be NULL or a live pointer owned by the calling thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_detail_reset_detail(detail: *mut BarzMirrorDetail) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if detail.is_null() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let handle = unsafe { &mut *detail };
+            handle.engine.reset_detail();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = detail;
+        }
+    }));
+}
+
+/// Resets only Motion reference features and cumulative displacement on a [`BarzMirrorDetail`]
+/// handle (call on Motion `0 -> on` while Detail keeps the worker alive).
+///
+/// # Safety
+/// `detail` must be NULL or a live pointer owned by the calling thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_detail_reset_motion(detail: *mut BarzMirrorDetail) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if detail.is_null() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let handle = unsafe { &mut *detail };
+            handle.engine.reset_motion();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = detail;
+        }
+    }));
+}
+
+/// Runs LiftFeat **once** on one RGB8 frame, optionally returning the Detail UV gradient field
+/// immediately (before Motion matching) and/or stashing raw tensors for the immediately
+/// following [`barz_mirror_detail_compute_motion`] call.
+///
+/// # Safety
+/// `detail` and `rgb` (`width * height * 3` bytes) must be valid; output pointers are null or
+/// writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn barz_mirror_detail_step_frame(
+    detail: *mut BarzMirrorDetail,
+    frame_id: u64,
+    capture_ns: u64,
+    rgb: *const u8,
+    width: usize,
+    height: usize,
+    src_width: usize,
+    src_height: usize,
+    want_detail: bool,
+    want_motion: bool,
+    out_field: *mut BarzMirrorDetailField,
+    out_has_field: *mut bool,
+    out_network_ms: *mut f64,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_has_field.is_null() {
+            unsafe { *out_has_field = false };
+        }
+        if !out_network_ms.is_null() {
+            unsafe { *out_network_ms = 0.0 };
+        }
+        if detail.is_null() || rgb.is_null() {
+            write_error(err_buf, err_cap, "NULL argument to barz_mirror_detail_step_frame");
+            return false;
+        }
+        if want_detail && out_field.is_null() {
+            write_error(err_buf, err_cap, "out_field is NULL while want_detail is true");
+            return false;
+        }
+        let Some(len) = width.checked_mul(height).and_then(|n| n.checked_mul(3)) else {
+            write_error(err_buf, err_cap, "overflow computing RGB byte length");
+            return false;
+        };
+        if len == 0 {
+            write_error(err_buf, err_cap, "empty RGB frame");
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let handle = unsafe { &mut *detail };
+            let slice = unsafe { std::slice::from_raw_parts(rgb, len) };
+            match handle.engine.step_frame(
+                slice,
+                width,
+                height,
+                src_width,
+                src_height,
+                frame_id,
+                capture_ns,
+                want_detail,
+                want_motion,
+            ) {
+                Ok((field_opt, net_ms)) => {
+                    if !out_network_ms.is_null() {
+                        unsafe { *out_network_ms = net_ms };
+                    }
+                    if let Some(field) = field_opt {
+                        let out = BarzMirrorDetailField {
+                            frame_id: field.frame_id,
+                            capture_ns: field.capture_ns,
+                            src_width: field.src_width,
+                            src_height: field.src_height,
+                            field_w: field.field_w,
+                            field_h: field.field_h,
+                            model_ms: field.model_ms,
+                            grad_xy: field.grad_xy.as_ptr(),
+                            grad_xy_len: field.grad_xy.len(),
+                        };
+                        unsafe { out_field.write(out) };
+                        if !out_has_field.is_null() {
+                            unsafe { *out_has_field = true };
+                        }
+                    }
+                    true
+                }
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (frame_id, capture_ns, src_width, src_height, want_detail, want_motion);
+            write_error(
+                err_buf,
+                err_cap,
+                "barz_mirror_detail_step_frame is only supported on macOS",
+            );
+            false
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic inside barz_mirror_detail_step_frame");
+        false
+    })
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn mask_ref_from_raw<'a>(raw: *const BarzMirrorSimMask) -> Option<SimMaskRef<'a>> {
+    let m = unsafe { raw.as_ref() }?;
+    if m.similarity.is_null() || m.width_patches == 0 || m.height_patches == 0 {
+        return None;
+    }
+    let expected = m.width_patches.checked_mul(m.height_patches)?;
+    if m.similarity_len < expected {
+        return None;
+    }
+    let sim = unsafe { std::slice::from_raw_parts(m.similarity, expected) };
+    Some(SimMaskRef {
+        width_patches: m.width_patches,
+        height_patches: m.height_patches,
+        capture_ns: m.capture_ns,
+        effect_generation: m.effect_generation,
+        similarity: sim,
+    })
+}
+
+/// Runs in-region Motion matching on the raw outputs stashed by the preceding
+/// [`barz_mirror_detail_step_frame`] call (zero second GPU pass).
+///
+/// # Safety
+/// `detail` and `out_motion` must be valid; `prev_mask` and `cur_mask` may be NULL or valid
+/// borrowed descriptors.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_detail_compute_motion(
+    detail: *mut BarzMirrorDetail,
+    effect_generation: u64,
+    prev_mask: *const BarzMirrorSimMask,
+    cur_mask: *const BarzMirrorSimMask,
+    out_motion: *mut BarzMirrorMotionStep,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if detail.is_null() || out_motion.is_null() {
+            write_error(err_buf, err_cap, "NULL argument to barz_mirror_detail_compute_motion");
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let handle = unsafe { &mut *detail };
+            let prev = unsafe { mask_ref_from_raw(prev_mask) };
+            let cur = unsafe { mask_ref_from_raw(cur_mask) };
+            match handle.engine.compute_motion(effect_generation, prev, cur) {
+                Ok((m, motion_ms)) => {
+                    let out = BarzMirrorMotionStep {
+                        frame_id: m.frame_id,
+                        prev_capture_ns: m.prev_capture_ns,
+                        capture_ns: m.capture_ns,
+                        effect_generation: m.effect_generation,
+                        motion_seq: m.motion_seq,
+                        step_du: m.step_du,
+                        step_dv: m.step_dv,
+                        cum_du: m.cum_du,
+                        cum_dv: m.cum_dv,
+                        inliers: m.inliers,
+                        region_matches: m.region_matches,
+                        emitted: m.emitted,
+                        motion_ms,
+                    };
+                    unsafe { out_motion.write(out) };
+                    true
+                }
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (effect_generation, prev_mask, cur_mask);
+            write_error(
+                err_buf,
+                err_cap,
+                "barz_mirror_detail_compute_motion is only supported on macOS",
+            );
+            false
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic inside barz_mirror_detail_compute_motion");
+        false
+    })
 }
 
 /// Processes one RGB8 frame with LiftFeat's pooled-heatmap fast path and writes the smoothed
@@ -2107,9 +2393,11 @@ mod tests {
             barz_mirror_chat_clear_history(ptr::null_mut());
             assert_eq!(barz_mirror_chat_retained_turns(ptr::null()), 0);
 
-            // Detail FFI null handling.
+            // Detail & Motion FFI null handling.
             assert!(barz_mirror_detail_open(ptr::null(), ptr::null_mut(), 0).is_null());
             barz_mirror_detail_reset(ptr::null_mut());
+            barz_mirror_detail_reset_detail(ptr::null_mut());
+            barz_mirror_detail_reset_motion(ptr::null_mut());
             barz_mirror_detail_close(ptr::null_mut());
             assert!(!barz_mirror_detail_step(
                 ptr::null_mut(),
@@ -2120,6 +2408,32 @@ mod tests {
                 0,
                 0,
                 0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0
+            ));
+            assert!(!barz_mirror_detail_step_frame(
+                ptr::null_mut(),
+                1,
+                1,
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                true,
+                true,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0
+            ));
+            assert!(!barz_mirror_detail_compute_motion(
+                ptr::null_mut(),
+                1,
+                ptr::null(),
+                ptr::null(),
                 ptr::null_mut(),
                 ptr::null_mut(),
                 0

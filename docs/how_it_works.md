@@ -817,12 +817,9 @@ threaded C interface (`include/barz_mirror.h`): aspect-preserving target patch s
 `32×32` / `512×512`), view-to-image coordinate mapping accounting for aspect fit/fill and
 horizontal mirroring (`barz_mirror_view_to_uv`), variance gating so the fixed 3-channel
 semantic colour basis locks on the first non-degenerate frame (`has_usable_basis_variance`),
-optional temporal EMA smoothing (`α = 0.4`, off by default, keyed on `(hp, wp)` so an exact-product 90° transpose also resets it, and cleared on toggle, basis reset, query change or shape change), optional feature-change mapping (`1 − cos` against the ring frame closest to ~100 ms back with a `0.10..0.45` smoothstep noise floor, suppressed on the first frame, grid/transpose changes, gaps >500 ms, and while macOS Reduce Motion is active), a monotonic `effect_generation` bumped on select, clear, effect toggles, undo/reset, and basis reset so renderer effects reset atomically without racing, a pure-Rust `VisualProgram` (`program.rs`: view mode, blend, smoothing, target kind, background dim, trails enabled/tint/half-life/intensity, particles enabled/tint/detail pull) serving as the single source of truth with validated patches (`VisualProgram::apply_patch`, auto-filling implied companion fields and rejecting invalid ranges/combinations), a monotonic `control_revision` returned on every commit, a bounded 10-entry undo stack restoring both prior settings and the exact prior DINOv3 query vector (coalescing consecutive hand slider edits to the same single scalar control within 1 s into one undo step, while discrete `EditOrigin::Chat` commands always create their own undo step and never coalesce with hand edits in either direction, and keeping `particles_enabled` armed across Clear Click / Esc so the next click resumes particles) (`barz_mirror_apply_program_patch`, `barz_mirror_undo_program`, `barz_mirror_reset_program`, `barz_mirror_get_program`, `barz_mirror_tint_rgb`, `barz_mirror_set_reduce_motion`), a pure-Rust `DetailFieldSmoother` (`detail.rs`: `3×3` Gaussian blur clamping outer border cells, capture-time-based motion-adaptive exponential smoothing `τ_still = 0.11 s → τ_move = 0.020 s` over normalized local change `0.08..0.35 × p95` resetting on gaps `> 0.25 s`, size/orientation changes, or explicit reset, outer-3-cell zero border taper, and aspect-ratio-isotropic pixel gradients converted back to bounded UV pull vectors), engine-side single-active-request chat coordination (`barz_mirror_chat_begin_request`, `barz_mirror_chat_cancel_request`, `barz_mirror_chat_commit_action`, checking both `active_chat_request_id` and `submit_revision` atomically before mutation), a pure-Rust image-free chat core (`chat.rs`, generic `MirrorChatCore<M: CausalLm>` with flat `ToolGrammar`-constrained `set_program`, `undo`, `reset`, and zero-argument exclusive `describe_click` tools, transactional `pending_turn` so cancelled/superseded/stale turns never enter retained history, and lock-free monotonic `BarzMirrorChatCancel`), a pure-Rust click-description module (`describe.rs`: concrete `DescribeModelKind` enum without a general backend trait, `PinnedClickStill`, clamped unmirrored source-UV crosshair marker drawing, and question/context bounds fitting `2,048` positions), and process memory sampling (`barz_mirror_memory_bytes`, `barz_mirror_mlx_memory_bytes`).
+optional temporal EMA smoothing (`α = 0.4`, off by default, keyed on `(hp, wp)` so an exact-product 90° transpose also resets it, and cleared on toggle, basis reset, query change or shape change), optional feature-change mapping (`1 − cos` against the ring frame closest to ~100 ms back with a `0.10..0.45` smoothstep noise floor, suppressed on the first frame, grid/transpose changes, gaps >500 ms, and while macOS Reduce Motion is active), a monotonic `effect_generation` bumped on select, clear, effect toggles, undo/reset, and basis reset so renderer effects reset atomically without racing, a pure-Rust `VisualProgram` (`program.rs`: view mode, blend, smoothing, target kind, background dim, trails enabled/tint/half-life/intensity, particles enabled/tint/detail pull/motion carry) serving as the single source of truth with validated patches (`VisualProgram::apply_patch`, auto-filling implied companion fields and rejecting invalid ranges/combinations), a monotonic `control_revision` returned on every commit, a bounded 10-entry undo stack restoring both prior settings and the exact prior DINOv3 query vector (coalescing consecutive hand slider edits to the same single scalar control within 1 s into one undo step, while discrete `EditOrigin::Chat` commands always create their own undo step and never coalesce with hand edits in either direction, and keeping `particles_enabled` armed across Clear Click / Esc so the next click resumes particles) (`barz_mirror_apply_program_patch`, `barz_mirror_undo_program`, `barz_mirror_reset_program`, `barz_mirror_get_program`, `barz_mirror_tint_rgb`, `barz_mirror_set_reduce_motion`), a pure-Rust `DetailFieldSmoother` (`detail.rs`: `3×3` Gaussian blur clamping outer border cells, capture-time-based motion-adaptive exponential smoothing `τ_still = 0.11 s → τ_move = 0.020 s` over normalized local change `0.08..0.35 × p95` resetting on gaps `> 0.25 s`, size/orientation changes, or explicit reset, outer-3-cell zero border taper, and aspect-ratio-isotropic pixel gradients converted back to bounded UV pull vectors), a pure-Rust `MotionTracker` (`motion.rs`: consecutive-frame mutual-NN LiftFeat matching pre-filtered to the clicked DINOv3 region using per-endpoint timestamp-matched masks, robust `s0^2`-weighted isotropic source-pixel translation consensus with dead-band reference retention within `0.25 s` so slow steady movement accumulates while still jitter stays `0`, and composable cumulative `(motion_seq, cum_du, cum_dv)` per `(epoch, effect_generation)` so missed display ticks never lose displacement and 30 Hz and 60 Hz carry the same distance), engine-side single-active-request chat coordination (`barz_mirror_chat_begin_request`, `barz_mirror_chat_cancel_request`, `barz_mirror_chat_commit_action`, checking both `active_chat_request_id` and `submit_revision` atomically before mutation), a pure-Rust image-free chat core (`chat.rs`, generic `MirrorChatCore<M: CausalLm>` with flat `ToolGrammar`-constrained `set_program`, `undo`, `reset`, and zero-argument exclusive `describe_click` tools, transactional `pending_turn` so cancelled/superseded/stale turns never enter retained history, and lock-free monotonic `BarzMirrorChatCancel`), a pure-Rust click-description module (`describe.rs`: concrete `DescribeModelKind` enum without a general backend trait, `PinnedClickStill`, clamped unmirrored source-UV crosshair marker drawing, and question/context bounds fitting `2,048` positions), and process memory sampling (`barz_mirror_memory_bytes`, `barz_mirror_mlx_memory_bytes`).
 On macOS only (`cfg(target_os = "macos")`), `MirrorEngine` runs `barz_track::dinov3::mlx`
-in FP16 on the GPU, `LiftFeatDetailEngine` (`barz_mirror_detail_open` / `step` / `reset` /
-`close`) runs `barz_track::liftfeat::LiftFeat::pooled_heatmap` on LiteRT Metal GPU (FP32,
-skipping keypoint NMS and descriptor extraction and pooling `8×8` in place into source-image
-orientation `80×60` landscape or `60×80` portrait) on its own dedicated OS thread,
+in FP16 on the GPU, `LiftFeatDetailEngine` (`barz_mirror_detail_open` / `step_frame` / `compute_motion` / `reset` / `reset_detail` / `reset_motion` / `close`) runs LiftFeat **once** per frame on LiteRT Metal GPU (FP32, via `barz_track::liftfeat::LiftFeat::run_for_mirror`), keeping the `pooled_heatmap` fast path (zero `Features::of` or raw tensor copies) when only Detail is active, publishing Detail immediately before running `Features::of` + `MotionTracker` matching when both Detail and Motion are active, and running on its own dedicated OS thread,
 `MirrorChat` (`barz_mirror_chat_open` / `run_turn` / `accept_turn` / `discard_turn` /
 `clear_history` / `close`) runs Gemma 4 E2B MLX 4-bit via `barz-gen`'s MLX feature on a
 third dedicated OS thread, and `MirrorDescriber` (`barz_mirror_describe_open` / `describe_click` /
@@ -883,21 +880,35 @@ of `2,048` deterministic particles advanced on the display clock with bounded st
 edge of the matching region (`s0 < 0.58`), dropping to zero well inside where gentle swirl
 and periodic uniform rejection-sampled respawns (`s >= 0.45`) keep broad regions evenly
 populated without collapsing to a central peak. An optional **Detail** slider (`particle_detail_pull`,
-`0%..100%`, default `0%`) lazily loads LiftFeat (`--liftfeat`, `BARZ_LIFTFEAT_MODEL`,
+`0%..100%`, default `0%`) and **Motion** slider (`particle_motion_carry`, `0%..100%`,
+default `0%`) share one lazily loaded LiftFeat worker (`--liftfeat`, `BARZ_LIFTFEAT_MODEL`,
 `BARZ_LIFTFEAT_TESTDATA`, saved path, or `~/Library/Application Support/BarzMirror/liftfeat_480x640.tflite`)
 on its own `DedicatedWorkerThread` (`org.barz.mirror.detail`) with a capacity-1 latest-frame
-mailbox **only** while particles are active (particles on, a click target active, `detail > 0`,
-not Camera mode, Reduce Motion off). At `0%` it performs zero LiftFeat work and particle
-motion is identical to region-only mode; when active, the smoothed `RG32Float` UV gradient
-field is uploaded as an immutable texture per revision, validated on activation epoch,
-source dimensions, and `<= 250 ms` DINO/LiftFeat capture-timestamp skew, and applied gently
-strictly inside the clicked DINOv3 region while keeping uniform respawns active. Toggling off, clearing the click, or returning the slider to `0%` bumps the activation epoch,
-discards any in-flight detail map, resets temporal smoothing, and stops LiftFeat inference
-immediately (retaining the loaded LiteRT handle, ~226 MiB measured footprint, until `stop()`
-so re-enabling avoids Metal reinitialization). On an open or step failure, the controller
-invalidates the detail field, halts repeated failing work, surfaces the error or
-`"unavailable"` beside the Detail slider and in the applied status summary, and allows
-recovery via an explicit **Retry** button or `stop()`/`start()`. Visibility is soft-gated on the post-EMA
+mailbox **only** while particles are active (particles on, a click target active, `detail > 0`
+or `motion > 0`, not Camera mode, Reduce Motion off). At `0%` for both it performs zero
+LiftFeat work and particle motion is identical to region-only mode; when active, one
+LiftFeat pass per frame feeds both effects, publishing Detail's smoothed `RG32Float` UV
+gradient field before running Motion matching. Detail and Motion track independent activation
+epochs so enabling Motion `0% → on` while Detail keeps the worker alive resets Motion cleanly
+without disrupting Detail. For Motion, `MirrorController` keeps a bounded 4-entry
+`OverlayMaskRing` so each consecutive frame endpoint uses its closest timestamped DINOv3
+similarity mask (`<= 250 ms` skew), and publishes composable cumulative
+`MotionCarrySnapshot` values; `MirrorRenderer` applies `delta = cum - appliedCum` **once**
+per newer `motion_seq` (so missed display ticks compose without dropping displacement, 60 Hz
+repeated draws apply `0`, pre-reset deltas are never replayed after a particle reset, and
+stale snapshots `> 250 ms` old advance the baseline without applying). In
+`particleUpdateKernel`, motion carry applies directly to `p.pos` outside `p.vel * dt` and
+`maxStep` (identical distance at 30 and 60 Hz), tests region support at both old and carried
+positions (`max(s0, sCarried)`) so a narrow fast-moving patch never strands its cloud when
+DINOv3 lags one frame behind, retains carried region support on that tick, and resamples
+Detail at the carried position. Toggling off, clearing the click, or returning a slider to
+`0%` bumps its activation epoch,
+discards any in-flight output, resets its state, and stops LiftFeat inference once both
+sliders are `0%` (retaining the loaded LiteRT handle, ~226 MiB measured footprint, until
+`stop()` so re-enabling avoids Metal reinitialization). On an open or step failure, the
+controller invalidates Detail and Motion, halts repeated failing work, surfaces the error or
+`"unavailable"` beside the sliders and in the applied status summary, and allows recovery
+via an explicit **Retry** button or `stop()`/`start()`. Visibility is soft-gated on the post-EMA
 peak similarity (`smoothstep(0.58, 0.70, peak_sim)`, dispersing back to the home grid and
 fading out when absent) and local similarity, drawn as one instanced alpha-over pass in the
 region's semantic colour or the program's `particles_tint` (holding brightness down where particles overlap) and reset cleanly
@@ -964,7 +975,13 @@ attributed answers, click-changing Undo clearing the pinned still, `deinit` from
 `describeWorker`, E2B `describe_click` verbatim routing and stale-click rejection, and when
 `--qwen4-weights` is passed: live warm-file-cache load, cold/warm answer, offscreen GPU
 completion gaps under 60 Hz offscreen draws + 30 Hz DINOv3, and Unload memory reclamation + post-`clear_cache()`
-DINOv3 recovery), sustained memory, and optional rendered PNG
+DINOv3 recovery), LiftFeat motion-carry checks (zero-carry bit parity, composable missed-tick
+`10 → 11 → 12` carry + repeated-draw suppression + reset-while-published non-replay + stale
+rejection, 30 Hz vs 60 Hz identical carry distance, narrow translating patch with 1-frame-lagged
+overlay + Detail resampling at the carried position, independent Motion `0 → on` reset while
+Detail stays alive, Reduce Motion pausing both, and when `--liftfeat` is passed: single-pass
+Detail+Motion on a counter-moving foreground/background sequence, anti-collapse spread, and
+paced 30 Hz DINOv3 + Detail + Motion concurrency), sustained memory, and optional rendered PNG
 snapshots (`--snapshot`, `--trails-snapshot`, `--particles-snapshot`, `--detail-snapshot`, `--cutout-dir`).
 
 ### iOS

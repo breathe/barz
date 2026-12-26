@@ -63,7 +63,7 @@ struct ParticleState {
     var life: Float
 }
 
-/// Layout-matched to `ParticleUpdateUniforms` in `MirrorShaders.metal` (48 bytes).
+/// Layout-matched to `ParticleUpdateUniforms` in `MirrorShaders.metal` (64 bytes, 16-byte aligned).
 struct ParticleUpdateUniforms {
     var dt: Float
     var peakSim: Float
@@ -75,6 +75,9 @@ struct ParticleUpdateUniforms {
     var seedSalt: UInt32
     var detailPull: Float = 0.0
     var hasDetailField: UInt32 = 0
+    var motionCarryWeight: Float = 0.0
+    var hasMotionCarry: UInt32 = 0
+    var motionCarryDelta: SIMD2<Float> = .zero
     var _pad0: UInt32 = 0
     var _pad1: UInt32 = 0
 }
@@ -109,6 +112,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private let displayedFrameSlot: LatestSlot<CapturedFrame>
     private let latestOverlaySlot: LatestSlot<OverlaySnapshot>
     private let latestDetailSlot: LatestSlot<DetailFieldSnapshot>
+    private let latestMotionSlot: LatestSlot<MotionCarrySnapshot>
 
     private var semanticTex: MTLTexture?
     private var simTex: MTLTexture?
@@ -127,6 +131,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var lastParticleGeneration: UInt64 = 0
     private var lastParticleTickNs: UInt64 = 0
     private var particlesWereActive: Bool = false
+    private var appliedMotionEpoch: UInt64 = 0
+    private var appliedMotionGen: UInt64 = 0
+    private var lastAppliedMotionSeq: UInt64 = 0
+    private var appliedCumDu: Double = 0.0
+    private var appliedCumDv: Double = 0.0
     private var offscreenTarget: MTLTexture?
     private let fallbackRGBA: MTLTexture
     private let fallbackR8: MTLTexture
@@ -155,6 +164,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var _displayedMeta: DisplayedOverlayMeta?
     private var _clickTimeNs: UInt64 = 0
     private var _activeDetailEpoch: UInt64 = 0
+    private var _activeMotionEpoch: UInt64 = 1
 
     // Telemetry: display draw-start rate, actual presentation / GPU-completion gaps, overlay age
     // at draw start, Metal GPU draw duration, and completed renders.
@@ -169,6 +179,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var _presentedCount: Int = 0
     private var _detailBoundDrawCount: UInt64 = 0
     private var _detailRejectedStaleCount: UInt64 = 0
+    private var _motionAppliedCount: UInt64 = 0
+    private var _motionRejectedStaleCount: UInt64 = 0
+    private var _motionSkippedDupCount: UInt64 = 0
+    private var _motionAppliedDeltaSumU: Double = 0.0
+    private var _motionAppliedDeltaSumV: Double = 0.0
     private var _submittedDrawCount: UInt64 = 0
     private var _completedRenderCount: UInt64 = 0
     private var _completedByGrid: [String: UInt64] = [:]
@@ -178,13 +193,17 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private let inFlightDraws = DispatchGroup()
 
     /// Maximum allowed capture-timestamp skew between DINOv3 overlay and LiftFeat detail field
-    /// before the detail field is treated as stale and ignored (`250 ms`).
+    /// (or capture age of a LiftFeat motion carry step) before it is rejected as stale (`250 ms`).
     static let maxDetailSkewNs: Int64 = 250_000_000
+    static let maxMotionAgeNs: UInt64 = 250_000_000
+    /// Safety cap on a single composed carry delta after severe display hitches (0.35 UV).
+    static let maxComposedMotionDeltaUV: Float = 0.35
 
     init?(
         displayedFrameSlot: LatestSlot<CapturedFrame>,
         latestOverlaySlot: LatestSlot<OverlaySnapshot>,
-        latestDetailSlot: LatestSlot<DetailFieldSnapshot> = LatestSlot<DetailFieldSnapshot>()
+        latestDetailSlot: LatestSlot<DetailFieldSnapshot> = LatestSlot<DetailFieldSnapshot>(),
+        latestMotionSlot: LatestSlot<MotionCarrySnapshot> = LatestSlot<MotionCarrySnapshot>()
     ) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue(),
@@ -269,6 +288,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         self.displayedFrameSlot = displayedFrameSlot
         self.latestOverlaySlot = latestOverlaySlot
         self.latestDetailSlot = latestDetailSlot
+        self.latestMotionSlot = latestMotionSlot
         self.fallbackRGBA = fallbackRGBA
         self.fallbackR8 = fallbackR8
         self.fallbackRG32F = fallbackRG32F
@@ -315,10 +335,34 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         stateLock.unlock()
     }
 
+    func setActiveMotionEpoch(_ epoch: UInt64) {
+        stateLock.lock()
+        _activeMotionEpoch = epoch
+        stateLock.unlock()
+    }
+
     func detailRenderStats() -> (boundDraws: UInt64, rejectedStale: UInt64) {
         stateLock.lock()
         defer { stateLock.unlock() }
         return (_detailBoundDrawCount, _detailRejectedStaleCount)
+    }
+
+    func motionRenderStats() -> (
+        applied: UInt64,
+        rejectedStale: UInt64,
+        skippedDup: UInt64,
+        appliedSumU: Double,
+        appliedSumV: Double
+    ) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (
+            _motionAppliedCount,
+            _motionRejectedStaleCount,
+            _motionSkippedDupCount,
+            _motionAppliedDeltaSumU,
+            _motionAppliedDeltaSumV
+        )
     }
 
     /// Test-only helper to start an independent `--selftest` trail sub-check from a blank slate
@@ -344,6 +388,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         lastParticleTickNs = 0
         particleGrid = (0, 0)
         particlesWereActive = false
+        appliedMotionEpoch = 0
+        appliedMotionGen = 0
+        lastAppliedMotionSeq = 0
+        appliedCumDu = 0.0
+        appliedCumDv = 0.0
     }
 
     /// Runs the production `particleUpdateKernel` over a synthetic `R8Unorm` similarity grid
@@ -363,7 +412,10 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         detailGradXY: [Float]? = nil,
         detailWidth: Int = 0,
         detailHeight: Int = 0,
-        detailPull: Float = 0.0
+        detailPull: Float = 0.0,
+        motionCarryDelta: SIMD2<Float> = .zero,
+        motionCarryWeight: Float = 0.0,
+        applyMotionOnFirstTickOnly: Bool = true
     ) -> Bool {
         waitForInFlightDraws()
         guard width > 0, height > 0, simValues.count == width * height, ensureParticleBuffer(),
@@ -432,7 +484,10 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             cenc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
         }
 
-        for _ in 0..<ticks {
+        for tickIdx in 0..<ticks {
+            let applyMotionThisTick = motionCarryWeight > 0.001
+                && (abs(motionCarryDelta.x) > 1e-6 || abs(motionCarryDelta.y) > 1e-6)
+                && (!applyMotionOnFirstTickOnly || tickIdx == 0)
             var pu = ParticleUpdateUniforms(
                 dt: dtSec,
                 peakSim: peakSim,
@@ -443,7 +498,10 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                 hasQuery: hasQuery ? 1 : 0,
                 seedSalt: seedSalt,
                 detailPull: detailPull,
-                hasDetailField: hasDetail
+                hasDetailField: hasDetail,
+                motionCarryWeight: motionCarryWeight,
+                hasMotionCarry: applyMotionThisTick ? 1 : 0,
+                motionCarryDelta: applyMotionThisTick ? motionCarryDelta : .zero
             )
             cenc.setBytes(&pu, length: MemoryLayout<ParticleUpdateUniforms>.stride, index: 0)
             cenc.setBuffer(pbuf, offset: 0, index: 1)
@@ -657,6 +715,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         _lastRenderError = nil
         _detailBoundDrawCount = 0
         _detailRejectedStaleCount = 0
+        _motionAppliedCount = 0
+        _motionRejectedStaleCount = 0
+        _motionSkippedDupCount = 0
+        _motionAppliedDeltaSumU = 0.0
+        _motionAppliedDeltaSumV = 0.0
         stateLock.unlock()
     }
 
@@ -993,6 +1056,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         let needParticleReset = _particlesNeedReset
         _particlesNeedReset = false
         let activeDetailEpoch = _activeDetailEpoch
+        let activeMotionEpoch = _activeMotionEpoch
         stateLock.unlock()
 
         let viewMode = program.viewMode
@@ -1137,6 +1201,85 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                 }
             }
 
+            // Composable cumulative in-region motion carry:
+            // - On particle reset, anchor the baseline to any already-published snapshot for this
+            //   `(activeMotionEpoch, ov.effectGeneration)` so a pre-reset delta is NEVER replayed.
+            // - On normal ticks with `motionCarryWeight > 0`, compute `delta = cum - appliedCum`
+            //   once per newer `motionSeq` so missed display ticks compose automatically while
+            //   repeated 60 Hz draws apply 0. Stale snapshots (>250 ms old or skew) advance the
+            //   baseline without applying so they cannot replay later.
+            let motionCarryWeight = max(0.0, min(1.0, program.particleMotionCarry))
+            var motionCarryDelta = SIMD2<Float>(0, 0)
+            var hasMotionCarryFlag: UInt32 = 0
+            if doReset {
+                appliedMotionEpoch = activeMotionEpoch
+                appliedMotionGen = ov.effectGeneration
+                if let snap = latestMotionSlot.get(),
+                   snap.motionEpoch == activeMotionEpoch,
+                   snap.effectGeneration == ov.effectGeneration
+                {
+                    lastAppliedMotionSeq = snap.motionSeq
+                    appliedCumDu = snap.cumDu
+                    appliedCumDv = snap.cumDv
+                } else {
+                    lastAppliedMotionSeq = 0
+                    appliedCumDu = 0.0
+                    appliedCumDv = 0.0
+                }
+            } else if motionCarryWeight > 0.001 {
+                if appliedMotionEpoch != activeMotionEpoch || appliedMotionGen != ov.effectGeneration {
+                    appliedMotionEpoch = activeMotionEpoch
+                    appliedMotionGen = ov.effectGeneration
+                    lastAppliedMotionSeq = 0
+                    appliedCumDu = 0.0
+                    appliedCumDv = 0.0
+                }
+                if let snap = latestMotionSlot.get() {
+                    if snap.motionEpoch != activeMotionEpoch || snap.effectGeneration != ov.effectGeneration {
+                        stateLock.lock()
+                        _motionRejectedStaleCount &+= 1
+                        stateLock.unlock()
+                    } else if snap.motionSeq <= lastAppliedMotionSeq {
+                        stateLock.lock()
+                        _motionSkippedDupCount &+= 1
+                        stateLock.unlock()
+                    } else {
+                        let ageNs: UInt64 = nowNs > snap.captureNs ? (nowNs - snap.captureNs) : 0
+                        let skewNs: Int64 = (ov.captureNs >= snap.captureNs)
+                            ? Int64(clamping: ov.captureNs - snap.captureNs)
+                            : Int64(clamping: snap.captureNs - ov.captureNs)
+                        let rawDu = snap.cumDu - appliedCumDu
+                        let rawDv = snap.cumDv - appliedCumDv
+                        lastAppliedMotionSeq = snap.motionSeq
+                        appliedCumDu = snap.cumDu
+                        appliedCumDv = snap.cumDv
+                        if ageNs <= Self.maxMotionAgeNs && skewNs <= Self.maxDetailSkewNs && rawDu.isFinite && rawDv.isFinite {
+                            var dU = Float(rawDu)
+                            var dV = Float(rawDv)
+                            let mag = hypot(dU, dV)
+                            if mag > Self.maxComposedMotionDeltaUV && mag > 1e-6 {
+                                let s = Self.maxComposedMotionDeltaUV / mag
+                                dU *= s
+                                dV *= s
+                            }
+                            if abs(dU) > 1e-6 || abs(dV) > 1e-6 {
+                                motionCarryDelta = SIMD2<Float>(dU, dV)
+                                hasMotionCarryFlag = 1
+                                stateLock.lock()
+                                _motionAppliedCount &+= 1
+                                _motionAppliedDeltaSumU += Double(dU)
+                                _motionAppliedDeltaSumV += Double(dV)
+                                stateLock.unlock()
+                            }
+                        } else {
+                            stateLock.lock()
+                            _motionRejectedStaleCount &+= 1
+                            stateLock.unlock()
+                        }
+                    }
+                }
+            }
+
             if let cenc = cmd.makeComputeCommandEncoder() {
                 var pu = ParticleUpdateUniforms(
                     dt: dtClamped,
@@ -1148,7 +1291,10 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                     hasQuery: 1,
                     seedSalt: UInt32(truncatingIfNeeded: ov.effectGeneration &* 2_654_435_761),
                     detailPull: detailPull,
-                    hasDetailField: hasDetailFlag
+                    hasDetailField: hasDetailFlag,
+                    motionCarryWeight: motionCarryWeight,
+                    hasMotionCarry: hasMotionCarryFlag,
+                    motionCarryDelta: motionCarryDelta
                 )
                 cenc.setComputePipelineState(particleUpdatePipeline)
                 cenc.setBytes(&pu, length: MemoryLayout<ParticleUpdateUniforms>.stride, index: 0)
