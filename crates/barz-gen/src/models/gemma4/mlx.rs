@@ -230,6 +230,7 @@ type Cached = (Array, Array);
 struct SavedCache {
     cache: Vec<Option<Cached>>,
     position: usize,
+    image_spans: Vec<(usize, usize)>,
 }
 
 /// The positions a cache's buffers grow by (as `mlx-lm`'s do).
@@ -261,6 +262,9 @@ pub struct Gemma4Mlx {
     /// empty.
     cache: Vec<Option<Cached>>,
     position: usize,
+    /// Committed atomic bidirectional vision embedding spans `[start, end)` in `[0, position)`
+    /// (populated only when `bidirectional_vision` is true; saved and restored with the cache).
+    image_spans: Vec<(usize, usize)>,
     logits: Vec<f32>,
     /// A token decoded before it was asked for: the one this model chose last
     /// ([`CausalLm::decode_choosing`]), which is nearly always the one decoded next.
@@ -277,6 +281,74 @@ struct Read {
     /// Where an embedding was given in a token's place (1, else 0: `[1, count, 1]`), and those
     /// embeddings (`[1, count, hidden]`), if any was.
     given: Option<(Array, Array)>,
+    /// Contiguous `Input::Embedding` spans `[abs_start, abs_end)` inside this call (populated
+    /// only when `bidirectional_vision` is true and at least one embedding is present).
+    new_spans: Vec<(usize, usize)>,
+}
+
+/// Builds the exact transformers `Gemma4Unified` attention masks (`[count, total]` bool arrays,
+/// `true` = attend) for a call at `[start .. start + count)` containing one or more bidirectional
+/// vision spans `new_spans`:
+/// - full layers: `(k <= q) || same_nonneg_block(q, k)`
+/// - sliding layers (`total > window`): `((k <= q) && (k + window > q)) || same_nonneg_block(q, k)`
+///
+/// Text rows carry sentinel `-1` and are gated by `q_block >= 0`, so text tokens never attend
+/// forward to future text tokens.
+fn build_vision_masks(
+    s: &Stream,
+    start: usize,
+    count: usize,
+    window: usize,
+    new_spans: &[(usize, usize)],
+) -> barz_mlx::Result<(Array, Option<Array>)> {
+    let total = start + count;
+    let mut q_blocks = vec![-1i32; count];
+    let mut k_blocks = vec![-1i32; total];
+    for (idx, &(sp_s, sp_e)) in new_spans.iter().enumerate() {
+        let block_id = idx as i32;
+        q_blocks[sp_s - start..sp_e - start].fill(block_id);
+        k_blocks[sp_s..sp_e].fill(block_id);
+    }
+    let q_b = Array::from_i32(&q_blocks, &[count as i32, 1]);
+    let k_b = Array::from_i32(&k_blocks, &[1, total as i32]);
+    let zero = Array::from_i32(&[0], &[1, 1]);
+    let q_is_vis = s.greater_equal(&q_b, &zero)?;
+    let eq_b = s.logical_and(&s.less_equal(&q_b, &k_b)?, &s.greater_equal(&q_b, &k_b)?)?;
+    let same_block = s.logical_and(&q_is_vis, &eq_b)?;
+
+    let query = s.expand_dims(&s.arange(start as i32, total as i32)?, 1)?;
+    let key = s.expand_dims(&s.arange(0, total as i32)?, 0)?;
+    let causal = s.greater_equal(&query, &key)?;
+    // `select(a, a, b)` on bool arrays is `a || b`.
+    let full_mask = s.select(&causal, &causal, &same_block)?;
+    let sliding_mask = if total > window {
+        let past = s.expand_dims(&s.arange(window as i32, (total + window) as i32)?, 0)?;
+        let in_window = s.less(&query, &past)?;
+        let sliding_causal = s.logical_and(&causal, &in_window)?;
+        Some(s.select(&sliding_causal, &sliding_causal, &same_block)?)
+    } else {
+        None
+    };
+    Ok((full_mask, sliding_mask))
+}
+
+/// Collects maximal contiguous runs of `Input::Embedding` in `inputs` as absolute `[start, end)`
+/// spans starting at `offset`.
+fn embedding_spans(inputs: &[Input], offset: usize) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < inputs.len() {
+        if inputs[i].token().is_none() {
+            let s = i;
+            while i < inputs.len() && inputs[i].token().is_none() {
+                i += 1;
+            }
+            spans.push((offset + s, offset + i));
+        } else {
+            i += 1;
+        }
+    }
+    spans
 }
 
 /// The decoder run over `token` at the position, started on the GPU and not waited for: the
@@ -514,6 +586,7 @@ impl Gemma4Mlx {
             max_positions: options.max_positions,
             cache: (0..first_shared).map(|_| None).collect(),
             position: 0,
+            image_spans: Vec::new(),
             logits: Vec::new(),
             ahead: None,
             layers,
@@ -573,18 +646,34 @@ impl Gemma4Mlx {
 
     /// `inputs` as the decoder reads them. At an embedding stands `<pad>` as the token, as
     /// transformers has it: the narrow per-layer embedding there is `<pad>`'s.
-    fn read(&self, inputs: &[Input]) -> Result<Read> {
+    ///
+    /// When `bidirectional_vision` is true, validates that this call does not split a vision
+    /// embedding run across separate calls (refusing a call starting with an embedding when the
+    /// cache already ends on an embedding, and refusing `logits` ending on an embedding) before
+    /// any cache mutation happens.
+    fn read(&self, inputs: &[Input], start: usize, logits: bool) -> Result<Read> {
         let count = inputs.len() as i32;
         let ids: Vec<i32> = inputs.iter().map(|i| i.token().map_or(PAD, |t| t as i32)).collect();
         if let Some(token) = ids.iter().find(|&&t| t as usize >= self.vocabulary) {
             return Err(invalid(format!("token {token} is past the vocabulary")));
         }
         let mut given = None;
+        let mut new_spans = Vec::new();
         if inputs.iter().any(|i| i.token().is_none()) {
             if self.bidirectional_vision {
-                return Err(invalid(
-                    "Gemma 4 unified bidirectional vision attention is not implemented yet",
-                ));
+                if inputs[0].token().is_none() && self.image_spans.last().is_some_and(|&(_, e)| e == start) {
+                    return Err(invalid(
+                        "cannot split a bidirectional vision image across separate calls: \
+                         the cache already ends on an image embedding",
+                    ));
+                }
+                if logits && inputs.last().is_some_and(|i| i.token().is_none()) {
+                    return Err(invalid(
+                        "cannot compute next-token logits ending inside a bidirectional vision \
+                         image embedding span",
+                    ));
+                }
+                new_spans = embedding_spans(inputs, start);
             }
             let width = self.hidden as usize;
             let mut rows = vec![0.0; inputs.len() * width];
@@ -609,6 +698,7 @@ impl Gemma4Mlx {
         Ok(Read {
             ids: Array::from_i32(&ids, &[1, count]),
             given,
+            new_spans,
         })
     }
 
@@ -624,7 +714,7 @@ impl Gemma4Mlx {
                 max: self.max_positions,
             });
         }
-        let read = self.read(inputs)?;
+        let read = self.read(inputs, start, logits)?;
         let last = match self.ahead.take() {
             Some(ahead) if logits && *inputs == [Input::Token(ahead.token)] => Some(ahead.logits),
             _ => {
@@ -639,6 +729,9 @@ impl Gemma4Mlx {
             // A prefill has nothing to read: its keys and values are what must be computed.
             let all: Vec<&Array> = self.cache.iter().flatten().flat_map(|(k, v)| [k, v]).collect();
             barz_mlx::eval(&all).map_err(runtime)?;
+        }
+        if !read.new_spans.is_empty() {
+            self.image_spans.extend_from_slice(&read.new_spans);
         }
         self.position = start + count;
         Ok(())
@@ -697,10 +790,25 @@ impl Gemma4Mlx {
             None
         };
 
-        // What a sliding layer may read once there is more than a window: the last window
-        // of positions for one new token, and for several a mask of each one's own window.
+        // Masks:
+        // - Text-only calls (and all E2B/E4B calls where `bidirectional_vision == false`) keep
+        //   the exact existing causal / sliding-window fast path untouched.
+        // - Calls containing one or more bidirectional vision spans build exact `[count, total]`
+        //   full and (when `total > window`) sliding masks matching transformers'
+        //   `or_masks(causal_or_sliding, blockwise_overlay)`.
         let window = self.window as i32;
-        let windowed = if total > window && count > 1 {
+        let vision_masks = if self.bidirectional_vision && !read.new_spans.is_empty() {
+            Some(build_vision_masks(
+                s,
+                start,
+                count as usize,
+                self.window,
+                &read.new_spans,
+            )?)
+        } else {
+            None
+        };
+        let windowed = if vision_masks.is_none() && total > window && count > 1 {
             let query = s.expand_dims(&s.arange(start as i32, total)?, 1)?;
             let key = s.expand_dims(&s.arange(0, total)?, 0)?;
             let past = s.expand_dims(&s.arange(window, total + window)?, 0)?;
@@ -741,17 +849,26 @@ impl Gemma4Mlx {
             }
             let (keys, values) = &caches[layer.source];
             // The positions read: for one token in a sliding layer, the last window of them.
-            let first = if !layer.full && total > window && count == 1 {
+            let first = if vision_masks.is_none() && !layer.full && total > window && count == 1 {
                 total - window
             } else {
                 0
             };
             let read = |x: &Array| s.slice(x, &[0, 0, first, 0], &[1, layer.kv_heads, total, layer.head_dim]);
-            let mask = match &windowed {
-                _ if first > 0 => Mask::All,
-                Some(mask) if !layer.full => Mask::Array(mask),
-                _ if count > 1 => Mask::Causal,
-                _ => Mask::All,
+            let mask = match (&vision_masks, &windowed) {
+                (Some((full_mask, sliding_mask)), _) => {
+                    if !layer.full
+                        && let Some(sm) = sliding_mask
+                    {
+                        Mask::Array(sm)
+                    } else {
+                        Mask::Array(full_mask)
+                    }
+                }
+                (None, _) if first > 0 => Mask::All,
+                (None, Some(mask)) if !layer.full => Mask::Array(mask),
+                (None, _) if count > 1 => Mask::Causal,
+                (None, _) => Mask::All,
             };
             let attended = s.attention(&q, &read(keys)?, &read(values)?, 1.0, mask)?;
             let attended = layer.o.linear(s, &s.reshape(&by_head(&attended)?, &[1, count, -1])?)?;
@@ -821,15 +938,44 @@ impl CausalLm for Gemma4Mlx {
                 self.position
             )));
         }
+        if self.bidirectional_vision
+            && let Some(&(s, e)) = self.image_spans.iter().find(|&&(s, e)| s < position && position < e)
+        {
+            return Err(invalid(format!(
+                "cannot truncate to {position}, inside bidirectional vision image span {s}..{e}"
+            )));
+        }
         self.ahead = None;
         self.position = position;
+        self.image_spans.retain(|&(_, e)| e <= position);
         Ok(())
+    }
+
+    fn safe_prefix(&self, wanted: &[Input], keep: usize) -> usize {
+        let keep = keep.min(self.position).min(wanted.len());
+        if !self.bidirectional_vision || keep == 0 {
+            return keep;
+        }
+        // Shorten `keep` to `s` if it falls strictly inside a committed image span `s..e`,
+        // or if it lands right at `e` while `wanted[keep]` is still an embedding (longer image
+        // sharing all leading rows with the cached image).
+        if let Some(&(s, _)) = self.image_spans.iter().find(|&&(s, e)| s < keep && keep < e) {
+            return s;
+        }
+        if keep < wanted.len()
+            && wanted[keep].token().is_none()
+            && let Some(&(s, _)) = self.image_spans.iter().find(|&&(_, e)| e == keep)
+        {
+            return s;
+        }
+        keep
     }
 
     fn save(&mut self) -> Result<Option<Saved>> {
         Ok(Some(Saved(Box::new(SavedCache {
             cache: self.cache.clone(),
             position: self.position,
+            image_spans: self.image_spans.clone(),
         }))))
     }
 
@@ -841,6 +987,7 @@ impl CausalLm for Gemma4Mlx {
             .ok_or_else(|| invalid("a saved cache that is not this model's"))?;
         self.cache = saved.cache.clone();
         self.position = saved.position;
+        self.image_spans = saved.image_spans.clone();
         self.ahead = None;
         Ok(())
     }
@@ -879,7 +1026,7 @@ impl CausalLm for Gemma4Mlx {
         let logits = match self.ahead.take() {
             Some(ahead) if ahead.token == token => ahead.logits,
             _ => {
-                let read = self.read(&[Input::Token(token)])?;
+                let read = self.read(&[Input::Token(token)], start, true)?;
                 let (caches, logits) = self.forward(&read, start, true).map_err(runtime)?;
                 self.cache = caches.into_iter().map(Some).collect();
                 logits.expect("asked for")
@@ -900,6 +1047,7 @@ impl CausalLm for Gemma4Mlx {
             let read = Read {
                 ids: self.s.reshape(&next, &[1, 1]).map_err(runtime)?,
                 given: None,
+                new_spans: Vec::new(),
             };
             let (caches, logits) = self.forward(&read, self.position, true).map_err(runtime)?;
             self.cache = caches.into_iter().map(Some).collect();
@@ -914,5 +1062,130 @@ impl CausalLm for Gemma4Mlx {
         let next = next.item_u32().map_err(runtime)?;
         self.ahead = ahead.map(|logits| Ahead { token: next, logits });
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scalar_oracle(
+        start: usize,
+        count: usize,
+        window: usize,
+        new_spans: &[(usize, usize)],
+        sliding: bool,
+    ) -> Vec<bool> {
+        let total = start + count;
+        let block_of = |pos: usize| -> i32 {
+            for (idx, &(s, e)) in new_spans.iter().enumerate() {
+                if pos >= s && pos < e {
+                    return idx as i32;
+                }
+            }
+            -1
+        };
+        let mut out = Vec::with_capacity(count * total);
+        for qi in 0..count {
+            let q = start + qi;
+            let qb = block_of(q);
+            for k in 0..total {
+                let kb = block_of(k);
+                let causal = k <= q;
+                let base = if sliding { causal && (k + window > q) } else { causal };
+                let same_block = qb >= 0 && qb == kb;
+                out.push(base || same_block);
+            }
+        }
+        out
+    }
+
+    fn read_bool_mask(s: &Stream, mask: &Array) -> Vec<bool> {
+        let f = s.to_f32(&s.astype(mask, dtype::MLX_FLOAT32).unwrap()).unwrap();
+        f.into_iter().map(|v| v > 0.5).collect()
+    }
+
+    #[test]
+    fn vision_masks_match_scalar_oracle_across_nonzero_start_adjacent_images_and_window_boundaries() {
+        let s = Stream::new(Device::Cpu);
+
+        // 1. Nonzero start with two adjacent images (delimited by tokens), crossing sliding window 1024:
+        //    start = 1018, count = 20 -> total = 1038 (> 1024).
+        //    Span 0 = [1020, 1025) (5 rows), Span 1 = [1027, 1032) (5 rows), text at 1018..1020, 1025..1027, 1032..1038.
+        let start = 1018usize;
+        let count = 20usize;
+        let window = 1024usize;
+        let spans = vec![(1020, 1025), (1027, 1032)];
+        let (full, sliding) = build_vision_masks(&s, start, count, window, &spans).unwrap();
+        let sliding = sliding.expect("total > window must produce a sliding mask");
+
+        let full_got = read_bool_mask(&s, &full);
+        let full_want = scalar_oracle(start, count, window, &spans, false);
+        assert_eq!(full_got, full_want, "full mask mismatch");
+
+        let sliding_got = read_bool_mask(&s, &sliding);
+        let sliding_want = scalar_oracle(start, count, window, &spans, true);
+        assert_eq!(sliding_got, sliding_want, "sliding mask mismatch");
+
+        let total = start + count;
+        let at = |buf: &[bool], q: usize, k: usize| buf[(q - start) * total + k];
+
+        // Exact q-1024 excluded, q-1023 included for a text query q = 1035:
+        assert!(!at(&sliding_got, 1035, 1035 - 1024), "q-1024 must be masked out");
+        assert!(at(&sliding_got, 1035, 1035 - 1023), "q-1023 must be visible");
+        // Text rows (-1 sentinel) must NEVER see future text tokens!
+        assert!(!at(&full_got, 1018, 1019), "text must stay strictly causal (full)");
+        assert!(
+            !at(&sliding_got, 1018, 1019),
+            "text must stay strictly causal (sliding)"
+        );
+        assert!(
+            !at(&full_got, 1025, 1026),
+            "inter-image delimiter text must stay causal"
+        );
+        assert!(!at(&full_got, 1032, 1033), "post-image text must stay causal");
+        // Bidirectional inside each image span, NEVER forward across two adjacent images:
+        assert!(at(&full_got, 1020, 1024) && at(&sliding_got, 1020, 1024));
+        assert!(at(&full_got, 1027, 1031) && at(&sliding_got, 1027, 1031));
+        assert!(!at(&full_got, 1024, 1027), "image 0 must not see future image 1");
+        assert!(at(&full_got, 1027, 1024), "image 1 sees past image 0 causally");
+    }
+
+    #[test]
+    fn vision_mask_same_block_overrides_sliding_window_beyond_1024() {
+        // Synthetic 1120-token image block (budget 1120 > sliding_window 1024) starting at
+        // offset 10 (after 10 text tokens), with 4 trailing text tokens:
+        // Transformers' `or_masks(sliding_window_causal, blockwise_overlay)` lets the image's
+        // first token attend to its last token (distance 1119 >= 1024) and its last token attend
+        // to its first token, while still evicting earlier text key k = 0 when q = 1024.
+        let s = Stream::new(Device::Cpu);
+        let start = 10usize;
+        let img_len = 1120usize;
+        let count = img_len + 4;
+        let window = 1024usize;
+        let spans = vec![(start, start + img_len)];
+        let (full, sliding) = build_vision_masks(&s, start, count, window, &spans).unwrap();
+        let sliding = sliding.expect("total > window");
+
+        let full_got = read_bool_mask(&s, &full);
+        let sliding_got = read_bool_mask(&s, &sliding);
+        assert_eq!(full_got, scalar_oracle(start, count, window, &spans, false));
+        assert_eq!(sliding_got, scalar_oracle(start, count, window, &spans, true));
+
+        let total = start + count;
+        let at = |buf: &[bool], q: usize, k: usize| buf[(q - start) * total + k];
+
+        // Inside the 1120-token block: bidirectional across distance 1119 > 1024!
+        assert!(at(&sliding_got, start, start + img_len - 1));
+        assert!(at(&sliding_got, start + img_len - 1, start));
+        // Earlier text key k = 0 is OUTSIDE the block -> evicted once q >= 1024!
+        assert!(at(&sliding_got, 1023, 0), "k=0 in window at q=1023");
+        assert!(!at(&sliding_got, 1024, 0), "k=0 evicted at q=1024 even for image query");
+        // Trailing text token q = start + img_len = 1130 has block = -1 -> image's earliest
+        // tokens k <= 1130 - 1024 = 106 are evicted on sliding layers, kept on full layers!
+        let q_text = start + img_len;
+        assert!(!at(&sliding_got, q_text, q_text - 1024));
+        assert!(at(&sliding_got, q_text, q_text - 1023));
+        assert!(at(&full_got, q_text, start));
     }
 }

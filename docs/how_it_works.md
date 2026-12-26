@@ -225,8 +225,19 @@ float32 (the float reference's arithmetic), or quantized at load. For E2B/E4B, a
 rows go in where tokens would, unscaled, with `<pad>` standing for each in the per-layer
 embedding, and its vision models are written out the same way
 (`mlx::vision::Gemma4MlxVision`, after transformers' `Gemma4VisionModel`). For unified models
-with `use_bidirectional_attention == "vision"` (12B), the text decoder currently refuses
-image embeddings until unified vision and block-bidirectional attention are implemented.
+with `use_bidirectional_attention == "vision"` (12B), `Gemma4MlxVision` loads the encoder-free
+unified vision embedder (`48×48` super-patches), and `Gemma4Mlx` builds exact block-bidirectional
+attention masks (`(k <= q) || same_block` on full layers, `((k <= q) && (k + window > q)) ||
+same_block` on sliding layers) whenever a call contains image embeddings, while keeping
+text-only calls and all E2B/E4B calls on the untouched causal/sliding fast path. `Gemma4Mlx`
+tracks committed `image_spans` (saved and restored with `SavedCache`), refuses mid-span
+`truncate`, refuses a call starting with an embedding when the cache already ends on an
+embedding, and refuses `decode_input` ending on an embedding—all before mutating cache. Because
+the model layer cannot know that a first partial embedding call was intended to be longer, it is
+the second half that is refused. Generic `Session` stays free of family token IDs and calls
+`CausalLm::safe_prefix` before the `keep == 1` replay rule and before any cache mutation so
+prefix reuse never cuts inside a bidirectional image span (while preserving `keep == s` and
+complete-image reuse `keep >= e` on text-only edits). Audio and video stay refused on Gemma 4.
 
 ### The assistant, opened
 
@@ -326,15 +337,24 @@ Gemma 4's image input is specified by what transformers does, and barz reproduce
   point, width first, then height, each pass rounding to uint8.
 - **Rescale**: `f32(byte) * f32(1/255)`, which is not `byte / 255` in the last bit.
 - **Patches**: row-major, each 16 x 16 pixels row-major with RGB interleaved, padded with zero
-  rows to `budget * 9`; **positions** `(x, y)` per patch, `(-1, -1)` for padding.
-- **Pooling**: patch (x, y) goes to soft token `x / 3 + (pw / 3) * (y / 3)`, the mean of 9
-  patches times `sqrt(768)`; valid soft tokens are a prefix of the budget, padding dropped
-  before the projection.
+  rows to `budget * 9`; **positions** `(x, y)` per patch, `(-1, -1)` for padding. For unified
+  models (12B), `Patches::merged_48` packs each 3 x 3 block of 16 x 16 patches into a single
+  row-major 48 x 48 x 3 `[0, 1]` super-patch with merged grid positions `(x, y)` and no
+  `2 * (v - 0.5)` rescaling.
+- **Pooling / embedding**: E2B/E4B run the vision tower on 16 x 16 patches, then average each
+  3 x 3 block times `sqrt(768)` and project; valid soft tokens are a prefix of the budget,
+  padding dropped before the projection. Unified 12B (`Gemma4MlxVision`, `Unified` variant)
+  has no separate vision tower: it applies `LayerNorm(1e-5) -> Dense+bias -> LayerNorm(1e-5)
+  -> +pos_embed[x, 0] + pos_embed[y, 1] -> LayerNorm(1e-5) -> RMSNorm(1e-6) -> projection`
+  directly to the `48 x 48` super-patches.
 - **Prompt**: `<|image|>` is replaced with `<|image>`, a row per valid soft token, `<image|>`.
   Image rows take the projected features unscaled; `<|image>` and `<image|>` are ordinary
-  tokens. Per-layer embeddings at image rows are `<pad>`'s.
-- **Mask and positions**: causal over image tokens too, RoPE positions running on through
-  the image.
+  tokens outside the bidirectional image block. Per-layer embeddings at image rows (E2B/E4B)
+  are `<pad>`'s.
+- **Mask and positions**: causal over image tokens too on E2B/E4B; block-bidirectional over
+  each image's contiguous embedding run on 12B (`use_bidirectional_attention == "vision"`),
+  taking precedence over the 1,024 sliding window inside the same image block, with RoPE
+  positions running on through the image.
 
 `models::gemma4::image` does the size policy, resize, patches and positions in Rust, from
 decoded RGB8 (decoding JPEG or PNG is the caller's). What runs them is an `image::Vision`,
