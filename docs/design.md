@@ -144,9 +144,10 @@ one application is in barz's libraries.
   with monotonic revisions, atomic updates, undo (restoring prior settings and target
   selection together), and reset, so the UI controls and Metal renderer only reflect applied
   state and report paused effects honestly under Reduce Motion. Particles stay spread over
-  the clicked region and can optionally pull gently toward LiftFeat fine detail inside that
-  region (`0.0` by default, identical to region-only particles when off, lazy-loaded on its
-  own worker only while particles are active). An optional, collapsed-by-default
+  the clicked region and can optionally pull gently toward LiftFeat fine detail and carry
+  with LiftFeat in-region motion (`0.0` by default for each, identical to region-only
+  particles when off, sharing one LiftFeat pass per frame on a dedicated worker only while
+  particles are active). An optional, collapsed-by-default
   chat panel drives the same validated program through Gemma 4 E2B on its own worker thread
   with image-free turns (never seeing camera frames in chat history), single-active-request
   gating, honest cancellation, and discrete undo steps that never coalesce with hand edits.

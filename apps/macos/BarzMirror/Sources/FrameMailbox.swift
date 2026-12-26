@@ -60,6 +60,100 @@ struct DetailFieldSnapshot {
     let gradXY: [Float]
 }
 
+/// Immutable composable cumulative in-region motion carry snapshot published from the dedicated
+/// LiftFeat worker to the Metal renderer. The renderer computes `delta = cum - appliedCum` once
+/// per newer `motionSeq`, so missed display ticks compose without dropping displacement and
+/// 60 Hz repeated draws never double-apply a 30 Hz motion step.
+struct MotionCarrySnapshot {
+    let revision: UInt64
+    let motionEpoch: UInt64
+    let effectGeneration: UInt64
+    let frameId: UInt64
+    let prevCaptureNs: UInt64
+    let captureNs: UInt64
+    let motionSeq: UInt64
+    let stepDu: Float
+    let stepDv: Float
+    let cumDu: Double
+    let cumDv: Double
+    let inliers: UInt32
+    let regionMatches: UInt32
+    let emitted: Bool
+    let motionMs: Double
+}
+
+/// One timestamped DINOv3 similarity grid kept in `OverlayMaskRing` so `detailWorker` can match
+/// each Motion frame endpoint to its own frame's region mask by capture timestamp.
+struct OverlayMaskEntry {
+    let captureNs: UInt64
+    let effectGeneration: UInt64
+    let widthPatches: Int
+    let heightPatches: Int
+    let similarity: [UInt8]
+}
+
+/// Bounded thread-safe ring of recent DINOv3 similarity masks (~1 KB each, capacity 4) used to
+/// align LiftFeat Motion endpoints with their closest timestamped DINOv3 region masks.
+final class OverlayMaskRing {
+    private let lock = NSLock()
+    private let capacity: Int
+    private var entries: [OverlayMaskEntry] = []
+
+    init(capacity: Int = 4) {
+        self.capacity = max(1, capacity)
+        self.entries.reserveCapacity(self.capacity)
+    }
+
+    func push(_ overlay: OverlaySnapshot) {
+        guard overlay.hasQuery,
+              overlay.widthPatches > 0,
+              overlay.heightPatches > 0,
+              overlay.similarity.count == overlay.widthPatches * overlay.heightPatches
+        else { return }
+        let entry = OverlayMaskEntry(
+            captureNs: overlay.captureNs,
+            effectGeneration: overlay.effectGeneration,
+            widthPatches: overlay.widthPatches,
+            heightPatches: overlay.heightPatches,
+            similarity: overlay.similarity
+        )
+        lock.lock()
+        if let idx = entries.firstIndex(where: {
+            $0.captureNs == entry.captureNs && $0.effectGeneration == entry.effectGeneration
+        }) {
+            entries[idx] = entry
+        } else {
+            if entries.count >= capacity {
+                entries.removeFirst()
+            }
+            entries.append(entry)
+        }
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    func closest(to targetNs: UInt64, effectGeneration: UInt64, maxSkewNs: UInt64) -> OverlayMaskEntry? {
+        guard targetNs > 0 else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        var best: OverlayMaskEntry?
+        var bestSkew: UInt64 = UInt64.max
+        for e in entries where e.effectGeneration == effectGeneration {
+            let skew = targetNs >= e.captureNs ? (targetNs - e.captureNs) : (e.captureNs - targetNs)
+            if skew <= maxSkewNs && skew < bestSkew {
+                bestSkew = skew
+                best = e
+            }
+        }
+        return best
+    }
+}
+
 enum MirrorTargetKind: UInt32, Equatable {
     case none = 0
     case currentClick = 1
@@ -114,6 +208,7 @@ struct MirrorProgramSnapshot: Equatable {
     var particlesEnabled: Bool = false
     var particlesTint: MirrorTintKind = .semantic
     var particleDetailPull: Float = 0.0
+    var particleMotionCarry: Float = 0.0
     var canUndo: Bool = false
     var undoDepth: UInt32 = 0
 
@@ -135,6 +230,7 @@ struct MirrorProgramSnapshot: Equatable {
         self.particlesEnabled = raw.particles_enabled
         self.particlesTint = MirrorTintKind(rawValue: raw.particles_tint) ?? .semantic
         self.particleDetailPull = raw.particle_detail_pull
+        self.particleMotionCarry = raw.particle_motion_carry
         self.canUndo = raw.can_undo
         self.undoDepth = raw.undo_depth
     }
@@ -175,22 +271,30 @@ struct MirrorProgramSnapshot: Equatable {
                 parts.append(String(format: "Trails (%@, %.2fs)", trailsTint.label.lowercased(), trailsHalfLifeS))
             }
             if particlesEnabled {
-                let detailSuffix: String
+                var lfNotes: [String] = []
                 if particleDetailPull > 0.005 {
                     if detailError != nil {
-                        detailSuffix = ", detail failed"
+                        lfNotes.append("detail failed")
                     } else if !detailAvailable {
-                        detailSuffix = ", detail unavailable"
+                        lfNotes.append("detail unavailable")
                     } else {
-                        detailSuffix = ", detail \(Int((particleDetailPull * 100.0).rounded()))%"
+                        lfNotes.append("detail \(Int((particleDetailPull * 100.0).rounded()))%")
                     }
-                } else {
-                    detailSuffix = ""
                 }
+                if particleMotionCarry > 0.005 {
+                    if detailError != nil {
+                        lfNotes.append("motion failed")
+                    } else if !detailAvailable {
+                        lfNotes.append("motion unavailable")
+                    } else {
+                        lfNotes.append("motion \(Int((particleMotionCarry * 100.0).rounded()))%")
+                    }
+                }
+                let lfSuffix = lfNotes.isEmpty ? "" : ", " + lfNotes.joined(separator: ", ")
                 if targetKind == .none {
-                    parts.append("Particles (\(particlesTint.label.lowercased())\(detailSuffix), click to activate)")
+                    parts.append("Particles (\(particlesTint.label.lowercased())\(lfSuffix), click to activate)")
                 } else {
-                    parts.append("Particles (\(particlesTint.label.lowercased())\(detailSuffix))")
+                    parts.append("Particles (\(particlesTint.label.lowercased())\(lfSuffix))")
                 }
             }
         }

@@ -11,5 +11,6 @@ pub mod detail;
 pub mod engine;
 pub mod ffi;
 pub mod memory;
+pub mod motion;
 pub mod program;
 pub mod state;

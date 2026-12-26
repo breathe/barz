@@ -430,6 +430,14 @@ impl Features {
         }
     }
 
+    pub fn descriptors(&self) -> &[f64] {
+        &self.descriptors
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
     /// A copy holding only the keypoints for which `keep` returns `true`.
     pub fn retain(&self, mut keep: impl FnMut(Point) -> bool) -> Features {
         let mut points = Vec::with_capacity(self.points.len());

@@ -69,6 +69,13 @@ struct ContentView: View {
         )
     }
 
+    private var particleMotionCarryBinding: Binding<Float> {
+        Binding(
+            get: { controller.program.particleMotionCarry },
+            set: { controller.setParticleMotionCarry($0) }
+        )
+    }
+
     private var describeModelBinding: Binding<MirrorDescribeModel> {
         Binding(
             get: { controller.describeModel },
@@ -588,15 +595,28 @@ struct ContentView: View {
                         .foregroundColor(.secondary)
                         .monospacedDigit()
                     Slider(value: particleDetailPullBinding, in: 0...1)
-                        .frame(width: 84)
+                        .frame(width: 80)
                         .disabled(controller.liftfeatModelPath == nil)
                         .help(
                             controller.liftfeatModelPath == nil
                                 ? "LiftFeat model (liftfeat_480x640.tflite) not found. Launch with --liftfeat <path>."
                                 : "Pull particles gently toward LiftFeat fine detail inside the clicked region (0% = off)."
                         )
+
+                    Text("Motion \(Int((controller.program.particleMotionCarry * 100.0).rounded()))%")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                    Slider(value: particleMotionCarryBinding, in: 0...1)
+                        .frame(width: 80)
+                        .disabled(controller.liftfeatModelPath == nil)
+                        .help(
+                            controller.liftfeatModelPath == nil
+                                ? "LiftFeat model (liftfeat_480x640.tflite) not found. Launch with --liftfeat <path>."
+                                : "Carry particles with LiftFeat in-region motion between frames (0% = off)."
+                        )
                     if let err = controller.detailError {
-                        Text("Detail error")
+                        Text("LiftFeat error")
                             .font(.caption2)
                             .foregroundColor(.orange)
                             .help(err)

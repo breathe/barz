@@ -114,6 +114,7 @@ typedef struct BarzMirrorProgram {
     bool particles_enabled;
     uint32_t particles_tint;
     float particle_detail_pull;
+    float particle_motion_carry;
     bool can_undo;
     uint32_t undo_depth;
 } BarzMirrorProgram;
@@ -145,6 +146,8 @@ typedef struct BarzMirrorProgramPatch {
     uint32_t particles_tint;
     bool has_particle_detail_pull;
     float particle_detail_pull;
+    bool has_particle_motion_carry;
+    float particle_motion_carry;
 } BarzMirrorProgramPatch;
 
 // Snapshot captured on the engine worker when a chat turn begins, pairing its monotonic
@@ -543,9 +546,76 @@ BarzMirrorDetail *barz_mirror_detail_open(
 // Closes a handle returned by barz_mirror_detail_open. NULL is a no-op.
 void barz_mirror_detail_close(BarzMirrorDetail *detail);
 
-// Resets temporal detail-field smoothing (call on disable/re-enable, camera switch, rotation,
-// or clear selection). NULL is a no-op.
+// Borrowed DINOv3 similarity grid (`0..=255`) passed to barz_mirror_detail_compute_motion.
+typedef struct BarzMirrorSimMask {
+    size_t width_patches;
+    size_t height_patches;
+    uint64_t capture_ns;
+    uint64_t effect_generation;
+    const uint8_t *similarity;
+    size_t similarity_len;
+} BarzMirrorSimMask;
+
+// Composable cumulative in-region motion carry output returned by barz_mirror_detail_compute_motion.
+typedef struct BarzMirrorMotionStep {
+    uint64_t frame_id;
+    uint64_t prev_capture_ns;
+    uint64_t capture_ns;
+    uint64_t effect_generation;
+    uint64_t motion_seq;
+    float step_du;
+    float step_dv;
+    double cum_du;
+    double cum_dv;
+    uint32_t inliers;
+    uint32_t region_matches;
+    bool emitted;
+    double motion_ms;
+} BarzMirrorMotionStep;
+
+// Resets temporal detail-field smoothing and motion tracking (call on disable/re-enable,
+// camera switch, rotation, or clear selection). NULL is a no-op.
 void barz_mirror_detail_reset(BarzMirrorDetail *detail);
+
+// Resets only Detail temporal smoothing. NULL is a no-op.
+void barz_mirror_detail_reset_detail(BarzMirrorDetail *detail);
+
+// Resets only Motion reference features and cumulative displacement (call on Motion 0 -> on
+// while Detail keeps the worker alive). NULL is a no-op.
+void barz_mirror_detail_reset_motion(BarzMirrorDetail *detail);
+
+// Runs LiftFeat ONCE on one RGB8 frame, optionally returning the Detail UV gradient field
+// immediately (so the caller can publish Detail BEFORE Motion matching) and/or stashing raw
+// tensors for the immediately following barz_mirror_detail_compute_motion call.
+bool barz_mirror_detail_step_frame(
+    BarzMirrorDetail *detail,
+    uint64_t frame_id,
+    uint64_t capture_ns,
+    const uint8_t *rgb,
+    size_t width,
+    size_t height,
+    size_t src_width,
+    size_t src_height,
+    bool want_detail,
+    bool want_motion,
+    BarzMirrorDetailField *out_field,
+    bool *out_has_field,
+    double *out_network_ms,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Runs in-region Motion matching on the raw outputs stashed by the preceding
+// barz_mirror_detail_step_frame call (zero second GPU pass).
+bool barz_mirror_detail_compute_motion(
+    BarzMirrorDetail *detail,
+    uint64_t effect_generation,
+    const BarzMirrorSimMask *prev_mask,
+    const BarzMirrorSimMask *cur_mask,
+    BarzMirrorMotionStep *out_motion,
+    char *err_buf,
+    size_t err_cap
+);
 
 // Runs LiftFeat's pooled-heatmap fast path on one RGB8 frame (`width` x `height`, where
 // `src_width` x `src_height` is the original camera frame size for aspect-isotropic gradients)

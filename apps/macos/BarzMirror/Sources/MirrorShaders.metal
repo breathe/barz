@@ -253,6 +253,12 @@ struct ParticleUpdateUniforms {
     float detailPull;
     // 1 when a valid, current-epoch LiftFeat detail gradient texture is bound; 0 otherwise.
     uint hasDetailField;
+    // LiftFeat in-region motion carry strength in [0, 1] (0.0 disables motion carry).
+    float motionCarryWeight;
+    // 1 when a fresh composed motion carry delta should be applied once on this tick.
+    uint hasMotionCarry;
+    // Composed UV displacement `(du, dv)` applied once per new LiftFeat motion step.
+    float2 motionCarryDelta;
     uint _pad0;
     uint _pad1;
 };
@@ -360,6 +366,25 @@ kernel void particleUpdateKernel(
             p.phase = hashFloat01(p.seed ^ 0x3c6ef372u) * 6.2831853;
             particles[gid] = p;
             return;
+        }
+
+        // Optional LiftFeat in-region motion carry: applied once per composed LiftFeat step,
+        // separate from `p.vel * dt` and `u.maxStep` so 30 Hz and 60 Hz carry particles the
+        // exact same distance. Tests region support at BOTH old and carried positions so a narrow
+        // fast-moving patch never strands its cloud when DINOv3 lags one frame behind, then
+        // resamples `s0` at the carried position before computing region forces and Detail pull.
+        if (u.hasMotionCarry != 0 && u.motionCarryWeight > 0.001) {
+            float2 carriedPos = clamp(p.pos + u.motionCarryDelta, 0.015, 0.985);
+            float sCarried = sampleCatmullRom(simTex, carriedPos).r;
+            float sSupport = max(s0, sCarried);
+            float carryMask = smoothstep(0.20, 0.52, sSupport);
+            float carryApplied = clamp(u.motionCarryWeight, 0.0, 1.0) * carryMask;
+            float2 carry = u.motionCarryDelta * carryApplied;
+            p.pos = clamp(p.pos + carry, 0.015, 0.985);
+            // Retain carried region support when DINOv3's overlay lags 1 frame behind LiftFeat
+            // so the old mask neither pulls carried particles backward nor zeroes Detail/alpha
+            // at the carried position.
+            s0 = max(sampleCatmullRom(simTex, p.pos).r, sSupport * carryApplied);
         }
 
         // Edge-only inward attraction: active outside and at the boundary (`s0 < 0.58`), dropping
