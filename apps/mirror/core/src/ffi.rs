@@ -4,6 +4,7 @@
 //! Swift. Compiles cleanly on non-macOS targets (returning NULL on `barz_mirror_open`) so the
 //! whole workspace builds on Linux, iOS, and Android without pulling in MLX.
 
+use crate::describe::DescribeModelKind;
 use crate::memory;
 use crate::program::{TargetKind, TintKind, ViewMode};
 use crate::state::{DisplayTransform, FitMode, PATCH_SIZE, TARGET_PATCHES, target_pixel_size};
@@ -15,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use crate::chat::{ChatError, ChatStateSnapshot, MirrorChat};
 #[cfg(target_os = "macos")]
-use crate::describe::{DescribeError, DescribeModelKind, MirrorDescriber};
+use crate::describe::{DescribeError, MirrorDescriber};
 #[cfg(target_os = "macos")]
 use crate::detail::LiftFeatDetailEngine;
 #[cfg(target_os = "macos")]
