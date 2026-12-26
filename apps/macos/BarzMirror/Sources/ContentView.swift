@@ -289,7 +289,7 @@ struct ContentView: View {
             .padding(8)
             .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
 
-            // Click-grounded "What's this?" describer card (Off by default; explicit ~22 GB note).
+            // Click-grounded "What's this?" describer card (Off by default; upfront memory note).
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text("What's this?")
@@ -303,7 +303,7 @@ struct ContentView: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .controlSize(.small)
-                    .frame(width: 145)
+                    .frame(width: 170)
                 }
 
                 HStack(spacing: 6) {
@@ -319,7 +319,7 @@ struct ContentView: View {
                     )
                     .help(
                         controller.describeModel == .off
-                            ? "Select Qwen4 (~22 GB) above to enable click description."
+                            ? "Select Gemma 4 12B (~12 GB) or Qwen4 (~22 GB) above to enable click description."
                             : (controller.hasPinnedClickStill
                                 ? "Describe the exact clicked object using the pinned still."
                                 : "Click an object in the camera view first.")
@@ -342,11 +342,15 @@ struct ContentView: View {
                     }
 
                     Spacer()
-                    if controller.describeModel == .off {
+                    if let closing = controller.describeClosingOldModel, !controller.describeActivity.isBusy {
+                        Text("Waiting for \(closing.displayName) to finish and close…")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                    } else if controller.describeModel == .off {
                         Text("Off")
                             .font(.caption2)
                             .foregroundColor(.secondary)
-                    } else if controller.describeModelLoaded {
+                    } else if controller.describeModelLoaded && controller.describeLoadedModel == controller.describeModel {
                         Text("\(controller.describeLoadedModel.displayName) loaded")
                             .font(.caption2)
                             .foregroundColor(.secondary)
@@ -359,12 +363,12 @@ struct ContentView: View {
 
                 if controller.describeModel != .off && controller.describeWeightsPath == nil {
                     HStack(spacing: 6) {
-                        Text("Qwen4 folder not found.")
+                        Text("\(controller.describeModel.displayName) folder not found.")
                             .font(.caption2)
                             .foregroundColor(.orange)
                         Spacer()
                         Button("Choose Folder…") {
-                            controller.chooseQwen4WeightsFolder()
+                            controller.chooseDescribeWeightsFolder()
                         }
                         .controlSize(.mini)
                     }

@@ -1672,6 +1672,86 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `BARZ_QWEN4_HF=QWEN4_DIR BARZ_CLICK_QA_DIR=PROBE_DIR cargo nextest run --release -p barz-mirror --lib check_24_click_resolution_on_the_gpu --run-ignored only --no-capture`,
   `BarzMirror --selftest --weights DINOV3_DIR --qwen4-weights QWEN4_DIR --images coffee.png,text.png --duration 2 --click 0.50,0.50`, and
   `BARZ_GEMMA4_MLX_QAT=E2B_DIR cargo nextest run --release -p barz-mirror --lib image_free_e2b_controls_and_refusals_on_the_gpu --run-ignored only --no-capture`.
+- **2026-12-26 — Gemma 4 12B 8-bit as the second click-describer choice in BarzMirror (Commit D).**
+  Added `DescribeModelKind::Gemma412BMlx8Bit` (`"Gemma 4 12B (~12 GB)"`, `280` soft vision
+  tokens, concrete `enum LoadedDescriber { Qwen4, Gemma412B }` behind the single
+  `barz_mirror_describe_open` FFI with no general backend trait) alongside `Qwen4 (~22 GB)`;
+  `Off` remains the default. Before any MLX allocation, `validate_weights_dir` /
+  `barz_mirror_describe_validate_dir` checks `config.json`'s `model_type` and stored
+  quantization (refusing Qwen4, E2B, unquantized 24 GB BF16, or 4-bit weights for 12B 8-bit,
+  and refusing 12B/E2B for Qwen4). 12B prompts build exclusively through plain-span
+  `gemma4::prompt_with_options` + `expand_images` (verified against literal control/media
+  tokens in user questions) and keep vision prefill single-pass atomic. Loaded identity is
+  `(model, weights_dir)`: switching models or changing the active model's folder closes the
+  old handle and clears MLX's cache before opening the new one (showing `"Waiting for <old>
+  to finish and close…"` if a prior load is still running; verified by held `A → B → A` and
+  same-kind folder-change lifecycle tests, plus live switching). Also added a gate assertion
+  in `crates/barz-gen/tests/gemma4_mlx.rs` confirming `RenderOptions::from_dir` yields
+  `close_empty_thought = false` on the shipped E2B MLX folders (`BARZ_GEMMA4_MLX` and
+  `BARZ_GEMMA4_MLX_QAT`).
+  - **Live side-by-side app measurements (warm file cache, M5 Max, 60 Hz offscreen Metal
+    draws + 30 Hz DINOv3, `coffee.png` at `(0.50, 0.50)`, no other `BarzMirror` running):**
+
+    | metric | **Gemma 4 12B 8-bit** | **Qwen4 35B-A3B 4-bit** |
+    |---|---|---|
+    | Warm-cache load | **`0.50 s`** | `1.76 s` |
+    | Memory after load (`phys_footprint` / MLX active) | `1,099 → 12,927 MiB` / **`12,218 MiB`** (cache `0`) | `1,148 → 22,133 MiB` / **`21,078 MiB`** (cache `0`) |
+    | Load offscreen GPU gap (p95 / max) & overlay age p95 | `24.4 / 25.4 ms`, age **`83.0 ms`** | `23.4 / 24.6 ms`, age `267.5 ms` |
+    | First answer (`vis + pre + dec`) | **`728 ms`** (`13 + 249 + 465`) | `769 ms` (`66 + 365 + 338`) |
+    | First offscreen GPU gap (p95 / max) & overlay age p95 | `22.4 / 25.2 ms`, age `86.3 ms` | `23.8 / 24.5 ms`, age **`50.4 ms`** |
+    | Warm answer (`vis + pre + dec`) | **`703 ms`** (`9 + 233 + 461`) | `746 ms` (`58 + 348 + 339`) |
+    | Warm offscreen GPU gap (p95 / max) & overlay age p95 | `18.6 / 24.9 ms`, age `101.4 ms` | `18.8 / 24.4 ms`, age **`54.2 ms`** |
+    | Unload (`clear_cache()`, +100 ms footprint, MLX active, post-unload DINOv3 step 1) | `37.0 ms`, `14,037 → 777 MiB`, MLX `54 MiB`, DINO `12.7 ms` | `80.3 ms`, `23,973 → 860 MiB`, MLX `54 MiB`, DINO `12.5 ms` |
+    | Live Qwen4 → 12B switch (`barz_mirror_describe_live_handle_stats`) | `max_simultaneous_handles = 1`, MLX active `21,078 → 12,508 MiB`, live E2B `describe_click` → 12B handoff `ok` | — |
+
+    Both models keep offscreen GPU completion gaps `<= 25.4 ms` without prefill chunking; 12B
+    uses ~9 GiB less MLX memory and loads ~3.5× faster with lower load-time overlay lag,
+    while Qwen4's MoE decode produces lower warm-answer overlay lag (`54.2 ms` vs `101.4 ms`).
+  - **Real `vImage` pinned-still evaluations (`MirrorController` `FrameShrinker` → 4-frame
+    ring → `select` → `get_pinned_still` → `barz_mirror_describe_click_eval`, `688×384` /
+    `704×368`, `max_simultaneous_handles = 1`, idle M5 Max, no other `BarzMirror` running):**
+    - **Earlier seen 24 clicks (`click_qa_cases.json`):** Gemma 4 12B 8-bit scored **`20/24`
+      strict** (`2/24` wrong-object, `2/24` vague, `5/6` pairs; load `0.50 s`, median `378 ms`
+      / p95 `391 ms`, MLX active `12,222 MiB` / peak `12,512 MiB`) and **passed
+      `pair_kite_helmet`** (`kite_walk` pair `BOTH`) on the real `vImage` pinned still (unlike
+      the earlier `image::resize` stand-in). Qwen4 4-bit scored **`22/24` strict** (`1/24`
+      wrong-object `pair_kite_helmet`, `1/24` vague, `5/6` pairs; load `1.62 s`, median `380 ms`
+      / p95 `403 ms`, MLX active `21,082 MiB` / peak `21,130 MiB`). Paired: `18` both hit,
+      `2` 12B-only (`pair_kite_helmet`, `car_turn_suv`), `4` Qwen4-only (`pair_hockey_net`,
+      `drone_phone`, `tennis_racket`, `paragliding_harness`), `0` both miss.
+    - **Frozen 24 new marked-click tasks, disjoint from the earlier click benchmark
+      (`click_qa_fresh_frozen.json`, SHA-256
+      `db559be849a7fb94aa40fcbb0a59fecd2f6668fd70295477a42a1987eead4b58`, dual-reviewed and
+      frozen before any click-QA run; prior non-click localization/chat model runs existed on
+      6 of the 18 scenes—`train`, `bear`, `bus`, `flamingo`, `rhino` on Qwen4+12B and `surf`
+      on Qwen4—so the 17-click subset with no prior model run is reported alongside all 24):**
+      - **Gemma 4 12B 8-bit:** all 24 **`20/24` (83.3%) strict**, **`0/24` wrong-object**,
+        `4/24` vague (`fresh_pair_hike_hat`, `fresh_pair_rollerblade_skates`,
+        `fresh_rhino_horn`, `fresh_schoolgirls_pink_backpack`), **`4/6` moved-marker pairs**;
+        17-click no-prior-model-run subset **`14/17` (82.4%) strict** (`0` wrong-object, `3`
+        vague); load `0.51 s`, median **`350 ms`** / p95 **`383 ms`** (`vis 9/11`, `pre
+        192/194`, `dec 129/184`), MLX active `12,222 MiB` (peak `12,512 MiB`).
+      - **Qwen4 35B-A3B 4-bit:** all 24 **`20/24` (83.3%) strict**, `1/24` wrong-object
+        (`fresh_rhino_horn`: `"rhino's left ear"`), `3/24` vague (`fresh_pair_bmx_helmet`,
+        `fresh_pair_hike_hat`, `fresh_surf_sail`), **`4/6` moved-marker pairs**; 17-click
+        no-prior-model-run subset **`15/17` (88.2%) strict** (`0` wrong-object, `2` vague);
+        load `1.57 s`, median **`380 ms`** / p95 **`402 ms`** (`vis 56/61`, `pre 280/293`,
+        `dec 46/62`), MLX active `21,082 MiB` (peak `21,147 MiB`).
+      - **Paired:** all 24 `both_hit = 18`, `12B_only = 2` (`fresh_pair_bmx_helmet`,
+        `fresh_surf_sail`), `Qwen4_only = 2` (`fresh_pair_rollerblade_skates`,
+        `fresh_schoolgirls_pink_backpack`), `both_miss = 2` (`fresh_pair_hike_hat`,
+        `fresh_rhino_horn`); 17-click subset `both_hit = 13`, `12B_only = 1`, `Qwen4_only = 2`,
+        `both_miss = 1`.
+      - **Outcome:** 12B (`20/24` strict, `0/24` wrong-object) clears the pre-registered
+        shipping bar (`>= 15/24` strict, `< 6/24` wrong-object) and ships as the second opt-in
+        describer choice (`Off` remains default); the `20/24` vs `20/24` (`14/17` vs `15/17`)
+        accuracy split is inconclusive, and neither score changes the ring size or Qwen4's
+        settings in Commit D.
+  Measured at the commit adding this entry (`git log -S 'Gemma 4 12B 8-bit as the second click-describer choice' -- docs/decisions.md`)
+  on the M5 Max Mac, idle (`BarzMirror` closed):
+  `BarzMirror --selftest --weights DINOV3_DIR --chat-weights E2B_DIR --qwen4-weights QWEN4_DIR --gemma4-12b-weights GEMMA12B_DIR --images coffee.png,text.png --duration 2 --click 0.50,0.50`,
+  `BarzMirror --selftest --weights DINOV3_DIR --gemma4-12b-weights GEMMA12B_DIR --qwen4-weights QWEN4_DIR --click-eval-manifest MANIFEST --click-eval-frames FRAMES_DIR`,
+  and `BARZ_GPU_REQUIRED=1 BARZ_DATA_REQUIRED=1 cargo nextest run -p barz-gen --features mlx --test gemma4_mlx`.
 
 ## Correctness and references
 

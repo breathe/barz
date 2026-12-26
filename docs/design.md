@@ -151,12 +151,13 @@ one application is in barz's libraries.
   chat panel drives the same validated program through Gemma 4 E2B on its own worker thread
   with image-free turns (never seeing camera frames in chat history), single-active-request
   gating, honest cancellation, and discrete undo steps that never coalesce with hand edits.
-  Optional click-grounded `"What's this?"` descriptions (off by default, stating the model's
-  memory upfront before lazy loading on its own worker thread, with explicit Cancel and
-  Unload) answer directly from the unmirrored source still pinned when the click was
-  accepted—via a direct button or E2B's zero-argument `describe_click` handoff forwarding
-  the user's verbatim question—printing the vision model's answer verbatim with its model
-  label.
+  Optional click-grounded `"What's this?"` descriptions (off by default, choosing between
+  concrete vision models with each model's memory stated upfront before lazy loading on a
+  single dedicated worker thread—at most one describer model loaded at a time, switching
+  closes the previous model before opening the next—with explicit Cancel and Unload) answer
+  directly from the unmirrored source still pinned when the click was accepted—via a direct
+  button or E2B's zero-argument `describe_click` handoff forwarding the user's verbatim
+  question—printing the vision model's answer verbatim with its model label.
 
 ## Local features and tracking
 

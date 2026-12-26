@@ -6,7 +6,11 @@ struct LaunchArgs {
     var weightsDir: String?
     var chatWeightsDir: String?
     var qwen4WeightsDir: String?
+    var gemma412BWeightsDir: String?
     var liftfeatModelPath: String?
+    var clickEvalManifestPath: String?
+    var clickEvalFramesDir: String?
+    var clickEvalOutPath: String?
     var imagePaths: [String] = []
     var durationSec: Double = 10.0
     var targetHz: Double = 30.0
@@ -36,8 +40,16 @@ struct LaunchArgs {
                 if i + 1 < args.count { i += 1; out.chatWeightsDir = args[i] }
             case "--qwen4-weights":
                 if i + 1 < args.count { i += 1; out.qwen4WeightsDir = args[i] }
+            case "--gemma4-12b-weights":
+                if i + 1 < args.count { i += 1; out.gemma412BWeightsDir = args[i] }
             case "--liftfeat":
                 if i + 1 < args.count { i += 1; out.liftfeatModelPath = args[i] }
+            case "--click-eval-manifest":
+                if i + 1 < args.count { i += 1; out.clickEvalManifestPath = args[i] }
+            case "--click-eval-frames":
+                if i + 1 < args.count { i += 1; out.clickEvalFramesDir = args[i] }
+            case "--click-eval-out":
+                if i + 1 < args.count { i += 1; out.clickEvalOutPath = args[i] }
             case "--images":
                 if i + 1 < args.count {
                     i += 1
@@ -106,7 +118,8 @@ struct BarzMirrorApp: App {
                 explicitWeightsArg: parsed.weightsDir,
                 explicitChatWeightsArg: parsed.chatWeightsDir,
                 explicitLiftFeatArg: parsed.liftfeatModelPath,
-                explicitQwen4WeightsArg: parsed.qwen4WeightsDir
+                explicitQwen4WeightsArg: parsed.qwen4WeightsDir,
+                explicitGemma412BWeightsArg: parsed.gemma412BWeightsDir
             )
         )
     }

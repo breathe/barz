@@ -321,6 +321,7 @@ struct PinnedClickStillSnapshot {
 enum MirrorDescribeModel: UInt32, CaseIterable, Identifiable, Equatable {
     case off = 0
     case qwen4Mlx4Bit = 1
+    case gemma412BMlx8Bit = 2
 
     var id: UInt32 { rawValue }
 
@@ -328,6 +329,7 @@ enum MirrorDescribeModel: UInt32, CaseIterable, Identifiable, Equatable {
         switch self {
         case .off: return "Off"
         case .qwen4Mlx4Bit: return "Qwen4 (~22 GB)"
+        case .gemma412BMlx8Bit: return "Gemma 4 12B (~12 GB)"
         }
     }
 
@@ -335,6 +337,7 @@ enum MirrorDescribeModel: UInt32, CaseIterable, Identifiable, Equatable {
         switch self {
         case .off: return "Off"
         case .qwen4Mlx4Bit: return "Qwen4 4-bit"
+        case .gemma412BMlx8Bit: return "Gemma 4 12B 8-bit"
         }
     }
 
@@ -342,13 +345,22 @@ enum MirrorDescribeModel: UInt32, CaseIterable, Identifiable, Equatable {
         switch self {
         case .off: return 0
         case .qwen4Mlx4Bit: return 22
+        case .gemma412BMlx8Bit: return 12
         }
     }
+}
+
+/// Concrete identity of a loaded click-describer handle: both model kind and weights folder
+/// must match for a warm handle to be reused.
+struct DescribeIdentity: Equatable {
+    let model: MirrorDescribeModel
+    let weightsDir: String
 }
 
 /// Honest live status of the single active click-description request (independent of E2B chat).
 enum MirrorDescribeActivity: Equatable {
     case idle
+    case waitingToClose(requestId: UInt64, model: MirrorDescribeModel, previousModel: MirrorDescribeModel)
     case loadingModel(requestId: UInt64, model: MirrorDescribeModel)
     case describing(requestId: UInt64, model: MirrorDescribeModel)
     case cancelling(requestId: UInt64, model: MirrorDescribeModel)
@@ -366,6 +378,8 @@ enum MirrorDescribeActivity: Equatable {
         switch self {
         case .idle:
             return ""
+        case .waitingToClose(_, _, let previousModel):
+            return "Waiting for \(previousModel.displayName) to finish and close…"
         case .loadingModel(_, let model):
             return "Loading \(model.displayName) (~\(model.estimatedMemoryGB) GB)…"
         case .describing(_, let model):
