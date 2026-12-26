@@ -715,6 +715,33 @@ fn checkpoint_restores_past_divergence_chains_and_respects_capabilities() {
 }
 
 #[test]
+fn rewinding_a_rewindable_cache_to_one_token_replays_from_zero() {
+    let mut s = Session::new(Toy::new(64)).unwrap();
+    // Pure append from a 1-token cache (`rewind == 0`) still keeps that token.
+    s.feed(&Input::tokens(&[2])).unwrap();
+    s.feed(&Input::tokens(&[2, 10, 11, 12])).unwrap();
+    let p_append = *s.last_plan().unwrap();
+    assert_eq!((p_append.keep, p_append.rewind, p_append.prefill), (1, 0, 3));
+
+    // Rewinding down to strictly 1 shared token (`<bos>`) replays from 0 instead of keeping
+    // the stale position-0 KV entry.
+    let before = s.lm().computed;
+    let logits = s.feed(&Input::tokens(&[2, 99, 100])).unwrap().to_vec();
+    assert_eq!(logits, Toy::logits_for(&[2, 99, 100]));
+    assert_eq!(s.lm().computed - before, 3);
+    let p_bos = *s.last_plan().unwrap();
+    assert_eq!((p_bos.keep, p_bos.rewind, p_bos.prefill), (0, 4, 3));
+
+    // Rewinding to >= 2 shared tokens still keeps the shared prefix.
+    let before2 = s.lm().computed;
+    let logits2 = s.feed(&Input::tokens(&[2, 99, 200, 201])).unwrap().to_vec();
+    assert_eq!(logits2, Toy::logits_for(&[2, 99, 200, 201]));
+    assert_eq!(s.lm().computed - before2, 2);
+    let p_two = *s.last_plan().unwrap();
+    assert_eq!((p_two.keep, p_two.rewind, p_two.prefill), (2, 1, 2));
+}
+
+#[test]
 fn checkpoint_survives_aside_pre_mutation_errors_and_resets_on_chunk_or_checkpoint_failure() {
     let mut s = Session::new(CheckpointToy::new(16)).unwrap();
     s.feed_saving(&Input::tokens(&[1, 2, 3, 4, 5]), Some(2)).unwrap();

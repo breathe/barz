@@ -392,9 +392,10 @@ format refuses on round 0 is dropped from the transcript and window so later tur
 
 `barz_gen::session::Session` keeps a `CausalLm`'s cache in step with the inputs it should
 hold: given the whole sequence wanted, it keeps the shared prefix (`context::plan`),
-truncates the rest (or, for a cache that cannot be cut back, restores a model-owned
+truncates the rest (replaying from `0` when rewinding a rewindable cache would keep only a
+single token such as `<bos>`, or, for a cache that cannot be cut back, restoring a model-owned
 checkpoint if one lies inside the common prefix and leaves at least one input to decode, or
-otherwise runs the sequence again from its start), prefills all new inputs but the last and
+otherwise running the sequence again from its start), prefills all new inputs but the last and
 decodes the last for its logits. On a non-rewindable model whose `CausalLm::can_checkpoint`
 is true (currently `Qwen4Mlx`, which keeps one reference-counted `Option<Cache>` beside its
 live cache, restored and consumed by `truncate(k)`, cleared by `truncate(0)`, and

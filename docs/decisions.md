@@ -1991,6 +1991,34 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA=... cargo nextest run -p barz-gen --features mlx
   --test gemma4_12b_mlx -- --nocapture`, and with `BARZ_GEMMA4_12B_HF=... -- --ignored
   --nocapture` for float32, BF16, and the cut-back diagnosis.
+- **2026-12-25 — `Session` replays from `0` when rewinding a rewindable cache down to a
+  single token (`keep == 1`).** Following up on 12B 8-bit's `cut = 1` `<bos>` sensitivity,
+  a real `Session` measurement (`bos_reuse_after_long_conversation_on_the_gpu`) fed a
+  1,516-token Gemma 4 chat conversation (and a 1,421-token raw `<bos>` sequence) followed by
+  15 unrelated prompts (10 real chat-template prompts plus 5 raw `<bos>` prompts) against a
+  fresh session on both Gemma 4 12B 8-bit and E2B QAT 4-bit:
+  - **Before the fix (keeping `keep == 1`, reproduced by restoring `crates/barz-gen/src/session.rs`
+    from `bf10b7b` and printing `plan.keep` / `max_kl` instead of asserting `keep == 0`):**
+    on 12B 8-bit, chat-to-chat switches share `<bos><|turn>` (`keep = 2, 4, 5`) and stayed
+    tight (`tok0_kl = 0.0000` on all 10, `max16_kl <= 0.0074`, 8/10 identical greedy output
+    up to 32 tokens); chat prompts sharing strictly 1 token (`<bos>`, after raw text) reached
+    `max16_kl = 0.0353` (8/10 identical); raw `<bos>` prompts sharing 1 token diverged sharply
+    (`bos1_question` `max16_kl = 1.6348`, `bos1_rust` `tok0_kl = 0.2056`, `bos1_paris`
+    `max16_kl = 0.1630`, 3/5 greedy diffs). E2B QAT 4-bit stayed `<= 0.0048` across all 25 runs.
+  - **Fix (`session.rs`):** when `p.rewind > 0 && p.keep == 1 && self.lm.rewindable()`,
+    `Session::feed_saving` replays from `0` instead of keeping the single stale token (pure
+    appends from length 1, `keep >= 2`, and non-rewindable checkpoints are untouched).
+    Replaying adds one position (`<bos>`) to the new prompt's prefill (not timed separately),
+    and re-running the measurement confirms `0.0000` KL and `15/15` identical greedy output up
+    to 32 tokens on every 1-token-overlap case on both 12B 8-bit and E2B QAT 4-bit, while
+    chat-to-chat (`keep >= 2`) keeps its shared prefix unchanged (`max16_kl <= 0.0074` on
+    12B, `<= 0.0048` on E2B).
+  Measured at the commit adding this entry (`git log -S 'replays from \`0\` when rewinding' --
+  docs/decisions.md`) on the M5 Max Mac (manual invocation requiring both explicit paths;
+  `BARZ_GEMMA4_MLX_QAT` stays outside `flake.nix`'s 12B `testVariables`): `BARZ_GPU_REQUIRED=1
+  BARZ_GEMMA4_12B_MLX_8BIT=... BARZ_GEMMA4_MLX_QAT=... cargo nextest run -p barz-gen
+  --features mlx --test gemma4_12b_mlx bos_reuse_after_long_conversation_on_the_gpu --
+  --ignored --nocapture`.
 
 ## Quantization and conversion
 
@@ -2235,15 +2263,6 @@ is dropped. None is a gap in status.md until then.
   a_long_conversation_in_float32_on_the_gpu_follows_the_reference --exact --nocapture`
   (binaries built with `nix develop .#checks -c cargo test --no-run -p barz-gen --features
   mlx --test qwen4_long`).
-- **Gemma 4 12B 8-bit `<bos>` reuse after a long conversation (`cut = 1`).** Cutting an
-  899-token prefill back to `<bos>` (`cut = 1`) on 12B 8-bit leaves material history
-  dependence against a fresh `<bos>` cache (`KL 4.84`, top-1 `0.40` vs float32 on
-  `<bos> " " Meanwhile...`; `KL 0.0182` on a second continuation), which is the path
-  `Session` takes when a long conversation is followed by an unrelated prompt sharing only
-  `<bos>`. Before 12B is used in the mirror, measure a real `Session` running a long
-  conversation followed by several unrelated prompts (sharing only `<bos>`) against a fresh
-  session on 12B 8-bit and E2B; if divergence appears on real prompts, evaluate replaying
-  from `0` when only `<bos>` (`keep == 1`) is shared.
 - **Region naming in the Mac visual mirror.** DINOv3 is self-supervised and has no words of
   its own, so showing a short text description of what semantic meaning a clicked or
   highlighted pixel region represents requires either asking Gemma 4 / Qwen4 in barz to name
