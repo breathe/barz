@@ -34,6 +34,32 @@ func fitted(in size: CGSize, aspect: CGFloat = 3.0 / 4.0) -> CGRect {
     return CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height)
 }
 
+/// Places one box label above (or just inside) its corner, clamped horizontally and vertically
+/// inside `frame` using its measured size so long labels or larger text near an edge never clip.
+private struct ClampedLabelLayout: Layout {
+    let point: CGPoint
+    let frame: CGRect
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let subview = subviews.first else { return }
+        let maxWidth = max(0, frame.width)
+        let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+        let width = min(size.width, maxWidth)
+        let height = size.height
+        let x = min(max(frame.minX, point.x), max(frame.minX, frame.maxX - width))
+        let above = point.y - height
+        let y = above >= frame.minY ? above : min(max(frame.minY, point.y) + 2, max(frame.minY, frame.maxY - height))
+        subview.place(
+            at: CGPoint(x: bounds.minX + x, y: bounds.minY + y),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: width, height: height))
+    }
+}
+
 /// The boxes, over the image.
 struct Boxes: View {
     let drawn: [DrawnBox]
@@ -56,12 +82,16 @@ struct Boxes: View {
                         switch box.style {
                         case .confirmed:
                             path.stroke(Color.green, lineWidth: 3)
-                            label(box.displayLabel, confirmed: true, at: place(box.corners.first ?? .zero), in: frame)
+                            label(box.label, confirmed: true, at: place(box.corners.first ?? .zero), in: frame)
                         case .estimated:
+                            // Dark backing stroke keeps the faded yellow dashes legible on bright scenes.
                             path.stroke(
-                                Color.yellow.opacity(0.65),
+                                Color.black.opacity(0.38),
+                                style: StrokeStyle(lineWidth: 3.5, dash: [7, 5]))
+                            path.stroke(
+                                Color.yellow.opacity(0.85),
                                 style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
-                            label(box.displayLabel, confirmed: false, at: place(box.corners.first ?? .zero), in: frame)
+                            label(box.label, confirmed: false, at: place(box.corners.first ?? .zero), in: frame)
                         }
                     }
                 } else {
@@ -83,21 +113,37 @@ struct Boxes: View {
     }
 
     /// A box's name: above its corner where the picture has room, else just inside the box,
-    /// and never left of or above the picture.
-    private func label(_ text: String, confirmed: Bool, at point: CGPoint, in frame: CGRect) -> some View {
-        let height: CGFloat = 18
-        let above = point.y - height
-        let y = above >= frame.minY ? above : max(frame.minY, point.y) + 2
-        return Text(text)
+    /// clamped within the picture's edges. Estimated labels prioritize the `· estimated` suffix
+    /// if the name must truncate.
+    private func label(_ name: String, confirmed: Bool, at point: CGPoint, in frame: CGRect) -> some View {
+        ClampedLabelLayout(point: point, frame: frame) {
+            Group {
+                if confirmed {
+                    Text(name)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else if name.isEmpty {
+                    Text("estimated")
+                        .lineLimit(1)
+                } else {
+                    HStack(spacing: 0) {
+                        Text(name)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text(" · estimated")
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    }
+                }
+            }
             .font(confirmed ? .caption.bold() : .caption)
-            .lineLimit(1)
             .padding(.horizontal, 4)
-            .frame(height: height)
+            .padding(.vertical, 2)
             // No further than the name itself: a colour as a background otherwise runs on
             // under the status bar when it touches the top of the screen.
-            .background(confirmed ? Color.green : Color.black.opacity(0.6), ignoresSafeAreaEdges: [])
-            .foregroundStyle(confirmed ? Color.black : Color.yellow.opacity(0.9))
-            .offset(x: max(frame.minX, point.x), y: y)
+            .background(confirmed ? Color.green : Color.black.opacity(0.72), ignoresSafeAreaEdges: [])
+            .foregroundStyle(confirmed ? Color.black : Color.yellow.opacity(0.95))
+        }
     }
 }
 

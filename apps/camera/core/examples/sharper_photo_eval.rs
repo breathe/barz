@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
@@ -131,9 +131,8 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn decode_rgb_png(path: &Path) -> Result<(Vec<u8>, usize, usize), String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
+fn decode_rgb_png_bytes(raw: &[u8], path: &Path) -> Result<(Vec<u8>, usize, usize), String> {
+    let mut decoder = png::Decoder::new(Cursor::new(raw));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().map_err(|e| format!("{}: {e}", path.display()))?;
     let mut buf = vec![0u8; reader.output_buffer_size().ok_or("png buffer size overflow")?];
@@ -566,7 +565,7 @@ fn verify_and_decode_png(base: &Path, rel: &str, expected_sha: &str) -> Result<(
             path.display()
         ));
     }
-    decode_rgb_png(&path)
+    decode_rgb_png_bytes(&raw, &path)
 }
 
 fn verify_and_load_png(base: &Path, rel: &str, expected_sha: &str) -> Result<Image, String> {

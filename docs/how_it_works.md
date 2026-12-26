@@ -833,7 +833,7 @@ and immediately demotes `By::Whole` scene-only projections to faded dashed yello
 labelled `<label> · estimated` on a dark pill; `EventLog.swift` and the status bar count
 `By::Own` as matched and `By::Whole` separately as estimated (never as found/matched). Its
 App ID is its own, `org.barz.camera`, with the two kernel capabilities; the models are copied
-its Documents folder, where each session's record is kept too. `app.sh selftest` runs a
+once into its Documents folder, where each session's record is kept too. `app.sh selftest` runs a
 session on an image file through the same Swift class, without camera or screen, and prints
 every event: how the app is checked from a terminal. `app.sh screens` checks the screen
 itself: a UI test (`UITests/ScreenTests.swift`) takes a photo with the shutter, types and
