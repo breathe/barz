@@ -970,7 +970,7 @@ in-flight request and invalidating older callbacks) and **Unload** alongside the
 status line, Undo, and Reset. Inside the same panel (and via a direct **"What's this?"**
 button on the toolbar whenever a click still is pinned), an opt-in click describer starts
 **Off** by default and chooses between two concrete models behind one `MirrorDescriber` enum
-(`describe.rs`, no general backend trait): **`Gemma 4 12B (~12 GB)`** (`gemma4_unified`,
+(`describe.rs`, no general backend trait): **`Gemma 4 12B (~13 GB)`** (`gemma4_unified`,
 stored 8-bit MLX, `280` soft vision tokens, plain-span `gemma4::prompt_with_options` +
 `expand_images` so literal control/media tokens in user questions cannot forge extra images
 or roles, and single-pass atomic vision prefill) and **`Qwen4 (~22 GB)`** (`qwen4_moe`, 4-bit
@@ -1018,9 +1018,9 @@ concurrently with bound detail draws), click-describer checks (overlay `N` vs ca
 latest `N+2` exact RGB pinning, stale refusal preserving prior still, Off default, cancel during
 first load keeping loaded weights while ordinary control edits do not cancel it, verbatim
 attributed answers, click-changing Undo clearing the pinned still, `deinit` from
-`describeWorker`, E2B `describe_click` verbatim routing and stale-click rejection, held
-`A → B → A` mid-load switching and same-kind folder changes while loading, pre-allocation
-weights-folder validation, and when `--qwen4-weights` and/or `--gemma4-12b-weights` are
+`describeWorker`, E2B `describe_click` verbatim routing and stale-click rejection, held `A → B → A` mid-load switching, warm `A → B → A` with a held worker and no further Send,
+same-kind folder changes while loading, failed load clearing loaded state, idle folder changes
+invalidating pending E2B handoffs, pre-allocation weights-folder validation, and when `--qwen4-weights` and/or `--gemma4-12b-weights` are
 passed: live load, first/warm answer, offscreen GPU completion gaps under 60 Hz offscreen
 draws + 30 Hz DINOv3, Unload memory reclamation + post-`clear_cache()` DINOv3 recovery, live
 Qwen4 → Gemma 4 12B switching proving `max_simultaneous_handles == 1` and non-overlapping MLX

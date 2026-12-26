@@ -3838,15 +3838,159 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             return fail("describe_phase C1l temp fixture creation failed: \(error)")
         }
 
+        // C1m. Astra #1: Warm A -> B -> A while `describeWorker` is held and with NO further
+        //      Send must clear `describeModelLoaded`, `describeLoadedModel`, `describeClosingOldModel`,
+        //      and drop the live handle (even though the second switch bumped the epoch again).
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        _ = pumpMain(0.2) { !controller.describeModelLoaded }
+        controller.onDescribeLoadForSelfTest = nil
+        controller.describeLoadErrorOverrideForSelfTest = nil
+        controller.setDescribeModel(.qwen4Mlx4Bit)
+        controller.setDescribeWeightsPath("/tmp/mock-qwen4-warm", for: .qwen4Mlx4Bit)
+        controller.describeCurrentClick(question: "warm up A")
+        guard pumpMain(1.0, {
+            !controller.describeActivity.isBusy
+                && controller.describeModelLoaded
+                && controller.describeLoadedModel == .qwen4Mlx4Bit
+                && jLiveIdentities == 1
+        }) else {
+            return fail("describe_phase C1m warm A setup failed")
+        }
+        let mHoldEntered = DispatchSemaphore(value: 0)
+        let mHoldRelease = DispatchSemaphore(value: 0)
+        controller.enqueueDescribeWorkerTask {
+            mHoldEntered.signal()
+            mHoldRelease.wait()
+        }
+        guard mHoldEntered.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1m worker hold did not start")
+        }
+        controller.setDescribeModel(.gemma412BMlx8Bit)
+        controller.setDescribeModel(.qwen4Mlx4Bit)
+        // Immediately cleared on main at invalidation (even before worker drains):
+        guard !controller.describeModelLoaded && controller.describeLoadedModel == .off else {
+            mHoldRelease.signal()
+            return fail("describe_phase C1m warm A->B->A left loaded flag set before worker drain")
+        }
+        mHoldRelease.signal()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(1.0, { !controller.describeModelLoaded && controller.describeLoadedModel == .off && controller.describeClosingOldModel == nil }) else {
+            return fail("describe_phase C1m warm A->B->A did not keep loaded state cleared after worker drain")
+        }
+        guard jLiveIdentities == 0 else {
+            return fail("describe_phase C1m warm A->B->A leaked live handle: live=\(jLiveIdentities)")
+        }
+
+        // C1n. Lander #1: Failed load after closing an old identity leaves `describeModelLoaded == false`,
+        //      `describeLoadedModel == .off`, surfaces `describeError`, and the next request back
+        //      to the old identity starts in `.loadingModel` (NOT `.describing`).
+        controller.setDescribeModel(.gemma412BMlx8Bit)
+        controller.setDescribeWeightsPath("/tmp/mock-12b-good", for: .gemma412BMlx8Bit)
+        controller.describeCurrentClick(question: "load good dir")
+        guard pumpMain(1.0, {
+            !controller.describeActivity.isBusy
+                && controller.describeModelLoaded
+                && controller.describeLoadedModel == .gemma412BMlx8Bit
+                && jLiveIdentities == 1
+        }) else {
+            return fail("describe_phase C1n good dir load failed")
+        }
+        controller.describeLoadErrorOverrideForSelfTest = { _, dir in
+            dir == "/tmp/mock-12b-broken" ? "simulated open failure on broken dir" : nil
+        }
+        controller.setDescribeWeightsPath("/tmp/mock-12b-broken", for: .gemma412BMlx8Bit)
+        controller.describeCurrentClick(question: "try broken dir")
+        guard pumpMain(1.0, {
+            !controller.describeActivity.isBusy && controller.describeError != nil
+        }) else {
+            return fail("describe_phase C1n failed open did not surface error")
+        }
+        guard !controller.describeModelLoaded && controller.describeLoadedModel == .off && jLiveIdentities == 0 else {
+            return fail("describe_phase C1n failed open left stale loaded state: loaded=\(controller.describeModelLoaded) model=\(controller.describeLoadedModel) live=\(jLiveIdentities)")
+        }
+        // Switch back to `/tmp/mock-12b-good` with a held load gate and verify it enters `.loadingModel` (NOT `.describing`)!
+        let nGate = DispatchSemaphore(value: 0)
+        let nRelease = DispatchSemaphore(value: 0)
+        controller.describeLoadErrorOverrideForSelfTest = nil
+        controller.onDescribeLoadForSelfTest = {
+            nGate.signal()
+            nRelease.wait()
+        }
+        controller.setDescribeWeightsPath("/tmp/mock-12b-good", for: .gemma412BMlx8Bit)
+        controller.describeCurrentClick(question: "reload good dir")
+        if case .loadingModel(_, let m) = controller.describeActivity, m == .gemma412BMlx8Bit {
+            // Expected: must reload cleanly after prior failure.
+        } else {
+            nRelease.signal()
+            return fail("describe_phase C1n reload after failed open did not start in .loadingModel: \(controller.describeActivity)")
+        }
+        guard nGate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1n reload did not enter worker load")
+        }
+        nRelease.signal()
+        guard pumpMain(1.0, { !controller.describeActivity.isBusy && controller.describeModelLoaded }) else {
+            return fail("describe_phase C1n reload did not complete")
+        }
+        controller.onDescribeLoadForSelfTest = nil
+
+        // C1o. Astra #2: Changing the active model's folder while NOTHING is loaded yet still
+        //      invalidates a pending E2B `describe_click` handoff so it cannot open the model.
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        _ = pumpMain(0.2) { !controller.describeModelLoaded }
+        controller.newChat()
+        var oRunCount = 0
+        controller.describeRunnerOverrideForSelfTest = { _, model, _, q in
+            oRunCount += 1
+            var res = BarzMirrorDescribeResult()
+            res.model_kind = model.rawValue
+            res.total_ms = 8.0
+            return (Int32(BARZ_MIRROR_DESCRIBE_OK), res, "Should not run: \(q)", "")
+        }
+        let oGate = DispatchSemaphore(value: 0)
+        let oRelease = DispatchSemaphore(value: 0)
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            oGate.signal()
+            oRelease.wait()
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK)
+            res.tool_calls = 1
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "", "", "")
+        }
+        controller.setDescribeModel(.gemma412BMlx8Bit)
+        controller.setDescribeWeightsPath("/tmp/mock-12b-idle-a", for: .gemma412BMlx8Bit)
+        guard !controller.describeModelLoaded && !controller.describeActivity.isBusy else {
+            return fail("describe_phase C1o precondition expected idle unloaded describer")
+        }
+        controller.sendChatMessage("what is this before idle folder change?")
+        guard oGate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1o held E2B did not start")
+        }
+        controller.setDescribeWeightsPath("/tmp/mock-12b-idle-b", for: .gemma412BMlx8Bit)
+        oRelease.signal()
+        controller.flushWorkerSync()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(1.0, { !controller.chatActivity.isBusy && !controller.describeActivity.isBusy }) else {
+            return fail("describe_phase C1o did not settle after E2B release")
+        }
+        guard oRunCount == 0 && !controller.describeModelLoaded,
+              controller.chatMessages.contains(where: { $0.text.contains("unloaded or changed while routing") })
+        else {
+            return fail("describe_phase C1o idle folder change did not invalidate pending E2B handoff: runs=\(oRunCount) loaded=\(controller.describeModelLoaded) msgs=\(controller.chatMessages.map(\.text))")
+        }
+
         controller.unloadDescribeModel()
         controller.flushDescribeWorkerSync()
         controller.setDescribeModel(.off)
         controller.onDescribeLoadForSelfTest = nil
         controller.onDescribeLoadIdentityForSelfTest = nil
         controller.onDescribeCloseIdentityForSelfTest = nil
+        controller.describeLoadErrorOverrideForSelfTest = nil
         controller.describeRunnerOverrideForSelfTest = nil
         controller.chatTurnRunnerOverrideForSelfTest = nil
-        // Restore explicit CLI weights paths after C1j/C1k mock paths.
+        // Restore explicit CLI weights paths after C1j/C1k/C1m/C1n/C1o mock paths.
         controller.setDescribeWeightsPath(args.qwen4WeightsDir, for: .qwen4Mlx4Bit)
         controller.setDescribeWeightsPath(args.gemma412BWeightsDir, for: .gemma412BMlx8Bit)
 
@@ -4149,7 +4293,7 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             }
         }
         let liveDescribeNote = liveDescribeParts.isEmpty ? "skipped (no --qwen4-weights or --gemma4-12b-weights)" : liveDescribeParts.joined(separator: " ; ")
-        print("describe_check: pin_N_vs_N2=ok stale_preserve=ok off_default=ok cancel_load_keeps_weights=ok control_no_cancel=ok warm_badge=ok undo_clears_still=ok deinit_worker=ok e2b_route=ok late_cancel_idle=ok unload_blocks_e2b_reopen=ok queued_loading_to_describing=ok click_away_status=ok held_A_B_A=ok folder_change_while_loading=ok validate_dir=ok live=\(liveDescribeNote)")
+        print("describe_check: pin_N_vs_N2=ok stale_preserve=ok off_default=ok cancel_load_keeps_weights=ok control_no_cancel=ok warm_badge=ok undo_clears_still=ok deinit_worker=ok e2b_route=ok late_cancel_idle=ok unload_blocks_e2b_reopen=ok queued_loading_to_describing=ok click_away_status=ok held_A_B_A=ok folder_change_while_loading=ok validate_dir=ok warm_A_B_A=ok failed_load_clear=ok idle_folder_invalidates_e2b=ok live=\(liveDescribeNote)")
     }
 
     // --- Phase M: LiftFeat Step 2 — In-Region Motion Carry (zero parity, composable missed-tick

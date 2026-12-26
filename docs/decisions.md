@@ -1673,7 +1673,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `BarzMirror --selftest --weights DINOV3_DIR --qwen4-weights QWEN4_DIR --images coffee.png,text.png --duration 2 --click 0.50,0.50`, and
   `BARZ_GEMMA4_MLX_QAT=E2B_DIR cargo nextest run --release -p barz-mirror --lib image_free_e2b_controls_and_refusals_on_the_gpu --run-ignored only --no-capture`.
 - **2026-12-26 — Gemma 4 12B 8-bit as the second click-describer choice in BarzMirror (Commit D).**
-  Added `DescribeModelKind::Gemma412BMlx8Bit` (`"Gemma 4 12B (~12 GB)"`, `280` soft vision
+  Added `DescribeModelKind::Gemma412BMlx8Bit` (`"Gemma 4 12B (~13 GB)"`, `280` soft vision
   tokens, concrete `enum LoadedDescriber { Qwen4, Gemma412B }` behind the single
   `barz_mirror_describe_open` FFI with no general backend trait) alongside `Qwen4 (~22 GB)`;
   `Off` remains the default. Before any MLX allocation, `validate_weights_dir` /
@@ -1709,7 +1709,12 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     while Qwen4's MoE decode produces lower warm-answer overlay lag (`54.2 ms` vs `101.4 ms`).
   - **Real `vImage` pinned-still evaluations (`MirrorController` `FrameShrinker` → 4-frame
     ring → `select` → `get_pinned_still` → `barz_mirror_describe_click_eval`, `688×384` /
-    `704×368`, `max_simultaneous_handles = 1`, idle M5 Max, no other `BarzMirror` running):**
+    `704×368`, `max_simultaneous_handles = 1`, idle M5 Max, no other `BarzMirror` running;
+    counts below are **by the frozen rubric rules**, where `"vague"` means *no listed accepted
+    or wrong name matched*—so off-target answers not on a click's wrong list, such as Qwen4's
+    `"black circular patch"` or 12B's `"A girl's shoulder"` and `"A white and blue flag"`, are
+    counted as `"vague"`, and `0/24` rubric wrong-object does not mean the model never named
+    the wrong thing):**
     - **Earlier seen 24 clicks (`click_qa_cases.json`):** Gemma 4 12B 8-bit scored **`20/24`
       strict** (`2/24` wrong-object, `2/24` vague, `5/6` pairs; load `0.50 s`, median `378 ms`
       / p95 `391 ms`, MLX active `12,222 MiB` / peak `12,512 MiB`) and **passed

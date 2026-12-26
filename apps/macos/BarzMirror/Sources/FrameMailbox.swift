@@ -329,7 +329,7 @@ enum MirrorDescribeModel: UInt32, CaseIterable, Identifiable, Equatable {
         switch self {
         case .off: return "Off"
         case .qwen4Mlx4Bit: return "Qwen4 (~22 GB)"
-        case .gemma412BMlx8Bit: return "Gemma 4 12B (~12 GB)"
+        case .gemma412BMlx8Bit: return "Gemma 4 12B (~13 GB)"
         }
     }
 
@@ -345,7 +345,7 @@ enum MirrorDescribeModel: UInt32, CaseIterable, Identifiable, Equatable {
         switch self {
         case .off: return 0
         case .qwen4Mlx4Bit: return 22
-        case .gemma412BMlx8Bit: return 12
+        case .gemma412BMlx8Bit: return 13
         }
     }
 }

@@ -319,7 +319,7 @@ struct ContentView: View {
                     )
                     .help(
                         controller.describeModel == .off
-                            ? "Select Gemma 4 12B (~12 GB) or Qwen4 (~22 GB) above to enable click description."
+                            ? "Select Gemma 4 12B (~13 GB) or Qwen4 (~22 GB) above to enable click description."
                             : (controller.hasPinnedClickStill
                                 ? "Describe the exact clicked object using the pinned still."
                                 : "Click an object in the camera view first.")
@@ -724,7 +724,7 @@ struct ContentView: View {
                 .disabled(controller.describeActivity.isBusy)
                 .help(
                     controller.describeModel == .off
-                        ? "Open Chat panel and choose Qwen4 (~22 GB) to describe the clicked point."
+                        ? "Open Chat panel and choose Gemma 4 12B (~13 GB) or Qwen4 (~22 GB) to describe the clicked point."
                         : "Ask \(controller.describeModel.displayName) what is under the clicked point."
                 )
             }

@@ -455,6 +455,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     var onDescribeLoadForSelfTest: (() -> Void)?
     var onDescribeLoadIdentityForSelfTest: ((MirrorDescribeModel, String) -> Void)?
     var onDescribeCloseIdentityForSelfTest: ((MirrorDescribeModel, String) -> Void)?
+    var describeLoadErrorOverrideForSelfTest: ((MirrorDescribeModel, String) -> String?)?
     var onDeinitForSelfTest: (() -> Void)?
     var onBeforeDetailStepForSelfTest: (() -> Void)?
     private(set) var chatDiscardCountForSelfTest: Int = 0
@@ -647,7 +648,6 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         deactivateDetailWorker(clearFailureLatch: true)
         describeStateLock.lock()
         _describeEpoch &+= 1
-        let stopCloseEpoch = _describeEpoch
         lockedDescribeLoadedIdentity = nil
         describeStateLock.unlock()
         latestClickIdLock.lock()
@@ -729,12 +729,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self.workerLoadedIdentity = nil
                 self.onDescribeCloseIdentityForSelfTest?(prev.model, prev.weightsDir)
             }
-            DispatchQueue.main.async {
-                guard let self = self, self.readDescribeEpoch() == stopCloseEpoch else { return }
-                self.describeModelLoaded = false
-                self.describeLoadedModel = .off
-                self.describeClosingOldModel = nil
-            }
+            self?.syncDescribeLoadedStateOnMain()
         }
     }
 
@@ -748,7 +743,6 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         deactivateDetailWorker(clearFailureLatch: true)
         describeStateLock.lock()
         _describeEpoch &+= 1
-        let stopSyncEpoch = _describeEpoch
         lockedDescribeLoadedIdentity = nil
         describeStateLock.unlock()
         latestClickIdLock.lock()
@@ -823,12 +817,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self.workerLoadedIdentity = nil
                 self.onDescribeCloseIdentityForSelfTest?(prev.model, prev.weightsDir)
             }
-            DispatchQueue.main.async {
-                guard let self = self, self.readDescribeEpoch() == stopSyncEpoch else { return }
-                self.describeModelLoaded = false
-                self.describeLoadedModel = .off
-                self.describeClosingOldModel = nil
-            }
+            self?.syncDescribeLoadedStateOnMain()
         }
     }
 
@@ -2664,22 +2653,49 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
+    /// Reconciles published describer loaded/closing state on the main thread directly from
+    /// the authoritative locked identity (`lockedDescribeLoadedIdentity` and
+    /// `lockedDescribeInFlightLoadModel`), so epoch bumps across rapid switches (such as warm
+    /// `A → B → A`) or failed opens after closing an old handle can never leave stale state.
+    private func syncDescribeLoadedStateOnMain() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.describeStateLock.lock()
+            let ident = self.lockedDescribeLoadedIdentity
+            let inFlight = self.lockedDescribeInFlightLoadModel
+            self.describeStateLock.unlock()
+            if let ident = ident {
+                self.describeModelLoaded = true
+                self.describeLoadedModel = ident.model
+            } else {
+                self.describeModelLoaded = false
+                self.describeLoadedModel = .off
+            }
+            if inFlight == .off {
+                self.describeClosingOldModel = nil
+            }
+        }
+    }
+
     func refreshDescribeWeightsPath(for model: MirrorDescribeModel? = nil) {
         let target = model ?? describeModel
         switch target {
         case .off:
             break
         case .qwen4Mlx4Bit:
-            qwen4WeightsPath = resolveQwen4WeightsDir(explicitArg: explicitQwen4WeightsArg).found
+            let found = resolveQwen4WeightsDir(explicitArg: explicitQwen4WeightsArg).found
+            setDescribeWeightsPath(found, for: .qwen4Mlx4Bit)
         case .gemma412BMlx8Bit:
-            gemma412BWeightsPath = resolveGemma412BWeightsDir(explicitArg: explicitGemma412BWeightsArg).found
+            let found = resolveGemma412BWeightsDir(explicitArg: explicitGemma412BWeightsArg).found
+            setDescribeWeightsPath(found, for: .gemma412BMlx8Bit)
         }
     }
 
-    /// Updates the weights directory for `model` (used by folder picker and self-tests).
-    /// Because loaded identity is `(model, weightsDir)`, changing the folder of a loaded or
-    /// currently-loading model immediately cancels and unloads it so the next request opens the
-    /// new folder cleanly without reusing the old handle.
+    /// Updates the weights directory for `model` (used by folder picker, `refreshDescribeWeightsPath`,
+    /// and self-tests). Because loaded identity is `(model, weightsDir)`, changing the folder of a
+    /// loaded or currently-loading model immediately cancels and unloads it, and changing the active
+    /// model's folder while idle still bumps `_describeEpoch` so any pending E2B `describe_click`
+    /// handoff is invalidated.
     func setDescribeWeightsPath(_ path: String?, for model: MirrorDescribeModel) {
         let oldPath = describeWeightsPath(for: model)
         switch model {
@@ -2697,6 +2713,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         describeStateLock.unlock()
         if loadedMatchesModel || loadingMatchesModel || (describeModel == model && describeActivity.isBusy) {
             unloadDescribeModel(reason: "Stopped: \(model.displayName) folder changed")
+        } else if describeModel == model {
+            describeStateLock.lock()
+            _describeEpoch &+= 1
+            describeStateLock.unlock()
         }
     }
 
@@ -2733,7 +2753,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
-    /// Switches the concrete click-describer model (`Off`, `Qwen4 (~22 GB)`, or `Gemma 4 12B (~12 GB)`).
+    /// Switches the concrete click-describer model (`Off`, `Qwen4 (~22 GB)`, or `Gemma 4 12B (~13 GB)`).
     /// Unloads any currently loaded or currently-loading model before switching and never
     /// auto-loads on selection; loading happens lazily only on the first "What's this?" request.
     func setDescribeModel(_ next: MirrorDescribeModel) {
@@ -2791,7 +2811,6 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     func unloadDescribeModel(reason: String = "Stopped: describer unloaded") {
         describeStateLock.lock()
         _describeEpoch &+= 1
-        let closeEpoch = _describeEpoch
         let inFlightLoad = lockedDescribeInFlightLoadModel
         lockedDescribeLoadedIdentity = nil
         describeStateLock.unlock()
@@ -2801,6 +2820,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         activeDescribeClickId = 0
         describeActivity = .idle
         describeError = nil
+        // Clear published loaded state synchronously at invalidation so rapid switches (e.g.
+        // warm A -> B -> A while describeWorker is held) never leave a stale "loaded" label.
+        describeModelLoaded = false
+        describeLoadedModel = .off
         if inFlightLoad != .off {
             describeClosingOldModel = inFlightLoad
         }
@@ -2817,19 +2840,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self.workerLoadedIdentity = nil
                 self.onDescribeCloseIdentityForSelfTest?(prev.model, prev.weightsDir)
             }
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.describeStateLock.lock()
-                let noInFlightLoad = (self.lockedDescribeInFlightLoadModel == .off)
-                let stillSameEpoch = (self._describeEpoch == closeEpoch)
-                self.describeStateLock.unlock()
-                if noInFlightLoad {
-                    self.describeClosingOldModel = nil
-                }
-                guard stillSameEpoch else { return }
-                self.describeModelLoaded = false
-                self.describeLoadedModel = .off
-            }
+            self?.syncDescribeLoadedStateOnMain()
         }
     }
 
@@ -2945,7 +2956,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             chatMessages.append(
                 MirrorChatEntry(
                     role: .status,
-                    text: "What's this? is Off — choose Gemma 4 12B (~12 GB) or Qwen4 (~22 GB) in the panel to describe clicked objects."
+                    text: "What's this? is Off — choose Gemma 4 12B (~13 GB) or Qwen4 (~22 GB) in the panel to describe clicked objects."
                 )
             )
             return
@@ -3129,6 +3140,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                             self.lockedDescribeLoadedIdentity = nil
                         }
                         self.describeStateLock.unlock()
+                        self.syncDescribeLoadedStateOnMain()
                     }
                     if self.workerLoadedIdentity != targetIdentity {
                         if isCancelled() {
@@ -3145,6 +3157,22 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         self.lockedDescribeInFlightLoadEpoch = loadEpoch
                         self.describeStateLock.unlock()
                         self.onDescribeLoadForSelfTest?()
+                        if let mockErr = self.describeLoadErrorOverrideForSelfTest?(selectedModel, weightsDir) {
+                            self.describeStateLock.lock()
+                            self.lockedDescribeInFlightLoadModel = .off
+                            self.lockedDescribeInFlightLoadIdentity = nil
+                            self.lockedDescribeInFlightLoadEpoch = 0
+                            if self._describeEpoch == loadEpoch {
+                                self.lockedDescribeLoadedIdentity = nil
+                            }
+                            self.describeStateLock.unlock()
+                            self.syncDescribeLoadedStateOnMain()
+                            self.finishDescribeOnMain(
+                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                                pinnedClickId: pinned.clickId, outcome: .error(mockErr)
+                            )
+                            return
+                        }
                         self.onDescribeLoadIdentityForSelfTest?(selectedModel, weightsDir)
                         self.describeStateLock.lock()
                         self.lockedDescribeInFlightLoadModel = .off
@@ -3157,14 +3185,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         self.describeStateLock.unlock()
                         guard stillSameEpoch else {
                             self.onDescribeCloseIdentityForSelfTest?(selectedModel, weightsDir)
-                            DispatchQueue.main.async {
-                                self.describeStateLock.lock()
-                                let noLoad = (self.lockedDescribeInFlightLoadModel == .off)
-                                self.describeStateLock.unlock()
-                                if noLoad {
-                                    self.describeClosingOldModel = nil
-                                }
-                            }
+                            self.syncDescribeLoadedStateOnMain()
                             self.finishDescribeOnMain(
                                 seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
                                 pinnedClickId: pinned.clickId, outcome: .cancelled
@@ -3172,12 +3193,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                             return
                         }
                         self.workerLoadedIdentity = targetIdentity
-                        DispatchQueue.main.async {
-                            guard self.readDescribeEpoch() == loadEpoch else { return }
-                            self.describeModelLoaded = true
-                            self.describeLoadedModel = selectedModel
-                            self.describeClosingOldModel = nil
-                        }
+                        self.syncDescribeLoadedStateOnMain()
                     }
                     if isCancelled() {
                         self.finishDescribeOnMain(
@@ -3194,7 +3210,8 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     errStr = out.error
                 } else {
                     // If a different `(model, weightsDir)` handle is still live on this worker,
-                    // ALWAYS drop it and clear MLX cache BEFORE opening the new model.
+                    // ALWAYS drop it, clear locked/published loaded state, and clear MLX cache
+                    // BEFORE opening the new model.
                     if let oldHandle = self.describeHandleBox.ptr, self.workerLoadedIdentity != targetIdentity {
                         barz_mirror_describe_close(oldHandle)
                         self.describeHandleBox.ptr = nil
@@ -3202,6 +3219,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                             self.workerLoadedIdentity = nil
                             self.onDescribeCloseIdentityForSelfTest?(prev.model, prev.weightsDir)
                         }
+                        self.describeStateLock.lock()
+                        if self._describeEpoch == loadEpoch {
+                            self.lockedDescribeLoadedIdentity = nil
+                        }
+                        self.describeStateLock.unlock()
+                        self.syncDescribeLoadedStateOnMain()
                     }
                     // Lazy-load model if not loaded yet for `targetIdentity`.
                     if self.describeHandleBox.ptr == nil {
@@ -3229,9 +3252,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         let stillSameEpochAfterOpen = (self._describeEpoch == loadEpoch)
                         if opened != nil && stillSameEpochAfterOpen {
                             self.lockedDescribeLoadedIdentity = targetIdentity
+                        } else if stillSameEpochAfterOpen {
+                            self.lockedDescribeLoadedIdentity = nil
                         }
                         self.describeStateLock.unlock()
                         guard let qh = opened else {
+                            self.syncDescribeLoadedStateOnMain()
                             let msg = String(cString: openErr)
                             let errText = msg.isEmpty ? "Failed to open \(selectedModel.displayName) weights." : msg
                             self.finishDescribeOnMain(
@@ -3245,14 +3271,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         // never resident together, and do NOT publish loaded = true.
                         if !stillSameEpochAfterOpen {
                             barz_mirror_describe_close(qh)
-                            DispatchQueue.main.async {
-                                self.describeStateLock.lock()
-                                let noLoad = (self.lockedDescribeInFlightLoadModel == .off)
-                                self.describeStateLock.unlock()
-                                if noLoad {
-                                    self.describeClosingOldModel = nil
-                                }
-                            }
+                            self.syncDescribeLoadedStateOnMain()
                             self.finishDescribeOnMain(
                                 seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
                                 pinnedClickId: pinned.clickId, outcome: .cancelled
@@ -3261,12 +3280,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         }
                         self.describeHandleBox.ptr = qh
                         self.workerLoadedIdentity = targetIdentity
-                        DispatchQueue.main.async {
-                            guard self.readDescribeEpoch() == loadEpoch else { return }
-                            self.describeModelLoaded = true
-                            self.describeLoadedModel = selectedModel
-                            self.describeClosingOldModel = nil
-                        }
+                        self.syncDescribeLoadedStateOnMain()
                     }
                     // If ONLY the request was cancelled while the first load finished, keep
                     // the loaded weights warm for the next request and discard only this one.
