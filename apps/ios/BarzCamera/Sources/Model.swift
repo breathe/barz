@@ -166,33 +166,39 @@ final class AppModel {
     private(set) var record = Files.record()
 
     let camera: Camera
-    private let cameraLock = NSLock()
-    /// Incremented on main whenever a tracking session is ended or reset (`shutter`, `retake`,
-    /// `stopFollowing`), so a queued `stepStandInFrame` cannot advance a reset stand-in list.
-    private var trackingEpoch = 0
     private let queue = DispatchQueue(label: "barz.assistant")
+    private let deliver: (@escaping () -> Void) -> Void
+    private let standInTracker: ((RGBImage, Int, Int) -> Bool)?
     private var assistant: Assistant?
     /// The photo taken and not yet sent: it goes with the next message.
     private var unsent: RGBImage?
     /// Read and written on `queue`: whether frames are being followed.
     private var followingOnQueue = false
     /// Read and written on `queue`: stand-in frame synchronized with the `track_frame` in flight.
-    private var pendingStandInOnQueue: (CGImage, Int)?
+    /// The third field stamps explicit `stepStandInFrame()` calls (nil for initial frame 0).
+    private var pendingStandInOnQueue: (CGImage, Int, Int?)?
+    /// Main-thread-only stamp for explicit stand-in steps so a stale callback cannot clear or
+    /// overwrite a newer step after `shutter`, `retake`, or `stopFollowing`.
+    private var standInStepToken = 0
 
-    init(camera: Camera = Camera()) {
+    init(
+        camera: Camera = Camera(),
+        deliver: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
+        standInTracker: ((RGBImage, Int, Int) -> Bool)? = nil
+    ) {
         self.camera = camera
+        self.deliver = deliver
+        self.standInTracker = standInTracker
     }
 
-    private func currentTrackingEpoch() -> Int {
-        cameraLock.lock()
-        defer { cameraLock.unlock() }
-        return trackingEpoch
+    /// Test helper: sets `followingOnQueue` on the assistant queue and waits for it to settle.
+    func setFollowingOnQueueForTest(_ on: Bool) {
+        queue.sync { self.followingOnQueue = on }
     }
 
-    private func bumpTrackingEpoch() {
-        cameraLock.lock()
-        trackingEpoch += 1
-        cameraLock.unlock()
+    /// Test helper: waits until all work currently queued on the assistant queue has completed.
+    func flushQueueForTest() {
+        queue.sync {}
     }
 
     var isStandIn: Bool { camera.isStandIn }
@@ -212,11 +218,11 @@ final class AppModel {
             return
         }
         if camera.isStandIn {
-            standInFrame = camera.latest?.cgImage
-            standInStep = camera.standInIndex
+            standInFrame = camera.standInFrame(at: 0)?.cgImage
+            standInStep = 0
         } else {
             camera.start { started in
-                DispatchQueue.main.async { if !started { self.chat.append(ChatLine(who: .problem, text: "No camera.")) } }
+                self.deliver { if !started { self.chat.append(ChatLine(who: .problem, text: "No camera.")) } }
             }
         }
         let config = Files.config(record: record)
@@ -225,10 +231,10 @@ final class AppModel {
                 // Told on the assistant's queue; the screen is the main thread's.
                 if event.name == "tracking" { self.followingOnQueue = event.flag("on") ?? false }
                 let standInUpdate = event.name == "track_frame" ? self.pendingStandInOnQueue : nil
-                DispatchQueue.main.async { self.heard(event, standIn: standInUpdate) }
+                self.deliver { self.heard(event, standIn: standInUpdate) }
                 if event.name == "tracking", event.flag("on") == true { self.followNextFrame() }
             }
-            DispatchQueue.main.async {
+            self.deliver {
                 self.assistant = assistant
                 self.working = false
                 if assistant != nil {
@@ -241,8 +247,7 @@ final class AppModel {
 
     /// Takes the photo: the camera's newest frame (or frame 0 of a `--photo` stand-in list).
     func shutter() {
-        bumpTrackingEpoch()
-        let frame = camera.isStandIn ? camera.resetStandIn() : camera.latest
+        let frame = camera.latest
         guard let frame else { return }
         stopFollowing()
         unsent = frame
@@ -261,12 +266,11 @@ final class AppModel {
 
     /// Back to the live camera (or frame 0 of `--photo`), the photo left behind.
     func retake() {
-        bumpTrackingEpoch()
         stopFollowing()
         unsent = nil
         photo = nil
         if camera.isStandIn {
-            standInFrame = camera.resetStandIn()?.cgImage
+            standInFrame = camera.standInFrame(at: 0)?.cgImage
             standInStep = 0
             steppingStandIn = false
         }
@@ -277,7 +281,8 @@ final class AppModel {
     }
 
     func stopFollowing() {
-        bumpTrackingEpoch()
+        standInStepToken += 1
+        steppingStandIn = false
         guard let assistant else { return }
         queue.async { assistant.stopTracking() }
     }
@@ -322,17 +327,26 @@ final class AppModel {
 
     /// On the assistant's queue: follows the boxes in the camera's newest frame, then asks
     /// for the next, so that a message sent meanwhile takes its turn between frames.
-    /// In `--photo` stand-in mode, tracks the current stand-in frame once and waits for an
-    /// explicit `stepStandInFrame()` advance so displayed pixels and boxes stay in lockstep.
+    /// In `--photo` stand-in mode, tracks frame 0 once and waits for explicit
+    /// `stepStandInFrame()` calls so displayed pixels and boxes stay in lockstep.
     private func followNextFrame() {
         queue.async {
             guard self.followingOnQueue, let assistant = self.assistant else { return }
             if let frame = self.camera.latest {
                 if self.camera.isStandIn, let cg = frame.cgImage {
-                    self.pendingStandInOnQueue = (cg, self.camera.standInIndex)
+                    self.pendingStandInOnQueue = (cg, 0, nil)
                 }
-                assistant.track(frame)
+                let ok = assistant.track(frame)
                 self.pendingStandInOnQueue = nil
+                if !ok, self.camera.isStandIn {
+                    self.deliver {
+                        if self.phase == .following {
+                            let message = "Could not track frame 1."
+                            self.chat.append(ChatLine(who: .problem, text: message))
+                            self.activity = "Failed: \(message)"
+                        }
+                    }
+                }
             }
             if !self.camera.isStandIn {
                 self.followNextFrame()
@@ -340,27 +354,56 @@ final class AppModel {
         }
     }
 
-    /// Explicitly advances a multi-frame `--photo` sequence by one frame and tracks it,
-    /// updating the displayed frame atomically with its `track_frame` event.
+    /// Explicitly tracks the next frame in a multi-frame `--photo` sequence. All stand-in
+    /// cursor state lives on the main thread, and `standInStep` advances only when tracking
+    /// succeeds and emits `track_frame`; a failed step surfaces an error without skipping.
     func stepStandInFrame() {
-        guard phase == .following, !steppingStandIn, hasMoreStandInFrames, let assistant else { return }
-        let expectedEpoch = currentTrackingEpoch()
+        let targetStep = standInStep + 1
+        guard phase == .following, !steppingStandIn,
+            let nextImage = camera.standInFrame(at: targetStep),
+            assistant != nil || standInTracker != nil
+        else { return }
         steppingStandIn = true
+        standInStepToken += 1
+        let token = standInStepToken
         queue.async {
-            defer { DispatchQueue.main.async { self.steppingStandIn = false } }
-            guard self.followingOnQueue, self.currentTrackingEpoch() == expectedEpoch,
-                let next = self.camera.advanceStandIn()
-            else { return }
-            if let cg = next.image.cgImage {
-                self.pendingStandInOnQueue = (cg, next.index)
+            guard self.followingOnQueue else {
+                self.deliver {
+                    self.finishStandInStep(token: token, targetStep: targetStep, succeeded: false, stopped: true)
+                }
+                return
             }
-            assistant.track(next.image)
+            if let cg = nextImage.cgImage {
+                self.pendingStandInOnQueue = (cg, targetStep, token)
+            }
+            let ok: Bool
+            if let tracker = self.standInTracker {
+                ok = tracker(nextImage, targetStep, token)
+            } else if let assistant = self.assistant {
+                ok = assistant.track(nextImage)
+            } else {
+                ok = false
+            }
             self.pendingStandInOnQueue = nil
+            self.deliver {
+                self.finishStandInStep(token: token, targetStep: targetStep, succeeded: ok, stopped: false)
+            }
+        }
+    }
+
+    private func finishStandInStep(token: Int, targetStep: Int, succeeded: Bool, stopped: Bool) {
+        guard token == standInStepToken else { return }
+        steppingStandIn = false
+        guard !stopped, phase == .following else { return }
+        if !succeeded || standInStep != targetStep {
+            let message = "Could not track frame \(targetStep + 1)."
+            chat.append(ChatLine(who: .problem, text: message))
+            activity = "Failed: \(message)"
         }
     }
 
     /// One event, on the main thread: into the log, and into what the screen shows.
-    func heard(_ event: BarzEvent, standIn: (CGImage, Int)? = nil) {
+    func heard(_ event: BarzEvent, standIn: (CGImage, Int, Int?)? = nil) {
         log.add(event)
         let said = EventLog.summary(of: event)
         switch event.name {
@@ -422,15 +465,22 @@ final class AppModel {
         case "tracking":
             if event.flag("on") == true {
                 phase = .following
+                if camera.isStandIn {
+                    standInStep = 0
+                    standInFrame = camera.standInFrame(at: 0)?.cgImage
+                    steppingStandIn = false
+                }
                 activity = "Following \(boxes.count) box\(boxes.count == 1 ? "" : "es"), by \(Int(event.number("keypoints") ?? 0)) points"
             } else {
                 followed = []
+                standInStepToken += 1
                 steppingStandIn = false
                 if phase == .following { phase = .photo }
                 activity = "Not following: \(event.string("reason") ?? "stopped")"
             }
         case "track_frame":
             guard phase == .following else { break }
+            if let (_, _, token) = standIn, let token, token != standInStepToken { break }
             let list = (event.fields["boxes"] as? [[String: Any]]) ?? []
             followed = list.compactMap { box in
                 guard box["found"] as? Bool == true, let corners = box["corners"] as? [[Double]] else { return nil }
@@ -439,10 +489,10 @@ final class AppModel {
                     corners: corners.map { CGPoint(x: $0[0], y: $0[1]) },
                     byItsOwn: box["by"] as? String == "own")
             }
-            if let (image, step) = standIn {
+            if let (image, step, token) = standIn {
                 standInFrame = image
                 standInStep = step
-                steppingStandIn = false
+                if token != nil { steppingStandIn = false }
             }
             activity = "Following: \(said)"
         case "turn_end":

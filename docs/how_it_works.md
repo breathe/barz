@@ -848,13 +848,16 @@ tracked as `own` within 0.03, masked target not `own`, blank frame rejected, syn
 unrelated texture not `own`, and original image recovered as `own`), and prints every event:
 how the app is checked from a terminal. `app.sh screens` checks the screen
 itself: a UI test (`UITests/ScreenTests.swift`) takes a photo with the shutter, types and
-sends each request given, steps through any multi-frame `--photo` sequence via the `Next frame`
-button, asserts the `Following:` status line (never counting `By::Whole` as `found`), and keeps
-a picture of the screen at each step for someone to look at. With `BARZ_PHOTO` (`--photo
-IMAGE[,IMAGE...]`), the app runs completely camera-free (bypassing camera permission and the
-capture session, failing clearly if any file is unreadable, rendering the stand-in pixels
-synchronized with each `track_frame`, and advancing multi-frame lists only on explicit steps
-rather than on `latest` reads); box pills carry VoiceOver labels (`<label>` or `<label>,
+sends each request given, verifies zero error banners or `.problem` chat lines, and keeps
+a picture of the screen at each step for someone to look at. When `BARZ_PHOTO` names multiple
+images, it requires following to start, steps through every frame `1..N` via `Next frame`
+(asserting each `n of N` transition, final disabled state, `Following:` status without `found`,
+and accessible `box.followed` pill labels/counts); general single-image or live prompts stay
+supported. With `BARZ_PHOTO` (`--photo IMAGE[,IMAGE...]`), the app runs completely camera-free
+(bypassing camera permission and the capture session, failing clearly if any file is unreadable,
+rendering the stand-in pixels synchronized with each `track_frame`, keeping the step cursor on
+the main thread and advancing only when a step succeeds, and surfacing a `.problem` error on a
+failed step without skipping); box pills carry VoiceOver labels (`<label>` or `<label>,
 estimated`).
 
 ### The Mac mirror app

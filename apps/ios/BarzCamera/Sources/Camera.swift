@@ -17,7 +17,6 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let queue = DispatchQueue(label: "barz.camera")
     private let lock = NSLock()
     private var newest: RGBImage?
-    private var standInPosition = 0
     /// Launched with `--photo IMAGE[,IMAGE...]`, the app runs completely camera-free on
     /// those files in Documents (no capture permission request, no capture session). An
     /// unreadable or missing file fails clearly instead of falling back to the live camera.
@@ -69,41 +68,25 @@ final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
         return 0
     }
 
-    var standInIndex: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return standInPosition
+    /// Returns a specific stand-in frame by index (immutable; AppModel owns the step cursor on main).
+    func standInFrame(at index: Int) -> RGBImage? {
+        guard case .loaded(let frames) = standIn, frames.indices.contains(index) else { return nil }
+        return frames[index]
     }
 
-    /// The newest frame, if the camera has given one. Pure read: never advances stand-in frames.
+    /// The newest frame, if the camera has given one. In `--photo` mode, always returns frame 0
+    /// without advancing.
     var latest: RGBImage? {
-        lock.lock()
-        defer { lock.unlock() }
         switch standIn {
-        case .liveCamera: return newest
-        case .loaded(let frames): return frames[standInPosition]
-        case .failed: return nil
+        case .liveCamera:
+            lock.lock()
+            defer { lock.unlock() }
+            return newest
+        case .loaded(let frames):
+            return frames.first
+        case .failed:
+            return nil
         }
-    }
-
-    /// Resets a stand-in sequence back to frame 0 and returns it.
-    @discardableResult
-    func resetStandIn() -> RGBImage? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard case .loaded(let frames) = standIn else { return nil }
-        standInPosition = 0
-        return frames[0]
-    }
-
-    /// Explicitly advances a multi-frame stand-in sequence by one frame, returning the new
-    /// frame and its index, or nil when already at the last frame.
-    func advanceStandIn() -> (image: RGBImage, index: Int)? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard case .loaded(let frames) = standIn, standInPosition + 1 < frames.count else { return nil }
-        standInPosition += 1
-        return (frames[standInPosition], standInPosition)
     }
 
     /// Asks for the camera if it must, then starts it. `done` hears whether it started.

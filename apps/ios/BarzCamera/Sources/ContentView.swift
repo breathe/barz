@@ -82,8 +82,8 @@ struct Boxes: View {
                             case .confirmed:
                                 path.stroke(Color.green, lineWidth: 3)
                                 label(
-                                    box.labelParts, voiceOver: box.voiceOverLabel, confirmed: true,
-                                    at: place(box.corners.first ?? .zero), in: frame)
+                                    box.labelParts, voiceOver: box.voiceOverLabel, identifier: "box.followed",
+                                    confirmed: true, at: place(box.corners.first ?? .zero), in: frame)
                             case .estimated:
                                 // Dark backing stroke keeps the faded yellow dashes legible on bright scenes.
                                 path.stroke(
@@ -93,8 +93,8 @@ struct Boxes: View {
                                     Color.yellow.opacity(0.85),
                                     style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
                                 label(
-                                    box.labelParts, voiceOver: box.voiceOverLabel, confirmed: false,
-                                    at: place(box.corners.first ?? .zero), in: frame)
+                                    box.labelParts, voiceOver: box.voiceOverLabel, identifier: "box.followed",
+                                    confirmed: false, at: place(box.corners.first ?? .zero), in: frame)
                             }
                         }
                     }
@@ -107,7 +107,7 @@ struct Boxes: View {
                             .offset(x: origin.x, y: origin.y)
                         label(
                             (box.label, nil), voiceOver: box.label.isEmpty ? "box" : box.label,
-                            confirmed: true, at: origin, in: frame)
+                            identifier: "box.drawn", confirmed: true, at: origin, in: frame)
                     }
                 }
             }
@@ -122,8 +122,8 @@ struct Boxes: View {
     /// clamped within the picture's edges. Estimated labels prioritize the `· estimated` suffix
     /// if the name must truncate.
     private func label(
-        _ parts: (name: String, qualifier: String?), voiceOver: String, confirmed: Bool,
-        at point: CGPoint, in frame: CGRect
+        _ parts: (name: String, qualifier: String?), voiceOver: String, identifier: String,
+        confirmed: Bool, at point: CGPoint, in frame: CGRect
     ) -> some View {
         ClampedLabelLayout(point: point, frame: frame) {
             HStack(spacing: 0) {
@@ -147,6 +147,7 @@ struct Boxes: View {
             .foregroundStyle(confirmed ? Color.black : Color.yellow.opacity(0.95))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(voiceOver)
+            .accessibilityIdentifier(identifier)
         }
     }
 }
@@ -274,21 +275,32 @@ struct ContentView: View {
                         if let last = model.chat.last { scroll.scrollTo(last.id, anchor: .bottom) }
                     }
                 }
-            } else if let last = model.chat.last(where: { $0.who == .model || $0.who == .user }) {
-                // Folded away, to leave the picture the screen: the last thing said, and a
-                // tap brings the conversation back.
-                Button {
-                    chatOpen = true
-                } label: {
-                    HStack {
-                        Text(last.text).lineLimit(1).font(.footnote).foregroundStyle(.secondary)
-                        Spacer()
-                        Image(systemName: "chevron.up").font(.footnote)
+            } else if let last = model.chat.last(where: { $0.who == .model || $0.who == .user || $0.who == .problem }) {
+                // Folded away, to leave the picture the screen: any problem stays visible in
+                // red, else the last thing said, and a tap brings the conversation back.
+                VStack(alignment: .leading, spacing: 4) {
+                    if let problem = model.chat.last(where: { $0.who == .problem }) {
+                        Label(problem.text, systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.top, 6)
+                            .accessibilityIdentifier("chat.problem")
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
+                    Button {
+                        chatOpen = true
+                    } label: {
+                        HStack {
+                            Text(last.text).lineLimit(1).font(.footnote).foregroundStyle(.secondary)
+                            Spacer()
+                            Image(systemName: "chevron.up").font(.footnote)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                    }
+                    .accessibilityLabel("Show the conversation")
                 }
-                .accessibilityLabel("Show the conversation")
             }
 
             HStack(spacing: 10) {
@@ -467,6 +479,7 @@ struct ContentView: View {
                 .font(.caption)
                 .foregroundStyle(.red)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("chat.problem")
         }
     }
 }
