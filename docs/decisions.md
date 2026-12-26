@@ -1098,9 +1098,10 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     25 Wikimedia Commons CC0 titles/URLs, SHA-256 hashes, questions, boxes and scoring rules;
     the images themselves stay local under `target/history/` (three object scenes — `o09`,
     `o18`, `e05` — contain people; no images or crops are committed).
-  Measured at the commit adding this entry
-  (`git log -S 'the pre-registered ship bar against a clean' -- docs/decisions.md`) on the M5
-  Max Mac, idle (`BarzMirror` closed):
+  Measured at `24d4f54` (original evaluation run; committed manifest and `--images-dir` added
+  at `cdd7573`; shared SHA-256 verification for `--track-parity` confirmed unchanged at
+  `git log -S 'shared SHA-256 verification for' -- docs/decisions.md`) on the M5 Max Mac,
+  idle (`BarzMirror` closed):
   `cargo run --release -p barz-camera --example sharper_photo_eval -- --eval
   apps/camera/core/testdata/sharper-photo-manifest.json --images-dir IMAGES_DIR --model MODEL
   --budget 280|560 --out RAW.jsonl`, `--synthetic --model MODEL --budget 280|560`, and

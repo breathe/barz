@@ -556,7 +556,7 @@ impl EvalHarness {
     }
 }
 
-fn verify_and_load_png(base: &Path, rel: &str, expected_sha: &str) -> Result<Image, String> {
+fn verify_and_decode_png(base: &Path, rel: &str, expected_sha: &str) -> Result<(Vec<u8>, usize, usize), String> {
     let path = base.join(rel);
     let raw = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let got = sha256_hex(&raw);
@@ -566,7 +566,11 @@ fn verify_and_load_png(base: &Path, rel: &str, expected_sha: &str) -> Result<Ima
             path.display()
         ));
     }
-    let (rgb, w, h) = decode_rgb_png(&path)?;
+    decode_rgb_png(&path)
+}
+
+fn verify_and_load_png(base: &Path, rel: &str, expected_sha: &str) -> Result<Image, String> {
+    let (rgb, w, h) = verify_and_decode_png(base, rel, expected_sha)?;
     Image::from_rgb(&rgb, w, h)
 }
 
@@ -1002,12 +1006,33 @@ fn warp_shift_scale(rgb: &[u8], w: usize, h: usize, dx: f64, dy: f64, scale: f64
 
 fn cmd_track_parity(manifest_path: &Path, images_dir: Option<&Path>, tracker_path: &Path) -> Result<(), String> {
     let mraw = std::fs::read(manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let mhash = sha256_hex(&mraw);
     let manifest: Value = serde_json::from_slice(&mraw).map_err(|e| e.to_string())?;
     let base_dir = images_dir.unwrap_or_else(|| manifest_path.parent().unwrap_or_else(|| Path::new(".")));
     let real_objects = manifest["real_objects"].as_array().ok_or("missing real_objects")?;
-    let mut tracker = ImageTracker::load(tracker_path, true)?;
 
     println!("=== CROSS-RESOLUTION TRACKING PARITY (14 real scenes) ===");
+    println!("manifest: {} (sha256={mhash})", manifest_path.display());
+
+    // Pre-verify and decode all 14 object image pairs before loading LiftFeat so a stale
+    // --images-dir fails immediately before tracking.
+    let mut verified_pairs = Vec::with_capacity(real_objects.len());
+    for c in real_objects {
+        let small = verify_and_decode_png(
+            base_dir,
+            c["small_path"].as_str().unwrap(),
+            c["small_sha256"].as_str().unwrap(),
+        )?;
+        let sharp = verify_and_decode_png(
+            base_dir,
+            c["sharp_path"].as_str().unwrap(),
+            c["sharp_sha256"].as_str().unwrap(),
+        )?;
+        verified_pairs.push((small, sharp));
+    }
+    println!("verified {} object image pairs.", verified_pairs.len());
+
+    let mut tracker = ImageTracker::load(tracker_path, true)?;
     println!("Comparing reference(480x640) vs reference(area_shrink(1440x1920 -> 480x640)) on 480x640 live frames.");
 
     let mut max_ident_drift_sm = 0.0f64;
@@ -1021,10 +1046,8 @@ fn cmd_track_parity(manifest_path: &Path, images_dir: Option<&Path>, tracker_pat
     // Test motions in 480x640 coordinates: (dx_px, dy_px, scale)
     let motions = [(24.0, 16.0, 1.0), (-20.0, 14.0, 1.0), (10.0, -12.0, 0.94)];
 
-    for c in real_objects {
+    for (c, ((sm_rgb, sm_w, sm_h), (sh_rgb, sh_w, sh_h))) in real_objects.iter().zip(verified_pairs) {
         let id = c["id"].as_str().unwrap();
-        let (sm_rgb, sm_w, sm_h) = decode_rgb_png(&base_dir.join(c["small_path"].as_str().unwrap()))?;
-        let (sh_rgb, sh_w, sh_h) = decode_rgb_png(&base_dir.join(c["sharp_path"].as_str().unwrap()))?;
         let b_arr = c["box"].as_array().unwrap();
         let gt = Rect {
             x0: b_arr[0].as_f64().unwrap(),
