@@ -30,12 +30,48 @@ struct FollowedBox: Identifiable {
 
     var style: FollowedBoxStyle { byItsOwn ? .confirmed : .estimated }
 
-    var displayLabel: String {
+    /// The rendered parts of a box's label: `qualifier` stays at higher layout priority so
+    /// long names truncate without dropping the estimated suffix.
+    var labelParts: (name: String, qualifier: String?) {
         switch style {
-        case .confirmed: label
-        case .estimated: label.isEmpty ? "estimated" : "\(label) · estimated"
+        case .confirmed: (label, nil)
+        case .estimated: label.isEmpty ? ("", "estimated") : (label, " · estimated")
         }
     }
+
+    var displayLabel: String {
+        let parts = labelParts
+        return parts.name + (parts.qualifier ?? "")
+    }
+
+    /// Whether the projected box's bounding rectangle intersects the visible picture `[0, 1] × [0, 1]`.
+    var intersectsPicture: Bool { Self.intersectsPicture(corners: corners) }
+
+    static func intersectsPicture(corners: [CGPoint]) -> Bool {
+        guard let first = corners.first else { return false }
+        var minX = first.x, maxX = first.x, minY = first.y, maxY = first.y
+        for p in corners.dropFirst() {
+            if p.x < minX { minX = p.x }
+            if p.x > maxX { maxX = p.x }
+            if p.y < minY { minY = p.y }
+            if p.y > maxY { maxY = p.y }
+        }
+        return maxX >= 0 && minX <= 1 && maxY >= 0 && minY <= 1
+    }
+}
+
+/// Pure label origin placement: places a pill of `labelSize` above `point` when `frame` has
+/// room (otherwise just below `point`), clamping both x and y strictly inside `frame`.
+func clampedLabelOrigin(point: CGPoint, labelSize: CGSize, in frame: CGRect) -> CGPoint {
+    let width = min(max(0, labelSize.width), max(0, frame.width))
+    let height = min(max(0, labelSize.height), max(0, frame.height))
+    let maxX = max(frame.minX, frame.maxX - width)
+    let maxY = max(frame.minY, frame.maxY - height)
+    let x = min(max(frame.minX, point.x), maxX)
+    let above = point.y - height
+    let rawY = above >= frame.minY ? above : point.y + 2
+    let y = min(max(frame.minY, rawY), maxY)
+    return CGPoint(x: x, y: y)
 }
 
 struct ChatLine: Identifiable {

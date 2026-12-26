@@ -94,8 +94,10 @@ final class SelfTest {
         guard firstWhole.followed.count == 1 else { return "first-frame whole: expected 1 box, got \(firstWhole.followed.count)" }
         let b1 = firstWhole.followed[0]
         guard !b1.byItsOwn, b1.style == .estimated else { return "first-frame whole: box was not demoted to estimated" }
-        guard b1.displayLabel == "cup · estimated" else {
-            return "first-frame whole: displayLabel was \(b1.displayLabel.debugDescription)"
+        guard b1.labelParts.name == "cup", b1.labelParts.qualifier == " · estimated",
+            b1.displayLabel == "cup · estimated"
+        else {
+            return "first-frame whole: labelParts=\(b1.labelParts), displayLabel=\(b1.displayLabel.debugDescription)"
         }
         let sum1 = EventLog.summary(of: ev1)
         let wantSum1 = "0 of 1 matched, 1 estimated, network 25 ms, matching 17 ms"
@@ -161,13 +163,74 @@ final class SelfTest {
             ])
         seqModel.heard(evMixed)
         guard seqModel.followed.count == 2,
-            seqModel.followed[0].style == .confirmed, seqModel.followed[0].displayLabel == "cup",
-            seqModel.followed[1].style == .estimated, seqModel.followed[1].displayLabel == "estimated"
+            seqModel.followed[0].style == .confirmed, seqModel.followed[0].labelParts == ("cup", nil),
+            seqModel.followed[0].displayLabel == "cup",
+            seqModel.followed[1].style == .estimated, seqModel.followed[1].labelParts == ("", "estimated"),
+            seqModel.followed[1].displayLabel == "estimated"
         else { return "mixed: unexpected followed boxes" }
         let wantMixed = "1 of 3 matched, 1 estimated, network 25 ms, matching 17 ms"
         guard EventLog.summary(of: evMixed) == wantMixed, seqModel.activity == "Following: \(wantMixed)",
             seqModel.log.rows.last?.summary == wantMixed
         else { return "mixed: unexpected status \(seqModel.activity.debugDescription)" }
+
+        // Case 4: Offscreen label suppression & clamped placement across all four edges + large text.
+        func rectCorners(_ x0: CGFloat, _ y0: CGFloat, _ x1: CGFloat, _ y1: CGFloat) -> [CGPoint] {
+            [CGPoint(x: x0, y: y0), CGPoint(x: x1, y: y0), CGPoint(x: x1, y: y1), CGPoint(x: x0, y: y1)]
+        }
+        let whollyOff: [(String, [CGPoint])] = [
+            ("empty", []),
+            ("off-left", rectCorners(-0.4, 0.2, -0.05, 0.5)),
+            ("off-right", rectCorners(1.05, 0.2, 1.4, 0.5)),
+            ("off-top", rectCorners(0.2, -0.4, 0.5, -0.02)),
+            ("off-bottom", rectCorners(0.2, 1.02, 0.5, 1.4)),
+        ]
+        for (name, c) in whollyOff {
+            guard !FollowedBox.intersectsPicture(corners: c) else {
+                return "layout \(name): wholly offscreen box should suppress label"
+            }
+        }
+        let frame = CGRect(x: 10, y: 100, width: 360, height: 480)
+        let place = { (p: CGPoint) in CGPoint(x: frame.minX + p.x * frame.width, y: frame.minY + p.y * frame.height) }
+        func checkInside(_ name: String, origin: CGPoint, size: CGSize) -> String? {
+            let w = min(size.width, frame.width)
+            let h = min(size.height, frame.height)
+            guard origin.x >= frame.minX - 1e-6, origin.x + w <= frame.maxX + 1e-6,
+                origin.y >= frame.minY - 1e-6, origin.y + h <= frame.maxY + 1e-6
+            else {
+                return "layout \(name): origin \(origin) size \(size) outside frame \(frame)"
+            }
+            return nil
+        }
+        let partlyVisible: [(String, [CGPoint], CGSize)] = [
+            ("part-left", rectCorners(-0.2, 0.3, 0.15, 0.6), CGSize(width: 110, height: 20)),
+            ("part-right", rectCorners(0.88, 0.3, 1.2, 0.6), CGSize(width: 110, height: 20)),
+            ("part-top", rectCorners(0.3, -0.2, 0.6, 0.15), CGSize(width: 110, height: 20)),
+            ("part-bottom", rectCorners(0.3, 0.85, 0.6, 1.2), CGSize(width: 110, height: 20)),
+            // Rotated box partly visible at bottom whose first corner lies below frame.maxY.
+            (
+                "part-bottom-corner-below",
+                [CGPoint(x: 0.4, y: 1.08), CGPoint(x: 0.6, y: 0.92), CGPoint(x: 0.5, y: 0.88), CGPoint(x: 0.3, y: 1.04)],
+                CGSize(width: 110, height: 20)
+            ),
+            // Oversized Accessibility text wider than the picture at the right edge.
+            ("right-large-text", rectCorners(0.90, 0.5, 0.98, 0.7), CGSize(width: 480, height: 46)),
+        ]
+        for (name, c, sz) in partlyVisible {
+            guard FollowedBox.intersectsPicture(corners: c) else {
+                return "layout \(name): partly visible box should remain visible"
+            }
+            let o = clampedLabelOrigin(point: place(c[0]), labelSize: sz, in: frame)
+            if let err = checkInside(name, origin: o, size: sz) { return err }
+            if name == "part-right", o.x + sz.width > frame.maxX + 1e-6 {
+                return "layout part-right: right edge not clamped (\(o.x + sz.width) > \(frame.maxX))"
+            }
+            if name == "part-bottom-corner-below", o.y + sz.height > frame.maxY + 1e-6 {
+                return "layout part-bottom-corner-below: bottom not clamped (\(o.y + sz.height) > \(frame.maxY))"
+            }
+            if name == "right-large-text", abs(o.x - frame.minX) > 1e-6 {
+                return "layout right-large-text: expected x=\(frame.minX), got \(o.x)"
+            }
+        }
 
         return nil
     }

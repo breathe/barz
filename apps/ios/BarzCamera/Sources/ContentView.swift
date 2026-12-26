@@ -49,12 +49,10 @@ private struct ClampedLabelLayout: Layout {
         let maxWidth = max(0, frame.width)
         let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
         let width = min(size.width, maxWidth)
-        let height = size.height
-        let x = min(max(frame.minX, point.x), max(frame.minX, frame.maxX - width))
-        let above = point.y - height
-        let y = above >= frame.minY ? above : min(max(frame.minY, point.y) + 2, max(frame.minY, frame.maxY - height))
+        let height = min(size.height, max(0, frame.height))
+        let origin = clampedLabelOrigin(point: point, labelSize: CGSize(width: width, height: height), in: frame)
         subview.place(
-            at: CGPoint(x: bounds.minX + x, y: bounds.minY + y),
+            at: CGPoint(x: bounds.minX + origin.x, y: bounds.minY + origin.y),
             anchor: .topLeading,
             proposal: ProposedViewSize(width: width, height: height))
     }
@@ -75,23 +73,25 @@ struct Boxes: View {
             ZStack(alignment: .topLeading) {
                 if following {
                     ForEach(followed) { box in
-                        let path = Path { path in
-                            path.addLines(box.corners.map(place))
-                            path.closeSubpath()
-                        }
-                        switch box.style {
-                        case .confirmed:
-                            path.stroke(Color.green, lineWidth: 3)
-                            label(box.label, confirmed: true, at: place(box.corners.first ?? .zero), in: frame)
-                        case .estimated:
-                            // Dark backing stroke keeps the faded yellow dashes legible on bright scenes.
-                            path.stroke(
-                                Color.black.opacity(0.38),
-                                style: StrokeStyle(lineWidth: 3.5, dash: [7, 5]))
-                            path.stroke(
-                                Color.yellow.opacity(0.85),
-                                style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
-                            label(box.label, confirmed: false, at: place(box.corners.first ?? .zero), in: frame)
+                        if box.intersectsPicture {
+                            let path = Path { path in
+                                path.addLines(box.corners.map(place))
+                                path.closeSubpath()
+                            }
+                            switch box.style {
+                            case .confirmed:
+                                path.stroke(Color.green, lineWidth: 3)
+                                label(box.labelParts, confirmed: true, at: place(box.corners.first ?? .zero), in: frame)
+                            case .estimated:
+                                // Dark backing stroke keeps the faded yellow dashes legible on bright scenes.
+                                path.stroke(
+                                    Color.black.opacity(0.38),
+                                    style: StrokeStyle(lineWidth: 3.5, dash: [7, 5]))
+                                path.stroke(
+                                    Color.yellow.opacity(0.85),
+                                    style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
+                                label(box.labelParts, confirmed: false, at: place(box.corners.first ?? .zero), in: frame)
+                            }
                         }
                     }
                 } else {
@@ -101,7 +101,7 @@ struct Boxes: View {
                             .stroke(Color.green, lineWidth: 3)
                             .frame(width: box.rect.width * frame.width, height: box.rect.height * frame.height)
                             .offset(x: origin.x, y: origin.y)
-                        label(box.label, confirmed: true, at: origin, in: frame)
+                        label((box.label, nil), confirmed: true, at: origin, in: frame)
                     }
                 }
             }
@@ -115,25 +115,20 @@ struct Boxes: View {
     /// A box's name: above its corner where the picture has room, else just inside the box,
     /// clamped within the picture's edges. Estimated labels prioritize the `· estimated` suffix
     /// if the name must truncate.
-    private func label(_ name: String, confirmed: Bool, at point: CGPoint, in frame: CGRect) -> some View {
+    private func label(
+        _ parts: (name: String, qualifier: String?), confirmed: Bool, at point: CGPoint, in frame: CGRect
+    ) -> some View {
         ClampedLabelLayout(point: point, frame: frame) {
-            Group {
-                if confirmed {
-                    Text(name)
+            HStack(spacing: 0) {
+                if !parts.name.isEmpty {
+                    Text(parts.name)
                         .lineLimit(1)
                         .truncationMode(.tail)
-                } else if name.isEmpty {
-                    Text("estimated")
+                }
+                if let qualifier = parts.qualifier {
+                    Text(qualifier)
                         .lineLimit(1)
-                } else {
-                    HStack(spacing: 0) {
-                        Text(name)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Text(" · estimated")
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                    }
+                        .layoutPriority(1)
                 }
             }
             .font(confirmed ? .caption.bold() : .caption)
