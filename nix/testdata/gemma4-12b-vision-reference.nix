@@ -4,7 +4,7 @@
 # resized pixels, merged 48x48 positions, pre- and post-projection embedder outputs; plus
 # teacher-forced top-64 next-token distributions over single-image, two-image, and a 1,024
 # sliding-window straddle sequence.
-# Reads the 22.3 GiB BF16 weights (~48 GiB as float32).
+# Reads the 22.3 GiB BF16 weights (measured 67.5 GiB peak RSS in float32 on M5 Max).
 {
   lib,
   callPackage,

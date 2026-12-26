@@ -163,6 +163,12 @@
             inherit (converters pkgs) litert-torch;
             gemma-4-e2b-it-hf = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
           };
+          # Gemma 4 12B's chat template rendering barz's test conversations (strings + token
+          # ids), via transformers; reads only the 3 small tokenizer/template files.
+          BARZ_GEMMA4_12B_CHAT_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-12b-chat.nix {
+            inherit (converters pkgs) litert-torch;
+            gemma-4-12b-it-hf = pkgs.callPackage ./models/sources/gemma-4-12b-it.nix { };
+          };
           # Gemma 4's next-token distributions over barz's reference texts, by transformers
           # on the original weights in float32: what barz's runs of it are measured against.
           BARZ_GEMMA4_REFERENCE_TESTDATA = pkgs.callPackage ./nix/testdata/gemma4-reference.nix {
@@ -312,7 +318,10 @@
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
               ];
-              "barz-gen.gemma4_chat" = [ "BARZ_GEMMA4_CHAT_TESTDATA" ];
+              "barz-gen.gemma4_chat" = [
+                "BARZ_GEMMA4_CHAT_TESTDATA"
+                "BARZ_GEMMA4_12B_CHAT_TESTDATA"
+              ];
               "barz-gen.gemma4_litert" = [
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_TOKENIZER_TESTDATA"

@@ -34,6 +34,8 @@ pub struct Gemma4 {
     open_thought: bool,
     /// The most tokens the model may think before each answer or call, if it is bound.
     thinking_tokens: Option<usize>,
+    /// Per-model rendering options read from the model's `chat_template.jinja`.
+    render_options: gemma4::RenderOptions,
 }
 
 /// How Gemma 4 opens its thinking.
@@ -68,7 +70,15 @@ impl Gemma4 {
             texts: OnceLock::new(),
             open_thought: false,
             thinking_tokens: None,
+            render_options: gemma4::RenderOptions::default(),
         }
+    }
+
+    /// Sets per-model template rendering options read from the loaded model's files
+    /// ([`gemma4::RenderOptions::from_dir`]).
+    pub fn render_options(mut self, options: gemma4::RenderOptions) -> Self {
+        self.render_options = options;
+        self
     }
 
     /// Holds the model's thinking to `tokens` before each answer or tool call: past that its
@@ -136,10 +146,13 @@ impl Format for Gemma4 {
                 Media::Video(_) => Err(Error::Format("Gemma 4 takes no video".into())),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let rendered = gemma4::render_with_spans(&Conversation {
-            add_generation_prompt: true,
-            ..conversation.clone()
-        })
+        let rendered = gemma4::render_with_spans_options(
+            &Conversation {
+                add_generation_prompt: true,
+                ..conversation.clone()
+            },
+            self.render_options,
+        )
         .map_err(|e| Error::Format(e.to_string()))?;
         self.open_thought = rendered.text.ends_with(THOUGHT);
         let rows = images

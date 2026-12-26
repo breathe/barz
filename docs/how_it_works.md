@@ -300,7 +300,16 @@ only what is new. `render` is checked string-exact against the template run by J
 against what LiteRT-LM itself rendered for four conversations (`nix/testdata/qwen4-chat.nix`).
 
 Gemma 4's thinking: the prompt after a tool's result opens the thought channel itself when
-thinking is on, and the format reads what follows as thought.
+thinking is on, and the format reads what follows as thought. Per-model template differences
+are read from the loaded model's `chat_template.jinja` (`gemma4::RenderOptions::from_dir`,
+wired in `Assistant::on_mlx` for MLX folders and never guessed from model size): Gemma 4
+E2B/E4B keep `close_empty_thought = false` (byte-identical to the canonical template), while
+Gemma 4 12B sets `close_empty_thought = true` so `add_generation_prompt` with thinking off
+emits `<|channel>thought\n<channel|>` right after `<|turn>model\n` (matching 12B's own
+template string for string and token for token). Because rendered past assistant turns omit
+empty thinking, `Session` still reuses everything through `<|turn>model\n` (including system,
+tools, images, and the user turn) across turns and re-prefills only the prior assistant turn's
+tokens.
 
 ### Tokenizing
 
