@@ -125,6 +125,60 @@ enum Files {
     }
 }
 
+/// Main-thread state machine for explicit multi-frame `--photo` stepping.
+struct StandInStepper {
+    private(set) var step = 0
+    private(set) var stepping = false
+    private(set) var token = 0
+
+    /// Starts stepping to `step + 1` when idle and another frame exists.
+    mutating func begin(frameCount: Int) -> (targetStep: Int, token: Int)? {
+        let target = step + 1
+        guard !stepping, target < frameCount else { return nil }
+        stepping = true
+        token += 1
+        return (target, token)
+    }
+
+    /// Accepts a `track_frame` update if it is the initial frame (`token == nil`) or matches the
+    /// active step token. Returns false for stale step tokens.
+    mutating func acceptFrame(step: Int, token: Int?) -> Bool {
+        if let token {
+            guard token == self.token else { return false }
+            self.step = step
+            self.stepping = false
+            return true
+        }
+        self.step = step
+        return true
+    }
+
+    /// Completes a queued step, returning an error message when the active step failed or
+    /// returned without delivering a `track_frame` for `targetStep`.
+    mutating func finish(token: Int, targetStep: Int, succeeded: Bool, stopped: Bool, following: Bool) -> String? {
+        guard token == self.token else { return nil }
+        stepping = false
+        guard !stopped, following else { return nil }
+        if !succeeded || step != targetStep {
+            return "Could not track frame \(targetStep + 1)."
+        }
+        return nil
+    }
+
+    /// Resets back to frame 0 and invalidates any in-flight step token.
+    mutating func reset() {
+        token += 1
+        step = 0
+        stepping = false
+    }
+
+    /// Invalidates any in-flight step token without changing `step`.
+    mutating func invalidate() {
+        token += 1
+        stepping = false
+    }
+}
+
 @Observable
 final class AppModel {
     enum Phase: Equatable {
@@ -150,8 +204,9 @@ final class AppModel {
     var photo: CGImage?
     /// Stand-in frame currently shown when `--photo` is active, updated in lockstep with `followed`.
     var standInFrame: CGImage?
-    var standInStep = 0
-    var steppingStandIn = false
+    private var standInStepper = StandInStepper()
+    var standInStep: Int { standInStepper.step }
+    var steppingStandIn: Bool { standInStepper.stepping }
     /// A turn is running.
     var busy = false
     /// Whether the model thinks before it answers, as barz last said.
@@ -167,8 +222,6 @@ final class AppModel {
 
     let camera: Camera
     private let queue = DispatchQueue(label: "barz.assistant")
-    private let deliver: (@escaping () -> Void) -> Void
-    private let standInTracker: ((RGBImage, Int, Int) -> Bool)?
     private var assistant: Assistant?
     /// The photo taken and not yet sent: it goes with the next message.
     private var unsent: RGBImage?
@@ -177,28 +230,9 @@ final class AppModel {
     /// Read and written on `queue`: stand-in frame synchronized with the `track_frame` in flight.
     /// The third field stamps explicit `stepStandInFrame()` calls (nil for initial frame 0).
     private var pendingStandInOnQueue: (CGImage, Int, Int?)?
-    /// Main-thread-only stamp for explicit stand-in steps so a stale callback cannot clear or
-    /// overwrite a newer step after `shutter`, `retake`, or `stopFollowing`.
-    private var standInStepToken = 0
 
-    init(
-        camera: Camera = Camera(),
-        deliver: @escaping (@escaping () -> Void) -> Void = { DispatchQueue.main.async(execute: $0) },
-        standInTracker: ((RGBImage, Int, Int) -> Bool)? = nil
-    ) {
+    init(camera: Camera = Camera()) {
         self.camera = camera
-        self.deliver = deliver
-        self.standInTracker = standInTracker
-    }
-
-    /// Test helper: sets `followingOnQueue` on the assistant queue and waits for it to settle.
-    func setFollowingOnQueueForTest(_ on: Bool) {
-        queue.sync { self.followingOnQueue = on }
-    }
-
-    /// Test helper: waits until all work currently queued on the assistant queue has completed.
-    func flushQueueForTest() {
-        queue.sync {}
     }
 
     var isStandIn: Bool { camera.isStandIn }
@@ -219,10 +253,10 @@ final class AppModel {
         }
         if camera.isStandIn {
             standInFrame = camera.standInFrame(at: 0)?.cgImage
-            standInStep = 0
+            standInStepper.reset()
         } else {
             camera.start { started in
-                self.deliver { if !started { self.chat.append(ChatLine(who: .problem, text: "No camera.")) } }
+                DispatchQueue.main.async { if !started { self.chat.append(ChatLine(who: .problem, text: "No camera.")) } }
             }
         }
         let config = Files.config(record: record)
@@ -231,10 +265,10 @@ final class AppModel {
                 // Told on the assistant's queue; the screen is the main thread's.
                 if event.name == "tracking" { self.followingOnQueue = event.flag("on") ?? false }
                 let standInUpdate = event.name == "track_frame" ? self.pendingStandInOnQueue : nil
-                self.deliver { self.heard(event, standIn: standInUpdate) }
+                DispatchQueue.main.async { self.heard(event, standIn: standInUpdate) }
                 if event.name == "tracking", event.flag("on") == true { self.followNextFrame() }
             }
-            self.deliver {
+            DispatchQueue.main.async {
                 self.assistant = assistant
                 self.working = false
                 if assistant != nil {
@@ -254,8 +288,7 @@ final class AppModel {
         photo = frame.cgImage
         if camera.isStandIn {
             standInFrame = photo
-            standInStep = 0
-            steppingStandIn = false
+            standInStepper.reset()
         }
         boxes = []
         followed = []
@@ -271,8 +304,7 @@ final class AppModel {
         photo = nil
         if camera.isStandIn {
             standInFrame = camera.standInFrame(at: 0)?.cgImage
-            standInStep = 0
-            steppingStandIn = false
+            standInStepper.reset()
         }
         boxes = []
         followed = []
@@ -281,8 +313,7 @@ final class AppModel {
     }
 
     func stopFollowing() {
-        standInStepToken += 1
-        steppingStandIn = false
+        standInStepper.invalidate()
         guard let assistant else { return }
         queue.async { assistant.stopTracking() }
     }
@@ -339,7 +370,7 @@ final class AppModel {
                 let ok = assistant.track(frame)
                 self.pendingStandInOnQueue = nil
                 if !ok, self.camera.isStandIn {
-                    self.deliver {
+                    DispatchQueue.main.async {
                         if self.phase == .following {
                             let message = "Could not track frame 1."
                             self.chat.append(ChatLine(who: .problem, text: message))
@@ -355,50 +386,36 @@ final class AppModel {
     }
 
     /// Explicitly tracks the next frame in a multi-frame `--photo` sequence. All stand-in
-    /// cursor state lives on the main thread, and `standInStep` advances only when tracking
-    /// succeeds and emits `track_frame`; a failed step surfaces an error without skipping.
+    /// cursor state lives on the main thread inside `standInStepper`; `standInStep` advances
+    /// only when tracking succeeds and emits `track_frame`.
     func stepStandInFrame() {
-        let targetStep = standInStep + 1
-        guard phase == .following, !steppingStandIn,
-            let nextImage = camera.standInFrame(at: targetStep),
-            assistant != nil || standInTracker != nil
+        guard phase == .following, let assistant,
+            let nextImage = camera.standInFrame(at: standInStepper.step + 1),
+            let next = standInStepper.begin(frameCount: camera.standInCount)
         else { return }
-        steppingStandIn = true
-        standInStepToken += 1
-        let token = standInStepToken
         queue.async {
             guard self.followingOnQueue else {
-                self.deliver {
-                    self.finishStandInStep(token: token, targetStep: targetStep, succeeded: false, stopped: true)
+                DispatchQueue.main.async {
+                    _ = self.standInStepper.finish(
+                        token: next.token, targetStep: next.targetStep,
+                        succeeded: false, stopped: true, following: self.phase == .following)
                 }
                 return
             }
             if let cg = nextImage.cgImage {
-                self.pendingStandInOnQueue = (cg, targetStep, token)
+                self.pendingStandInOnQueue = (cg, next.targetStep, next.token)
             }
-            let ok: Bool
-            if let tracker = self.standInTracker {
-                ok = tracker(nextImage, targetStep, token)
-            } else if let assistant = self.assistant {
-                ok = assistant.track(nextImage)
-            } else {
-                ok = false
-            }
+            let ok = assistant.track(nextImage)
             self.pendingStandInOnQueue = nil
-            self.deliver {
-                self.finishStandInStep(token: token, targetStep: targetStep, succeeded: ok, stopped: false)
+            DispatchQueue.main.async {
+                if let message = self.standInStepper.finish(
+                    token: next.token, targetStep: next.targetStep,
+                    succeeded: ok, stopped: false, following: self.phase == .following)
+                {
+                    self.chat.append(ChatLine(who: .problem, text: message))
+                    self.activity = "Failed: \(message)"
+                }
             }
-        }
-    }
-
-    private func finishStandInStep(token: Int, targetStep: Int, succeeded: Bool, stopped: Bool) {
-        guard token == standInStepToken else { return }
-        steppingStandIn = false
-        guard !stopped, phase == .following else { return }
-        if !succeeded || standInStep != targetStep {
-            let message = "Could not track frame \(targetStep + 1)."
-            chat.append(ChatLine(who: .problem, text: message))
-            activity = "Failed: \(message)"
         }
     }
 
@@ -466,21 +483,22 @@ final class AppModel {
             if event.flag("on") == true {
                 phase = .following
                 if camera.isStandIn {
-                    standInStep = 0
+                    standInStepper.reset()
                     standInFrame = camera.standInFrame(at: 0)?.cgImage
-                    steppingStandIn = false
                 }
                 activity = "Following \(boxes.count) box\(boxes.count == 1 ? "" : "es"), by \(Int(event.number("keypoints") ?? 0)) points"
             } else {
                 followed = []
-                standInStepToken += 1
-                steppingStandIn = false
+                standInStepper.invalidate()
                 if phase == .following { phase = .photo }
                 activity = "Not following: \(event.string("reason") ?? "stopped")"
             }
         case "track_frame":
             guard phase == .following else { break }
-            if let (_, _, token) = standIn, let token, token != standInStepToken { break }
+            if let (image, step, token) = standIn {
+                guard standInStepper.acceptFrame(step: step, token: token) else { break }
+                standInFrame = image
+            }
             let list = (event.fields["boxes"] as? [[String: Any]]) ?? []
             followed = list.compactMap { box in
                 guard box["found"] as? Bool == true, let corners = box["corners"] as? [[Double]] else { return nil }
@@ -488,11 +506,6 @@ final class AppModel {
                     label: box["label"] as? String ?? "",
                     corners: corners.map { CGPoint(x: $0[0], y: $0[1]) },
                     byItsOwn: box["by"] as? String == "own")
-            }
-            if let (image, step, token) = standIn {
-                standInFrame = image
-                standInStep = step
-                if token != nil { steppingStandIn = false }
             }
             activity = "Following: \(said)"
         case "turn_end":

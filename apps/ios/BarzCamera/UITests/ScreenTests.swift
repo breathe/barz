@@ -1,9 +1,17 @@
-// The screen itself, driven on a phone as a person would: a photo taken with the shutter,
-// requests typed on the keyboard, and a picture of the screen kept at each step, for someone
-// to look at (scripts/ios/app.sh screens). It asserts only that each step could be taken:
-// whether the screen looks right is what the pictures are for.
+// The screen itself, driven as a person would: a photo taken with the shutter, requests
+// typed on the keyboard, and a picture of the screen kept at each step, for someone to look
+// at (scripts/ios/app.sh screens). It asserts that each turn completes with no failure
+// status or `.problem` chat line, that `Following:` never reports `found`, and — when
+// `BARZ_PHOTO` names multiple images — that following starts, every frame `1..N` steps via
+// `Next frame`, the button disables at `N of N`, and accessible `box.followed` pills match
+// the status counts (plus optional `BARZ_EXPECT_STATES` / `BARZ_EXPECT_LABEL`).
 //
-// What to ask comes from the environment, BARZ_ASK, requests separated by "|".
+// Environment:
+// - `BARZ_ASK`: requests separated by `|`.
+// - `BARZ_PHOTO`: file name (or comma-separated list) in Documents standing in for the camera.
+// - `BARZ_EXPECT_STATES`: optional comma-separated per-frame states (`matched`, `estimated`,
+//   `none`) for a known multi-frame fixture.
+// - `BARZ_EXPECT_LABEL`: optional case-insensitive substring expected in box pill labels.
 import XCTest
 
 final class ScreenTests: XCTestCase {
@@ -14,16 +22,28 @@ final class ScreenTests: XCTestCase {
     }
 
     func testASession() {
-        let asked = (ProcessInfo.processInfo.environment["BARZ_ASK"] ?? "Describe this photo in one sentence.")
+        let env = ProcessInfo.processInfo.environment
+        let asked = (env["BARZ_ASK"] ?? "Describe this photo in one sentence.")
             .split(separator: "|").map(String.init)
         // BARZ_PHOTO names an image (or comma-separated list) in Documents to stand in for the camera.
-        let photoRaw = ProcessInfo.processInfo.environment["BARZ_PHOTO"] ?? ""
+        let photoRaw = env["BARZ_PHOTO"] ?? ""
         let photoNames = photoRaw
             .split(separator: ",", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let expectStatesRaw = env["BARZ_EXPECT_STATES"] ?? ""
+        let expectStates = expectStatesRaw
+            .split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+        let expectLabel = (env["BARZ_EXPECT_LABEL"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if !photoRaw.isEmpty {
             app.launchArguments = ["--photo", photoRaw]
+        }
+        if !expectStates.isEmpty {
+            XCTAssertEqual(
+                expectStates.count, photoNames.count,
+                "BARZ_EXPECT_STATES count (\(expectStates.count)) must match BARZ_PHOTO count (\(photoNames.count))")
         }
         app.launch()
 
@@ -54,8 +74,8 @@ final class ScreenTests: XCTestCase {
 
         if photoNames.count > 1 {
             // Explicit multi-frame tracking scenario: require following to start, step through
-            // every frame 1..N, verify synchronized status + accessible box pills, and confirm
-            // the button disables at the final frame.
+            // every frame 1..N, verify synchronized status + exact accessible box pills on every
+            // frame, and confirm the button disables at the final frame.
             let totalFrames = photoNames.count
             let nextFrame = app.buttons["Next frame"]
             XCTAssertTrue(
@@ -64,7 +84,10 @@ final class ScreenTests: XCTestCase {
             waitForValue("1 of \(totalFrames)", on: nextFrame, timeout: 15)
             assertNotFailed()
             let status1 = assertFollowingStatus()
-            assertBoxPillsMatch(status: status1, requireAllVisible: true)
+            assertBoxPillsMatch(
+                status: status1, exactCounts: true, requireAnyBox: true,
+                expectedState: expectStates.isEmpty ? nil : expectStates[0],
+                expectedLabel: expectLabel.isEmpty ? nil : expectLabel)
             keep("frame-1")
 
             for step in 2...totalFrames {
@@ -75,7 +98,10 @@ final class ScreenTests: XCTestCase {
                 waitForValue("\(step) of \(totalFrames)", on: nextFrame, timeout: 15)
                 assertNotFailed()
                 let status = assertFollowingStatus()
-                assertBoxPillsMatch(status: status, requireAllVisible: false)
+                assertBoxPillsMatch(
+                    status: status, exactCounts: true, requireAnyBox: false,
+                    expectedState: expectStates.isEmpty ? nil : expectStates[step - 1],
+                    expectedLabel: expectLabel.isEmpty ? nil : expectLabel)
                 keep("frame-\(step)")
             }
             XCTAssertEqual(nextFrame.value as? String, "\(totalFrames) of \(totalFrames)")
@@ -87,7 +113,10 @@ final class ScreenTests: XCTestCase {
             keep("last")
             if app.buttons["Stop tracking"].exists {
                 let status = assertFollowingStatus()
-                assertBoxPillsMatch(status: status, requireAllVisible: false)
+                assertBoxPillsMatch(
+                    status: status, exactCounts: false, requireAnyBox: false,
+                    expectedState: expectStates.first,
+                    expectedLabel: expectLabel.isEmpty ? nil : expectLabel)
             }
         }
     }
@@ -119,8 +148,11 @@ final class ScreenTests: XCTestCase {
     }
 
     /// Parses `"Following: M of T matched[, E estimated], ..."` and checks accessible `box.followed`
-    /// pills against the matched/estimated counts and VoiceOver labels.
-    private func assertBoxPillsMatch(status: String, requireAllVisible: Bool) {
+    /// pills against the matched/estimated counts, VoiceOver labels, and optional expected state.
+    private func assertBoxPillsMatch(
+        status: String, exactCounts: Bool, requireAnyBox: Bool,
+        expectedState: String?, expectedLabel: String?
+    ) {
         let matchedRegex = try! NSRegularExpression(pattern: #"Following: (\d+) of (\d+) matched"#)
         let fullRange = NSRange(status.startIndex..., in: status)
         guard let m = matchedRegex.firstMatch(in: status, range: fullRange),
@@ -143,25 +175,56 @@ final class ScreenTests: XCTestCase {
         } else {
             estimated = 0
         }
+        if requireAnyBox {
+            XCTAssertGreaterThan(matched + estimated, 0, "expected at least one matched or estimated box in \(status)")
+        }
 
         let pills = app.descendants(matching: .any).matching(identifier: "box.followed").allElementsBoundByIndex
-        var confirmedPills = 0
-        var estimatedPills = 0
+        var confirmedLabels: [String] = []
+        var estimatedLabels: [String] = []
         for pill in pills {
             let label = pill.label.trimmingCharacters(in: .whitespacesAndNewlines)
             XCTAssertFalse(label.isEmpty, "followed box pill had empty accessibility label")
             if label == "estimated" || label.hasSuffix(", estimated") {
-                estimatedPills += 1
+                estimatedLabels.append(label)
             } else {
-                confirmedPills += 1
+                confirmedLabels.append(label)
             }
         }
-        if requireAllVisible || (matched == 0 && estimated == 0) {
-            XCTAssertEqual(confirmedPills, matched, "confirmed box pill count mismatch for \(status)")
-            XCTAssertEqual(estimatedPills, estimated, "estimated box pill count mismatch for \(status)")
+        if exactCounts || (matched == 0 && estimated == 0) {
+            XCTAssertEqual(confirmedLabels.count, matched, "confirmed box pill count mismatch for \(status)")
+            XCTAssertEqual(estimatedLabels.count, estimated, "estimated box pill count mismatch for \(status)")
         } else {
-            XCTAssertLessThanOrEqual(confirmedPills, matched, "too many confirmed box pills for \(status)")
-            XCTAssertLessThanOrEqual(estimatedPills, estimated, "too many estimated box pills for \(status)")
+            XCTAssertLessThanOrEqual(confirmedLabels.count, matched, "too many confirmed box pills for \(status)")
+            XCTAssertLessThanOrEqual(estimatedLabels.count, estimated, "too many estimated box pills for \(status)")
+        }
+
+        if let expectedState {
+            switch expectedState {
+            case "matched":
+                XCTAssertGreaterThan(matched, 0, "expected matched state in \(status)")
+                XCTAssertEqual(confirmedLabels.count, matched, "expected confirmed pills for \(status)")
+                if let expectedLabel {
+                    XCTAssertTrue(
+                        confirmedLabels.contains { $0.localizedCaseInsensitiveContains(expectedLabel) },
+                        "expected confirmed pill containing \(expectedLabel.debugDescription), got \(confirmedLabels)")
+                }
+            case "estimated":
+                XCTAssertEqual(matched, 0, "expected estimated-only state (0 matched) in \(status)")
+                XCTAssertGreaterThan(estimated, 0, "expected estimated state in \(status)")
+                XCTAssertEqual(estimatedLabels.count, estimated, "expected estimated pills for \(status)")
+                if let expectedLabel {
+                    XCTAssertTrue(
+                        estimatedLabels.contains { $0.localizedCaseInsensitiveContains(expectedLabel) },
+                        "expected estimated pill containing \(expectedLabel.debugDescription), got \(estimatedLabels)")
+                }
+            case "none":
+                XCTAssertEqual(matched, 0, "expected none state (0 matched) in \(status)")
+                XCTAssertEqual(estimated, 0, "expected none state (0 estimated) in \(status)")
+                XCTAssertTrue(pills.isEmpty, "expected zero pills for none state, got \(pills.count)")
+            default:
+                XCTFail("unknown BARZ_EXPECT_STATES entry: \(expectedState)")
+            }
         }
     }
 

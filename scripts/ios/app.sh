@@ -101,7 +101,10 @@ screens)
   result="$derived/screens.xcresult"
   rm -rf "$result"
   failed=0
-  x TEST_RUNNER_BARZ_ASK="$ask" TEST_RUNNER_BARZ_PHOTO="${BARZ_PHOTO:-}" /usr/bin/xcodebuild test -project "$app/BarzCamera.xcodeproj" -scheme BarzCamera \
+  x TEST_RUNNER_BARZ_ASK="$ask" TEST_RUNNER_BARZ_PHOTO="${BARZ_PHOTO:-}" \
+    TEST_RUNNER_BARZ_EXPECT_STATES="${BARZ_EXPECT_STATES:-}" \
+    TEST_RUNNER_BARZ_EXPECT_LABEL="${BARZ_EXPECT_LABEL:-}" \
+    /usr/bin/xcodebuild test -project "$app/BarzCamera.xcodeproj" -scheme BarzCamera \
     -configuration Debug -destination "id=$dev" -derivedDataPath "$derived" -resultBundlePath "$result" \
     -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" -quiet || failed=1
   # The pictures taken before a failure are what explains it.

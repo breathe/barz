@@ -378,143 +378,69 @@ final class SelfTest {
                 return "standIn: failed fixture did not fail AppModel cleanly"
             }
 
-            // Deterministic delivery queue for testing real AppModel.stepStandInFrame() without
-            // deadlocking whether verifyTrackFramePresentation runs on main or background thread.
-            let deliveryLock = NSLock()
-            var deliveries: [() -> Void] = []
-            let enqueueDelivery: (@escaping () -> Void) -> Void = { block in
-                deliveryLock.lock()
-                deliveries.append(block)
-                deliveryLock.unlock()
+            // Direct synchronous checks of StandInStepper (no test hooks in AppModel):
+            var stepper = StandInStepper()
+            // 7a: failed step returns an error without advancing `step`.
+            guard let sFail = stepper.begin(frameCount: 2), sFail.targetStep == 1, stepper.stepping else {
+                return "stepper: failed to begin step 1"
             }
-            func drainDeliveries() {
-                while true {
-                    deliveryLock.lock()
-                    let batch = deliveries
-                    deliveries.removeAll()
-                    deliveryLock.unlock()
-                    if batch.isEmpty { break }
-                    for work in batch { work() }
-                }
+            guard stepper.begin(frameCount: 2) == nil else {
+                return "stepper: allowed overlapping begin while stepping"
             }
+            guard let err1 = stepper.finish(
+                token: sFail.token, targetStep: sFail.targetStep, succeeded: false, stopped: false, following: true),
+                err1.contains("frame 2"), stepper.step == 0, !stepper.stepping
+            else { return "stepper: failed step did not preserve cursor and report error" }
 
-            // Failed step test: assistant.track returning false (or true without track_frame) must
-            // surface a problem without advancing standInStep or skipping the image, and retry works.
-            var trackerMode = 0  // 0 = return false, 1 = return true without event, 2 = emit event + return true
+            // 7b: succeeded == true without an accepted track_frame also reports an error without skipping.
+            guard let sDrop = stepper.begin(frameCount: 2), sDrop.targetStep == 1 else {
+                return "stepper: failed to begin retry after failed step"
+            }
+            guard let err2 = stepper.finish(
+                token: sDrop.token, targetStep: sDrop.targetStep, succeeded: true, stopped: false, following: true),
+                err2.contains("frame 2"), stepper.step == 0, !stepper.stepping
+            else { return "stepper: silent-drop step did not preserve cursor and report error" }
+
+            // 7c: retry succeeds -> accepts frame, advances to final frame, refuses further begin.
+            guard let sOk = stepper.begin(frameCount: 2), sOk.targetStep == 1 else {
+                return "stepper: failed to begin third attempt"
+            }
+            guard stepper.acceptFrame(step: sOk.targetStep, token: sOk.token),
+                stepper.step == 1, !stepper.stepping,
+                stepper.finish(
+                    token: sOk.token, targetStep: sOk.targetStep, succeeded: true, stopped: false, following: true) == nil,
+                stepper.begin(frameCount: 2) == nil
+            else { return "stepper: retry did not advance cleanly to final frame" }
+
+            // 7d: stale frame or finish arriving after reset + new begin is ignored without clearing new step.
+            stepper.reset()
+            guard let sOld = stepper.begin(frameCount: 2) else { return "stepper: reset begin failed" }
+            stepper.reset()
+            guard let sNew = stepper.begin(frameCount: 2), sNew.token != sOld.token else {
+                return "stepper: new begin after reset failed"
+            }
+            guard !stepper.acceptFrame(step: 1, token: sOld.token),
+                stepper.finish(token: sOld.token, targetStep: 1, succeeded: false, stopped: false, following: true) == nil,
+                stepper.stepping, stepper.step == 0
+            else { return "stepper: stale callbacks corrupted in-flight step" }
+            guard stepper.acceptFrame(step: 1, token: sNew.token),
+                stepper.finish(token: sNew.token, targetStep: 1, succeeded: true, stopped: false, following: true) == nil,
+                !stepper.stepping, stepper.step == 1
+            else { return "stepper: active step did not finish after stale callbacks" }
+
+            // 7e: AppModel synchronized track_frame update and late-event rejection after retake().
+            let syncModel = AppModel(camera: cam)
+            syncModel.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
             guard let cgB = two[1].cgImage else { return "standIn: cgImage nil" }
-            var stepModelRef: AppModel?
-            let stepModel = AppModel(
-                camera: cam,
-                deliver: enqueueDelivery,
-                standInTracker: { img, step, token in
-                    guard img.rgb.first == 210, step == 1 else { return false }
-                    switch trackerMode {
-                    case 0: return false
-                    case 1: return true
-                    default:
-                        enqueueDelivery { stepModelRef?.heard(evWhole, standIn: (cgB, step, token)) }
-                        return true
-                    }
-                })
-            stepModelRef = stepModel
-            stepModel.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
-            stepModel.setFollowingOnQueueForTest(true)
-
-            // 7a: track() returns false -> cursor stays at 0, Next frame stays available, problem surfaced.
-            trackerMode = 0
-            stepModel.stepStandInFrame()
-            stepModel.flushQueueForTest()
-            drainDeliveries()
-            guard stepModel.standInStep == 0, !stepModel.steppingStandIn, stepModel.hasMoreStandInFrames,
-                stepModel.chat.last?.who == .problem, stepModel.activity.hasPrefix("Failed:")
-            else { return "standIn: failed step did not preserve cursor and surface error" }
-
-            // 7b: track() returns true without emitting track_frame -> also treated as failure, no skip.
-            let prevProblems = stepModel.chat.filter { $0.who == .problem }.count
-            trackerMode = 1
-            stepModel.stepStandInFrame()
-            stepModel.flushQueueForTest()
-            drainDeliveries()
-            guard stepModel.standInStep == 0, !stepModel.steppingStandIn, stepModel.hasMoreStandInFrames,
-                stepModel.chat.filter({ $0.who == .problem }).count == prevProblems + 1,
-                stepModel.activity.hasPrefix("Failed:")
-            else { return "standIn: silent-drop step did not preserve cursor and surface error" }
-
-            // 7c: retry succeeds -> advances atomically to step 1 and disables Next frame at end.
-            trackerMode = 2
-            stepModel.stepStandInFrame()
-            stepModel.flushQueueForTest()
-            drainDeliveries()
-            guard stepModel.standInStep == 1, stepModel.standInFrame != nil, !stepModel.steppingStandIn,
-                !stepModel.hasMoreStandInFrames,
-                stepModel.followed.count == 1, stepModel.followed[0].style == .estimated
-            else { return "standIn: retry after failed step did not advance cleanly" }
-
-            // 7d: Interleaving test — step 1 blocks on queue, retake() resets to frame 0, a new
-            // tracking session starts step 2; releasing step 1 and draining its stale callbacks
-            // must NOT clear step 2's steppingStandIn, advance standInStep, or surface an error.
-            let step1Entered = DispatchSemaphore(value: 0)
-            let step1Release = DispatchSemaphore(value: 0)
-            let step2Entered = DispatchSemaphore(value: 0)
-            let step2Release = DispatchSemaphore(value: 0)
-            var callCount = 0
-            var raceModelRef: AppModel?
-            let raceModel = AppModel(
-                camera: cam,
-                deliver: enqueueDelivery,
-                standInTracker: { _, step, token in
-                    callCount += 1
-                    if callCount == 1 {
-                        step1Entered.signal()
-                        step1Release.wait()
-                        // Emit a stale track_frame AND return false to exercise both stale paths.
-                        enqueueDelivery { raceModelRef?.heard(evWhole, standIn: (cgB, step, token)) }
-                        return false
-                    } else {
-                        step2Entered.signal()
-                        step2Release.wait()
-                        enqueueDelivery { raceModelRef?.heard(evOwn1, standIn: (cgB, step, token)) }
-                        return true
-                    }
-                })
-            raceModelRef = raceModel
-            raceModel.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
-            raceModel.setFollowingOnQueueForTest(true)
-            raceModel.stepStandInFrame()  // step 1
-            guard step1Entered.wait(timeout: .now() + 5) == .success else {
-                return "standIn race: step 1 never entered tracker"
+            syncModel.heard(evWhole, standIn: (cgB, 1, nil))
+            guard syncModel.standInStep == 1, syncModel.standInFrame != nil,
+                syncModel.followed.count == 1, syncModel.followed[0].style == .estimated
+            else { return "standIn: AppModel synchronized track_frame update failed" }
+            syncModel.retake()
+            syncModel.heard(evWhole, standIn: (cgB, 1, nil))
+            guard syncModel.phase == .live, syncModel.standInStep == 0, syncModel.followed.isEmpty else {
+                return "standIn: late track_frame after retake overwrote reset state"
             }
-
-            // Reset while step 1 is in flight, then start a new tracking session and step 2.
-            raceModel.retake()
-            raceModel.heard(syntheticEvent(seq: 2, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
-            raceModel.stepStandInFrame()  // step 2 (queued behind step 1 on serial queue)
-            guard raceModel.steppingStandIn, raceModel.standInStep == 0 else {
-                return "standIn race: step 2 did not arm cleanly"
-            }
-
-            // Release step 1 and wait until step 2 starts (guaranteeing step 1's callbacks are queued).
-            step1Release.signal()
-            guard step2Entered.wait(timeout: .now() + 5) == .success else {
-                return "standIn race: step 2 never entered tracker"
-            }
-            // Drain step 1's stale heard() and finishStandInStep() while step 2 is still in flight!
-            drainDeliveries()
-            guard raceModel.steppingStandIn, raceModel.standInStep == 0, raceModel.followed.isEmpty,
-                raceModel.chat.filter({ $0.who == .problem }).isEmpty
-            else {
-                step2Release.signal()
-                return "standIn race: stale step 1 callback corrupted in-flight step 2"
-            }
-
-            // Now release step 2 and verify it completes cleanly.
-            step2Release.signal()
-            raceModel.flushQueueForTest()
-            drainDeliveries()
-            guard !raceModel.steppingStandIn, raceModel.standInStep == 1,
-                raceModel.followed.count == 1, raceModel.followed[0].style == .confirmed,
-                raceModel.chat.filter({ $0.who == .problem }).isEmpty
-            else { return "standIn race: step 2 did not finish cleanly after stale step 1" }
         } catch {
             return "standIn test: \(error)"
         }

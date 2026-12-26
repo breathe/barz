@@ -852,13 +852,14 @@ sends each request given, verifies zero error banners or `.problem` chat lines, 
 a picture of the screen at each step for someone to look at. When `BARZ_PHOTO` names multiple
 images, it requires following to start, steps through every frame `1..N` via `Next frame`
 (asserting each `n of N` transition, final disabled state, `Following:` status without `found`,
-and accessible `box.followed` pill labels/counts); general single-image or live prompts stay
-supported. With `BARZ_PHOTO` (`--photo IMAGE[,IMAGE...]`), the app runs completely camera-free
-(bypassing camera permission and the capture session, failing clearly if any file is unreadable,
-rendering the stand-in pixels synchronized with each `track_frame`, keeping the step cursor on
-the main thread and advancing only when a step succeeds, and surfacing a `.problem` error on a
-failed step without skipping); box pills carry VoiceOver labels (`<label>` or `<label>,
-estimated`).
+exact accessible `box.followed` pill counts/labels on every frame, and optional
+`BARZ_EXPECT_STATES` / `BARZ_EXPECT_LABEL` fixture expectations); general single-image or live
+prompts stay supported. With `BARZ_PHOTO` (`--photo IMAGE[,IMAGE...]`), the app runs completely
+camera-free (bypassing camera permission and the capture session, failing clearly if any file
+is unreadable, rendering the stand-in pixels synchronized with each `track_frame`, keeping the
+step cursor in `StandInStepper` on the main thread and advancing only when a step succeeds, and
+surfacing a `.problem` error on a failed step without skipping); box pills carry VoiceOver
+labels (`<label>` or `<label>, estimated`).
 
 ### The Mac mirror app
 
