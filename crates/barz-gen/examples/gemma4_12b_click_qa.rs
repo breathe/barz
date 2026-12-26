@@ -182,6 +182,7 @@ fn main() {
 
     barz_mlx::reset_peak_memory();
     let t_load = Instant::now();
+    let render_options = gemma4::RenderOptions::from_dir(&model_dir).unwrap();
     let tokenizer = Tokenizer::from_hf_json(&fs::read(model_dir.join("tokenizer.json")).unwrap()).unwrap();
     let mut vision = Gemma4MlxVision::load(&model_dir, Device::Gpu, Weights::Stored).unwrap();
     let lm = Gemma4Mlx::load(
@@ -197,7 +198,8 @@ fn main() {
     let active_after_load = barz_mlx::active_memory() as f64 / (1024.0 * 1024.0);
     let peak_after_load = barz_mlx::peak_memory() as f64 / (1024.0 * 1024.0);
     println!(
-        "Loaded 12B 8-bit in {load_ms:.1} ms | MLX active={active_after_load:.1} MiB, peak={peak_after_load:.1} MiB | budget={budget}, dino_input_size={dino_size}"
+        "Loaded 12B 8-bit in {load_ms:.1} ms | MLX active={active_after_load:.1} MiB, peak={peak_after_load:.1} MiB | budget={budget}, dino_input_size={dino_size}, close_empty_thought={}",
+        render_options.close_empty_thought
     );
 
     let mut session = Session::new(lm).unwrap();
@@ -250,11 +252,14 @@ fn main() {
         let t1 = Instant::now();
         let mut msg = Message::text(Role::User, "");
         msg.content = Content::Parts(vec![Part::Image, Part::Text(prompt_text.into())]);
-        let rendered = gemma4::render(&Conversation {
-            messages: vec![msg],
-            add_generation_prompt: true,
-            ..Conversation::default()
-        })
+        let rendered = gemma4::render_with_options(
+            &Conversation {
+                messages: vec![msg],
+                add_generation_prompt: true,
+                ..Conversation::default()
+            },
+            render_options,
+        )
         .unwrap();
         let prompt = gemma4::expand_images(&tokenizer.encode(&rendered), &[rows]).unwrap();
         // Stateless single-turn description: clear KV cache before and after.

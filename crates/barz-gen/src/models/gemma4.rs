@@ -38,6 +38,7 @@ use crate::models::py;
 use crate::tokenizer::{TokenId, Tokenizer};
 use serde_json::{Map, Value};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
 /// The string quote of Gemma 4's tool syntax.
@@ -173,17 +174,85 @@ impl Rendered {
     }
 }
 
-/// Writes `conversation` in Gemma 4's chat format, `<bos>` first.
+/// Per-model rendering differences read from a Gemma 4 model's own `chat_template.jinja`
+/// (or `tokenizer_config.json`), never guessed from model size.
+///
+/// The default matches Gemma 4 E2B/E4B's canonical template (`close_empty_thought: false`);
+/// Gemma 4 12B's `chat_template.jinja` emits `<|channel>thought\n<channel|>` right after
+/// `<|turn>model\n` when `add_generation_prompt && !enable_thinking`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderOptions {
+    /// Emit `<|channel>thought\n<channel|>` immediately after `<|turn>model\n` when
+    /// `add_generation_prompt` is true and `enable_thinking` is false.
+    pub close_empty_thought: bool,
+}
+
+impl RenderOptions {
+    /// Reads the rendering options from a Gemma 4 Jinja chat template string.
+    pub fn from_template(template: &str) -> Result<Self, Error> {
+        let Some(pos) = template.rfind("add_generation_prompt") else {
+            return Err(Error(
+                "chat template does not contain an `add_generation_prompt` section".into(),
+            ));
+        };
+        let tail = &template[pos..];
+        if !tail.contains("<|turn>model") {
+            return Err(Error(
+                "chat template's `add_generation_prompt` section does not open `<|turn>model`".into(),
+            ));
+        }
+        let has_empty_thought_header =
+            tail.contains("<|channel>thought\\n<channel|>") || tail.contains("<|channel>thought\n<channel|>");
+        let close_empty_thought = tail.contains("not enable_thinking") && has_empty_thought_header;
+        Ok(RenderOptions { close_empty_thought })
+    }
+
+    /// Reads the rendering options from a Hugging Face / MLX model directory's
+    /// `chat_template.jinja` (falling back to `tokenizer_config.json`'s `chat_template`).
+    pub fn from_dir(dir: &Path) -> Result<Self, Error> {
+        let jinja = dir.join("chat_template.jinja");
+        if jinja.is_file() {
+            let text = std::fs::read_to_string(&jinja).map_err(|e| Error(format!("{}: {e}", jinja.display())))?;
+            return Self::from_template(&text);
+        }
+        let tok_cfg = dir.join("tokenizer_config.json");
+        if tok_cfg.is_file() {
+            let text = std::fs::read_to_string(&tok_cfg).map_err(|e| Error(format!("{}: {e}", tok_cfg.display())))?;
+            let json: Value = serde_json::from_str(&text).map_err(|e| Error(format!("{}: {e}", tok_cfg.display())))?;
+            if let Some(template) = json.get("chat_template").and_then(Value::as_str) {
+                return Self::from_template(template);
+            }
+        }
+        Err(Error(format!(
+            "{}: neither chat_template.jinja nor tokenizer_config.json chat_template found",
+            dir.display()
+        )))
+    }
+}
+
+/// Writes `conversation` in Gemma 4's chat format, `<bos>` first, with default (E2B/E4B)
+/// template options.
 pub fn render(conversation: &Conversation) -> Result<String, Error> {
-    render_with_spans(conversation).map(|r| r.text)
+    render_with_options(conversation, RenderOptions::default())
+}
+
+/// Writes `conversation` in Gemma 4's chat format, `<bos>` first, using `options` read from
+/// the loaded model's chat template ([`RenderOptions::from_dir`]).
+pub fn render_with_options(conversation: &Conversation, options: RenderOptions) -> Result<String, Error> {
+    render_with_spans_options(conversation, options).map(|r| r.text)
 }
 
 /// Writes `conversation` in Gemma 4's chat format together with the byte spans of untrusted
-/// content for [`Tokenizer::encode_with_plain_spans`].
+/// content for [`Tokenizer::encode_with_plain_spans`], with default (E2B/E4B) template options.
 ///
 /// System/developer prose and tool declarations remain outside `plain_spans` (trusted); an
 /// application that pastes untrusted text into its system prompt gets no protection there.
 pub fn render_with_spans(conversation: &Conversation) -> Result<Rendered, Error> {
+    render_with_spans_options(conversation, RenderOptions::default())
+}
+
+/// [`render_with_spans`] with explicit [`RenderOptions`] read from the loaded model's template.
+pub fn render_with_spans_options(conversation: &Conversation, options: RenderOptions) -> Result<Rendered, Error> {
     let Conversation {
         messages,
         tools,
@@ -381,18 +450,32 @@ pub fn render_with_spans(conversation: &Conversation) -> Result<Rendered, Error>
         match prev_type {
             Some("tool_response") if *enable_thinking => out.push_trusted("<|channel>thought\n"),
             Some("tool_response" | "tool_call") => {}
-            _ => out.push_trusted("<|turn>model\n"),
+            _ => {
+                out.push_trusted("<|turn>model\n");
+                if options.close_empty_thought && !*enable_thinking {
+                    out.push_trusted("<|channel>thought\n<channel|>");
+                }
+            }
         }
     }
     Ok(out)
 }
 
 /// Renders and tokenizes `conversation` with Gemma 4's control and media pieces blocked
-/// inside untrusted content spans ([`render_with_spans`]).
+/// inside untrusted content spans ([`render_with_spans`]), with default (E2B/E4B) options.
 ///
 /// System/developer text and tool declarations stay outside `plain_spans` (trusted).
 pub fn prompt(conversation: &Conversation, tokenizer: &Tokenizer) -> Result<Vec<TokenId>, Error> {
-    let rendered = render_with_spans(conversation)?;
+    prompt_with_options(conversation, tokenizer, RenderOptions::default())
+}
+
+/// [`prompt`] with explicit [`RenderOptions`] read from the loaded model's chat template.
+pub fn prompt_with_options(
+    conversation: &Conversation,
+    tokenizer: &Tokenizer,
+    options: RenderOptions,
+) -> Result<Vec<TokenId>, Error> {
+    let rendered = render_with_spans_options(conversation, options)?;
     Ok(tokenizer.encode_with_plain_spans(&rendered.text, &rendered.plain_spans, CONTROL_PIECES))
 }
 
@@ -1004,5 +1087,57 @@ mod tests {
         // A literal image placeholder inside an ephemeral passage produces an unmatched
         // IMAGE token, which expand_images refuses.
         assert!(expand_images(&[IMAGE], &[]).is_err());
+    }
+
+    #[test]
+    fn render_options_detects_e2b_vs_12b_template_and_renders_empty_thought_header() {
+        let e2b_tail = r#"
+{%- if add_generation_prompt -%}
+    {%- if ns.prev_message_type != 'tool_response' and ns.prev_message_type != 'tool_call' -%}
+        {{- '<|turn>model\n' -}}
+    {%- elif ns.prev_message_type == 'tool_response' and enable_thinking -%}
+        {{- '<|channel>thought\n' -}}
+    {%- endif -%}
+{%- endif -%}"#;
+        let g12b_tail = r#"
+{%- if add_generation_prompt -%}
+    {%- if ns.prev_message_type != 'tool_response' and ns.prev_message_type != 'tool_call' -%}
+        {{- '<|turn>model\n' -}}
+        {%- if not enable_thinking -%}
+            {{- '<|channel>thought\n<channel|>' -}}
+        {%- endif -%}
+    {%- elif ns.prev_message_type == 'tool_response' and enable_thinking -%}
+        {{- '<|channel>thought\n' -}}
+    {%- endif -%}
+{%- endif -%}"#;
+
+        let e2b = RenderOptions::from_template(e2b_tail).unwrap();
+        let g12b = RenderOptions::from_template(g12b_tail).unwrap();
+        assert!(!e2b.close_empty_thought);
+        assert!(g12b.close_empty_thought);
+        assert!(RenderOptions::from_template("not a gemma template").is_err());
+
+        let base = Conversation {
+            messages: vec![Message::text(Role::User, "Hello")],
+            add_generation_prompt: true,
+            ..Conversation::default()
+        };
+        assert_eq!(
+            render_with_options(&base, e2b).unwrap(),
+            "<bos><|turn>user\nHello<turn|>\n<|turn>model\n"
+        );
+        assert_eq!(
+            render_with_options(&base, g12b).unwrap(),
+            "<bos><|turn>user\nHello<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+        );
+        // With thinking enabled, both emit `<|turn>model\n` without `<channel|>`.
+        let thinking = Conversation {
+            enable_thinking: true,
+            ..base
+        };
+        assert_eq!(
+            render_with_options(&thinking, g12b).unwrap(),
+            render_with_options(&thinking, e2b).unwrap()
+        );
     }
 }
