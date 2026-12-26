@@ -122,7 +122,7 @@ impl DescribeModelKind {
         match self {
             DescribeModelKind::Off => 0,
             DescribeModelKind::Qwen4Mlx4Bit => 22,
-            DescribeModelKind::Gemma412BMlx8Bit => 12,
+            DescribeModelKind::Gemma412BMlx8Bit => 13,
         }
     }
 
@@ -203,7 +203,7 @@ pub fn validate_weights_dir(kind: DescribeModelKind, dir: &Path) -> Result<(), S
                 Some(8) => {}
                 None => {
                     return Err(
-                        "folder holds unquantized Gemma 4 12B weights (~24 GB BF16); choose the 8-bit MLX conversion (~12 GB) instead".into(),
+                        "folder holds unquantized Gemma 4 12B weights (~24 GB BF16); choose the 8-bit MLX conversion (~13 GB) instead".into(),
                     );
                 }
                 Some(other) => {
@@ -1039,7 +1039,7 @@ mod tests {
         );
         assert_eq!(DescribeModelKind::from_u32(99), None);
         assert_eq!(DescribeModelKind::Qwen4Mlx4Bit.estimated_memory_gb(), 22);
-        assert_eq!(DescribeModelKind::Gemma412BMlx8Bit.estimated_memory_gb(), 12);
+        assert_eq!(DescribeModelKind::Gemma412BMlx8Bit.estimated_memory_gb(), 13);
     }
 
     #[test]
