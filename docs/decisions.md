@@ -1757,6 +1757,79 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `BarzMirror --selftest --weights DINOV3_DIR --chat-weights E2B_DIR --qwen4-weights QWEN4_DIR --gemma4-12b-weights GEMMA12B_DIR --images coffee.png,text.png --duration 2 --click 0.50,0.50`,
   `BarzMirror --selftest --weights DINOV3_DIR --gemma4-12b-weights GEMMA12B_DIR --qwen4-weights QWEN4_DIR --click-eval-manifest MANIFEST --click-eval-frames FRAMES_DIR`,
   and `BARZ_GPU_REQUIRED=1 BARZ_DATA_REQUIRED=1 cargo nextest run -p barz-gen --features mlx --test gemma4_mlx`.
+- **2026-12-26 — Strict LiftFeat matching stays in `barz-camera` (`0.80 / 6 px / 6`); a guarded
+  Stage-2 loose `By::Own` fallback missed the pre-registered held-out cross-scene ship bar.**
+  - **Held-out verdict (`FAIL`, single run on 52 fresh DAVIS 2017 `train` clips, 504 absent
+    object-frames, 260 unique cross-scene pairs; `By::Whole` kept strictly at `0.80 / 6 px / 6`
+    as control):** the frozen Stage-2 candidate (`min_similarity = 0.80`, `min_margin = 0.03`,
+    `inlier_pixels = 24.0`, `min_inliers = 4`, plus 2-point baseline, final-inlier spread, and
+    final-inlier median residual guards recomputed on the refined transform) **missed Criterion 4
+    (cross-scene negatives)**: `By::Own` false locks rose from `2/260` (`0.77%`, 95% CI
+    `[0.00%, 1.92%]`) to **`6/260` (`2.31%`, `[0.77%, 4.23%]`)**, exceeding the `<= 1.0%` limit,
+    and combined `Own -> Whole` false locks rose from `33/260` (`12.69%`, `[8.85%, 16.92%]`) to
+    **`37/260` (`14.23%`, `[10.00%, 18.46%]`)**, a **`+1.54 pp`** rise exceeding `<= +1.0 pp`.
+    (On the 30 already-seen `val` clips' 150 cross-scene pairs, the same pattern appeared:
+    `By::Own` `0/150 -> 3/150` (`2.00%`), combined `31/150 (20.67%) -> 33/150 (22.00%)`,
+    `+1.33 pp`.) Per the pre-registered protocol, no second tuning pass was run on the 52
+    held-out clips, no loose matching code enters `barz-track` or `barz-camera`, and the
+    evaluated candidate lives privately in `crates/barz-track/examples/camera_track_eval.rs`.
+  - **Other held-out criteria (passed, modest gain):**
+    - **Accuracy:** equal-weighted clip `meanIoU` rose `0.3885 -> 0.4065` (**`+0.0180`**, 95%
+      paired clip bootstrap CI `[+0.0088, +0.0308]`) and `Succ@0.5` rose `41.6% -> 43.9%`
+      (**`+2.3 pp`**, `[+1.0, +4.1]`), with `By::Own` share rising `49.2% -> 57.5%` and
+      `By::Whole` falling `47.7% -> 39.6%` (`692` `By::Whole` frames replaced, `165` of which
+      were already `>= 0.5` IoU under `By::Whole`, net `dIoU_sum = +125.54`; on `1,727` weak
+      strict `By::Own` frames with `6..=11` inliers, a loose-only fit would have improved IoU by
+      `> 0.05` on `352`). On already-seen `val` (30 clips), `meanIoU` rose `0.3912 -> 0.4000`
+      (`+0.0087 [+0.0031, +0.0157]`) and `Succ@0.5` `43.0% -> 44.2%` (`+1.1 pp [+0.4, +2.1]`).
+      Roughly 1 extra passing frame in 43 is modest and unlikely to be noticeable in handheld
+      use.
+    - **Absent object-frames (`504` frames across 15 clips with exits):** combined false locks
+      stayed `391/504 -> 391/504` (`77.6% -> 77.6%`, `+0.00 pp`, max streak `57 <= 57`), **but
+      the rise in `By::Own` absent false locks (`36 -> 45` frames, `7.1% -> 8.9%`: `color-run`
+      `17 -> 21`, `dogs-scale` `11 -> 16` with `Own` streak `4 -> 5`) is hidden in the combined
+      figure** because strict `By::Whole` already falsely locked on those same frames
+      (`355 -> 346` frames, `70.4% -> 68.7%`).
+    - **Rigid non-regression & testdata drift:** held-out rigid subset (`boat`, `bus`,
+      `tractor-sand`, `train`, `tuk-tuk`) meanIoU delta was `+0.0063` (`>= -0.005`; worst
+      `tuk-tuk -0.0003`); `val` `blackswan` and `goat` were `+0.0000`; `BARZ_LIFTFEAT_TESTDATA`
+      (`ref/live`, 3 boxes) had `0.0000 px` max corner drift on all 3 boxes.
+    - **Timing (M5 Max CPU, `1024×1024×64`, `n = 40`, `BarzMirror` closed):** production
+      `matches()` `p50 4.51 / p95 4.58 ms` (untouched), `matches_scored(sim > 0.80)`
+      `4.96 / 5.00 ms`; `follow` 1 box `4.78/4.83 -> 5.22/5.29 ms` (`+0.45 / +0.46 ms`),
+      4 fallback boxes `4.78/4.84 -> 5.22/5.28 ms` (`+0.44 / +0.44 ms`, `< 1.0 ms` limit).
+      iPhone `match_ms` was not measured because the candidate missed the ship bar.
+  - **Tuning ablation (8 DAVIS 2017 `train` clips: `bear`, `bmx-bumps`, `car-turn`,
+    `classic-car`, `dog-agility`, `longboard`, `mallard-water`, `scooter-board`; 120 absent
+    object-frames, 56 unique cross-scene pairs):**
+
+    | variant (`min_inliers = 4` on all loose rows) | `meanIoU` (`Δ`) | `Succ@0.5` (`Δ`) | `Own / Wh` | `Abs C / O / W` (`stk`) | `XScene C / O / W` (of 56) |
+    |---|---:|---:|---:|---|---|
+    | `Strict (0.80 / 6 px / 6)` | `0.3354` (`+0.0000`) | `37.2%` (`+0.0 pp`) | `39.9 / 41.4%` | `65.0 / 0.0 / 65.0%` (`15/0/15`) | `6 / 0 / 6` (`10.71%`) |
+    | `Anchor: sim=0.60, rel 0.10 [10..24], core-3` | `0.3891` (`+0.0537`) | `42.7%` (`+5.6 pp`) | `65.3 / 24.6%` | `81.7 / 32.5 / 49.2%` (`15/7/15`) | `38 / 37 / 6` (`67.86%`) |
+    | `- baseline` | `0.3889` (`+0.0535`) | `42.7%` (`+5.6 pp`) | `65.2 / 24.6%` | `81.7 / 32.5 / 49.2%` (`15/7/15`) | `38 / 37 / 6` (`67.86%`) |
+    | `- spread` | `0.3891` (`+0.0537`) | `42.7%` (`+5.6 pp`) | `65.3 / 24.6%` | `81.7 / 32.5 / 49.2%` (`15/7/15`) | `38 / 37 / 6` (`67.86%`) |
+    | `- residual` | `0.4064` (`+0.0710`) | `44.8%` (`+7.7 pp`) | `72.9 / 19.9%` | `83.3 / 35.8 / 47.5%` (`15/9/15`) | `49 / 49 / 4` (`87.50%`) |
+    | `+ min_mean_sim (0.68)` | `0.3891` (`+0.0537`) | `42.7%` (`+5.6 pp`) | `65.3 / 24.6%` | `81.7 / 32.5 / 49.2%` (`15/7/15`) | `38 / 37 / 6` (`67.86%`) |
+    | `+ min_inlier_frac (0.15)` | `0.3829` (`+0.0475`) | `42.1%` (`+4.9 pp`) | `62.6 / 25.3%` | `81.7 / 32.5 / 49.2%` (`15/7/15`) | `34 / 33 / 6` (`60.71%`) |
+    | `+ demote_to_whole (8 px)` | `0.3891` (`+0.0537`) | `42.7%` (`+5.6 pp`) | `65.2 / 24.7%` | `81.7 / 32.5 / 49.2%` (`15/7/15`) | `38 / 37 / 6` (`67.86%`) |
+    | `+ scale [0.45..2.25] + rot 75°` | `0.3900` (`+0.0546`) | `42.8%` (`+5.6 pp`) | `65.8 / 24.6%` | `80.8 / 30.0 / 50.8%` (`15/8/15`) | `39 / 38 / 6` (`69.64%`) |
+    | `+ min_margin (0.03)` | `0.3525` (`+0.0171`) | `39.1%` (`+1.9 pp`) | `45.5 / 37.3%` | `65.0 / 0.0 / 65.0%` (`15/0/15`) | `9 / 3 / 6` (`16.07%`) |
+    | `+ min_margin (0.05)` | `0.3436` (`+0.0082`) | `38.2%` (`+1.0 pp`) | `42.0 / 39.6%` | `65.0 / 0.0 / 65.0%` (`15/0/15`) | `6 / 0 / 6` (`10.71%`) |
+    | `Frozen: sim=0.80, fix 24 px, m=0.03, core-3` | `0.3474` (`+0.0120`) | `39.0%` (`+1.8 pp`) | `44.1 / 37.6%` | `65.0 / 0.0 / 65.0%` (`15/0/15`) | `6 / 0 / 6` (`10.71%`) |
+
+    Lowering LiftFeat's cosine threshold to `0.60` floods unrelated pairs with false matches
+    (`37/56` cross-scene `Own` even with core-3 guards; dropping the residual check pushes it
+    to `49/56`); only the runner-up uniqueness margin (`min_margin`) and keeping `sim > 0.80`
+    suppressed cross-scene `Own` on `tune`, and even that rose to `6/260` (`2.31%`) on held-out.
+  - **Dataset caveat:** DAVIS 2017 consists of short film-like clips with edited framing and
+    camera choreography, not a handheld phone following a user-chosen object.
+  Measured at the commit adding this entry (`git log -S 'Strict LiftFeat matching stays in' -- docs/decisions.md`)
+  on the M5 Max Mac, idle (`BarzMirror` closed): `python3 scripts/track/prepare_camera_eval.py
+  --davis-dir DAVIS --split tune|heldout|val --out DIR`, then
+  `cargo run --release -p barz-track --features litert --example camera_track_eval -- --extract
+  LIFTFEAT_TFLITE DIR/SPLIT CACHE.bin`, `--tune tune_cache.bin`, and
+  `--eval heldout_cache.bin --val-cache val_cache.bin --testdata LIFTFEAT_TESTDATA_DIR`.
 
 ## Correctness and references
 
@@ -2661,6 +2734,17 @@ is dropped. None is a gap in status.md until then.
   (`d_avg` `+8.5 pp`). Still open for Step 2: evaluating tuned RANSAC settings in the camera
   app, sub-patch refinement on DINOv3, occlusion gating, template renewal (on longer clips
   than DAVIS to catch slow drift), or a coarse-DINOv3 + fine-LiftFeat hybrid.
+- **Strict `By::Whole` false locks when an object leaves or the scene changes.** In the
+  2026-12-26 `camera_track_eval` measurements of unchanged strict `Tracker` (`0.80 / 6 px / 6`),
+  `By::Whole` alone drew boxes on **`355/504` (`70.4%`)** of held-out absent object-frames
+  across 52 DAVIS `train` clips (longest streak `57` consecutive frames on `miami-surf`;
+  combined `391/504 = 77.6%` with strict `By::Own` `36/504 = 7.1%`, `Own` streak `7`),
+  `78/120` (`65.0%`, streak `15`, `Own` `0/120`) on the 8 `tune` clips, and `100.0%` (streak
+  `19`, `Own` `0.0%`) on the 30 `val` clips. Across unrelated cross-scene pairs (any-box lock),
+  strict `By::Whole` locked on **`31/260` (`11.92%`)** of held-out pairs (combined `33/260 =
+  12.69%` `[8.85%, 16.92%]`, `Own` `2/260 = 0.77%`), `6/56` (`10.71%`, `Own` `0/56`) on `tune`,
+  and `31/150` (`20.67%`, `Own` `0/150`) on `val`. Undecided whether to change `By::Whole` or
+  keep it as today's scene-motion fallback.
 - **`qwen4_long` float32 runtime variance and gate cadence.** On the 128 GiB M5 Max Mac,
   `a_long_conversation_in_float32_on_the_gpu_follows_the_reference` (MLX peak `76.0 GiB`;
   identical `top-1 0.986, KL mean 0.0030, 14/14 opened, 13/14 exact` on every completed run)
