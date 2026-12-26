@@ -2718,7 +2718,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     immediately and retained the owned set with a reconciliation warning; (b) real mid-boot
     `SIGTERM` (`exit 143`) left `0` `simctl` processes (`pgrep`) and `0` leftover
     `barz-sim-set.*` directories, with default simulator count unchanged (`14 -> 14`).
-  Measured at `426957c` and
+  Measured at `426957c` and the follow-up commit
   (`git log -S 'warm runs with unconditional' -- docs/decisions.md`) on the M5 Max
   Mac: `BARZ_IOS_OUT=... ./scripts/ios/sim-tests.sh` and `provable run ios-sim-tests`.
 

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Runs BarzCamera's zero-model synthetic-event checks (--selftest-events) on a fresh
 # ephemeral iOS Simulator inside a unique CoreSimulator device set (`simctl --set`)
-# created for this run and torn down on every exit path. Never touches the default
+# under BARZ_IOS_OUT/sim-sets. The owned set is deleted once cleanup verifies zero
+# remaining devices, or retained with a warning for reconciliation if create was
+# interrupted/timed out or device listing is uncertain. Never touches the default
 # simulator set or any pre-existing simulator.
 #
 #   sim-tests.sh [--pinned DIR] [--timeout SECS]
@@ -102,7 +104,7 @@ cleanup() {
       local list_out list_rc=0 left=""
       list_out=$(bounded 15 "${simctl_cmd[@]}" --set "$sim_set" list devices -j 2>/dev/null) || list_rc=$?
       if [ "$list_rc" -eq 0 ]; then
-        left=$(printf "%s" "$list_out" | /usr/bin/jq -r '[.devices[]? | length] | add // 0' 2>/dev/null || echo "")
+        left=$(printf "%s" "$list_out" | /usr/bin/jq -er 'if (.devices | type) == "object" then ([.devices[] | length] | add // 0) else error("missing .devices") end' 2>/dev/null) || list_rc=1
       fi
       if [ "$list_rc" -eq 0 ] && [ "$left" = "0" ]; then
         rm -rf "$sim_set"
@@ -143,7 +145,9 @@ fi
 # from another commit can never be linked against this commit's Swift. Cargo skips
 # unchanged crates quickly.
 t_build0=$(now_ms)
-if [ -z "${BARZ_SIMCTL_BIN:-}" ]; then
+if [ -n "${BARZ_SIMCTL_BIN:-}" ]; then
+  echo "harness mode (BARZ_SIMCTL_BIN set): skipping build and refusing pass exit" >&2
+else
   "$here/build.sh" ${pinned[@]+"${pinned[@]}"} xcframeworks >/dev/null
   "$here/build.sh" ${pinned[@]+"${pinned[@]}"} app-sim >/dev/null
 fi
@@ -153,8 +157,12 @@ if [ -z "${BARZ_SIMCTL_BIN:-}" ]; then
   [ -d "$app" ] || { echo "error: simulator app missing at $app" >&2; exit 1; }
 fi
 
-# Isolated CoreSimulator device set owned exclusively by this invocation.
-sim_set=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/barz-sim-set.XXXXXX")
+# Isolated CoreSimulator device set owned exclusively by this invocation, placed under
+# BARZ_IOS_OUT/sim-sets (outside ephemeral scratch TMPDIR) so a retained set survives
+# after provable removes scratch.
+mkdir -p "$out/sim-sets"
+sim_set=$(/usr/bin/mktemp -d "$out/sim-sets/barz-sim-set.XXXXXX")
+echo "ios-sim-tests: owned set $sim_set" >&2
 
 create_log=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/barz-sim-create.XXXXXX")
 tmp_files+=("$create_log")
@@ -193,6 +201,10 @@ if ! printf "%s\n" "$launch_out" | tr -d "\r" | grep -q "^selftest-events: ok$";
 fi
 
 cleanup
+if [ -n "${BARZ_SIMCTL_BIN:-}" ]; then
+  echo "harness mode (BARZ_SIMCTL_BIN set): refusing pass exit" >&2
+  exit 2
+fi
 t_end=$(now_ms)
 printf "ios-sim-tests: ok (runtime=%s build=%dms create=%dms boot=%dms install=%dms launch=%dms cleanup=%dms total=%dms)\n" \
   "$rt" \

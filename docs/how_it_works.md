@@ -835,13 +835,18 @@ labelled `<label> · estimated` on a dark pill; `EventLog.swift` and the status 
 App ID is its own, `org.barz.camera`, with the two kernel capabilities; the models are copied
 once into its Documents folder, where each session's record is kept too. `scripts/ios/sim-tests.sh`
 (the `ios-sim-tests` gate check) refreshes the XCFrameworks from the commit's source, builds
-the simulator slice, and runs `BarzCamera --selftest-events` in a unique temporary
-CoreSimulator `--set` deleted on every exit path, checking `AppModel`, `EventLog`, label
-parts, offscreen suppression, and clamped label placement with no models or phone.
+the simulator slice, and runs `BarzCamera --selftest-events` in a unique CoreSimulator `--set`
+under `BARZ_IOS_OUT/sim-sets` (deleted once cleanup verifies zero remaining devices, or
+retained with a warning for reconciliation if `create` was interrupted/timed out or device
+listing is uncertain), checking `AppModel`, `EventLog`, label parts, offscreen suppression,
+and clamped label placement with no models or phone.
 (`xcode-version.txt` pins Xcode and the SDKs, not the installed simulator runtime: the script
 picks the newest available iOS Simulator runtime on the host.) `app.sh selftest` runs a
-session on an image file through the same Swift class, without camera or screen, and prints
-every event: how the app is checked from a terminal. `app.sh screens` checks the screen
+session on an image file through the same Swift class, without camera or screen, checks the
+static timing/memory loop followed by an in-memory 5-frame derived sequence (shifted image
+tracked as `own` within 0.03, masked target not `own`, blank frame rejected, synthetic
+unrelated texture not `own`, and original image recovered as `own`), and prints every event:
+how the app is checked from a terminal. `app.sh screens` checks the screen
 itself: a UI test (`UITests/ScreenTests.swift`) takes a photo with the shutter, types and
 sends each request given, and keeps a picture of the screen at each step for someone to look
 at; it asserts only that each step could be taken. With `BARZ_PHOTO` an image file stands in

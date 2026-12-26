@@ -232,7 +232,108 @@ final class SelfTest {
             }
         }
 
+        // Case 5: In-memory moving-sequence image derivation helpers.
+        let (w, h) = (32, 24)
+        var basePixels = [UInt8](repeating: 40, count: w * h * 3)
+        let mark = (10 * w + 12) * 3
+        basePixels[mark] = 250
+        basePixels[mark + 1] = 10
+        basePixels[mark + 2] = 200
+        let sample = RGBImage(width: w, height: h, rgb: basePixels)
+
+        let shifted = Self.shiftedImage(sample, dx: 4, dy: -2)
+        let moved = (8 * w + 16) * 3
+        guard shifted.width == w, shifted.height == h,
+            shifted.rgb[moved] == 250, shifted.rgb[moved + 1] == 10, shifted.rgb[moved + 2] == 200,
+            shifted.rgb[0] == 128, shifted.rgb[(h - 1) * w * 3] == 128
+        else { return "moving helper: shiftedImage pixel mismatch" }
+
+        let masked = Self.maskedImage(sample, x0: 0.25, y0: 0.25, x1: 0.5, y1: 0.5, padPx: 2)
+        guard masked.rgb[mark] == 128, masked.rgb[mark + 1] == 128, masked.rgb[mark + 2] == 128,
+            masked.rgb[0] == 40
+        else { return "moving helper: maskedImage pixel mismatch" }
+
+        let blank = Self.blankImage(width: w, height: h)
+        guard blank.rgb.count == w * h * 3, blank.rgb.allSatisfy({ $0 == 128 }) else {
+            return "moving helper: blankImage not uniform 128"
+        }
+
+        let unrelated = Self.unrelatedPatternImage(width: w, height: h)
+        guard unrelated.rgb.count == w * h * 3,
+            let minPx = unrelated.rgb.min(), let maxPx = unrelated.rgb.max(), maxPx - minPx > 100
+        else { return "moving helper: unrelatedPatternImage lacks contrast" }
+
         return nil
+    }
+
+    /// Shifts `image` by `(dx, dy)` pixels, filling exposed borders with mid-gray `(128, 128, 128)`.
+    static func shiftedImage(_ image: RGBImage, dx: Int, dy: Int) -> RGBImage {
+        let (w, h) = (image.width, image.height)
+        var out = [UInt8](repeating: 128, count: w * h * 3)
+        for y in 0..<h {
+            let sy = y - dy
+            guard sy >= 0, sy < h else { continue }
+            for x in 0..<w {
+                let sx = x - dx
+                guard sx >= 0, sx < w else { continue }
+                let src = (sy * w + sx) * 3
+                let dst = (y * w + x) * 3
+                out[dst] = image.rgb[src]
+                out[dst + 1] = image.rgb[src + 1]
+                out[dst + 2] = image.rgb[src + 2]
+            }
+        }
+        return RGBImage(width: w, height: h, rgb: out)
+    }
+
+    /// Paints a flat mid-gray rectangle over `[x0, x1] × [y0, y1]` expanded by `padPx` pixels.
+    static func maskedImage(_ image: RGBImage, x0: Double, y0: Double, x1: Double, y1: Double, padPx: Int = 12) -> RGBImage {
+        let (w, h) = (image.width, image.height)
+        var out = image.rgb
+        let px0 = max(0, Int(floor(x0 * Double(w))) - padPx)
+        let py0 = max(0, Int(floor(y0 * Double(h))) - padPx)
+        let px1 = min(w - 1, Int(ceil(x1 * Double(w))) + padPx)
+        let py1 = min(h - 1, Int(ceil(y1 * Double(h))) + padPx)
+        if px0 <= px1, py0 <= py1 {
+            for y in py0...py1 {
+                for x in px0...px1 {
+                    let off = (y * w + x) * 3
+                    out[off] = 128
+                    out[off + 1] = 128
+                    out[off + 2] = 128
+                }
+            }
+        }
+        return RGBImage(width: w, height: h, rgb: out)
+    }
+
+    /// Uniform mid-gray frame (zero keypoints, zero matches).
+    static func blankImage(width: Int, height: Int) -> RGBImage {
+        RGBImage(width: width, height: height, rgb: [UInt8](repeating: 128, count: width * height * 3))
+    }
+
+    /// Deterministic high-contrast textured synthetic frame unrelated to any real photo.
+    static func unrelatedPatternImage(width: Int, height: Int) -> RGBImage {
+        var out = [UInt8](repeating: 0, count: width * height * 3)
+        for y in 0..<height {
+            for x in 0..<width {
+                let cx = (x / 16) & 1
+                let cy = (y / 16) & 1
+                let diag = ((x + y) / 11) & 1
+                let checker = (cx ^ cy) == 0
+                let v: UInt8 = checker ? (diag == 0 ? 235 : 190) : (diag == 0 ? 25 : 65)
+                let off = (y * width + x) * 3
+                out[off] = v
+                out[off + 1] = checker ? v : UInt8(min(255, Int(v) + 40))
+                out[off + 2] = checker ? UInt8(max(0, Int(v) - 35)) : v
+            }
+        }
+        return RGBImage(width: width, height: height, rgb: out)
+    }
+
+    private static func firstTrackBox(_ event: BarzEvent?) -> (found: Bool, by: String?, corners: [[Double]]?) {
+        guard let box = (event?.fields["boxes"] as? [[String: Any]])?.first else { return (false, nil, nil) }
+        return (box["found"] as? Bool ?? false, box["by"] as? String, box["corners"] as? [[Double]])
     }
 
     /// Nil if the session did all it should; else what it did not.
@@ -286,7 +387,9 @@ final class SelfTest {
         for _ in 0..<frameCount { guard assistant.track(image) else { return "a frame was not followed" } }
         let frames = since(from, "track_frame")
         guard let found = (frames.last?.fields["boxes"] as? [[String: Any]])?.first, found["found"] as? Bool == true,
-            let corner = (found["corners"] as? [[Double]])?.first, let x0 = cup["x0"] as? Double, let y0 = cup["y0"] as? Double
+            let corner = (found["corners"] as? [[Double]])?.first,
+            let x0 = cup["x0"] as? Double, let y0 = cup["y0"] as? Double,
+            let x1 = cup["x1"] as? Double, let y1 = cup["y1"] as? Double
         else { return "the box was lost in its own photo" }
         if abs(corner[0] - x0) > 0.01 || abs(corner[1] - y0) > 0.01 {
             return "the box moved in its own photo: \(corner) from (\(x0), \(y0))"
@@ -296,14 +399,78 @@ final class SelfTest {
         if let bad = Self.saneMemory(memFollow, at: "following") { return bad }
         if memFollow.number("frame") != 1 { return "first following memory frame was \(memFollow.number("frame") ?? -1), expected 1" }
 
+        // Derived 5-frame moving sequence in memory (no extra files on device):
+        // 1. shifted -> must follow as `own` by the known displacement
+        // 2. masked target -> must not be `own` (report `whole` vs `none`)
+        // 3. blank frame -> must be `found == false`
+        // 4. unrelated synthetic texture -> must not be `own` (report `whole` vs `none`)
+        // 5. original image -> must recover as `own` at the original corners
+        let stepX = max(16, image.width / 16)
+        let stepY = max(16, image.height / 16)
+        let dx = ((x0 + x1) * 0.5 < 0.5) ? stepX : -stepX
+        let dy = ((y0 + y1) * 0.5 < 0.5) ? stepY : -stepY
+        let fx = Double(dx) / Double(image.width)
+        let fy = Double(dy) / Double(image.height)
+        let expectedShifted: [[Double]] = [[x0 + fx, y0 + fy], [x1 + fx, y0 + fy], [x1 + fx, y1 + fy], [x0 + fx, y1 + fy]]
+
+        let moveStart = events.count
+        let shiftedFrame = Self.shiftedImage(image, dx: dx, dy: dy)
+        let maskedFrame = Self.maskedImage(image, x0: x0, y0: y0, x1: x1, y1: y1, padPx: 12)
+        let blankFrame = Self.blankImage(width: image.width, height: image.height)
+        let unrelatedFrame = Self.unrelatedPatternImage(width: image.width, height: image.height)
+        for frame in [shiftedFrame, maskedFrame, blankFrame, unrelatedFrame, image] {
+            guard assistant.track(frame) else { return "a moving-sequence frame was not followed" }
+        }
+        let moveFrames = since(moveStart, "track_frame")
+        guard moveFrames.count == 5 else { return "expected 5 moving-sequence track_frame events, got \(moveFrames.count)" }
+
+        let rShift = Self.firstTrackBox(moveFrames[0])
+        guard rShift.found, rShift.by == "own", let sc = rShift.corners, sc.count == 4 else {
+            return "moving shifted: expected found by own, got found=\(rShift.found) by=\(rShift.by ?? "nil")"
+        }
+        let maxShiftErr = zip(sc, expectedShifted).map { max(abs($0[0] - $1[0]), abs($0[1] - $1[1])) }.max() ?? 1.0
+        if maxShiftErr > 0.03 {
+            return String(format: "moving shifted: max corner err %.4f > 0.03 (dx=%d dy=%d)", maxShiftErr, dx, dy)
+        }
+
+        let rMask = Self.firstTrackBox(moveFrames[1])
+        if rMask.found && rMask.by == "own" {
+            return "moving masked: unexpectedly matched by own"
+        }
+        let maskState = rMask.found ? (rMask.by ?? "other") : "none"
+
+        let rBlank = Self.firstTrackBox(moveFrames[2])
+        if rBlank.found {
+            return "moving blank: expected found=false, got by=\(rBlank.by ?? "nil")"
+        }
+
+        let rUnrel = Self.firstTrackBox(moveFrames[3])
+        if rUnrel.found && rUnrel.by == "own" {
+            return "moving unrelated: unexpectedly matched by own"
+        }
+        let unrelState = rUnrel.found ? (rUnrel.by ?? "other") : "none"
+
+        let rRecov = Self.firstTrackBox(moveFrames[4])
+        guard rRecov.found, rRecov.by == "own", let rc = rRecov.corners?.first else {
+            return "moving recovered: expected found by own, got found=\(rRecov.found) by=\(rRecov.by ?? "nil")"
+        }
+        if abs(rc[0] - x0) > 0.01 || abs(rc[1] - y0) > 0.01 {
+            return "moving recovered: box drifted to \(rc) from (\(x0), \(y0))"
+        }
+        print(
+            String(
+                format: "selftest: moving seq ok (shifted own err=%.4f dx=%d dy=%d, masked=%@, blank=none, unrelated=%@, recovered=own)",
+                maxShiftErr, dx, dy, maskState, unrelState))
+
+        let totalFrames = frameCount + 5
         let stopFrom = events.count
         assistant.stopTracking()
         guard let memStopped = since(stopFrom, "memory").first(where: { $0.string("at") == "stopped" }) else {
             return "no stopped memory event"
         }
         if let bad = Self.saneMemory(memStopped, at: "stopped") { return bad }
-        if memStopped.number("frames") != Double(frameCount) {
-            return "stopped memory frames was \(memStopped.number("frames") ?? -1), expected \(frameCount)"
+        if memStopped.number("frames") != Double(totalFrames) {
+            return "stopped memory frames was \(memStopped.number("frames") ?? -1), expected \(totalFrames)"
         }
 
         let network = frames.compactMap { $0.number("network_ms") }.min() ?? 0
@@ -315,7 +482,7 @@ final class SelfTest {
                     Self.memoryLine("loaded", memLoaded),
                     Self.memoryLine("photo", memPhoto),
                     Self.memoryLine("following#1", memFollow),
-                    Self.memoryLine("stopped(\(frameCount))", memStopped),
+                    Self.memoryLine("stopped(\(totalFrames))", memStopped),
                 ].joined(separator: ", "))
         return nil
     }

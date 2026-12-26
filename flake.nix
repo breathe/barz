@@ -789,7 +789,8 @@
             timeout = 3600;
           };
           # Zero-model BarzCamera synthetic-event and label-layout checks on a fresh
-          # ephemeral iOS Simulator (isolated CoreSimulator --set, deleted on every exit).
+          # ephemeral iOS Simulator (isolated CoreSimulator --set under BARZ_IOS_OUT/sim-sets,
+          # deleted once verified empty or retained with a warning on uncertain cleanup).
           ios-sim-tests = provable.lib.check {
             host = true;
             command = [
