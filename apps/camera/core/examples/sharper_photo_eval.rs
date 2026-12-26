@@ -1,14 +1,19 @@
 //! Paired evaluation harness for sharper still photos in `barz-camera`.
 //!
 //! Compares `480x640` (simulated live video frame) against `1440x1920` (sharper still photo)
-//! through `barz-camera`'s exact system prompt, `detect_objects` -> `Ask::detect` path, greedy
+//! through `barz-camera`'s exact `SYSTEM` prompt, `detect_objects` -> `Ask::detect` path, greedy
 //! decoding, and Gemma 4 image preprocessing (`budget = 280`, plus controlled `280` vs `560`
-//! on MLX as a separate diagnostic). Each case runs in an isolated turn via a `CurrentTurnOnly`
-//! `History` strategy so cases never leak context into one another.
+//! on MLX as a separate diagnostic). While the frozen manifest's `evaluation_protocol` names
+//! `barz_camera::Camera::send`, this harness drives `barz_agent::Assistant::send` directly with
+//! `barz-camera`'s copied `SYSTEM` prompt and `detect_objects` tool, a stub `track_objects`, and
+//! a `CurrentTurnOnly` `History` strategy so every case runs in isolation with zero leaked context.
 //!
-//! The 25 real 3:4 portrait photos are Wikimedia Commons CC0 images kept locally outside Git
-//! (three object scenes contain people); their Commons titles and the frozen manifest SHA-256
-//! are recorded in `docs/decisions.md`.
+//! The frozen manifest (`apps/camera/core/testdata/sharper-photo-manifest.json`, SHA-256
+//! `4831fb6639644f902cc803e09808d579dc90fef4c58a39a051a602b909719228`) holds the 25 Wikimedia
+//! Commons CC0 titles/URLs, questions, boxes, and scoring rules; the images themselves stay
+//! local outside Git (three object scenes contain people). Pass `--images-dir DIR` pointing at
+//! the directory containing `sharp_1440x1920/` and `small_480x640/` (or copy the manifest beside
+//! those directories and omit `--images-dir`).
 //!
 //! Also supports:
 //! - `--synthetic`: separate 6-case deterministic synthetic 3:4 small-text chart suite (5x7
@@ -19,11 +24,13 @@
 //!
 //! Usage:
 //!   cargo run --release -p barz-camera --example sharper_photo_eval -- \
-//!     --eval MANIFEST_FROZEN.json --model MODEL_PATH --budget 280 [--out RAW.jsonl]
+//!     --eval apps/camera/core/testdata/sharper-photo-manifest.json --images-dir IMAGES_DIR \
+//!     --model MODEL_PATH --budget 280 [--out RAW.jsonl]
 //!   cargo run --release -p barz-camera --example sharper_photo_eval -- \
 //!     --synthetic --model MODEL_PATH --budget 280
 //!   cargo run --release -p barz-camera --example sharper_photo_eval -- \
-//!     --track-parity MANIFEST_FROZEN.json --tracker LIFTFEAT_TFLITE
+//!     --track-parity apps/camera/core/testdata/sharper-photo-manifest.json \
+//!     --images-dir IMAGES_DIR --tracker LIFTFEAT_TFLITE
 
 use barz_agent::assistant::{self, Assistant};
 use barz_agent::history::{Entry, History, Room};
@@ -563,12 +570,18 @@ fn verify_and_load_png(base: &Path, rel: &str, expected_sha: &str) -> Result<Ima
     Image::from_rgb(&rgb, w, h)
 }
 
-fn cmd_eval(manifest_path: &Path, model_path: &Path, budget: usize, out_jsonl: Option<&Path>) -> Result<(), String> {
+fn cmd_eval(
+    manifest_path: &Path,
+    images_dir: Option<&Path>,
+    model_path: &Path,
+    budget: usize,
+    out_jsonl: Option<&Path>,
+) -> Result<(), String> {
     self_check_scorer();
     let mraw = std::fs::read(manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let mhash = sha256_hex(&mraw);
     let manifest: Value = serde_json::from_slice(&mraw).map_err(|e| e.to_string())?;
-    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = images_dir.unwrap_or_else(|| manifest_path.parent().unwrap_or_else(|| Path::new(".")));
     let real_text = manifest["real_text"].as_array().ok_or("missing real_text")?;
     let real_objects = manifest["real_objects"].as_array().ok_or("missing real_objects")?;
 
@@ -987,10 +1000,10 @@ fn warp_shift_scale(rgb: &[u8], w: usize, h: usize, dx: f64, dy: f64, scale: f64
     out
 }
 
-fn cmd_track_parity(manifest_path: &Path, tracker_path: &Path) -> Result<(), String> {
+fn cmd_track_parity(manifest_path: &Path, images_dir: Option<&Path>, tracker_path: &Path) -> Result<(), String> {
     let mraw = std::fs::read(manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
     let manifest: Value = serde_json::from_slice(&mraw).map_err(|e| e.to_string())?;
-    let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = images_dir.unwrap_or_else(|| manifest_path.parent().unwrap_or_else(|| Path::new(".")));
     let real_objects = manifest["real_objects"].as_array().ok_or("missing real_objects")?;
     let mut tracker = ImageTracker::load(tracker_path, true)?;
 
@@ -1125,12 +1138,13 @@ fn main() -> Result<(), String> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(280);
 
+    let images_dir = find_opt("--images-dir");
     match args[0].as_str() {
         "--eval" => {
             let manifest = Path::new(args.get(1).ok_or("missing manifest path")?);
             let model = find_opt("--model").ok_or("missing --model")?;
             let out = find_opt("--out");
-            cmd_eval(manifest, &model, budget, out.as_deref())
+            cmd_eval(manifest, images_dir.as_deref(), &model, budget, out.as_deref())
         }
         "--synthetic" => {
             let model = find_opt("--model").ok_or("missing --model")?;
@@ -1139,7 +1153,7 @@ fn main() -> Result<(), String> {
         "--track-parity" => {
             let manifest = Path::new(args.get(1).ok_or("missing manifest path")?);
             let tracker = find_opt("--tracker").ok_or("missing --tracker")?;
-            cmd_track_parity(manifest, &tracker)
+            cmd_track_parity(manifest, images_dir.as_deref(), &tracker)
         }
         other => Err(format!("unknown mode: {other}")),
     }

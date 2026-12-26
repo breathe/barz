@@ -1,0 +1,823 @@
+{
+  "version": 2,
+  "description": "Paired CC0 high-resolution (1440x1920) vs simulated video-frame (480x640) evaluation set for BarzCamera sharper photo.",
+  "evaluation_protocol": {
+    "primary_model": "gemma-4-e2b-it-litertlm (barz LiteRT GPU bundle)",
+    "primary_budget_soft_tokens": 280,
+    "primary_model_input_size": [
+      672,
+      912
+    ],
+    "diagnostic_560_model": "gemma-4-e2b-it-qat-mlx-4bit (MLX GPU, controlled 280 vs 560 on the same backend)",
+    "decoding": "greedy (temperature=0, thinking=false, max_tokens=128)",
+    "text_prompt_rule": "case.question sent verbatim via barz_camera::Camera::send(question, Some(photo))",
+    "object_prompt_rule": "case.prompt ('Find <target>.') sent via barz_camera::Camera::send -> detect_objects -> Ask::detect (Gemma 4 detection::question)",
+    "resize_path": {
+      "sharp": "CC0 original -> EXIF transpose -> center-crop 3:4 -> Lanczos 1440x1920 PNG -> barz gemma4::image::resize (antialiased bicubic) to 672x912 (280) or 960x1296 (560)",
+      "small": "sharp 1440x1920 PNG -> Lanczos 480x640 PNG -> barz gemma4::image::resize (antialiased bicubic) to 672x912 (280)"
+    },
+    "text_matching_rules": {
+      "normalization": "lowercase, normalize smart quotes/dashes, collapse whitespace",
+      "numeric_exact": "extract all numeric tokens; distinct set must equal {expected_number} exactly (rejects wrong decimals like 36.50, substrings like 11.80/116, and competing guesses; accepts equivalent bare 36 == 36.00); forbid_any_of must not match",
+      "date_exact": "numeric_exact on day integer (allowing st/nd/rd/th suffix and optional listed year e.g. 1936) plus required month word; reject any other day/year/month",
+      "numeric_and_words": "numeric_exact on expected integer plus all accept_all_of word groups",
+      "code_and_word_exact": "exact case-insensitive alphanumeric code token with no extra chars/competing codes plus all accept_all_of word groups",
+      "keyword_phrase": "word-bounded presence of every accept_all_of group and absence of every forbid_any_of phrase (labelled keyword scoring)"
+    },
+    "object_scoring_rules": {
+      "missing_or_unparseable": "IoU = 0.0 (miss)",
+      "multiple_boxes": "score boxes[0] (first returned box, matching SelfTest.swift and session.rs); log boxes.len() and max_iou_any diagnostically",
+      "pass_threshold": "IoU >= 0.50 (Succ@0.5)",
+      "reporting": "report overall meanIoU, Succ@0.5, paired wins/losses (sharp_only, small_only, both_pass, both_fail), and breakdown by object area (<1%, 1-2%, >2%)"
+    },
+    "non_independence_note": "3 photos in real_text carry 2 distinct questions each (t01_belchers_menu, t03_mangetout_bistro, t04_bardsleys_menu); those 3 pairs are not independent and are reported explicitly.",
+    "privacy_note": "All 25 distinct photos remain local in target/history/ only (o09, o18, e05 contain people); no images or crops are committed to Git."
+  },
+  "ship_bar": {
+    "real_text_count": 14,
+    "real_text_small_count": 11,
+    "real_text_control_count": 3,
+    "real_object_count": 14,
+    "rule": "Pass if (real_text net exact-read delta >= +3 AND real_object net Succ@0.5 delta >= 0) OR (real_object net Succ@0.5 delta >= +3 AND real_text net exact-read delta >= 0), plus cross-res tracking parity, iPhone peak <= +100 MiB, shutter <= 500 ms, and optical FOV alignment.",
+    "baseline_note": "Baseline 480x640 is a clean Lanczos downscale with no video motion blur, so it is kinder than live .vga640x480 video; synthetic charts are reported separately and cannot pass the bar on their own."
+  },
+  "real_text": [
+    {
+      "id": "t01_drinks_orange",
+      "image_id": "t01_belchers_menu",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/t01_belchers_menu.png",
+      "small_path": "small_480x640/t01_belchers_menu.png",
+      "sharp_sha256": "1a8335a9162af10f74c49876023ab053d778772681d282d7dba77972428102bb",
+      "small_sha256": "0c18203873adf51b476469811340165cb32a48a0d6c6270eef731823a3d2babc",
+      "source_title": "File:Breakfast menu - Caf\u00e9 Belchers.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Breakfast_menu_-_Caf%C3%A9_Belchers.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3024,
+        4032
+      ],
+      "cap_height_px_1440x1920": 16,
+      "cap_height_px_672x912": 7.6,
+      "cap_height_px_480x640": 5.3,
+      "question": "What is the price of Orange Juice under Drinks? Answer with just the price.",
+      "ground_truth": "\u00a31.80",
+      "score_kind": "numeric_exact",
+      "accept_all_of": [],
+      "forbid_any_of": [
+        "1.30",
+        "1.50",
+        "1.20",
+        "1.40",
+        "2.00"
+      ],
+      "expected_number": "1.80"
+    },
+    {
+      "id": "t01_sandwiches_special",
+      "image_id": "t01_belchers_menu",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/t01_belchers_menu.png",
+      "small_path": "small_480x640/t01_belchers_menu.png",
+      "sharp_sha256": "1a8335a9162af10f74c49876023ab053d778772681d282d7dba77972428102bb",
+      "small_sha256": "0c18203873adf51b476469811340165cb32a48a0d6c6270eef731823a3d2babc",
+      "source_title": "File:Breakfast menu - Caf\u00e9 Belchers.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Breakfast_menu_-_Caf%C3%A9_Belchers.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3024,
+        4032
+      ],
+      "cap_height_px_1440x1920": 11,
+      "cap_height_px_672x912": 5.2,
+      "cap_height_px_480x640": 3.7,
+      "question": "What is the price of the Breakfast Special under Sandwiches? Answer with just the price.",
+      "ground_truth": "\u00a35.50",
+      "score_kind": "numeric_exact",
+      "accept_all_of": [],
+      "forbid_any_of": [
+        "4.00",
+        "4.50",
+        "3.80",
+        "3.60"
+      ],
+      "expected_number": "5.50"
+    },
+    {
+      "id": "t03_footer_service",
+      "image_id": "t03_mangetout_bistro",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/t03_mangetout_bistro.png",
+      "small_path": "small_480x640/t03_mangetout_bistro.png",
+      "sharp_sha256": "76e011c3a55f67a62761538a0f5c0bead864599f03542373e760e05cfa6dd302",
+      "small_sha256": "30080d40196b9e7d997c46c83574febb10d8c7a32c205123286e1e519d3b13db",
+      "source_title": "File:Menu (Bistro) - Mange Tout.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Menu_(Bistro)_-_Mange_Tout.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3024,
+        4032
+      ],
+      "cap_height_px_1440x1920": 16,
+      "cap_height_px_672x912": 7.6,
+      "cap_height_px_480x640": 5.3,
+      "question": "What percentage optional service charge is written in the small print at the bottom of the menu? Answer with just the percentage.",
+      "ground_truth": "12.5%",
+      "score_kind": "numeric_exact",
+      "accept_all_of": [],
+      "forbid_any_of": [],
+      "expected_number": "12.5"
+    },
+    {
+      "id": "t03_brunch_bloody",
+      "image_id": "t03_mangetout_bistro",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/t03_mangetout_bistro.png",
+      "small_path": "small_480x640/t03_mangetout_bistro.png",
+      "sharp_sha256": "76e011c3a55f67a62761538a0f5c0bead864599f03542373e760e05cfa6dd302",
+      "small_sha256": "30080d40196b9e7d997c46c83574febb10d8c7a32c205123286e1e519d3b13db",
+      "source_title": "File:Menu (Bistro) - Mange Tout.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Menu_(Bistro)_-_Mange_Tout.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3024,
+        4032
+      ],
+      "cap_height_px_1440x1920": 18,
+      "cap_height_px_672x912": 8.6,
+      "cap_height_px_480x640": 6.0,
+      "question": "What is the price of a bloody mary under Brunch Treats? Answer with just the number.",
+      "ground_truth": "9.5",
+      "score_kind": "numeric_exact",
+      "accept_all_of": [],
+      "forbid_any_of": [
+        "10.5"
+      ],
+      "expected_number": "9.5"
+    },
+    {
+      "id": "t04_wine_chablis",
+      "image_id": "t04_bardsleys_menu",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/t04_bardsleys_menu.png",
+      "small_path": "small_480x640/t04_bardsleys_menu.png",
+      "sharp_sha256": "e6d2e782ccadd034f1f6e85b6fbce7e029fe24f9c0dc240c9eb13d8b2b922379",
+      "small_sha256": "187953dffcdb1134e308136e393efb97075edb67299b18bd9d0738b7482a1a58",
+      "source_title": "File:Menu of Bardsley's (2) 2023-08-29.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Menu_of_Bardsley%27s_(2)_2023-08-29.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3024,
+        4032
+      ],
+      "cap_height_px_1440x1920": 20,
+      "cap_height_px_672x912": 9.5,
+      "cap_height_px_480x640": 6.7,
+      "question": "What is the bottle price of Chablis, Domaine de la Motte? Answer with just the price.",
+      "ground_truth": "\u00a336.00",
+      "score_kind": "numeric_exact",
+      "accept_all_of": [],
+      "forbid_any_of": [
+        "29.00",
+        "22.00",
+        "19.00",
+        "16.95"
+      ],
+      "expected_number": "36.00"
+    },
+    {
+      "id": "t04_dessert_spotted",
+      "image_id": "t04_bardsleys_menu",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/t04_bardsleys_menu.png",
+      "small_path": "small_480x640/t04_bardsleys_menu.png",
+      "sharp_sha256": "e6d2e782ccadd034f1f6e85b6fbce7e029fe24f9c0dc240c9eb13d8b2b922379",
+      "small_sha256": "187953dffcdb1134e308136e393efb97075edb67299b18bd9d0738b7482a1a58",
+      "source_title": "File:Menu of Bardsley's (2) 2023-08-29.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Menu_of_Bardsley%27s_(2)_2023-08-29.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3024,
+        4032
+      ],
+      "cap_height_px_1440x1920": 20,
+      "cap_height_px_672x912": 9.5,
+      "cap_height_px_480x640": 6.7,
+      "question": "What is the Custard price for Spotted Dick or Treacle Sponge under Desserts? Answer with just the price.",
+      "ground_truth": "\u00a35.75",
+      "score_kind": "numeric_exact",
+      "accept_all_of": [],
+      "forbid_any_of": [
+        "5.95",
+        "2.95",
+        "5.50"
+      ],
+      "expected_number": "5.75"
+    },
+    {
+      "id": "t05_coffee_espresso",
+      "image_id": "t05_oui_creperie",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/t05_oui_creperie.png",
+      "small_path": "small_480x640/t05_oui_creperie.png",
+      "sharp_sha256": "b654fe2704f2b238610a2fadb5555c3e5943759fad298b28d14c173fe5ae1bae",
+      "small_sha256": "d3d15bbde422cf00a0ee4737bba0b6f5cdd6f1d13bceb6b778d40e8f336bb03f",
+      "source_title": "File:Menu of Oui Cr\u00eaperie 2025-08-22.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Menu_of_Oui_Cr%C3%AAperie_2025-08-22.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        6144,
+        8160
+      ],
+      "cap_height_px_1440x1920": 16,
+      "cap_height_px_672x912": 7.6,
+      "cap_height_px_480x640": 5.3,
+      "question": "What is the price of Espresso under COFFEE? Answer with just the price.",
+      "ground_truth": "\u00a32.90",
+      "score_kind": "numeric_exact",
+      "accept_all_of": [],
+      "forbid_any_of": [
+        "3.20",
+        "3.40",
+        "4.20"
+      ],
+      "expected_number": "2.90"
+    },
+    {
+      "id": "t17_footnote_ae",
+      "image_id": "t17_lner_timetable",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/t17_lner_timetable.png",
+      "small_path": "small_480x640/t17_lner_timetable.png",
+      "sharp_sha256": "5e01ee2d33e3d0874619e721c46467bb7ea4685ec9fefd1a0b1f830a854039ff",
+      "small_sha256": "f608b01975e263a805f46e71a21bc2144711a9f01aba9a72cd2f3d87ac8141a7",
+      "source_title": "File:LNER Train Timetable Cambridge 1936 Timetable.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:LNER_Train_Timetable_Cambridge_1936_Timetable.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3264,
+        4677
+      ],
+      "cap_height_px_1440x1920": 11,
+      "cap_height_px_672x912": 5.2,
+      "cap_height_px_480x640": 3.7,
+      "question": "In the middle footnotes below 'TO CAMBRIDGE\u2014FROM THE NORTH', what date does footnote AE say it runs on? Answer with just the date.",
+      "ground_truth": "4th July",
+      "score_kind": "date_exact",
+      "accept_all_of": [
+        [
+          "july"
+        ]
+      ],
+      "forbid_any_of": [
+        "june",
+        "may"
+      ],
+      "expected_number": "4",
+      "optional_numbers": [
+        "1936"
+      ]
+    },
+    {
+      "id": "e08_postbox_belley",
+      "image_id": "e08_postbox",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/e08_postbox.png",
+      "small_path": "small_480x640/e08_postbox.png",
+      "sharp_sha256": "41af377480b97091ad89c91cce038b886a3838cce68c5b3bc788eeafd5944601",
+      "small_sha256": "3ed052be6f5c5de7b514ef1f418c1247831c2866a55b78fec430810047c73e0f",
+      "source_title": "File:Bo\u00eete aux lettres \u00e0 Cressieu (Chazey-Bons).jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Bo%C3%AEte_aux_lettres_%C3%A0_Cressieu_(Chazey-Bons).jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        2056,
+        2728
+      ],
+      "cap_height_px_1440x1920": 12,
+      "cap_height_px_672x912": 5.7,
+      "cap_height_px_480x640": 4.0,
+      "question": "What five-digit postal code and town are printed at the bottom of the address under 'CENTRE COURRIER'? Answer with just the postal code and town.",
+      "ground_truth": "01300 BELLEY",
+      "score_kind": "code_and_word_exact",
+      "accept_all_of": [
+        [
+          "belley"
+        ]
+      ],
+      "forbid_any_of": [],
+      "expected_code": "01300"
+    },
+    {
+      "id": "e13_poem_pushkin",
+      "image_id": "e13_information",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/e13_information.png",
+      "small_path": "small_480x640/e13_information.png",
+      "sharp_sha256": "6eb9063fc69a4e20afbfa8f92c27f677a00e9906e2f5ff4c651e8ce6b1af6644",
+      "small_sha256": "aff63ec5ede920fb71d28e890e487a45b0e7cf03a1f37a6fa50215bda177f652",
+      "source_title": "File:Elytis House Museum, information board.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Elytis_House_Museum,_information_board.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3024,
+        4032
+      ],
+      "cap_height_px_1440x1920": 12,
+      "cap_height_px_672x912": 5.7,
+      "cap_height_px_480x640": 4.0,
+      "question": "What museum is named in the English text on the sign? Answer with just the museum's name.",
+      "ground_truth": "Crimean Pushkin museum",
+      "score_kind": "keyword_phrase",
+      "accept_all_of": [
+        [
+          "crimean"
+        ],
+        [
+          "pushkin"
+        ]
+      ],
+      "forbid_any_of": []
+    },
+    {
+      "id": "e15_berliner_leben",
+      "image_id": "e15_information",
+      "role": "small_text",
+      "sharp_path": "sharp_1440x1920/e15_information.png",
+      "small_path": "small_480x640/e15_information.png",
+      "sharp_sha256": "ee8cd8c170fdfbcd8923946c288edc3c56b4ce20cb928cd1902b8b87e821fb92",
+      "small_sha256": "0e186d9bd77fb2568cdcce880fa2824bf7f71eed5160f9c2a1510e9646ed7876",
+      "source_title": "File:Information board ArtPark Tegel mural Collin van der Sluijs Super A The Starling Berlin.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Information_board_ArtPark_Tegel_mural_Collin_van_der_Sluijs_Super_A_The_Starling_Berlin.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        2464,
+        3124
+      ],
+      "cap_height_px_1440x1920": 12,
+      "cap_height_px_672x912": 5.7,
+      "cap_height_px_480x640": 4.0,
+      "question": "What two-word organization name appears next to the small dark cube logo at the bottom left? Answer with just the name.",
+      "ground_truth": "Berliner Leben",
+      "score_kind": "keyword_phrase",
+      "accept_all_of": [
+        [
+          "berliner"
+        ],
+        [
+          "leben"
+        ]
+      ],
+      "forbid_any_of": []
+    },
+    {
+      "id": "t12_bus_hume",
+      "image_id": "t12_auchenflower_bus",
+      "role": "control",
+      "sharp_path": "sharp_1440x1920/t12_auchenflower_bus.png",
+      "small_path": "small_480x640/t12_auchenflower_bus.png",
+      "sharp_sha256": "2e4b6cb998888343e1460a1a3c1bb0879437f68a0d2fe6e8fccdb7f83f8c815e",
+      "small_sha256": "d6464371c4a4ea604d4c188dee8d1b20805f4c21b6682621a519b8aaf17e9845",
+      "source_title": "File:Auchenflower Bus Stop, Hume Street.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Auchenflower_Bus_Stop,_Hume_Street.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        4284,
+        5712
+      ],
+      "cap_height_px_1440x1920": 33,
+      "cap_height_px_672x912": 15.7,
+      "cap_height_px_480x640": 11.0,
+      "question": "What street name and number are printed on the white strip of the bus stop sign? Answer with just the text on the strip.",
+      "ground_truth": "Hume Street - 16",
+      "score_kind": "numeric_and_words",
+      "accept_all_of": [
+        [
+          "hume"
+        ],
+        [
+          "street",
+          "st"
+        ]
+      ],
+      "forbid_any_of": [],
+      "expected_number": "16"
+    },
+    {
+      "id": "t13_bus_burbank",
+      "image_id": "t13_santarosa_bus",
+      "role": "control",
+      "sharp_path": "sharp_1440x1920/t13_santarosa_bus.png",
+      "small_path": "small_480x640/t13_santarosa_bus.png",
+      "sharp_sha256": "f07d9c93cd6b094803277eb5406f62e30aa5b20245672f7e87edf8bcc28b491d",
+      "small_sha256": "155a7d2702c394ad163aecd0dfe59963ed0bab254e921a1585557bbc15d5063f",
+      "source_title": "File:Santa Rosa Junior College, Paratransit Bus Stop 3.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Santa_Rosa_Junior_College,_Paratransit_Bus_Stop_3.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        4284,
+        5712
+      ],
+      "cap_height_px_1440x1920": 42,
+      "cap_height_px_672x912": 19.9,
+      "cap_height_px_480x640": 14.0,
+      "question": "What building name is printed across the bus shelter roof sign? Answer with just the name.",
+      "ground_truth": "Burbank Auditorium",
+      "score_kind": "keyword_phrase",
+      "accept_all_of": [
+        [
+          "burbank"
+        ],
+        [
+          "auditorium"
+        ]
+      ],
+      "forbid_any_of": []
+    },
+    {
+      "id": "e17_dir_wcapemay",
+      "image_id": "e17_direction",
+      "role": "control",
+      "sharp_path": "sharp_1440x1920/e17_direction.png",
+      "small_path": "small_480x640/e17_direction.png",
+      "sharp_sha256": "c1ec7fedab6aa9cce91492cb918ec8e31f0af9ad13d211083391093f9d3d05fb",
+      "small_sha256": "f27d413490a4546752b39ddbed2973696eaffd8d61801eaffda691e0086497cd",
+      "source_title": "File:Lower Township direction signs.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Lower_Township_direction_signs.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3072,
+        4096
+      ],
+      "cap_height_px_1440x1920": 33,
+      "cap_height_px_672x912": 15.7,
+      "cap_height_px_480x640": 11.0,
+      "question": "What is the top destination written on the green roadside sign? Answer with just the text.",
+      "ground_truth": "W. CAPE MAY",
+      "score_kind": "keyword_phrase",
+      "accept_all_of": [
+        [
+          "w. cape may",
+          "w cape may",
+          "west cape may"
+        ]
+      ],
+      "forbid_any_of": [
+        "n. cape may",
+        "north cape may"
+      ]
+    }
+  ],
+  "real_objects": [
+    {
+      "id": "o02_samstad_harbor",
+      "sharp_path": "sharp_1440x1920/o02_samstad_harbor.png",
+      "small_path": "small_480x640/o02_samstad_harbor.png",
+      "sharp_sha256": "cc2f27939ff4ab26b0cc630390de3cb4125761ba1e28a6a294fbc33060c214c2",
+      "small_sha256": "f017ac62be9182c7bd042820d0b095b3cbd2f21f42f1b25be00e766b81f652df",
+      "source_title": "File:Boat ramp in S\u00e4mstad harbor.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Boat_ramp_in_S%C3%A4mstad_harbor.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3251,
+        4496
+      ],
+      "target": "the floating dock in the water",
+      "prompt": "Find the floating dock in the water.",
+      "box": [
+        0.745,
+        0.548,
+        0.955,
+        0.592
+      ],
+      "area_pct": 0.92
+    },
+    {
+      "id": "o03_credit_river_bench",
+      "sharp_path": "sharp_1440x1920/o03_credit_river_bench.png",
+      "small_path": "small_480x640/o03_credit_river_bench.png",
+      "sharp_sha256": "e05d60cdd199ad385eb34cb58331348381903a5176d0c03dd247830d7988c22e",
+      "small_sha256": "c43cd123bc18ca0fa465adc435608091ec9dfc5437ba5f0b035346067a5e3f5a",
+      "source_title": "File:Bench next to Credit River.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Bench_next_to_Credit_River.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3072,
+        4080
+      ],
+      "target": "the bench",
+      "prompt": "Find the bench.",
+      "box": [
+        0.495,
+        0.58,
+        0.875,
+        0.688
+      ],
+      "area_pct": 4.1
+    },
+    {
+      "id": "o05_bay_window_cat",
+      "sharp_path": "sharp_1440x1920/o05_bay_window_cat.png",
+      "small_path": "small_480x640/o05_bay_window_cat.png",
+      "sharp_sha256": "66e15a99715f532c21e36ea6720db41400d1e747792b1b939b2a29d99e8f860d",
+      "small_sha256": "3cb5f890dfe6926c394fe9ce1dae97f42e8050295d76793cb65869c61ac47226",
+      "source_title": "File:Cat says hi from the side of a bay window 2024-12-29.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Cat_says_hi_from_the_side_of_a_bay_window_2024-12-29.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        6144,
+        8160
+      ],
+      "target": "the cat",
+      "prompt": "Find the cat.",
+      "box": [
+        0.335,
+        0.478,
+        0.515,
+        0.675
+      ],
+      "area_pct": 3.55
+    },
+    {
+      "id": "o07_hanoi_traffic",
+      "sharp_path": "sharp_1440x1920/o07_hanoi_traffic.png",
+      "small_path": "small_480x640/o07_hanoi_traffic.png",
+      "sharp_sha256": "ea4c6e653348cd9a0c38c34c46aa3e50824ee39d208d6951ab55537c1d07ca1a",
+      "small_sha256": "d6c9c9d09d4fd95a4824d3da7d6ac32e521ee32163532d222640956ebdb79acd",
+      "source_title": "File:An inactive traffic signal pole with 4 different signal light units in Hanoi.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:An_inactive_traffic_signal_pole_with_4_different_signal_light_units_in_Hanoi.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        2448,
+        3264
+      ],
+      "target": "the motorcycle with both riders",
+      "prompt": "Find the motorcycle with both riders.",
+      "box": [
+        0.855,
+        0.53,
+        0.945,
+        0.59
+      ],
+      "area_pct": 0.54
+    },
+    {
+      "id": "o08_vienna_traffic",
+      "sharp_path": "sharp_1440x1920/o08_vienna_traffic.png",
+      "small_path": "small_480x640/o08_vienna_traffic.png",
+      "sharp_sha256": "8d553ec989427d76e30fad9fdb7fbba764fa29c09e5f4b504f731265796f650a",
+      "small_sha256": "c59569c56f0c2d9ca149946d616e7c6dd74af8380ef2fa251d914601416bde1d",
+      "source_title": "File:Diversity-themed traffic lights in Vienna.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Diversity-themed_traffic_lights_in_Vienna.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3024,
+        4032
+      ],
+      "target": "the street sign",
+      "prompt": "Find the street sign.",
+      "box": [
+        0.228,
+        0.394,
+        0.41,
+        0.433
+      ],
+      "area_pct": 0.71
+    },
+    {
+      "id": "o09_miffy_traffic",
+      "sharp_path": "sharp_1440x1920/o09_miffy_traffic.png",
+      "small_path": "small_480x640/o09_miffy_traffic.png",
+      "sharp_sha256": "d878da4de243e1db3eecad9ecd3d444396b59d34da92e4573c7c29e4d2624be8",
+      "small_sha256": "461060f9dfb7e7be49d7c97f1dcc1dd8c1745a81b2477addaf91fe8e04de3115",
+      "source_title": "File:Miffy's traffic light on the north side of Lange Viestraat 2024-11-28.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Miffy%27s_traffic_light_on_the_north_side_of_Lange_Viestraat_2024-11-28.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        6144,
+        8160
+      ],
+      "target": "the man",
+      "prompt": "Find the man.",
+      "box": [
+        0.0,
+        0.45,
+        0.105,
+        0.805
+      ],
+      "area_pct": 3.73
+    },
+    {
+      "id": "o10_bakery_display",
+      "sharp_path": "sharp_1440x1920/o10_bakery_display.png",
+      "small_path": "small_480x640/o10_bakery_display.png",
+      "sharp_sha256": "9b81f43a75d326f93ccdebe71dc266c66bede8e8d59a8eba9fb746cd899eadb9",
+      "small_sha256": "4357e288331186c81b23274bbd86b38276ebfe0b076e2015b901b9c1be731dac",
+      "source_title": "File:Bakery food display area.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Bakery_food_display_area.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3456,
+        4608
+      ],
+      "target": "the wall clock",
+      "prompt": "Find the wall clock.",
+      "box": [
+        0.542,
+        0.31,
+        0.583,
+        0.342
+      ],
+      "area_pct": 0.13
+    },
+    {
+      "id": "o13_sarah_st_sidewalk",
+      "sharp_path": "sharp_1440x1920/o13_sarah_st_sidewalk.png",
+      "small_path": "small_480x640/o13_sarah_st_sidewalk.png",
+      "sharp_sha256": "6d6d52c0019f41ada4f808049dae64b3f45294b390f2d0d968bcde32861864b7",
+      "small_sha256": "64129f45030c55bb1041d95f5c50f0fbd655560c13bcf2661f00f7ec1fd073cf",
+      "source_title": "File:Sidewalk of Sarah Street, South Side, 2023-06-03, 01.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Sidewalk_of_Sarah_Street,_South_Side,_2023-06-03,_01.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3864,
+        5152
+      ],
+      "target": "the pair of hanging flower baskets on the wall",
+      "prompt": "Find the pair of hanging flower baskets on the wall.",
+      "box": [
+        0.27,
+        0.695,
+        0.425,
+        0.785
+      ],
+      "area_pct": 1.4
+    },
+    {
+      "id": "o18_hastings_dogs",
+      "sharp_path": "sharp_1440x1920/o18_hastings_dogs.png",
+      "small_path": "small_480x640/o18_hastings_dogs.png",
+      "sharp_sha256": "24ea2cadc8097e99c9c7c0aba252644b57d59d3094231eb2ec939bf6ff0ab46e",
+      "small_sha256": "0df4d18d0bd60fcc1e11329f7d11bf8ec7cc595207dedd17c84a0d4916a65ea9",
+      "source_title": "File:Dog walkers in Hastings Country Park.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Dog_walkers_in_Hastings_Country_Park.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3827,
+        5756
+      ],
+      "target": "the man in the dark shirt",
+      "prompt": "Find the man in the dark shirt.",
+      "box": [
+        0.686,
+        0.455,
+        0.768,
+        0.602
+      ],
+      "area_pct": 1.21
+    },
+    {
+      "id": "e01_lighthouse",
+      "sharp_path": "sharp_1440x1920/e01_lighthouse.png",
+      "small_path": "small_480x640/e01_lighthouse.png",
+      "sharp_sha256": "d6d2bf6d1ce8b29915f3e4bc5fddfce29166658f64fd1431d670f0fd7d3af5eb",
+      "small_sha256": "7693c24c942e8cfb19c8ff0fddf40217bdea75a421171a0532109192c7c46b60",
+      "source_title": "File:Champlain Lighthouse.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Champlain_Lighthouse.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        1908,
+        2526
+      ],
+      "target": "the dark statue group",
+      "prompt": "Find the dark statue group.",
+      "box": [
+        0.335,
+        0.532,
+        0.448,
+        0.652
+      ],
+      "area_pct": 1.36
+    },
+    {
+      "id": "e05_fountain",
+      "sharp_path": "sharp_1440x1920/e05_fountain.png",
+      "small_path": "small_480x640/e05_fountain.png",
+      "sharp_sha256": "b75f4a4457430dcee7c3f9da873bd9d68347b06a14ef3231adaff57d9c6045e5",
+      "small_sha256": "32c80b10e31826d84b98d4b10e2d9ea9f53fd4c0fb6c884a6e593112d795094f",
+      "source_title": "File:Boy and Dolphin fountain - Hyde Park - London, UK - DSC06541.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Boy_and_Dolphin_fountain_-_Hyde_Park_-_London,_UK_-_DSC06541.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3468,
+        4999
+      ],
+      "target": "the man in the blue shirt",
+      "prompt": "Find the man in the blue shirt.",
+      "box": [
+        0.808,
+        0.814,
+        0.922,
+        0.97
+      ],
+      "area_pct": 1.78
+    },
+    {
+      "id": "e12_trash",
+      "sharp_path": "sharp_1440x1920/e12_trash.png",
+      "small_path": "small_480x640/e12_trash.png",
+      "sharp_sha256": "2aa918a32e6277c5008b7a6df4ba6e27b8ee36b5ce683cc9673e1ec96facfe94",
+      "small_sha256": "2b5a5ba0151800245bf49d95bf59e48ef1611cc36d84e1a876fe618c984144cf",
+      "source_title": "File:Golden Triangle trash can.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Golden_Triangle_trash_can.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        2293,
+        3025
+      ],
+      "target": "the white van",
+      "prompt": "Find the white van.",
+      "box": [
+        0.295,
+        0.232,
+        0.63,
+        0.326
+      ],
+      "area_pct": 3.15
+    },
+    {
+      "id": "e16_direction",
+      "sharp_path": "sharp_1440x1920/e16_direction.png",
+      "small_path": "small_480x640/e16_direction.png",
+      "sharp_sha256": "f7bfe5608628dc665163ec5994e75f31beccbd6703fc3770c587d8ccb21a6e52",
+      "small_sha256": "1b38a63ffd1a5ef57e66e2abfa30bccb388bc1f5568ed64f2798e72ab1abf44c",
+      "source_title": "File:Dobrca, direction signs at Stine junction.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:Dobrca,_direction_signs_at_Stine_junction.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3472,
+        4640
+      ],
+      "target": "the entire cluster of red direction signs",
+      "prompt": "Find the entire cluster of red direction signs.",
+      "box": [
+        0.462,
+        0.382,
+        0.668,
+        0.552
+      ],
+      "area_pct": 3.5
+    },
+    {
+      "id": "w05_church",
+      "sharp_path": "sharp_1440x1920/w05_church.png",
+      "small_path": "small_480x640/w05_church.png",
+      "sharp_sha256": "7196dd3e796e5538cf7a27151c9a6d996ff35103141e3e508c1c0860df4296a1",
+      "small_sha256": "010576562d0bd83eca04c2035eb5079edb3da5bd32bf111bdfdca5958398ea34",
+      "source_title": "File:South Main Baptist Church - 14 - Clock Sign.jpg",
+      "source_url": "https://commons.wikimedia.org/wiki/File:South_Main_Baptist_Church_-_14_-_Clock_Sign.jpg",
+      "license": "CC0",
+      "license_url": "http://creativecommons.org/publicdomain/zero/1.0/deed.en",
+      "orig_size": [
+        3179,
+        4608
+      ],
+      "target": "the clock",
+      "prompt": "Find the clock.",
+      "box": [
+        0.39,
+        0.148,
+        0.49,
+        0.252
+      ],
+      "area_pct": 1.04
+    }
+  ],
+  "frozen": true
+}
