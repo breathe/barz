@@ -10,6 +10,7 @@
 #                            executable (test-host.m); their list is OUT/tests.txt
 #   build.sh app [ARG...]    the camera app with xcodebuild, from the XCFrameworks; ARGs are
 #                            xcodebuild's (signing). With none it is built unsigned
+#   build.sh app-sim         the camera app for the iOS Simulator (unsigned), from the XCFrameworks
 #   build.sh check           all of it: what the `ios-build` check runs
 #
 # Everything is written under OUT: BARZ_IOS_OUT, else target/ios. LiteRT alone is kept
@@ -153,20 +154,34 @@ tests() {
   echo "built $(wc -l <"$out/tests.txt" | tr -d ' ') test binaries for a device: $out/tests.txt"
 }
 
-app() {
-  local xcodegen project="$root/apps/ios/BarzCamera" signing=("$@")
+app_project() {
+  local xcodegen project="$root/apps/ios/BarzCamera"
   xcodegen=$(pinned xcodegen "nixpkgs#xcodegen")
-  [ ${#signing[@]} -gt 0 ] || signing=(CODE_SIGNING_ALLOWED=NO)
   # What the Xcode project links and embeds, in the one folder it names.
   rm -rf "$project/Vendor"
   mkdir -p "$project/Vendor"
   cp -R "$out/xcframeworks/BarzCameraCore.xcframework" "$out/xcframeworks/LiteRt.xcframework" \
     "$out/xcframeworks/LiteRtMetalAccelerator.xcframework" "$project/Vendor/"
   (cd "$project" && x "$xcodegen/bin/xcodegen" generate --quiet)
+}
+
+app() {
+  local project="$root/apps/ios/BarzCamera" signing=("$@")
+  [ ${#signing[@]} -gt 0 ] || signing=(CODE_SIGNING_ALLOWED=NO)
+  app_project
   x /usr/bin/xcodebuild build -project "$project/BarzCamera.xcodeproj" -scheme BarzCamera \
     -configuration Debug -destination 'generic/platform=iOS' -derivedDataPath "$out/app" \
     "${signing[@]}" -quiet
   echo "built $out/app/Build/Products/Debug-iphoneos/BarzCamera.app"
+}
+
+app_sim() {
+  local project="$root/apps/ios/BarzCamera"
+  app_project
+  x /usr/bin/xcodebuild build -project "$project/BarzCamera.xcodeproj" -scheme BarzCamera \
+    -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath "$out/sim-app" \
+    ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -quiet
+  echo "built $out/sim-app/Build/Products/Debug-iphonesimulator/BarzCamera.app"
 }
 
 if [ "${1:-}" = --pinned ]; then
@@ -180,6 +195,7 @@ litert) litert "${1:-}" ;;
 xcframeworks) xcframeworks ;;
 tests) tests ;;
 app) app "$@" ;;
+app-sim) app_sim ;;
 check)
   xcframeworks
   app

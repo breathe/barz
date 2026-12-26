@@ -2691,6 +2691,28 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   libraries and a bridging header: one folder per library holds both a device's and the
   simulator's, Xcode embeds and signs the dynamic ones, and Swift imports the C interface
   by name.
+- **2026-12-26 — `ios-sim-tests` runs `BarzCamera --selftest-events` in the Mac gate inside
+  an isolated CoreSimulator `--set`.** `scripts/ios/sim-tests.sh` reuses `ios-build`'s
+  XCFrameworks (`cacheSlot = "ios-build"`, `needs = [ "ios-build" ]`), builds the `arm64`
+  simulator slice (`scripts/ios/build.sh app-sim`), creates a unique temporary CoreSimulator
+  device set (`simctl --set`), runs `BarzCamera --selftest-events` via `launch --console-pty`
+  with a hard per-step timeout (`90 s`), requires both exit status `0` and an exact
+  `selftest-events: ok` line, and shuts down and deletes the owned set on every exit path
+  (never touching the user's default simulator set, failing plainly if no iOS Simulator
+  runtime is installed). `--console-pty` is required because non-TTY `simctl launch
+  --console` dropped stdout on 5/5 quick-exit runs where `--console-pty` printed `5/5`.
+  - **11-run timing & reliability trial (`iOS-27-2`, `iPhone-11`, M5 Max Mac):** cold run
+    (fresh `sim-app`, reusing `xcframeworks`) **`33.9 s`** (`build 6.7 s`, `boot 16.5 s`,
+    `install 5.0 s`, `launch 1.8 s`, `cleanup 3.5 s`); **10 consecutive warm runs: `10/10`
+    passed**, min `23.8 s`, median `27.4 s`, max `49.9 s` (`< 60 s` limit), `0` leftover
+    simulator sets.
+  - **Separate cancellation & timeout trial:** `SIGTERM` mid-create/boot exited `143` and
+    `--timeout 1` exited `142`, both leaving `0` leftover `barz-sim-set.*` directories after
+    a settle pause and leaving the default simulator inventory unchanged (`14 -> 14`).
+  Measured at the commit adding this entry
+  (`git log -S 'isolated CoreSimulator' -- docs/decisions.md`) on the M5 Max Mac:
+  `BARZ_IOS_OUT=... ./scripts/ios/sim-tests.sh` (1 cold + 10 warm) and `provable run
+  ios-sim-tests`.
 
 ## Android
 

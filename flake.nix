@@ -788,6 +788,22 @@
             cache = [ "BARZ_IOS_OUT" ];
             timeout = 3600;
           };
+          # Zero-model BarzCamera synthetic-event and label-layout checks on a fresh
+          # ephemeral iOS Simulator (isolated CoreSimulator --set, deleted on every exit).
+          ios-sim-tests = provable.lib.check {
+            host = true;
+            command = [
+              "/bin/bash"
+              "scripts/ios/sim-tests.sh"
+              "--pinned"
+              (iosPinned pkgs)
+            ];
+            inputs = iosSrc;
+            cache = [ "BARZ_IOS_OUT" ];
+            cacheSlot = "ios-build";
+            needs = [ "ios-build" ];
+            timeout = 300;
+          };
           # The tests themselves, on the attached iPhone (~/.barz/device): run when named
           # (`provable prove ios-tests`), since it needs the phone attached and unlocked,
           # and "not now" without it. One at a time on a machine: there is one phone.
@@ -910,6 +926,7 @@
         {
           checks.aarch64-darwin = everywhere ++ [
             "ios-build"
+            "ios-sim-tests"
             "xcode-version"
           ];
           checks.x86_64-linux = everywhere;

@@ -36,7 +36,8 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Platforms
 
-- **iOS**: the simulator's slices are built, not run; old test data is not removed from the
+- **iOS**: the simulator's Rust test slices are built, not run (`BarzCamera` runs
+  `--selftest-events` on a simulator in `ios-sim-tests`); old test data is not removed from the
   phone; no App Store packaging (LiteRT's libraries as frameworks).
 - **Android is built, not run**: no device yet. The tests on one as `ios-tests` runs them,
   then Kotlin over the C interface and an application. Whether libLiteRt built here and
