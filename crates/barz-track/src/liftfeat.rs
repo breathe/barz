@@ -151,7 +151,8 @@ impl LiftFeat {
         height: usize,
         lie: Lie,
         want_grid: bool,
-    ) -> Result<(Features, Option<Vec<f32>>, f64), String> {
+        want_heatmap: bool,
+    ) -> Result<Extracted, String> {
         let input = Tensor::new(vec![1, 3, NET_HEIGHT, NET_WIDTH], net_input(rgb, width, height, lie))
             .map_err(|e| e.to_string())?;
         let start = Instant::now();
@@ -163,9 +164,13 @@ impl LiftFeat {
         let heat = out[self.heatmap_at]
             .as_slice::<f32>()
             .ok_or("the heatmap is not float32")?;
-        let feats = Features::of(heat, grid, NET_CHANNELS, NET_HEIGHT, NET_WIDTH, &self.settings);
-        let raw_grid = want_grid.then(|| grid.to_vec());
-        Ok((feats, raw_grid, ms))
+        let features = Features::of(heat, grid, NET_CHANNELS, NET_HEIGHT, NET_WIDTH, &self.settings);
+        Ok(Extracted {
+            features,
+            grid: want_grid.then(|| grid.to_vec()),
+            heatmap: want_heatmap.then(|| heat.to_vec()),
+            ms,
+        })
     }
 
     /// An image's keypoints, descriptors, and raw descriptor grid (`[channels, NET_HEIGHT/8,
@@ -177,15 +182,101 @@ impl LiftFeat {
         height: usize,
         lie: Lie,
     ) -> Result<(Features, Vec<f32>, f64), String> {
-        let (feats, grid, ms) = self.extract(rgb, width, height, lie, true)?;
-        Ok((feats, grid.expect("requested"), ms))
+        let ex = self.extract(rgb, width, height, lie, true, false)?;
+        Ok((ex.features, ex.grid.expect("requested"), ex.ms))
+    }
+
+    /// An image's keypoints, descriptors, and raw keypoint heatmap (`[NET_HEIGHT, NET_WIDTH]`),
+    /// plus the milliseconds the network took.
+    pub fn features_with_heatmap(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        lie: Lie,
+    ) -> Result<(Features, Vec<f32>, f64), String> {
+        let ex = self.extract(rgb, width, height, lie, false, true)?;
+        Ok((ex.features, ex.heatmap.expect("requested"), ex.ms))
     }
 
     /// An image's keypoints and descriptors, and the milliseconds the network took.
     pub fn features(&mut self, rgb: &[u8], width: usize, height: usize, lie: Lie) -> Result<(Features, f64), String> {
-        let (feats, _, ms) = self.extract(rgb, width, height, lie, false)?;
-        Ok((feats, ms))
+        let ex = self.extract(rgb, width, height, lie, false, false)?;
+        Ok((ex.features, ex.ms))
     }
+
+    /// Runs the network and average-pools the keypoint heatmap `8×8` in place into source-image
+    /// orientation (`80×60` landscape, `60×80` portrait when `lie.transposed`), skipping keypoint
+    /// NMS and descriptor extraction (`Features::of`) and avoiding copying the full `480×640`
+    /// heatmap. Returns `(pooled, field_w, field_h, network_ms)`.
+    pub fn pooled_heatmap(
+        &mut self,
+        rgb: &[u8],
+        width: usize,
+        height: usize,
+        lie: Lie,
+    ) -> Result<(Vec<f32>, usize, usize, f64), String> {
+        if !sized(rgb, width, height) {
+            return Err(format!(
+                "an image of {} bytes is not {width} by {height} RGB",
+                rgb.len()
+            ));
+        }
+        let input = Tensor::new(vec![1, 3, NET_HEIGHT, NET_WIDTH], net_input(rgb, width, height, lie))
+            .map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        let out = self.model.run(0, &[input]).map_err(|e| e.to_string())?;
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let heat = out[self.heatmap_at]
+            .as_slice::<f32>()
+            .ok_or("the heatmap is not float32")?;
+        let (pooled, fw, fh) = pool_heatmap_8x8(heat, lie);
+        Ok((pooled, fw, fh, ms))
+    }
+}
+
+/// Average-pools LiftFeat's `[NET_HEIGHT, NET_WIDTH]` (`480×640`) keypoint heatmap in `8×8`
+/// cells directly into source-image orientation: `(80, 60)` when `!lie.transposed`, or
+/// `(60, 80)` when `lie.transposed` (portrait), so row `y` and column `x` always align with
+/// source-image UV `(u, v)`.
+pub fn pool_heatmap_8x8(heat: &[f32], lie: Lie) -> (Vec<f32>, usize, usize) {
+    const NET_FH: usize = NET_HEIGHT / 8; // 60
+    const NET_FW: usize = NET_WIDTH / 8; // 80
+    debug_assert_eq!(heat.len(), NET_HEIGHT * NET_WIDTH);
+    let (fw, fh) = if lie.transposed {
+        (NET_FH, NET_FW)
+    } else {
+        (NET_FW, NET_FH)
+    };
+    let mut out = vec![0f32; fw * fh];
+    for ny in 0..NET_FH {
+        for nx in 0..NET_FW {
+            let mut sum = 0.0f32;
+            let base_y = ny * 8;
+            let base_x = nx * 8;
+            for dy in 0..8 {
+                let row = (base_y + dy) * NET_WIDTH + base_x;
+                for dx in 0..8 {
+                    sum += heat[row + dx];
+                }
+            }
+            let mean = sum / 64.0;
+            if lie.transposed {
+                // Net x runs along image y; net y runs along image x.
+                out[nx * fw + ny] = mean;
+            } else {
+                out[ny * fw + nx] = mean;
+            }
+        }
+    }
+    (out, fw, fh)
+}
+
+struct Extracted {
+    features: Features,
+    grid: Option<Vec<f32>>,
+    heatmap: Option<Vec<f32>>,
+    ms: f64,
 }
 
 /// A reference image taken ([`ImageTracker::reference`]).
@@ -368,5 +459,26 @@ mod tests {
             let (bx, by) = lie.out_of_net(nx, ny);
             assert!((bx - x).abs() < 1e-12 && (by - y).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn pool_heatmap_8x8_aligns_landscape_and_untransposes_portrait() {
+        let mut heat = vec![0.0f32; NET_HEIGHT * NET_WIDTH];
+        // Put a spike in net cell (nx = 60, ny = 10) -> net pixels x in 480..488, y in 80..88.
+        for dy in 0..8 {
+            for dx in 0..8 {
+                heat[(10 * 8 + dy) * NET_WIDTH + (60 * 8 + dx)] = 0.8;
+            }
+        }
+        let (land, lw, lh) = pool_heatmap_8x8(&heat, Lie { transposed: false });
+        assert_eq!((lw, lh), (80, 60));
+        assert!((land[10 * 80 + 60] - 0.8).abs() < 1e-6);
+        assert_eq!(land[10 * 80 + 10], 0.0);
+
+        let (port, pw, ph) = pool_heatmap_8x8(&heat, Lie { transposed: true });
+        assert_eq!((pw, ph), (60, 80));
+        // Portrait: img_x = ny = 10, img_y = nx = 60.
+        assert!((port[60 * 60 + 10] - 0.8).abs() < 1e-6);
+        assert_eq!(port[10 * 60 + 60], 0.0);
     }
 }

@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "macos")]
 use crate::chat::{ChatError, ChatStateSnapshot, MirrorChat};
 #[cfg(target_os = "macos")]
+use crate::detail::LiftFeatDetailEngine;
+#[cfg(target_os = "macos")]
 use crate::engine::MirrorEngine;
 #[cfg(target_os = "macos")]
 use crate::program::{ChatAction, ProgramError, VisualProgram, VisualProgramPatch};
@@ -74,6 +76,7 @@ pub struct BarzMirrorProgram {
     pub trails_tint: u32,
     pub particles_enabled: bool,
     pub particles_tint: u32,
+    pub particle_detail_pull: f32,
     pub can_undo: bool,
     pub undo_depth: u32,
 }
@@ -104,6 +107,8 @@ pub struct BarzMirrorProgramPatch {
     pub particles_enabled: bool,
     pub has_particles_tint: bool,
     pub particles_tint: u32,
+    pub has_particle_detail_pull: bool,
+    pub particle_detail_pull: f32,
 }
 
 #[cfg(target_os = "macos")]
@@ -132,6 +137,8 @@ impl BarzMirrorProgramPatch {
             particles_enabled: patch.particles_enabled.unwrap_or(false),
             has_particles_tint: patch.particles_tint.is_some(),
             particles_tint: patch.particles_tint.map_or(0, |t| t as u32),
+            has_particle_detail_pull: patch.particle_detail_pull.is_some(),
+            particle_detail_pull: patch.particle_detail_pull.unwrap_or(0.0),
         }
     }
 
@@ -177,6 +184,7 @@ impl BarzMirrorProgramPatch {
             trails_tint,
             particles_enabled: self.has_particles_enabled.then_some(self.particles_enabled),
             particles_tint,
+            particle_detail_pull: self.has_particle_detail_pull.then_some(self.particle_detail_pull),
         })
     }
 }
@@ -266,6 +274,7 @@ impl BarzMirrorProgram {
             particles_enabled: self.particles_enabled,
             particles_tint: TintKind::from_u32(self.particles_tint)
                 .ok_or_else(|| format!("invalid particles_tint {}", self.particles_tint))?,
+            particle_detail_pull: self.particle_detail_pull,
         })
     }
 }
@@ -306,6 +315,28 @@ pub struct BarzMirrorOverlay {
 pub struct BarzMirror {
     #[cfg(target_os = "macos")]
     engine: MirrorEngine,
+}
+
+/// C-layout detail field descriptor matching `BarzMirrorDetailField` in `include/barz_mirror.h`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BarzMirrorDetailField {
+    pub frame_id: u64,
+    pub capture_ns: u64,
+    pub src_width: usize,
+    pub src_height: usize,
+    pub field_w: usize,
+    pub field_h: usize,
+    pub model_ms: f64,
+    pub grad_xy: *const f32,
+    pub grad_xy_len: usize,
+}
+
+/// Opaque handle exposed to Swift/C for the LiftFeat detail worker (single OS thread).
+#[derive(Debug)]
+pub struct BarzMirrorDetail {
+    #[cfg(target_os = "macos")]
+    engine: LiftFeatDetailEngine,
 }
 
 /// Opaque handle exposed to Swift/C for the Gemma 4 E2B chat worker (single OS thread).
@@ -353,6 +384,7 @@ fn fill_program(engine: &MirrorEngine, out: *mut BarzMirrorProgram) {
         trails_tint: p.trails_tint as u32,
         particles_enabled: p.particles_enabled,
         particles_tint: p.particles_tint as u32,
+        particle_detail_pull: p.particle_detail_pull,
         can_undo: engine.can_undo(),
         undo_depth: engine.undo_depth() as u32,
     };
@@ -994,6 +1026,7 @@ pub unsafe extern "C" fn barz_mirror_chat_begin_request(
                 trails_tint: snap.program.trails_tint as u32,
                 particles_enabled: snap.program.particles_enabled,
                 particles_tint: snap.program.particles_tint as u32,
+                particle_detail_pull: snap.program.particle_detail_pull,
                 can_undo: snap.can_undo,
                 undo_depth: mirror.engine.undo_depth() as u32,
             };
@@ -1505,6 +1538,160 @@ pub unsafe extern "C" fn barz_mirror_compare_resized(
     .unwrap_or(false)
 }
 
+/// Opens LiftFeat (`liftfeat_480x640.tflite`) on LiteRT Metal GPU (FP32).
+///
+/// # Safety
+/// `model_path` must be a valid NUL-terminated UTF-8 path; `err_buf` may be NULL or writable up
+/// to `err_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_detail_open(
+    model_path: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> *mut BarzMirrorDetail {
+    catch_unwind(AssertUnwindSafe(|| {
+        if model_path.is_null() {
+            write_error(err_buf, err_cap, "model_path is NULL");
+            return ptr::null_mut();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let Ok(path_str) = (unsafe { CStr::from_ptr(model_path) }).to_str() else {
+                write_error(err_buf, err_cap, "model_path is not valid UTF-8");
+                return ptr::null_mut();
+            };
+            match LiftFeatDetailEngine::open(std::path::Path::new(path_str)) {
+                Ok(engine) => Box::into_raw(Box::new(BarzMirrorDetail { engine })),
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
+                    ptr::null_mut()
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = model_path;
+            write_error(err_buf, err_cap, "barz_mirror_detail_open is only supported on macOS");
+            ptr::null_mut()
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic inside barz_mirror_detail_open");
+        ptr::null_mut()
+    })
+}
+
+/// Closes a handle returned by [`barz_mirror_detail_open`].
+///
+/// # Safety
+/// `detail` must be NULL or a live pointer returned by `barz_mirror_detail_open`, called on the
+/// same OS thread that owns it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_detail_close(detail: *mut BarzMirrorDetail) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !detail.is_null() {
+            // SAFETY: caller relinquishes ownership of a pointer created by Box::into_raw.
+            drop(unsafe { Box::from_raw(detail) });
+        }
+    }));
+}
+
+/// Resets temporal smoothing history on a [`BarzMirrorDetail`] handle.
+///
+/// # Safety
+/// `detail` must be NULL or a live pointer owned by the calling thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_detail_reset(detail: *mut BarzMirrorDetail) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if detail.is_null() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let handle = unsafe { &mut *detail };
+            handle.engine.reset();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = detail;
+        }
+    }));
+}
+
+/// Processes one RGB8 frame with LiftFeat's pooled-heatmap fast path and writes the smoothed
+/// UV gradient field into `out_field`.
+///
+/// # Safety
+/// `detail`, `rgb` (`width * height * 3` bytes), and `out_field` must be valid for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_detail_step(
+    detail: *mut BarzMirrorDetail,
+    frame_id: u64,
+    capture_ns: u64,
+    rgb: *const u8,
+    width: usize,
+    height: usize,
+    src_width: usize,
+    src_height: usize,
+    out_field: *mut BarzMirrorDetailField,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if detail.is_null() || rgb.is_null() || out_field.is_null() {
+            write_error(err_buf, err_cap, "NULL argument to barz_mirror_detail_step");
+            return false;
+        }
+        let Some(len) = width.checked_mul(height).and_then(|n| n.checked_mul(3)) else {
+            write_error(err_buf, err_cap, "overflow computing RGB byte length");
+            return false;
+        };
+        if len == 0 {
+            write_error(err_buf, err_cap, "empty RGB frame");
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let handle = unsafe { &mut *detail };
+            let slice = unsafe { std::slice::from_raw_parts(rgb, len) };
+            match handle
+                .engine
+                .step_rgb(slice, width, height, src_width, src_height, frame_id, capture_ns)
+            {
+                Ok(field) => {
+                    let out = BarzMirrorDetailField {
+                        frame_id: field.frame_id,
+                        capture_ns: field.capture_ns,
+                        src_width: field.src_width,
+                        src_height: field.src_height,
+                        field_w: field.field_w,
+                        field_h: field.field_h,
+                        model_ms: field.model_ms,
+                        grad_xy: field.grad_xy.as_ptr(),
+                        grad_xy_len: field.grad_xy.len(),
+                    };
+                    unsafe { out_field.write(out) };
+                    true
+                }
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
+                    false
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (frame_id, capture_ns, src_width, src_height);
+            write_error(err_buf, err_cap, "barz_mirror_detail_step is only supported on macOS");
+            false
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic inside barz_mirror_detail_step");
+        false
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1581,6 +1768,24 @@ mod tests {
             barz_mirror_chat_discard_turn(ptr::null_mut(), 1);
             barz_mirror_chat_clear_history(ptr::null_mut());
             assert_eq!(barz_mirror_chat_retained_turns(ptr::null()), 0);
+
+            // Detail FFI null handling.
+            assert!(barz_mirror_detail_open(ptr::null(), ptr::null_mut(), 0).is_null());
+            barz_mirror_detail_reset(ptr::null_mut());
+            barz_mirror_detail_close(ptr::null_mut());
+            assert!(!barz_mirror_detail_step(
+                ptr::null_mut(),
+                1,
+                1,
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0
+            ));
 
             let mut w = 0usize;
             let mut h = 0usize;

@@ -45,13 +45,16 @@ targets:
         LIBRARY_SEARCH_PATHS:
           - "$(SRCROOT)/Vendor"
           - "$(BARZ_MLX_LIB_DIR)"
+          - "$(BARZ_LITERT_LIB_DIR)"
         OTHER_LDFLAGS:
           - "-lbarz_mirror"
           - "-lmlxc"
           - "-lmlx"
+          - "-lLiteRt"
           - "-liconv"
           - "-lc++"
           - "-Wl,-rpath,$(BARZ_MLX_LIB_DIR)"
+          - "-Wl,-rpath,$(BARZ_LITERT_LIB_DIR)"
         ENABLE_USER_SCRIPT_SANDBOXING: "NO"
 schemes:
   BarzMirror:

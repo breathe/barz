@@ -28,6 +28,59 @@ struct HudSnapshot {
     var hasQuery: Bool = false
 }
 
+/// Validates that a local path points to a LiftFeat `.tflite` model file.
+func isValidLiftFeatModelFile(_ path: String) -> Bool {
+    var isDir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue
+}
+
+/// Resolves the local LiftFeat `.tflite` model file in priority order:
+/// 1. `--liftfeat <file-or-dir>` CLI flag
+/// 2. `BARZ_LIFTFEAT_MODEL` environment variable
+/// 3. `BARZ_LIFTFEAT_TESTDATA` environment variable (`liftfeat_480x640.tflite` inside it)
+/// 4. User-selected path saved in UserDefaults
+/// 5. `~/Library/Application Support/BarzMirror/liftfeat_480x640.tflite`
+func resolveLiftFeatModelPath(explicitArg: String?) -> (found: String?, searched: [String]) {
+    var candidates: [String] = []
+    let appendCandidate: (String) -> Void = { raw in
+        let expanded = (raw as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
+            candidates.append((expanded as NSString).appendingPathComponent("liftfeat_480x640.tflite"))
+        } else {
+            candidates.append(expanded)
+        }
+    }
+    if let explicit = explicitArg, !explicit.isEmpty {
+        appendCandidate(explicit)
+    }
+    if let env = ProcessInfo.processInfo.environment["BARZ_LIFTFEAT_MODEL"], !env.isEmpty {
+        appendCandidate(env)
+    }
+    if let env = ProcessInfo.processInfo.environment["BARZ_LIFTFEAT_TESTDATA"], !env.isEmpty {
+        appendCandidate(env)
+    }
+    if let saved = UserDefaults.standard.string(forKey: "barzMirrorLiftFeatModelPath"), !saved.isEmpty {
+        appendCandidate(saved)
+    }
+    if let appSupport = FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+    ).first {
+        candidates.append(
+            appSupport
+                .appendingPathComponent("BarzMirror", isDirectory: true)
+                .appendingPathComponent("liftfeat_480x640.tflite")
+                .path
+        )
+    }
+    for path in candidates {
+        if isValidLiftFeatModelFile(path) {
+            return (path, candidates)
+        }
+    }
+    return (nil, candidates)
+}
+
 /// Validates that a local directory holds the three DINOv3 ViT-S/16 files needed by `barz_mirror_open`.
 func isValidWeightsDir(_ path: String) -> Bool {
     let fm = FileManager.default
@@ -181,15 +234,27 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     @Published var chatWeightsPath: String?
     @Published var chatWeightsSearched: [String] = []
     @Published var chatError: String?
+    @Published var liftfeatModelPath: String?
+    @Published var detailModelLoaded: Bool = false
+    @Published var detailError: String?
 
     let displayedFrameSlot = LatestSlot<CapturedFrame>()
     let latestOverlaySlot = LatestSlot<OverlaySnapshot>()
+    let latestDetailSlot = LatestSlot<DetailFieldSnapshot>()
     let mailbox = FrameMailbox<CapturedFrame>()
+    private struct DetailJob {
+        let frame: CapturedFrame
+        let epoch: UInt64
+    }
+    private let detailMailbox = FrameMailbox<DetailJob>()
     let renderer: MirrorRenderer?
 
     // Dedicated single OS thread exclusively owning `mirrorHandle`, `shrinker`, and `revision`
     // (required because MLX binds its GPU stream to one OS pthread).
     private let inferenceWorker = DedicatedWorkerThread(name: "org.barz.mirror.inference")
+    // Separate dedicated OS thread exclusively owning `detailHandle` (LiftFeat LiteRT Metal GPU)
+    // so detail extraction runs concurrently without blocking DINOv3 or 60 Hz display.
+    private let detailWorker = DedicatedWorkerThread(name: "org.barz.mirror.detail")
     // Separate dedicated OS thread exclusively owning `chatHandle` (Gemma 4 E2B MLX 4-bit) so
     // chat model loading and generation never block DINOv3's `inferenceWorker` or 60 Hz display.
     private let chatWorker = DedicatedWorkerThread(name: "org.barz.mirror.chat")
@@ -215,7 +280,18 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
     private let handleBox = HandleBox()
+    private let detailHandleBox = HandleBox()
     private let chatHandleBox = HandleBox()
+    private let detailStateLock = NSLock()
+    private var _detailActive: Bool = false
+    private var _detailEpoch: UInt64 = 1
+    private var _detailModelPath: String?
+    private var _detailModelFailed: Bool = false
+    private var _detailProcessedCount: UInt64 = 0
+    private var _detailDiscardedCount: UInt64 = 0
+    private var _detailRevision: UInt64 = 0
+    private let detailShrinker = FrameShrinker()
+    let detailModelMsStats = RollingStats(capacity: 2000)
     private let chatCancelBox = CancelBox() // engine request_id watermark (BarzMirrorChatCancel*)
     private let uiCancelBox = CancelBox()   // main-thread uiSeq watermark (BarzMirrorChatCancel*)
     private let begunIdLock = NSLock()
@@ -230,6 +306,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         (BarzMirrorChatSnapshot, String) -> (code: Int32, result: BarzMirrorChatTurnResult, reply: String, filled: String, error: String)
     )?
     var onDeinitForSelfTest: (() -> Void)?
+    var onBeforeDetailStepForSelfTest: (() -> Void)?
     private(set) var chatDiscardCountForSelfTest: Int = 0
     private(set) var chatAcceptCountForSelfTest: Int = 0
     private let shrinker = FrameShrinker()
@@ -247,18 +324,29 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private var hudTimer: Timer?
     private let explicitWeightsArg: String?
     private let explicitChatWeightsArg: String?
+    private let explicitLiftFeatArg: String?
 
-    init(explicitWeightsArg: String?, explicitChatWeightsArg: String? = nil) {
+    init(
+        explicitWeightsArg: String?,
+        explicitChatWeightsArg: String? = nil,
+        explicitLiftFeatArg: String? = nil
+    ) {
         self.explicitWeightsArg = explicitWeightsArg
         self.explicitChatWeightsArg = explicitChatWeightsArg
+        self.explicitLiftFeatArg = explicitLiftFeatArg
         let chatResolved = resolveChatWeightsDir(explicitArg: explicitChatWeightsArg)
         self.chatWeightsPath = chatResolved.found
         self.chatWeightsSearched = chatResolved.searched
+        let lfResolved = resolveLiftFeatModelPath(explicitArg: explicitLiftFeatArg)
+        self.liftfeatModelPath = lfResolved.found
+        self._detailModelPath = lfResolved.found
         self.renderer = MirrorRenderer(
             displayedFrameSlot: displayedFrameSlot,
-            latestOverlaySlot: latestOverlaySlot
+            latestOverlaySlot: latestOverlaySlot,
+            latestDetailSlot: latestDetailSlot
         )
         super.init()
+        self.renderer?.setActiveDetailEpoch(1)
         self.renderer?.reduceMotion = self.reduceMotion
         reduceMotionObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
@@ -279,7 +367,13 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession?.stopRunning()
         captureSession = nil
         mailbox.clear()
+        detailMailbox.clear()
         displayedFrameSlot.set(nil)
+        latestDetailSlot.set(nil)
+        detailStateLock.lock()
+        _detailActive = false
+        _detailEpoch &+= 1
+        detailStateLock.unlock()
         if let u = uiCancelBox.ptr {
             barz_mirror_chat_cancel_up_to(u, UInt64.max)
         }
@@ -288,9 +382,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
         // Never call `sync` in `deinit`: if the last strong reference drops inside a worker
         // closure, `sync` would queue behind itself and deadlock. Enqueue async closes capturing
-        // only the handle/cancel boxes and stop both workers (`stop()` drains queued items before
-        // exiting; ARC frees `CancelBox` once both workers have dropped their references).
+        // only the handle/cancel boxes and stop all workers (`stop()` drains queued items before
+        // exiting; ARC frees `CancelBox` once all workers have dropped their references).
         let box = handleBox
+        let dbox = detailHandleBox
         let cbox = chatHandleBox
         let chatCancel = chatCancelBox
         let uiCancel = uiCancelBox
@@ -302,6 +397,13 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             }
         }
         inferenceWorker.stop()
+        detailWorker.async {
+            if let dh = dbox.ptr {
+                barz_mirror_detail_close(dh)
+                dbox.ptr = nil
+            }
+        }
+        detailWorker.stop()
         chatWorker.async {
             _ = (chatCancel, uiCancel)
             if let ch = cbox.ptr {
@@ -358,6 +460,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession?.stopRunning()
         captureSession = nil
         mailbox.clear()
+        deactivateDetailWorker()
         displayedFrameSlot.set(nil)
         let resetUi = {
             self.chatTranscriptEpoch &+= 1
@@ -369,6 +472,8 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             self.chatActivity = .idle
             self.chatModelLoaded = false
             self.chatError = nil
+            self.detailModelLoaded = false
+            self.detailError = nil
         }
         if Thread.isMainThread {
             resetUi()
@@ -384,6 +489,16 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             if let h = box.ptr {
                 barz_mirror_close(h)
                 box.ptr = nil
+            }
+        }
+        let dbox = detailHandleBox
+        detailWorker.async { [weak self] in
+            if let dh = dbox.ptr {
+                barz_mirror_detail_close(dh)
+                dbox.ptr = nil
+            }
+            DispatchQueue.main.async {
+                self?.detailModelLoaded = false
             }
         }
         let cbox = chatHandleBox
@@ -408,6 +523,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession?.stopRunning()
         captureSession = nil
         mailbox.clear()
+        deactivateDetailWorker()
         displayedFrameSlot.set(nil)
         let resetUi = {
             self.chatTranscriptEpoch &+= 1
@@ -419,6 +535,8 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             self.chatActivity = .idle
             self.chatModelLoaded = false
             self.chatError = nil
+            self.detailModelLoaded = false
+            self.detailError = nil
         }
         if Thread.isMainThread {
             resetUi()
@@ -430,6 +548,16 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             if let h = box.ptr {
                 barz_mirror_close(h)
                 box.ptr = nil
+            }
+        }
+        let dbox = detailHandleBox
+        detailWorker.sync { [weak self] in
+            if let dh = dbox.ptr {
+                barz_mirror_detail_close(dh)
+                dbox.ptr = nil
+            }
+            DispatchQueue.main.async {
+                self?.detailModelLoaded = false
             }
         }
         let cbox = chatHandleBox
@@ -486,6 +614,34 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
     func flushChatWorkerSync() {
         chatWorker.flushSync()
+    }
+
+    func flushDetailWorkerSync() {
+        detailWorker.flushSync()
+    }
+
+    func enqueueDetailWorkerTask(_ block: @escaping () -> Void) {
+        detailWorker.async(block)
+    }
+
+    func detailTelemetry() -> (processed: UInt64, discarded: UInt64, dropped: UInt64, loaded: Bool, active: Bool, epoch: UInt64) {
+        let isLoaded = detailWorker.sync { self.detailHandleBox.ptr != nil }
+        detailStateLock.lock()
+        let p = _detailProcessedCount
+        let d = _detailDiscardedCount
+        let a = _detailActive
+        let e = _detailEpoch
+        detailStateLock.unlock()
+        return (p, d, detailMailbox.droppedCount, isLoaded, a, e)
+    }
+
+    func resetDetailStatsForSelfTest() {
+        detailMailbox.resetCounts()
+        detailModelMsStats.reset()
+        detailStateLock.lock()
+        _detailProcessedCount = 0
+        _detailDiscardedCount = 0
+        detailStateLock.unlock()
     }
 
     func enqueueWorkerTask(_ block: @escaping () -> Void) {
@@ -772,6 +928,181 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self?.drainLatestFrame()
             }
         }
+        // Only dispatch to the LiftFeat detail worker while particles are truly active (particles
+        // on, a target clicked, detail pull > 0, not Camera mode, Reduce Motion off).
+        detailStateLock.lock()
+        let runDetail = _detailActive
+        let epoch = _detailEpoch
+        detailStateLock.unlock()
+        if runDetail {
+            if !detailMailbox.put(DetailJob(frame: frame, epoch: epoch)) {
+                detailWorker.async { [weak self] in
+                    self?.drainLatestDetailFrame()
+                }
+            }
+        }
+    }
+
+    private func deactivateDetailWorker() {
+        detailStateLock.lock()
+        _detailActive = false
+        _detailEpoch &+= 1
+        let newEpoch = _detailEpoch
+        detailStateLock.unlock()
+        detailMailbox.clear()
+        latestDetailSlot.set(nil)
+        renderer?.setActiveDetailEpoch(newEpoch)
+        let dbox = detailHandleBox
+        detailWorker.async {
+            if let dh = dbox.ptr {
+                barz_mirror_detail_reset(dh)
+            }
+        }
+    }
+
+    /// Synchronizes LiftFeat detail-worker activation strictly with the applied Rust program and
+    /// Reduce Motion state. Bumps `_detailEpoch` on every transition so any in-flight map from
+    /// before a disable/re-enable is discarded before publication and rejected by the renderer.
+    private func syncDetailActivation(for snap: MirrorProgramSnapshot, reduceMotion rm: Bool) {
+        detailStateLock.lock()
+        let shouldRun = snap.particlesEnabled
+            && snap.targetKind != .none
+            && snap.particleDetailPull > 0.001
+            && snap.viewMode != .camera
+            && !rm
+            && _detailModelPath != nil
+            && !_detailModelFailed
+        let wasRunning = _detailActive
+        var epochToPublish: UInt64? = nil
+        if shouldRun != wasRunning {
+            _detailActive = shouldRun
+            _detailEpoch &+= 1
+            epochToPublish = _detailEpoch
+        }
+        detailStateLock.unlock()
+
+        if let newEpoch = epochToPublish {
+            detailMailbox.clear()
+            latestDetailSlot.set(nil)
+            renderer?.setActiveDetailEpoch(newEpoch)
+            let dbox = detailHandleBox
+            detailWorker.async {
+                if let dh = dbox.ptr {
+                    barz_mirror_detail_reset(dh)
+                }
+            }
+        }
+    }
+
+    /// Runs on `detailWorker` only. Lazily opens LiftFeat on first active frame, shrinks the
+    /// latest `CVPixelBuffer` to 640×480 (or 480×640 for portrait) and releases it before running
+    /// LiteRT Metal GPU, then re-checks the activation epoch right before publishing.
+    private func drainLatestDetailFrame() {
+        let taken: (fid: UInt64, captureNs: UInt64, srcW: Int, srcH: Int, tw: Int, th: Int, epoch: UInt64, rgb: [UInt8])? = {
+            guard let job = detailMailbox.take() else { return nil }
+            detailStateLock.lock()
+            let activeBefore = _detailActive
+            let epochBefore = _detailEpoch
+            let alreadyFailed = _detailModelFailed
+            if !activeBefore || job.epoch != epochBefore || alreadyFailed {
+                _detailDiscardedCount &+= 1
+                detailStateLock.unlock()
+                return nil
+            }
+            detailStateLock.unlock()
+
+            let srcW = job.frame.srcWidth
+            let srcH = job.frame.srcHeight
+            let (tw, th) = srcH > srcW ? (480, 640) : (640, 480)
+            guard let rgb = detailShrinker.shrinkBGRAtoRGB(
+                job.frame.pixelBuffer, targetWidth: tw, targetHeight: th
+            ) else { return nil }
+            return (job.frame.frameId, job.frame.captureNs, srcW, srcH, tw, th, job.epoch, rgb)
+        }()
+        // `job.frame.pixelBuffer` is already released above before LiftFeat loads or runs.
+        guard let item = taken else { return }
+
+        if detailHandleBox.ptr == nil {
+            detailStateLock.lock()
+            let modelPath = _detailModelPath
+            detailStateLock.unlock()
+            guard let path = modelPath else { return }
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let opened: OpaquePointer? = path.withCString { cpath in
+                barz_mirror_detail_open(cpath, &errBuf, errBuf.count)
+            }
+            guard let h = opened else {
+                let msg = String(cString: errBuf)
+                detailStateLock.lock()
+                _detailModelFailed = true
+                _detailActive = false
+                detailStateLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    self?.detailError = msg.isEmpty ? "Failed to open LiftFeat detail model." : msg
+                }
+                return
+            }
+            detailHandleBox.ptr = h
+            DispatchQueue.main.async { [weak self] in
+                self?.detailModelLoaded = true
+                self?.detailError = nil
+            }
+        }
+        guard let handle = detailHandleBox.ptr else { return }
+        onBeforeDetailStepForSelfTest?()
+
+        var raw = BarzMirrorDetailField()
+        var errBuf = [CChar](repeating: 0, count: 256)
+        let ok: Bool = item.rgb.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return false }
+            return barz_mirror_detail_step(
+                handle,
+                item.fid,
+                item.captureNs,
+                base,
+                item.tw,
+                item.th,
+                item.srcW,
+                item.srcH,
+                &raw,
+                &errBuf,
+                errBuf.count
+            )
+        }
+        guard ok, let gradPtr = raw.grad_xy, raw.grad_xy_len == raw.field_w * raw.field_h * 2 else {
+            return
+        }
+
+        // Re-check activation and epoch AFTER LiftFeat finishes so an in-flight map from before
+        // disable/re-enable, clear, or slider-to-zero is discarded instead of published.
+        detailStateLock.lock()
+        let activeAfter = _detailActive
+        let epochAfter = _detailEpoch
+        if !activeAfter || item.epoch != epochAfter {
+            _detailDiscardedCount &+= 1
+            detailStateLock.unlock()
+            return
+        }
+        _detailRevision &+= 1
+        let rev = _detailRevision
+        _detailProcessedCount &+= 1
+        detailStateLock.unlock()
+
+        let gradXY = Array(UnsafeBufferPointer(start: gradPtr, count: raw.grad_xy_len))
+        detailModelMsStats.add(raw.model_ms)
+        let snap = DetailFieldSnapshot(
+            revision: rev,
+            epoch: item.epoch,
+            frameId: raw.frame_id,
+            captureNs: raw.capture_ns,
+            srcWidth: raw.src_width,
+            srcHeight: raw.src_height,
+            fieldW: raw.field_w,
+            fieldH: raw.field_h,
+            modelMs: raw.model_ms,
+            gradXY: gradXY
+        )
+        latestDetailSlot.set(snap)
     }
 
     /// Runs on `inferenceWorker` only. Takes the single latest frame from the mailbox once,
@@ -830,6 +1161,8 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private func publishAppliedProgram(_ raw: BarzMirrorProgram, forceReplace: Bool = false) -> MirrorProgramSnapshot {
         let snap = MirrorProgramSnapshot(raw: raw)
         renderer?.applyProgram(snap)
+        let rm = renderer?.reduceMotion ?? false
+        syncDetailActivation(for: snap, reduceMotion: rm)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             if forceReplace || snap.controlRevision >= self.program.controlRevision {
@@ -1080,12 +1413,23 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
+    func setParticleDetailPull(_ value: Float) {
+        applyProgramPatch(recordUndo: true) {
+            $0.has_particle_detail_pull = true
+            $0.particle_detail_pull = value
+        }
+    }
+
     private func syncReduceMotionState() {
         let rm = reduceMotion
         renderer?.reduceMotion = rm
         inferenceWorker.async { [weak self] in
             guard let self = self, let handle = self.handleBox.ptr else { return }
             barz_mirror_set_reduce_motion(handle, rm)
+            var rawProg = BarzMirrorProgram()
+            if barz_mirror_get_program(handle, &rawProg) {
+                self.syncDetailActivation(for: MirrorProgramSnapshot(raw: rawProg), reduceMotion: rm)
+            }
         }
     }
 
@@ -1770,11 +2114,23 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
+    @discardableResult
+    func setParticleDetailPullSyncForSelfTest(_ value: Float, recordUndo: Bool = false) -> MirrorProgramSnapshot? {
+        applyProgramPatchSync(recordUndo: recordUndo) {
+            $0.has_particle_detail_pull = true
+            $0.particle_detail_pull = value
+        }.program
+    }
+
     func setReduceMotionForSelfTest(_ enabled: Bool) {
         renderer?.reduceMotion = enabled
         inferenceWorker.sync {
             guard let handle = self.handleBox.ptr else { return }
             barz_mirror_set_reduce_motion(handle, enabled)
+            var rawProg = BarzMirrorProgram()
+            if barz_mirror_get_program(handle, &rawProg) {
+                self.syncDetailActivation(for: MirrorProgramSnapshot(raw: rawProg), reduceMotion: enabled)
+            }
         }
     }
 

@@ -62,6 +62,13 @@ struct ContentView: View {
         )
     }
 
+    private var particleDetailPullBinding: Binding<Float> {
+        Binding(
+            get: { controller.program.particleDetailPull },
+            set: { controller.setParticleDetailPull($0) }
+        )
+    }
+
     var body: some View {
         ZStack {
             Color(red: 0.06, green: 0.06, blue: 0.07).ignoresSafeArea()
@@ -443,6 +450,19 @@ struct ContentView: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                     .frame(width: 96)
+
+                    Text("Detail \(Int((controller.program.particleDetailPull * 100.0).rounded()))%")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .monospacedDigit()
+                    Slider(value: particleDetailPullBinding, in: 0...1)
+                        .frame(width: 84)
+                        .disabled(controller.liftfeatModelPath == nil)
+                        .help(
+                            controller.liftfeatModelPath == nil
+                                ? "LiftFeat model (liftfeat_480x640.tflite) not found. Launch with --liftfeat <path>."
+                                : "Pull particles gently toward LiftFeat fine detail inside the clicked region (0% = off)."
+                        )
                 }
             }
         }

@@ -249,6 +249,12 @@ struct ParticleUpdateUniforms {
     // 1 when a click query is active; 0 hides/resets particles.
     uint hasQuery;
     uint seedSalt;
+    // LiftFeat fine-detail gradient pull strength in [0, 1] (0.0 disables detail pull).
+    float detailPull;
+    // 1 when a valid, current-epoch LiftFeat detail gradient texture is bound; 0 otherwise.
+    uint hasDetailField;
+    uint _pad0;
+    uint _pad1;
 };
 
 struct ParticleDrawUniforms {
@@ -292,6 +298,7 @@ kernel void particleUpdateKernel(
     constant ParticleUpdateUniforms &u [[buffer(0)]],
     device Particle *particles [[buffer(1)]],
     texture2d<float> simTex [[texture(0)]],
+    texture2d<float> detailGradTex [[texture(1)]],
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= u.count) {
@@ -391,7 +398,18 @@ kernel void particleUpdateKernel(
             cos(p.pos.x * 12.0 - p.phase * swirlSign)
         ) * (0.14 * smoothstep(0.18, 0.60, s0));
 
-        float2 accel = (pullAccel + flow) * regionPresent;
+        // Optional LiftFeat fine-detail pull strictly inside the matching DINOv3 region.
+        // At `detailPull == 0.0` or without a current-epoch detail field, contributes 0.0 so
+        // particles match region-only behaviour identically.
+        float2 detailAccel = float2(0.0);
+        if (u.detailPull > 0.001 && u.hasDetailField != 0) {
+            constexpr sampler detailSampler(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+            float2 dgrad = detailGradTex.sample(detailSampler, p.pos).rg;
+            float insideRegion = smoothstep(0.22, 0.58, s0);
+            detailAccel = dgrad * (0.62 * clamp(u.detailPull, 0.0, 1.0) * insideRegion);
+        }
+
+        float2 accel = (pullAccel + flow + detailAccel) * regionPresent;
         if (s0 < 0.08 && gradLen < 0.08) {
             accel += (homePos - p.pos) * 0.75;
         }

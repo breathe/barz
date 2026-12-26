@@ -44,6 +44,22 @@ struct OverlaySnapshot {
     let featureChange: [UInt8]
 }
 
+/// Immutable LiftFeat detail-gradient snapshot published from the dedicated detail worker to
+/// the Metal renderer, carrying the activation epoch and capture timestamp for stale checks.
+struct DetailFieldSnapshot {
+    let revision: UInt64
+    let epoch: UInt64
+    let frameId: UInt64
+    let captureNs: UInt64
+    let srcWidth: Int
+    let srcHeight: Int
+    let fieldW: Int
+    let fieldH: Int
+    let modelMs: Double
+    /// Interleaved `(du, dv)` UV pull vectors (`fieldW * fieldH * 2` floats).
+    let gradXY: [Float]
+}
+
 enum MirrorTargetKind: UInt32, Equatable {
     case none = 0
     case currentClick = 1
@@ -97,6 +113,7 @@ struct MirrorProgramSnapshot: Equatable {
     var trailsTint: MirrorTintKind = .semantic
     var particlesEnabled: Bool = false
     var particlesTint: MirrorTintKind = .semantic
+    var particleDetailPull: Float = 0.0
     var canUndo: Bool = false
     var undoDepth: UInt32 = 0
 
@@ -117,6 +134,7 @@ struct MirrorProgramSnapshot: Equatable {
         self.trailsTint = MirrorTintKind(rawValue: raw.trails_tint) ?? .semantic
         self.particlesEnabled = raw.particles_enabled
         self.particlesTint = MirrorTintKind(rawValue: raw.particles_tint) ?? .semantic
+        self.particleDetailPull = raw.particle_detail_pull
         self.canUndo = raw.can_undo
         self.undoDepth = raw.undo_depth
     }
@@ -152,10 +170,13 @@ struct MirrorProgramSnapshot: Equatable {
                 parts.append(String(format: "Trails (%@, %.2fs)", trailsTint.label.lowercased(), trailsHalfLifeS))
             }
             if particlesEnabled {
+                let detailSuffix = particleDetailPull > 0.005
+                    ? ", detail \(Int((particleDetailPull * 100.0).rounded()))%"
+                    : ""
                 if targetKind == .none {
-                    parts.append("Particles (\(particlesTint.label.lowercased()), click to activate)")
+                    parts.append("Particles (\(particlesTint.label.lowercased())\(detailSuffix), click to activate)")
                 } else {
-                    parts.append("Particles (\(particlesTint.label.lowercased()))")
+                    parts.append("Particles (\(particlesTint.label.lowercased())\(detailSuffix))")
                 }
             }
         }
