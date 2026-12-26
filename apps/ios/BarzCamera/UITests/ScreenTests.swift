@@ -4,13 +4,14 @@
 // status or `.problem` chat line, that `Following:` never reports `found`, and — when
 // `BARZ_PHOTO` names multiple images — that following starts, every frame `1..N` steps via
 // `Next frame`, the button disables at `N of N`, and accessible `box.followed` pills match
-// the status counts (plus optional `BARZ_EXPECT_STATES` / `BARZ_EXPECT_LABEL`).
+// the status counts (assuming tracked objects stay in view across the fixture frames, plus
+// optional `BARZ_EXPECT_STATES` / `BARZ_EXPECT_LABEL`).
 //
 // Environment:
 // - `BARZ_ASK`: requests separated by `|`.
 // - `BARZ_PHOTO`: file name (or comma-separated list) in Documents standing in for the camera.
 // - `BARZ_EXPECT_STATES`: optional comma-separated per-frame states (`matched`, `estimated`,
-//   `none`) for a known multi-frame fixture.
+//   `none`); requires following to start even on a single-image run.
 // - `BARZ_EXPECT_LABEL`: optional case-insensitive substring expected in box pill labels.
 import XCTest
 
@@ -108,13 +109,20 @@ final class ScreenTests: XCTestCase {
             XCTAssertFalse(nextFrame.isEnabled, "Next frame should be disabled after final frame \(totalFrames)")
         } else {
             // General photo-only prompt or single-frame/live follow: capture the screen a moment later.
-            sleep(2)
+            let stopTracking = app.buttons["Stop tracking"]
+            if !expectStates.isEmpty {
+                XCTAssertTrue(
+                    stopTracking.waitForExistence(timeout: 15),
+                    "BARZ_EXPECT_STATES supplied but following did not start (missing Stop tracking button)")
+            } else {
+                sleep(2)
+            }
             assertNotFailed()
             keep("last")
-            if app.buttons["Stop tracking"].exists {
+            if stopTracking.exists {
                 let status = assertFollowingStatus()
                 assertBoxPillsMatch(
-                    status: status, exactCounts: false, requireAnyBox: false,
+                    status: status, exactCounts: !expectStates.isEmpty, requireAnyBox: false,
                     expectedState: expectStates.first,
                     expectedLabel: expectLabel.isEmpty ? nil : expectLabel)
             }
