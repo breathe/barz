@@ -834,10 +834,12 @@ labelled `<label> · estimated` on a dark pill; `EventLog.swift` and the status 
 `By::Own` as matched and `By::Whole` separately as estimated (never as found/matched). Its
 App ID is its own, `org.barz.camera`, with the two kernel capabilities; the models are copied
 once into its Documents folder, where each session's record is kept too. `scripts/ios/sim-tests.sh`
-(the `ios-sim-tests` gate check) builds the simulator slice from `ios-build`'s XCFrameworks
-and runs `BarzCamera --selftest-events` in a unique temporary CoreSimulator `--set` deleted on
-every exit path, checking `AppModel`, `EventLog`, label parts, offscreen suppression, and
-clamped label placement with no models or phone. `app.sh selftest` runs a
+(the `ios-sim-tests` gate check) refreshes the XCFrameworks from the commit's source, builds
+the simulator slice, and runs `BarzCamera --selftest-events` in a unique temporary
+CoreSimulator `--set` deleted on every exit path, checking `AppModel`, `EventLog`, label
+parts, offscreen suppression, and clamped label placement with no models or phone.
+(`xcode-version.txt` pins Xcode and the SDKs, not the installed simulator runtime: the script
+picks the newest available iOS Simulator runtime on the host.) `app.sh selftest` runs a
 session on an image file through the same Swift class, without camera or screen, and prints
 every event: how the app is checked from a terminal. `app.sh screens` checks the screen
 itself: a UI test (`UITests/ScreenTests.swift`) takes a photo with the shutter, types and

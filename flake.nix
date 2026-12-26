@@ -802,7 +802,7 @@
             cache = [ "BARZ_IOS_OUT" ];
             cacheSlot = "ios-build";
             needs = [ "ios-build" ];
-            timeout = 300;
+            timeout = 1800;
           };
           # The tests themselves, on the attached iPhone (~/.barz/device): run when named
           # (`provable prove ios-tests`), since it needs the phone attached and unlocked,

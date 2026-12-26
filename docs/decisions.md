@@ -2692,27 +2692,35 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   simulator's, Xcode embeds and signs the dynamic ones, and Swift imports the C interface
   by name.
 - **2026-12-26 — `ios-sim-tests` runs `BarzCamera --selftest-events` in the Mac gate inside
-  an isolated CoreSimulator `--set`.** `scripts/ios/sim-tests.sh` reuses `ios-build`'s
-  XCFrameworks (`cacheSlot = "ios-build"`, `needs = [ "ios-build" ]`), builds the `arm64`
-  simulator slice (`scripts/ios/build.sh app-sim`), creates a unique temporary CoreSimulator
-  device set (`simctl --set`), runs `BarzCamera --selftest-events` via `launch --console-pty`
-  with a hard per-step timeout (`90 s`), requires both exit status `0` and an exact
-  `selftest-events: ok` line, and shuts down and deletes the owned set on every exit path
-  (never touching the user's default simulator set, failing plainly if no iOS Simulator
-  runtime is installed). `--console-pty` is required because non-TTY `simctl launch
-  --console` dropped stdout on 5/5 quick-exit runs where `--console-pty` printed `5/5`.
-  - **11-run timing & reliability trial (`iOS-27-2`, `iPhone-11`, M5 Max Mac):** cold run
-    (fresh `sim-app`, reusing `xcframeworks`) **`33.9 s`** (`build 6.7 s`, `boot 16.5 s`,
-    `install 5.0 s`, `launch 1.8 s`, `cleanup 3.5 s`); **10 consecutive warm runs: `10/10`
-    passed**, min `23.8 s`, median `27.4 s`, max `49.9 s` (`< 60 s` limit), `0` leftover
-    simulator sets.
-  - **Separate cancellation & timeout trial:** `SIGTERM` mid-create/boot exited `143` and
-    `--timeout 1` exited `142`, both leaving `0` leftover `barz-sim-set.*` directories after
-    a settle pause and leaving the default simulator inventory unchanged (`14 -> 14`).
-  Measured at the commit adding this entry
-  (`git log -S 'isolated CoreSimulator' -- docs/decisions.md`) on the M5 Max Mac:
-  `BARZ_IOS_OUT=... ./scripts/ios/sim-tests.sh` (1 cold + 10 warm) and `provable run
-  ios-sim-tests`.
+  an isolated CoreSimulator `--set`.** `scripts/ios/sim-tests.sh` always refreshes the
+  XCFrameworks from the commit's source (`build.sh xcframeworks`, incremental via Cargo, so a
+  reused `ios-build` cache slot from another commit can never link stale libraries against
+  this commit's Swift), builds the `arm64` simulator slice (`scripts/ios/build.sh app-sim`),
+  creates a unique temporary CoreSimulator device set (`simctl --set`), runs `BarzCamera
+  --selftest-events` via `launch --console-pty` with a hard per-step timeout (`90 s`) and
+  direct child-PID signaling, requires both exit status `0` and an exact `selftest-events: ok`
+  line, and bounds cleanup (`shutdown all` / `delete all`), retaining and reporting the owned
+  set path if `create` was interrupted/timed out or if device listing is uncertain (never
+  touching the default simulator inventory, failing plainly if no iOS Simulator runtime is
+  installed). Check timeout in `flake.nix` is `1800 s` to cover a cold build. `--console-pty`
+  is required because non-TTY `simctl launch --console` dropped stdout on 5/5 quick-exit runs
+  where `--console-pty` printed `5/5`.
+  - **Initial 11-run timing & reliability trial (`iOS-27-2`, `iPhone-11`, M5 Max Mac, at
+    `426957c`):** cold run (fresh `sim-app`, reusing `xcframeworks`) **`33.9 s`**; **10
+    consecutive warm runs: `10/10` passed**, min `23.8 s`, median `27.4 s`, max `49.9 s`,
+    `0` leftover simulator sets.
+  - **5 consecutive warm runs with unconditional `xcframeworks` refresh:** **`5/5` passed**,
+    `26.8 s · 26.9 s · 28.9 s · 26.3 s · 30.3 s` (build `5.0–5.9 s`, total median `26.9 s`,
+    max `30.3 s`). A stale-library test (planting a marker and corrupting `libbarz_camera.a`
+    in the slot) rebuilt cleanly from current source and passed.
+  - **Separate cancellation & timeout trials:** (a) deterministic fake `create` with `SIGTERM`
+    to the shell PID only (`exit 143`) and `--timeout 1` (`exit 142`) both killed the child
+    immediately and retained the owned set with a reconciliation warning; (b) real mid-boot
+    `SIGTERM` (`exit 143`) left `0` `simctl` processes (`pgrep`) and `0` leftover
+    `barz-sim-set.*` directories, with default simulator count unchanged (`14 -> 14`).
+  Measured at `426957c` and
+  (`git log -S 'warm runs with unconditional' -- docs/decisions.md`) on the M5 Max
+  Mac: `BARZ_IOS_OUT=... ./scripts/ios/sim-tests.sh` and `provable run ios-sim-tests`.
 
 ## Android
 
