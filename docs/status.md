@@ -14,13 +14,12 @@ measurements behind an item are in decisions.md; how the code works today is
   rounds its layers' inputs to 8 bits where a decode does not, and the model, trained with fixed
   8-bit steps, answers to smaller differences still (decisions.md, 2026-12-23). No setting makes
   the two agree; barz's own bundle, where they do, stays the default.
-- **Gemma 4 12B at 8 bits on MLX: cutting a long prefill back to `<bos>` (`cut = 1`) departs
+- **Gemma 4 12B at 8 bits on MLX: direct `CausalLm::truncate(1)` back to `<bos>` departs
   from a fresh `<bos>` cache on some continuations.** Despite bit-exact diverging tails,
-  reusing `<bos>` from an 899-token prefill scored `KL 4.84` (top-1 `0.40` vs float32) on one
-  continuation and `KL 0.0182` on another (decisions.md, 2026-12-24). This is the path
-  `Session` takes when a long conversation is followed by an unrelated prompt sharing only
-  `<bos>`; measuring real `Session` prompts and deciding whether `keep == 1` should replay
-  from `0` is open in [decisions.md](decisions.md).
+  reusing `<bos>` from an 899-token prefill via direct `truncate(1)` scored `KL 4.84` (top-1
+  `0.40` vs float32) on one continuation and `KL 0.0182` on another (decisions.md,
+  2026-12-24). `Session` avoids this path by replaying from `0` whenever rewinding a
+  rewindable cache would keep only one token (decisions.md, 2026-12-25).
 
 ## Models and backends
 

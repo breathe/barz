@@ -19,6 +19,7 @@ const REFERENCE: &str = "BARZ_GEMMA4_12B_REFERENCE_TESTDATA";
 const SLIDING_REFERENCE: &str = "BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA";
 const MODEL_8BIT: &str = "BARZ_GEMMA4_12B_MLX_8BIT";
 const MODEL_HF: &str = "BARZ_GEMMA4_12B_HF";
+const MODEL_E2B_QAT: &str = "BARZ_GEMMA4_MLX_QAT";
 
 fn kl_full(p: &[f32], q: &[f32]) -> f64 {
     assert!(
@@ -677,4 +678,258 @@ fn a_question_on_the_side_and_cut_back_and_embedding_refusal_on_the_gpu() {
         runs.push((logits, generate(&mut session, &on, 16)));
     }
     assert_eq!(runs[0], runs[1], "aside altered subsequent generation");
+}
+
+/// Real `Session` measurement of `<bos>` reuse after a long conversation on 12B 8-bit and E2B
+/// 4-bit (`docs/decisions.md`, 2026-12-25): verifies that rewinding a rewindable cache down to
+/// a single shared `<bos>` token replays from 0 (`KL == 0.0000`, identical greedy output up to
+/// 32 tokens against a fresh session), while chat-to-chat prompts sharing `<bos><|turn>`
+/// (`keep >= 2`) keep their shared prefix within tight bounds.
+///
+/// Manual diagnostic only — `BARZ_GEMMA4_MLX_QAT` is intentionally outside `flake.nix`'s
+/// `barz-gen.gemma4_12b_mlx` `testVariables`. Run by hand with both paths set explicitly:
+/// `BARZ_GPU_REQUIRED=1 BARZ_GEMMA4_12B_MLX_8BIT=... BARZ_GEMMA4_MLX_QAT=... cargo nextest run -p barz-gen --features mlx --test gemma4_12b_mlx bos_reuse_after_long_conversation_on_the_gpu -- --ignored --nocapture`
+#[test]
+#[ignore = "measures real Session <bos> replay after a long conversation on 12B 8-bit and E2B 4-bit; run by hand"]
+fn bos_reuse_after_long_conversation_on_the_gpu() {
+    use barz_gen::chat::{Conversation, Message, Role};
+    use barz_gen::models::gemma4;
+    use barz_gen::sampler::{Sampler, SamplerState};
+    use barz_gen::session::Session;
+    use barz_gen::tokenizer::TokenId;
+
+    let path_12b =
+        std::env::var(MODEL_8BIT).unwrap_or_else(|_| panic!("manual diagnostic requires {MODEL_8BIT} to be set"));
+    let path_e2b =
+        std::env::var(MODEL_E2B_QAT).unwrap_or_else(|_| panic!("manual diagnostic requires {MODEL_E2B_QAT} to be set"));
+
+    let render_chat = |tokenizer: &Tokenizer, system: Option<&str>, turns: &[(Role, &str)]| -> Vec<TokenId> {
+        let mut messages = Vec::new();
+        if let Some(sys) = system {
+            messages.push(Message::text(Role::System, sys));
+        }
+        for (role, text) in turns {
+            messages.push(Message::text(role.clone(), *text));
+        }
+        gemma4::prompt(
+            &Conversation {
+                messages,
+                add_generation_prompt: true,
+                enable_thinking: false,
+                ..Default::default()
+            },
+            tokenizer,
+        )
+        .expect("render gemma4 prompt")
+    };
+
+    let build_long_body = || -> String {
+        (0..45)
+            .map(|n| {
+                format!(
+                    "Manifest item {}: crate {} holds {} brass valves for harbour pump {} (inspected on pier {}). ",
+                    n + 1,
+                    n * 7 + 3,
+                    n * n + 11,
+                    90 - n,
+                    (n % 6) + 1
+                )
+            })
+            .collect()
+    };
+
+    for (label, model_path) in [
+        ("gemma4-12b-8bit", path_12b.as_str()),
+        ("gemma4-e2b-qat-4bit", path_e2b.as_str()),
+    ] {
+        let dir = std::path::PathBuf::from(model_path);
+        let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
+        let stop: Vec<TokenId> = ["<turn|>", "<eos>"]
+            .into_iter()
+            .filter_map(|p| tokenizer.piece_to_id(p))
+            .collect();
+        let body = build_long_body();
+        let long_chat_ids = render_chat(
+            &tokenizer,
+            Some("You are a concise harbour inventory clerk. Answer strictly from the manifest."),
+            &[
+                (Role::User, &body),
+                (
+                    Role::Assistant,
+                    "Understood. I have indexed all 45 crates in the manifest.",
+                ),
+                (
+                    Role::User,
+                    "Which crates hold valves for pumps numbered between 60 and 70?",
+                ),
+                (
+                    Role::Assistant,
+                    "Crates 143 through 213 cover harbour pumps 70 down to 60.",
+                ),
+            ],
+        );
+        let bos = tokenizer.piece_to_id("<bos>").expect("<bos>");
+        let mut long_raw_ids = vec![bos];
+        long_raw_ids.extend(tokenizer.encode(&body));
+
+        let chat_specs: &[(&str, Option<&str>, &str)] = &[
+            (
+                "capital_france",
+                None,
+                "What is the capital of France? Answer in one sentence.",
+            ),
+            (
+                "mirror_control",
+                Some("You control live visual settings."),
+                "Turn on gold trails and switch to camera view.",
+            ),
+            (
+                "rust_reverse",
+                None,
+                "Write a short Rust function that reverses a string slice.",
+            ),
+            (
+                "train_speed",
+                None,
+                "If a train travels 60 km in 45 minutes, what is its average speed in km/h?",
+            ),
+            (
+                "harbour_story",
+                None,
+                "Continue this sentence briefly: Meanwhile the harbour master wrote to her sister",
+            ),
+            (
+                "primary_colors",
+                None,
+                "List the three primary colors of light as a comma-separated list.",
+            ),
+            (
+                "json_reply",
+                Some("Always reply with valid JSON only."),
+                "Return an object with keys ok=true and count=3.",
+            ),
+            ("prime_17", None, "Is 17 a prime number? Answer yes or no."),
+            (
+                "sky_blue",
+                None,
+                "Explain in two short sentences why the daytime sky looks blue.",
+            ),
+            ("greeting", None, "Hello! Give a one-sentence greeting."),
+        ];
+        let mut prompts: Vec<(&'static str, Vec<TokenId>)> = chat_specs
+            .iter()
+            .map(|&(name, sys, user)| (name, render_chat(&tokenizer, sys, &[(Role::User, user)])))
+            .collect();
+        for &(name, text) in &[
+            ("bos1_paris", "The capital of France is Paris, which sits on the Seine"),
+            ("bos1_harbour", " Meanwhile the harbour master wrote to her sister"),
+            ("bos1_colours", "The three primary colours of light are red, green, and"),
+            ("bos1_rust", "fn main() {\n    let values = vec![1, 2, 3];\n"),
+            ("bos1_question", "Question: What is 6 times 7?\nAnswer:"),
+        ] {
+            let mut ids = vec![bos];
+            ids.extend(tokenizer.encode(text));
+            prompts.push((name, ids));
+        }
+
+        let lm = Gemma4Mlx::load(
+            &dir,
+            Options {
+                device: Device::Gpu,
+                weights: Weights::Stored,
+                max_positions: 2048,
+            },
+        )
+        .unwrap();
+        let mut session = Session::new(lm).unwrap();
+
+        for (regime, long_ids) in [
+            ("after_long_chat", &long_chat_ids),
+            ("after_long_raw_keep1", &long_raw_ids),
+        ] {
+            let long_inputs = Input::tokens(long_ids);
+            eprintln!("=== {label} [{regime}]: long_len={} tokens ===", long_ids.len());
+            for (name, p_ids) in &prompts {
+                if regime == "after_long_raw_keep1" && name.starts_with("bos1_") {
+                    continue;
+                }
+                let p_inputs = Input::tokens(p_ids);
+                let mut lm_inner = session.into_lm();
+                lm_inner.truncate(0).unwrap();
+                session = Session::new(lm_inner).unwrap();
+                let fresh_tok0 = session.feed(&p_inputs).unwrap().to_vec();
+                let mut s1 = SamplerState::new(Sampler::Greedy);
+                let (fresh_gen, _) = session.generate(&p_inputs, 32, &stop, &mut s1, |_| true).unwrap();
+                let steps = fresh_gen.len().min(15);
+                let mut fresh_logits = vec![fresh_tok0];
+                let mut seq = p_inputs.clone();
+                for &tok in &fresh_gen[..steps] {
+                    seq.push(Input::Token(tok));
+                    fresh_logits.push(session.feed(&seq).unwrap().to_vec());
+                }
+
+                let mut lm_inner = session.into_lm();
+                lm_inner.truncate(0).unwrap();
+                session = Session::new(lm_inner).unwrap();
+                session.feed(&long_inputs).unwrap();
+                session.feed(&p_inputs).unwrap();
+                let plan = *session.last_plan().unwrap();
+                let common_prefix = long_ids.iter().zip(p_ids.iter()).take_while(|(a, b)| a == b).count();
+                let shared_one_only = name.starts_with("bos1_") || regime == "after_long_raw_keep1";
+                if shared_one_only {
+                    assert_eq!(
+                        common_prefix, 1,
+                        "{name}: prompt and cached sequence must share strictly 1 token (<bos>), got {common_prefix}"
+                    );
+                    assert_eq!(plan.keep, 0, "{name}: expected replay from 0");
+                } else {
+                    assert!(
+                        (2..=5).contains(&common_prefix),
+                        "{name}: expected chat-to-chat common prefix 2..=5, got {common_prefix}"
+                    );
+                    assert_eq!(plan.keep, common_prefix, "{name}: unexpected {plan:?}");
+                }
+                let mut s2 = SamplerState::new(Sampler::Greedy);
+                let (reused_gen, _) = session.generate(&p_inputs, 32, &stop, &mut s2, |_| true).unwrap();
+
+                let mut lm_inner = session.into_lm();
+                lm_inner.truncate(0).unwrap();
+                session = Session::new(lm_inner).unwrap();
+                session.feed(&long_inputs).unwrap();
+                let mut reused_logits = vec![session.feed(&p_inputs).unwrap().to_vec()];
+                let mut seq2 = p_inputs.clone();
+                for &tok in &fresh_gen[..steps] {
+                    seq2.push(Input::Token(tok));
+                    reused_logits.push(session.feed(&seq2).unwrap().to_vec());
+                }
+
+                let tok0_kl = kl_full(&fresh_logits[0], &reused_logits[0]);
+                let max_kl = fresh_logits
+                    .iter()
+                    .zip(&reused_logits)
+                    .map(|(p, q)| kl_full(p, q))
+                    .fold(0.0f64, f64::max);
+                let gen_eq = fresh_gen == reused_gen;
+                eprintln!(
+                    "{:<16} len={:>2} keep={} tok0_kl={:.4} max16_kl={:.4} gen_eq={}",
+                    name,
+                    p_ids.len(),
+                    plan.keep,
+                    tok0_kl,
+                    max_kl,
+                    gen_eq
+                );
+                if shared_one_only {
+                    assert!(max_kl <= 1e-6 && gen_eq, "{label} {regime} {name}: max_kl={max_kl}");
+                } else {
+                    assert!(
+                        tok0_kl <= 0.01 && max_kl <= 0.05,
+                        "{label} {regime} {name}: max_kl={max_kl}"
+                    );
+                }
+            }
+        }
+        drop(session);
+        barz_mlx::clear_cache();
+    }
 }

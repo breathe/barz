@@ -117,6 +117,16 @@ impl<M: CausalLm> Session<M> {
         }
         let raw = plan(&self.inputs, wanted);
         let mut p = raw;
+        // Rewinding a rewindable cache down to a single shared token (typically `<bos>`) saves
+        // only one position while exposing quantized models (e.g. Gemma 4 12B 8-bit) to
+        // batch-size KV drift at position 0 (docs/decisions.md); replay from 0 instead.
+        if p.rewind > 0 && p.keep == 1 && self.lm.rewindable() {
+            p = Plan {
+                keep: 0,
+                rewind: self.inputs.len(),
+                prefill: wanted.len(),
+            };
+        }
         // A cache that cannot be cut back either restores its checkpoint (if it lies within
         // the common prefix and leaves at least one input to decode) or empties to 0.
         if p.rewind > 0 && !self.lm.rewindable() {
