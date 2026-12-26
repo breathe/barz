@@ -1,4 +1,0 @@
-Xcode 27.3
-Build version 27C47
-iphoneos 27.3 24C60
-iphonesimulator 27.3 24C60
