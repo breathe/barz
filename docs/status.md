@@ -23,9 +23,6 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Models and backends
 
-- **Gemma 4 12B on MLX runs text only.** Its encoder-free vision embedder (`48×48` patches)
-  and block-bidirectional attention over image spans are not yet implemented; image embeddings
-  are refused at the decoder.
 - **Qwen4 on MLX runs from the published weights alone.**
 
 ## Applications and the C interface

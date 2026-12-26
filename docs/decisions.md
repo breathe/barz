@@ -2170,6 +2170,81 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   BARZ_GEMMA4_12B_MLX_8BIT=... BARZ_GEMMA4_MLX_QAT=... cargo nextest run -p barz-gen
   --features mlx --test gemma4_12b_mlx bos_reuse_after_long_conversation_on_the_gpu --
   --ignored --nocapture`.
+- **2026-12-26 — Gemma 4 12B (`gemma4_unified`) unified vision and bidirectional attention on MLX.**
+  Added encoder-free `48×48` super-patch packing (`Patches::merged_48`, `[0, 1]` without
+  `2*(v-0.5)`), `Gemma4MlxVision`'s `Unified` variant (`model.vision_embedder.*` +
+  `model.embed_vision.embedding_projection.weight`, unquantized BF16 in the 8-bit conversion),
+  exact transformers block-bidirectional vision masks (`(k <= q) || same_block` on full layers,
+  `((k <= q) && (k + 1024 > q)) || same_block` on sliding layers; text-only calls and E2B/E4B
+  keep the untouched causal/sliding fast path), atomic embedding-span enforcement in `Gemma4Mlx`
+  (delimiters `<|image>` / `<image|>` stay outside the block; mid-span `truncate`, split-image
+  second calls, and `decode_input(Embedding)` are refused before cache mutation, leaving the
+  cache intact and usable; model-layer limit: a first half cannot be known to be incomplete
+  until the second half is refused), and the default-identity `CausalLm::safe_prefix` hook
+  called in `Session::feed_saving` before the `keep == 1` replay rule so generic `Session`
+  carries no Gemma token IDs. Audio and video remain refused on Gemma 4.
+  - **Float32 Transformers reference (`nix/testdata/gemma4-12b-vision-reference.nix`):** built
+    with `transformers 5.27.1` eager float32 on CPU from official `google/gemma-4-12B-it`
+    (`43c9d014b231474fa7212dbb48a762566c2b255d`) in **43.9 s** wall time, **69,158 MiB**
+    (~67.5 GiB) peak RSS on the M5 Max Mac. Covers all 6 images × `[70, 140, 280]` soft tokens
+    (18 embedder cases) plus 6 teacher-forced sequences (`coffee_140`, `coffee_280`,
+    `text_280`, `tall_280`, adjacent `two_images_70` with spans `[5, 65]` & `[67, 132]`, and
+    1,212-token `straddle_1024` with Image 1 `[5, 131]` and Image 2 `[943, 1076]` straddling
+    position `1,024` while trailing positions sweep across Image 1's sliding-window boundary).
+    Reference `mm_token_type_ids` matches exact `IMAGE` spans on every case; `Patches::merged_48`
+    is bit-exact across all 18 cases.
+  - **Decoder & embedder fidelity vs float32 reference (post-image vs plain-text split):**
+
+    | run | embedder (18 cases) | post-image (198 pos, 6 cases) | mid-prose plain-text (64 pos, `straddle_1024`) | `two_images_70` & `straddle_1024` incremental / post-rewind |
+    |---|---|---|---|---|
+    | **Float32** (`MLX_ENABLE_TF32=0`, 82.9 s) | mean/row cos `1.0000000`, max abs `0.000195` | top-1 **`1.0000`**, mean KL **`0.00000`**, max `0.00000`, ppl `1.0000` | top-1 **`1.0000`**, mean KL **`0.00000`**, ppl `1.0000` | both **`1.0000`** / **`0.00000`**, max KL vs whole **`0.000000`** |
+    | **BF16 stored** (`BARZ_GEMMA4_12B_HF`, 37.6 s) | — | top-1 `0.9697`, mean KL `0.00189`, ppl `1.0023` | top-1 `0.9219`, mean KL `0.02748`, ppl `1.0352` | `two_images` `0.8947 / 0.00324`; `straddle` `1.0000 / 0.00126`, max vs whole `0.00824` |
+    | **8-bit stored** (`BARZ_GEMMA4_12B_MLX_8BIT`, 27.5 s, gate) | mean cos `>= 0.9999843`, row cos `>= 0.9998811`, max abs `0.421` | top-1 `0.9798`, mean KL `0.00208`, max `0.03108`, ppl `0.9888` | top-1 `0.9062`, mean KL `0.03835`, ppl `1.0594` | `two_images` `1.0000 / 0.00144` (max vs whole `0.00069`); `straddle` `0.9833 / 0.00185` (max vs whole `0.00413`) |
+
+  - **Mask oracle, refusals, boundaries, `ToolGrammar`+images, and E2B parity:**
+    - CPU scalar-oracle unit tests verify `build_vision_masks` at nonzero start, `q - 1024` vs
+      `q - 1023`, two adjacent images, text rows (`-1` never grants future visibility), and a
+      synthetic `1,120`-token block `> 1,024`.
+    - All 11 `Session` boundary and refusal checks on 8-bit 12B (`end_eoi`, text-only edit
+      reusing complete image, rewind to `EOI`, first-patch change, last-patch change, shared
+      top strip, shorter→longer & longer→shorter unequal images, adjacent images, and
+      `Session::aside` image swap + outer reuse) scored **`KL(fresh || reused) = 0.000000`**,
+      and refused mid-image `truncate` / split prefill / `decode_input(Embedding)` left the
+      cache intact and bit-identical.
+    - `barz-agent::gemma4_12b_mlx_agent` passed on 8-bit 12B (`3.8 s`): `ToolGrammar`
+      constrained a `record_item` call on `coffee.png` (`"espresso"`), both the tool-result
+      round (`keep = 274 > last_img = 245`) and follow-up turn (`keep = 315`) reused the
+      cached image prefix, and `Media::Video` was explicitly refused.
+    - Existing E2B `gemma4_mlx` and `gemma4_vision_reference::mlx` GPU suites pass unchanged
+      with identical bounds.
+  - **24-click seen-set parity & DINOv3-size check (`examples/gemma4_12b_click_qa.rs`,
+    `click_qa_cases.json` Arm `(a)`, idle M5 Max, no `BarzMirror` running; seen set only, fresh
+    clicks deferred to Commit D):**
+    - **Full source resolution (`854×480` / `911×480`, `280` soft tokens):** strict **`21/24`
+      (87.5%)**, **`6/6` moved-marker pairs** (vs `mlx-vlm` 8-bit `20/24`, `6/6` pairs). Single
+      verdict diff vs `mlx-vlm`: `[GAIN] bike_packing_wheel` (barz `"bicycle wheel hub"` OK vs
+      `mlx-vlm` `"bicycle chainring"` NO; zero losses). Load `500.1 ms`; latency all 24: mean
+      `472.9 ms`, median `490.8 ms`, p95 `518.5 ms` (warm 2..24 median `488.0 ms`, p95
+      `513.3 ms`; vision ~10 ms; barz's default `thinking = false` renders without a prefilled
+      empty thought header so 12B emits the 3–4 token `<|channel>thought\n<channel|>` prefix
+      during decode, adding ~100–150 ms vs `mlx-vlm`'s ~340 ms). MLX memory: active after load
+      `12,163.7 MiB` (`11.88 GiB`), peak `12,719.5 MiB` (`12.42 GiB`).
+    - **DINOv3 input size (`688×384` / `704×368`, `280` soft tokens — the size Commit D will
+      pass from `MirrorEngine`'s ring):** strict **`20/24` (83.3%)**, **`5/6` moved-marker
+      pairs**. Two verdict diffs vs `mlx-vlm`: `[LOSS] pair_kite_helmet` (barz `"The person's
+      head."` NO vs `mlx-vlm` `"The person's helmet."` OK, breaking the `kite_walk` pair) and
+      `[GAIN] bike_packing_wheel` (barz `"bicycle rear wheel"` OK vs `"bicycle chainring"` NO).
+      Load `504.2 ms`; latency all 24: mean `465.4 ms`, median `492.1 ms`, p95 `502.0 ms`; MLX
+      active `12,163.7 MiB`, peak `12,719.5 MiB`.
+  Measured at the commit adding this entry (`git log -S 'unified vision and bidirectional attention on MLX' -- docs/decisions.md`)
+  on the M5 Max Mac: `BARZ_GPU_REQUIRED=1 BARZ_GEMMA4_12B_MLX_8BIT=...
+  BARZ_GEMMA4_12B_VISION_REFERENCE_TESTDATA=... cargo nextest run -p barz-gen --features mlx
+  --test gemma4_12b_vision --no-capture` (and `--run-ignored only` with `BARZ_GEMMA4_12B_HF=...`
+  for float32 & BF16), `cargo nextest run -p barz-agent --features mlx --test
+  gemma4_12b_mlx_agent --no-capture`, and `cargo run --release -p barz-gen --features mlx
+  --example gemma4_12b_click_qa -- --model BARZ_GEMMA4_12B_MLX_8BIT --cases click_qa_cases.json
+  --frames click_qa_frames --baseline click_qa_gemma4_12b_mlx8.jsonl --budget 280` (with and
+  without `--dino-input-size`).
 
 ## Quantization and conversion
 

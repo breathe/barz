@@ -512,7 +512,7 @@ fn a_generation_chosen_on_the_gpu_is_the_one_chosen_from_its_logits() {
 }
 
 #[test]
-fn a_question_on_the_side_and_cut_back_and_embedding_refusal_on_the_gpu() {
+fn a_question_on_the_side_and_cut_back_on_the_gpu() {
     use barz_gen::sampler::{Sampler, SamplerState};
     use barz_gen::session::Session;
     if absent(MODEL_8BIT) {
@@ -634,23 +634,25 @@ fn a_question_on_the_side_and_cut_back_and_embedding_refusal_on_the_gpu() {
     // batched-prefill (1250..1313) top-1 0.825, mean KL 0.0939.
     check_sliding_past_1024(&mut lm, &tokenizer, (0.70, 0.35), (0.78, 0.15));
 
-    // 2. Vision is reported absent and embeddings are refused explicitly in Commit 1
-    // (before unified vision and bidirectional attention are added), on both prefill_inputs
-    // and decode_input.
+    // 2. Unified vision is present on 12B, while ending a decode on an image embedding or
+    // splitting a bidirectional vision embedding run across calls is refused before mutation
+    // (full bidirectional vision suite lives in `tests/gemma4_12b_vision.rs`).
     assert!(
-        !barz_gen::models::gemma4::mlx::vision::present(&dir).unwrap(),
-        "12B text commit must report unified vision absent so Assistant opens text-only"
+        barz_gen::models::gemma4::mlx::vision::present(&dir).unwrap(),
+        "12B must report unified vision present"
     );
     lm.truncate(0).unwrap();
     let dummy = Input::Embedding(vec![0.0f32; 3840].into(), Default::default());
     assert!(
-        lm.prefill_inputs(std::slice::from_ref(&dummy)).is_err(),
-        "12B text commit must refuse image embeddings in prefill_inputs"
-    );
-    assert!(
         lm.decode_input(&dummy).is_err(),
-        "12B text commit must refuse image embeddings in decode_input"
+        "12B must refuse computing logits ending on a bidirectional vision embedding"
     );
+    lm.prefill_inputs(std::slice::from_ref(&dummy)).unwrap();
+    assert!(
+        lm.prefill_inputs(std::slice::from_ref(&dummy)).is_err(),
+        "12B must refuse splitting an image embedding run across separate calls"
+    );
+    lm.truncate(0).unwrap();
 
     // 3. Session::aside leaves the conversation cache bit-exact.
     let mut session = Session::new(lm).unwrap();
