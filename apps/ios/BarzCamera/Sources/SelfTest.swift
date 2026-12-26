@@ -7,6 +7,7 @@
 // an answer in pieces, a box from draw_box, following begun by track, and the box found
 // again in the image itself as a later frame.
 import Foundation
+import ImageIO
 import Observation
 import SwiftUI
 
@@ -307,6 +308,100 @@ final class SelfTest {
         guard case .ok(let validOwn) = Self.parseFirstTrackBox(evOwn1), validOwn.found, validOwn.by == "own",
             validOwn.corners.count == 4
         else { return "parseFirstTrackBox valid-own failed" }
+
+        // Case 7: VoiceOver labels, camera-free `--photo` parsing/failure, and explicit advance.
+        guard seqModel.followed[0].voiceOverLabel == "cup",
+            seqModel.followed[1].voiceOverLabel == "estimated",
+            b1.voiceOverLabel == "cup, estimated"
+        else { return "voiceOverLabel mismatch" }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("barz-photo-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        do {
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            func writeTestPNG(_ name: String, value: UInt8) -> Bool {
+                let img = RGBImage(width: 8, height: 8, rgb: [UInt8](repeating: value, count: 8 * 8 * 3))
+                guard let cg = img.cgImage,
+                    let dest = CGImageDestinationCreateWithURL(
+                        tmpDir.appendingPathComponent(name) as CFURL, "public.png" as CFString, 1, nil)
+                else { return false }
+                CGImageDestinationAddImage(dest, cg, nil)
+                return CGImageDestinationFinalize(dest)
+            }
+            guard writeTestPNG("a.png", value: 30), writeTestPNG("b.png", value: 210) else {
+                return "standIn test: failed to write temp PNGs"
+            }
+
+            if case .liveCamera = Camera.loadStandIn(arguments: ["BarzCamera"], in: tmpDir) {} else {
+                return "standIn: absent --photo should select liveCamera"
+            }
+            if case .failed = Camera.loadStandIn(arguments: ["BarzCamera", "--photo"], in: tmpDir) {} else {
+                return "standIn: missing value after --photo should fail"
+            }
+            if case .failed = Camera.loadStandIn(arguments: ["BarzCamera", "--photo", "missing.png"], in: tmpDir) {} else {
+                return "standIn: unreadable file should fail instead of falling back"
+            }
+            if case .failed = Camera.loadStandIn(arguments: ["BarzCamera", "--photo", "a.png,"], in: tmpDir) {} else {
+                return "standIn: empty list entry should fail"
+            }
+            if case .failed = Camera.loadStandIn(arguments: ["BarzCamera", "--photo", "a.png,missing.png"], in: tmpDir) {} else {
+                return "standIn: partial list with missing file should fail"
+            }
+            guard case .loaded(let one) = Camera.loadStandIn(arguments: ["BarzCamera", "--photo", "a.png"], in: tmpDir),
+                one.count == 1
+            else { return "standIn: single file failed to load" }
+
+            let loadedTwo = Camera.loadStandIn(arguments: ["BarzCamera", "--photo", "a.png,b.png"], in: tmpDir)
+            guard case .loaded(let two) = loadedTwo, two.count == 2 else {
+                return "standIn: comma list failed to load"
+            }
+            let cam = Camera(standIn: loadedTwo)
+            guard cam.isStandIn, cam.standInError == nil, cam.standInCount == 2 else {
+                return "standIn: camera metadata mismatch"
+            }
+            // Repeated latest reads must not advance.
+            for _ in 0..<3 {
+                guard cam.standInIndex == 0, cam.latest?.rgb.first == 30 else {
+                    return "standIn: latest read unexpectedly advanced index"
+                }
+            }
+            guard let step1 = cam.advanceStandIn(), step1.index == 1, step1.image.rgb.first == 210,
+                cam.standInIndex == 1, cam.latest?.rgb.first == 210
+            else { return "standIn: explicit advance to frame 1 failed" }
+            guard cam.advanceStandIn() == nil, cam.standInIndex == 1 else {
+                return "standIn: advance past end should return nil"
+            }
+            guard let reset = cam.resetStandIn(), reset.rgb.first == 30, cam.standInIndex == 0 else {
+                return "standIn: resetStandIn failed"
+            }
+
+            // Failed stand-in must surface .failed on AppModel.start() without opening live camera.
+            let failModel = AppModel(camera: Camera(standIn: .failed("could not read --photo image missing.png")))
+            failModel.start()
+            guard case .failed(let msg) = failModel.phase, msg.contains("missing.png"), !failModel.working else {
+                return "standIn: failed fixture did not fail AppModel cleanly"
+            }
+
+            // Synchronized track_frame update applies displayed stand-in image, step, and button
+            // re-enable atomically with followed boxes.
+            let syncModel = AppModel(camera: cam)
+            syncModel.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
+            syncModel.steppingStandIn = true
+            guard let cgB = two[1].cgImage else { return "standIn: cgImage nil" }
+            syncModel.heard(evWhole, standIn: (cgB, 1))
+            guard syncModel.standInStep == 1, syncModel.standInFrame != nil, !syncModel.steppingStandIn,
+                syncModel.followed.count == 1, syncModel.followed[0].style == .estimated
+            else { return "standIn: synchronized track_frame update failed" }
+
+            // A late track_frame arriving after retake() must not clobber the reset frame or boxes.
+            syncModel.retake()
+            syncModel.heard(evWhole, standIn: (cgB, 1))
+            guard syncModel.phase == .live, syncModel.standInStep == 0, syncModel.followed.isEmpty else {
+                return "standIn: late track_frame after retake overwrote reset state"
+            }
+        } catch {
+            return "standIn test: \(error)"
+        }
 
         return nil
     }

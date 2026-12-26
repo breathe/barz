@@ -4,30 +4,115 @@
 import AVFoundation
 import CoreGraphics
 
+/// Fixture mode selected by `--photo`: either the real back camera, a loaded list of
+/// comma-separated stand-in frames, or an explicit load failure (never falling back to live).
+enum StandInState {
+    case liveCamera
+    case loaded([RGBImage])
+    case failed(String)
+}
+
 final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "barz.camera")
     private let lock = NSLock()
     private var newest: RGBImage?
-    /// Launched with --photo IMAGE, the app takes that file in Documents for every frame
-    /// the camera gives: the screen can then be driven on a known picture wherever the
-    /// phone happens to point (scripts/ios/app.sh screens). The preview stays the camera's.
-    private let standIn: RGBImage? = {
-        let arguments = CommandLine.arguments
-        guard let at = arguments.firstIndex(of: "--photo"), arguments.count > at + 1 else { return nil }
-        return RGBImage(file: Files.documents.appendingPathComponent(arguments[at + 1]))
-    }()
+    private var standInPosition = 0
+    /// Launched with `--photo IMAGE[,IMAGE...]`, the app runs completely camera-free on
+    /// those files in Documents (no capture permission request, no capture session). An
+    /// unreadable or missing file fails clearly instead of falling back to the live camera.
+    let standIn: StandInState
 
-    /// The newest frame, if the camera has given one.
-    var latest: RGBImage? {
-        if let standIn { return standIn }
+    override convenience init() {
+        self.init(standIn: Self.loadStandIn(arguments: CommandLine.arguments, in: Files.documents))
+    }
+
+    init(standIn: StandInState) {
+        self.standIn = standIn
+        super.init()
+    }
+
+    static func loadStandIn(arguments: [String], in directory: URL) -> StandInState {
+        guard let at = arguments.firstIndex(of: "--photo") else { return .liveCamera }
+        guard arguments.count > at + 1 else { return .failed("missing image name after --photo") }
+        let raw = arguments[at + 1]
+        let names = raw.split(separator: ",", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !names.isEmpty, names.allSatisfy({ !$0.isEmpty }) else {
+            return .failed("empty image name in --photo \(raw.debugDescription)")
+        }
+        var images: [RGBImage] = []
+        images.reserveCapacity(names.count)
+        for name in names {
+            let url = directory.appendingPathComponent(name)
+            guard let img = RGBImage(file: url) else {
+                return .failed("could not read --photo image \(name) in Documents")
+            }
+            images.append(img)
+        }
+        return .loaded(images)
+    }
+
+    var isStandIn: Bool {
+        if case .liveCamera = standIn { return false }
+        return true
+    }
+
+    var standInError: String? {
+        if case .failed(let message) = standIn { return message }
+        return nil
+    }
+
+    var standInCount: Int {
+        if case .loaded(let frames) = standIn { return frames.count }
+        return 0
+    }
+
+    var standInIndex: Int {
         lock.lock()
         defer { lock.unlock() }
-        return newest
+        return standInPosition
+    }
+
+    /// The newest frame, if the camera has given one. Pure read: never advances stand-in frames.
+    var latest: RGBImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        switch standIn {
+        case .liveCamera: return newest
+        case .loaded(let frames): return frames[standInPosition]
+        case .failed: return nil
+        }
+    }
+
+    /// Resets a stand-in sequence back to frame 0 and returns it.
+    @discardableResult
+    func resetStandIn() -> RGBImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .loaded(let frames) = standIn else { return nil }
+        standInPosition = 0
+        return frames[0]
+    }
+
+    /// Explicitly advances a multi-frame stand-in sequence by one frame, returning the new
+    /// frame and its index, or nil when already at the last frame.
+    func advanceStandIn() -> (image: RGBImage, index: Int)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard case .loaded(let frames) = standIn, standInPosition + 1 < frames.count else { return nil }
+        standInPosition += 1
+        return (frames[standInPosition], standInPosition)
     }
 
     /// Asks for the camera if it must, then starts it. `done` hears whether it started.
+    /// Bypassed completely when `--photo` stand-in mode is active.
     func start(_ done: @escaping (Bool) -> Void) {
+        if isStandIn {
+            done(standInError == nil)
+            return
+        }
         AVCaptureDevice.requestAccess(for: .video) { granted in
             guard granted else { return done(false) }
             self.queue.async { done(self.configure()) }

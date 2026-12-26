@@ -44,10 +44,47 @@ final class ScreenTests: XCTestCase {
             XCTAssertTrue(enabled(cameraButton, within: 180), "the turn did not end: \(request)")
             sleep(1)
             keep("\(n + 1)-answered")
+            assertNotFailed()
         }
-        // If boxes are being followed, the screen a moment later.
-        sleep(2)
-        keep("last")
+
+        // If following with a multi-frame `--photo` list, explicitly step through each frame
+        // and verify synchronized status text without relying on a live camera.
+        let nextFrame = app.buttons["Next frame"]
+        if nextFrame.waitForExistence(timeout: 5) {
+            var step = 1
+            assertFollowingStatus()
+            keep("frame-\(step)")
+            while nextFrame.isEnabled && step < 20 {
+                nextFrame.tap()
+                step += 1
+                let advanced = XCTNSPredicateExpectation(
+                    predicate: NSPredicate(format: "value BEGINSWITH %@", "\(step) of "),
+                    object: nextFrame)
+                XCTAssertEqual(
+                    XCTWaiter().wait(for: [advanced], timeout: 15), .completed,
+                    "frame \(step) did not complete tracking")
+                assertFollowingStatus()
+                keep("frame-\(step)")
+            }
+        } else {
+            // Single-frame or live follow: capture the screen a moment later.
+            sleep(2)
+            keep("last")
+            if app.buttons["Stop tracking"].exists {
+                assertFollowingStatus()
+            }
+        }
+    }
+
+    private func assertNotFailed() {
+        let failed = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Failed:")).firstMatch
+        XCTAssertFalse(failed.exists, "unexpected failure status: \(failed.label)")
+    }
+
+    private func assertFollowingStatus() {
+        let status = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Following:")).firstMatch
+        XCTAssertTrue(status.waitForExistence(timeout: 5), "missing Following status line")
+        XCTAssertFalse(status.label.contains("found"), "Following status should not report 'found': \(status.label)")
     }
 
     /// The row's camera button, whichever of its two names it has now.

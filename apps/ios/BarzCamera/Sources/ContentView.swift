@@ -81,7 +81,9 @@ struct Boxes: View {
                             switch box.style {
                             case .confirmed:
                                 path.stroke(Color.green, lineWidth: 3)
-                                label(box.labelParts, confirmed: true, at: place(box.corners.first ?? .zero), in: frame)
+                                label(
+                                    box.labelParts, voiceOver: box.voiceOverLabel, confirmed: true,
+                                    at: place(box.corners.first ?? .zero), in: frame)
                             case .estimated:
                                 // Dark backing stroke keeps the faded yellow dashes legible on bright scenes.
                                 path.stroke(
@@ -90,7 +92,9 @@ struct Boxes: View {
                                 path.stroke(
                                     Color.yellow.opacity(0.85),
                                     style: StrokeStyle(lineWidth: 2, dash: [7, 5]))
-                                label(box.labelParts, confirmed: false, at: place(box.corners.first ?? .zero), in: frame)
+                                label(
+                                    box.labelParts, voiceOver: box.voiceOverLabel, confirmed: false,
+                                    at: place(box.corners.first ?? .zero), in: frame)
                             }
                         }
                     }
@@ -101,7 +105,9 @@ struct Boxes: View {
                             .stroke(Color.green, lineWidth: 3)
                             .frame(width: box.rect.width * frame.width, height: box.rect.height * frame.height)
                             .offset(x: origin.x, y: origin.y)
-                        label((box.label, nil), confirmed: true, at: origin, in: frame)
+                        label(
+                            (box.label, nil), voiceOver: box.label.isEmpty ? "box" : box.label,
+                            confirmed: true, at: origin, in: frame)
                     }
                 }
             }
@@ -116,7 +122,8 @@ struct Boxes: View {
     /// clamped within the picture's edges. Estimated labels prioritize the `· estimated` suffix
     /// if the name must truncate.
     private func label(
-        _ parts: (name: String, qualifier: String?), confirmed: Bool, at point: CGPoint, in frame: CGRect
+        _ parts: (name: String, qualifier: String?), voiceOver: String, confirmed: Bool,
+        at point: CGPoint, in frame: CGRect
     ) -> some View {
         ClampedLabelLayout(point: point, frame: frame) {
             HStack(spacing: 0) {
@@ -138,6 +145,8 @@ struct Boxes: View {
             // under the status bar when it touches the top of the screen.
             .background(confirmed ? Color.green : Color.black.opacity(0.72), ignoresSafeAreaEdges: [])
             .foregroundStyle(confirmed ? Color.black : Color.yellow.opacity(0.95))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(voiceOver)
         }
     }
 }
@@ -177,7 +186,13 @@ struct ContentView: View {
                 case .failed(let why):
                     Text(why).foregroundStyle(.white).padding()
                 case .live, .following:
-                    CameraPreview(session: model.camera.session)
+                    if model.isStandIn {
+                        if let frame = model.standInFrame {
+                            Image(decorative: frame, scale: 1).resizable().aspectRatio(contentMode: .fit)
+                        }
+                    } else {
+                        CameraPreview(session: model.camera.session)
+                    }
                 case .photo:
                     if let photo = model.photo {
                         Image(decorative: photo, scale: 1).resizable().aspectRatio(contentMode: .fit)
@@ -344,12 +359,16 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
     }
 
-    /// The shape of what is showing: the photo's own while it shows, else the camera's
-    /// frame, three wide and four tall. (They differ only when a file stands in for the
-    /// camera; the boxes on a photo that was wider than tall lay beside what they named.)
+    /// The shape of what is showing: the photo's own while it shows, the stand-in frame's
+    /// when `--photo` is active, else the camera's frame, three wide and four tall.
     private var pictureAspect: CGFloat {
-        guard model.phase == .photo, let photo = model.photo, photo.height > 0 else { return 3.0 / 4.0 }
-        return CGFloat(photo.width) / CGFloat(photo.height)
+        if model.phase == .photo, let photo = model.photo, photo.height > 0 {
+            return CGFloat(photo.width) / CGFloat(photo.height)
+        }
+        if model.isStandIn, let frame = model.standInFrame, frame.height > 0 {
+            return CGFloat(frame.width) / CGFloat(frame.height)
+        }
+        return 3.0 / 4.0
     }
 
     /// Whether there is a photo to talk about.
@@ -369,6 +388,13 @@ struct ContentView: View {
                     Label("New photo", systemImage: "camera")
                 }
                 .disabled(!canPhotograph)
+                if model.canStepStandIn {
+                    Button(action: model.stepStandInFrame) {
+                        Label("Next frame", systemImage: "forward.frame")
+                    }
+                    .disabled(!model.hasMoreStandInFrames || model.steppingStandIn)
+                    .accessibilityValue("\(model.standInStep + 1) of \(model.camera.standInCount)")
+                }
                 if model.phase == .following {
                     Button(action: model.stopFollowing) {
                         Label("Stop tracking", systemImage: "stop.circle")

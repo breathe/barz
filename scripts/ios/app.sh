@@ -10,8 +10,9 @@
 #   app.sh screens DEVICE DIR [ASK]... the screen driven as a person would (after build): a
 #                                      photo with the shutter, each ASK typed and sent, and
 #                                      a picture of the screen at each step, copied to DIR.
-#                                      With BARZ_PHOTO naming an image in the app's
-#                                      Documents, that image stands in for the camera.
+#                                      With BARZ_PHOTO naming an image (or comma-separated
+#                                      list) in the app's Documents, those stand in for the
+#                                      camera without opening it.
 #                                      The phone must be unlocked, with UI automation
 #                                      allowed in its developer settings
 #   app.sh launch DEVICE               the app itself
