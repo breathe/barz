@@ -287,11 +287,14 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private var _detailEpoch: UInt64 = 1
     private var _detailModelPath: String?
     private var _detailModelFailed: Bool = false
+    private var _detailOpenAttempts: UInt64 = 0
+    private var _detailStepFailures: UInt64 = 0
     private var _detailProcessedCount: UInt64 = 0
     private var _detailDiscardedCount: UInt64 = 0
     private var _detailRevision: UInt64 = 0
     private let detailShrinker = FrameShrinker()
     let detailModelMsStats = RollingStats(capacity: 2000)
+    var failNextDetailStepForSelfTest: Bool = false
     private let chatCancelBox = CancelBox() // engine request_id watermark (BarzMirrorChatCancel*)
     private let uiCancelBox = CancelBox()   // main-thread uiSeq watermark (BarzMirrorChatCancel*)
     private let begunIdLock = NSLock()
@@ -460,7 +463,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession?.stopRunning()
         captureSession = nil
         mailbox.clear()
-        deactivateDetailWorker()
+        deactivateDetailWorker(clearFailureLatch: true)
         displayedFrameSlot.set(nil)
         let resetUi = {
             self.chatTranscriptEpoch &+= 1
@@ -523,7 +526,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession?.stopRunning()
         captureSession = nil
         mailbox.clear()
-        deactivateDetailWorker()
+        deactivateDetailWorker(clearFailureLatch: true)
         displayedFrameSlot.set(nil)
         let resetUi = {
             self.chatTranscriptEpoch &+= 1
@@ -624,15 +627,28 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         detailWorker.async(block)
     }
 
-    func detailTelemetry() -> (processed: UInt64, discarded: UInt64, dropped: UInt64, loaded: Bool, active: Bool, epoch: UInt64) {
+    func detailTelemetry() -> (
+        processed: UInt64,
+        discarded: UInt64,
+        dropped: UInt64,
+        openAttempts: UInt64,
+        stepFailures: UInt64,
+        failed: Bool,
+        loaded: Bool,
+        active: Bool,
+        epoch: UInt64
+    ) {
         let isLoaded = detailWorker.sync { self.detailHandleBox.ptr != nil }
         detailStateLock.lock()
         let p = _detailProcessedCount
         let d = _detailDiscardedCount
+        let oa = _detailOpenAttempts
+        let sf = _detailStepFailures
+        let f = _detailModelFailed
         let a = _detailActive
         let e = _detailEpoch
         detailStateLock.unlock()
-        return (p, d, detailMailbox.droppedCount, isLoaded, a, e)
+        return (p, d, detailMailbox.droppedCount, oa, sf, f, isLoaded, a, e)
     }
 
     func resetDetailStatsForSelfTest() {
@@ -641,7 +657,87 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         detailStateLock.lock()
         _detailProcessedCount = 0
         _detailDiscardedCount = 0
+        _detailOpenAttempts = 0
+        _detailStepFailures = 0
         detailStateLock.unlock()
+    }
+
+    /// Explicitly retries LiftFeat detail loading/stepping after an open or step failure: clears
+    /// the error latch, closes any broken handle on `detailWorker`, and re-evaluates activation
+    /// against the applied Rust `VisualProgram`.
+    func retryDetailModel() {
+        detailStateLock.lock()
+        _detailModelFailed = false
+        _detailActive = false
+        _detailEpoch &+= 1
+        let newEpoch = _detailEpoch
+        detailStateLock.unlock()
+        detailMailbox.clear()
+        latestDetailSlot.set(nil)
+        renderer?.setActiveDetailEpoch(newEpoch)
+        let clearUi = {
+            self.detailError = nil
+            self.detailModelLoaded = false
+        }
+        if Thread.isMainThread {
+            clearUi()
+        } else {
+            DispatchQueue.main.async(execute: clearUi)
+        }
+        let dbox = detailHandleBox
+        detailWorker.async {
+            if let dh = dbox.ptr {
+                barz_mirror_detail_close(dh)
+                dbox.ptr = nil
+            }
+        }
+        inferenceWorker.async { [weak self] in
+            guard let self = self, let handle = self.handleBox.ptr else { return }
+            var rawProg = BarzMirrorProgram()
+            if barz_mirror_get_program(handle, &rawProg) {
+                let rm = self.renderer?.reduceMotion ?? false
+                self.syncDetailActivation(for: MirrorProgramSnapshot(raw: rawProg), reduceMotion: rm)
+            }
+        }
+    }
+
+    /// Test-only helper to swap the LiftFeat model path (e.g. an invalid existing file) and
+    /// reset the detail worker cleanly.
+    func setLiftFeatModelPathForSelfTest(_ path: String?) {
+        detailStateLock.lock()
+        _detailModelPath = path
+        _detailModelFailed = false
+        _detailActive = false
+        _detailEpoch &+= 1
+        let newEpoch = _detailEpoch
+        detailStateLock.unlock()
+        detailMailbox.clear()
+        latestDetailSlot.set(nil)
+        renderer?.setActiveDetailEpoch(newEpoch)
+        detailWorker.sync {
+            if let dh = self.detailHandleBox.ptr {
+                barz_mirror_detail_close(dh)
+                self.detailHandleBox.ptr = nil
+            }
+        }
+        let updateUi = {
+            self.liftfeatModelPath = path
+            self.detailModelLoaded = false
+            self.detailError = nil
+        }
+        if Thread.isMainThread {
+            updateUi()
+        } else {
+            DispatchQueue.main.sync(execute: updateUi)
+        }
+        inferenceWorker.sync {
+            guard let handle = self.handleBox.ptr else { return }
+            var rawProg = BarzMirrorProgram()
+            if barz_mirror_get_program(handle, &rawProg) {
+                let rm = self.renderer?.reduceMotion ?? false
+                self.syncDetailActivation(for: MirrorProgramSnapshot(raw: rawProg), reduceMotion: rm)
+            }
+        }
     }
 
     func enqueueWorkerTask(_ block: @escaping () -> Void) {
@@ -943,9 +1039,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
-    private func deactivateDetailWorker() {
+    private func deactivateDetailWorker(clearFailureLatch: Bool = false) {
         detailStateLock.lock()
         _detailActive = false
+        if clearFailureLatch {
+            _detailModelFailed = false
+        }
         _detailEpoch &+= 1
         let newEpoch = _detailEpoch
         detailStateLock.unlock()
@@ -956,6 +1055,31 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         detailWorker.async {
             if let dh = dbox.ptr {
                 barz_mirror_detail_reset(dh)
+            }
+        }
+    }
+
+    /// Halts repeated LiftFeat work after an open or step failure, invalidates any published
+    /// detail field, bumps the epoch so in-flight draws stop using stale gradients, and surfaces
+    /// the error message to the UI (recoverable via `retryDetailModel()` or `stop()`/`start()`).
+    private func recordDetailFailure(_ message: String, isStepFailure: Bool) {
+        detailStateLock.lock()
+        _detailModelFailed = true
+        _detailActive = false
+        if isStepFailure {
+            _detailStepFailures &+= 1
+        }
+        _detailEpoch &+= 1
+        let newEpoch = _detailEpoch
+        detailStateLock.unlock()
+        detailMailbox.clear()
+        latestDetailSlot.set(nil)
+        renderer?.setActiveDetailEpoch(newEpoch)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.detailError = message
+            if !isStepFailure {
+                self.detailModelLoaded = false
             }
         }
     }
@@ -1025,6 +1149,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         if detailHandleBox.ptr == nil {
             detailStateLock.lock()
             let modelPath = _detailModelPath
+            _detailOpenAttempts &+= 1
             detailStateLock.unlock()
             guard let path = modelPath else { return }
             var errBuf = [CChar](repeating: 0, count: 512)
@@ -1033,13 +1158,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             }
             guard let h = opened else {
                 let msg = String(cString: errBuf)
-                detailStateLock.lock()
-                _detailModelFailed = true
-                _detailActive = false
-                detailStateLock.unlock()
-                DispatchQueue.main.async { [weak self] in
-                    self?.detailError = msg.isEmpty ? "Failed to open LiftFeat detail model." : msg
-                }
+                recordDetailFailure(
+                    msg.isEmpty ? "Failed to open LiftFeat detail model." : msg,
+                    isStepFailure: false
+                )
                 return
             }
             detailHandleBox.ptr = h
@@ -1050,6 +1172,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
         guard let handle = detailHandleBox.ptr else { return }
         onBeforeDetailStepForSelfTest?()
+
+        if failNextDetailStepForSelfTest {
+            failNextDetailStepForSelfTest = false
+            recordDetailFailure("injected LiftFeat detail step failure", isStepFailure: true)
+            return
+        }
 
         var raw = BarzMirrorDetailField()
         var errBuf = [CChar](repeating: 0, count: 256)
@@ -1070,6 +1198,11 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             )
         }
         guard ok, let gradPtr = raw.grad_xy, raw.grad_xy_len == raw.field_w * raw.field_h * 2 else {
+            let msg = String(cString: errBuf)
+            recordDetailFailure(
+                msg.isEmpty ? "LiftFeat detail step failed." : msg,
+                isStepFailure: true
+            )
             return
         }
 

@@ -2533,10 +2533,12 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                 controller.flushDetailWorkerSync()
                 controller.resetStatsForSelfTest()
                 controller.resetDetailStatsForSelfTest()
-                let chatDone = DispatchSemaphore(value: 0)
+                let chatGroup = DispatchGroup()
                 var chatTurnMs = 0.0
                 var chatOk = false
+                chatGroup.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
+                    defer { chatGroup.leave() }
                     if let snap3 = controller.beginChatRequestSync() {
                         let t3 = controller.runChatTurnSync(snapshot: snap3, userText: "make the particles cyan")
                         chatTurnMs = t3.result.total_ms
@@ -2550,11 +2552,15 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                             }
                         }
                     }
-                    chatDone.signal()
                 }
                 let t3Start = monotonicNowNs()
                 var t3Tick: UInt64 = 0
-                while chatDone.wait(timeout: .now()) == .timedOut && t3Tick < 150 {
+                var chatFinishedInLoop = false
+                while t3Tick < 150 {
+                    if chatGroup.wait(timeout: .now()) == .success {
+                        chatFinishedInLoop = true
+                        break
+                    }
                     let now3 = monotonicNowNs()
                     let item = loadedFrames[Int(t3Tick) % loadedFrames.count]
                     let fid = nextFid; nextFid &+= 1
@@ -2576,12 +2582,20 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                     let after3 = monotonicNowNs()
                     if next3 > after3 { usleep(UInt32((next3 - after3) / 1_000)) }
                 }
-                _ = chatDone.wait(timeout: .now() + .seconds(15))
+                if !chatFinishedInLoop {
+                    guard chatGroup.wait(timeout: .now() + .seconds(15)) == .success else {
+                        return fail("detail_phase D3g concurrent E2B chat turn timed out after 15 s")
+                    }
+                }
                 controller.flushWorkerSync()
                 controller.flushDetailWorkerSync()
                 renderer.waitForInFlightDraws()
                 guard chatOk else {
                     return fail("detail_phase D3g concurrent E2B chat turn failed")
+                }
+                let t3Bound = renderer.detailRenderStats().boundDraws
+                guard t3Bound > 0 else {
+                    return fail("detail_phase D3g had 0 bound detail draws during concurrent E2B turn")
                 }
                 let t3Age = renderer.overlayAgeMsStats.percentiles()
                 let t3Disp = renderer.displayFrameMsStats.percentiles()
@@ -2590,13 +2604,152 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                 let t3LfDrop = controller.detailTelemetry().dropped
                 if let err = verifyAndResetRenderStats("detail_phase_all_three") { return fail(err) }
                 allThreeNote = String(
-                    format: "ok (e2b=%.0fms ticks=%llu age=%.1f/%.1fms disp=%.1f/%.1fms skew=%.1f/%.1fms dinoDrop=%llu lfDrop=%llu)",
-                    chatTurnMs, t3Tick, t3Age.median, t3Age.p95, t3Disp.median, t3Disp.p95, t3Skew.median, t3Skew.p95, t3Drop, t3LfDrop
+                    format: "ok (e2b=%.0fms ticks=%llu bound=%llu age=%.1f/%.1fms disp=%.1f/%.1fms skew=%.1f/%.1fms dinoDrop=%llu lfDrop=%llu)",
+                    chatTurnMs, t3Tick, t3Bound, t3Age.median, t3Age.p95, t3Disp.median, t3Disp.p95, t3Skew.median, t3Skew.p95, t3Drop, t3LfDrop
                 )
             }
 
+            // D3h. Failure handling, no silent retry storm, explicit Retry recovery, and stop()
+            //      clearing the failure latch:
+            //      (i) injected step failure invalidates field, surfaces error, halts repeated
+            //          work, and recovers cleanly on retryDetailModel();
+            //      (ii) existing invalid model file fails once, stops retrying, reports error in
+            //           statusSummary, and clears its latch on stopSync() / retry.
+            let pumpDetailMain: (Double, () -> Bool) -> Bool = { timeoutSec, pred in
+                let deadline = Date().addingTimeInterval(timeoutSec)
+                while !pred() && Date() < deadline {
+                    RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+                }
+                return pred()
+            }
+            let realLFPath = controller.liftfeatModelPath
+            controller.failNextDetailStepForSelfTest = true
+            let failFid = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: failFid, captureNs: monotonicNowNs(),
+                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+            ))
+            controller.flushDetailWorkerSync()
+            _ = pumpDetailMain(0.2) { controller.detailError != nil }
+            let telAfterStepFail = controller.detailTelemetry()
+            guard controller.detailError != nil,
+                  telAfterStepFail.failed,
+                  telAfterStepFail.stepFailures >= 1,
+                  controller.latestDetailSlot.get() == nil
+            else {
+                return fail("detail_phase D3h step failure did not halt/surface error: err=\(String(describing: controller.detailError)) tel=\(telAfterStepFail)")
+            }
+            let procAfterStepFail = telAfterStepFail.processed
+            let failCountAfterStepFail = telAfterStepFail.stepFailures
+            for k in 0..<4 {
+                let fid = nextFid; nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: monotonicNowNs(),
+                    pixelBuffer: loadedFrames[k % loadedFrames.count].pb,
+                    srcWidth: loadedFrames[k % loadedFrames.count].w,
+                    srcHeight: loadedFrames[k % loadedFrames.count].h, mirrored: false
+                ))
+            }
+            controller.flushDetailWorkerSync()
+            let telStillHalted = controller.detailTelemetry()
+            guard telStillHalted.processed == procAfterStepFail,
+                  telStillHalted.stepFailures == failCountAfterStepFail
+            else {
+                return fail("detail_phase D3h repeated failing steps were not stopped: \(telStillHalted)")
+            }
+            controller.retryDetailModel()
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            _ = pumpDetailMain(0.2) { controller.detailError == nil }
+            for k in 0..<2 {
+                let fid = nextFid; nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: monotonicNowNs(),
+                    pixelBuffer: loadedFrames[k % loadedFrames.count].pb,
+                    srcWidth: loadedFrames[k % loadedFrames.count].w,
+                    srcHeight: loadedFrames[k % loadedFrames.count].h, mirrored: false
+                ))
+                controller.flushDetailWorkerSync()
+            }
+            let telAfterRetry = controller.detailTelemetry()
+            guard controller.detailError == nil,
+                  !telAfterRetry.failed,
+                  telAfterRetry.processed > procAfterStepFail,
+                  controller.latestDetailSlot.get() != nil
+            else {
+                return fail("detail_phase D3h retryDetailModel did not recover: err=\(String(describing: controller.detailError)) tel=\(telAfterRetry)")
+            }
+
+            // (ii) Existing invalid LiftFeat model file: opens once, fails cleanly, stops retrying,
+            //      honest status summary, and recovers when real path is restored + retried.
+            let badUrl = URL(fileURLWithPath: NSTemporaryDirectory())
+                .appendingPathComponent("barz-invalid-liftfeat-\(UUID().uuidString).tflite")
+            try? Data("not a valid tflite flatbuffer".utf8).write(to: badUrl)
+            defer { try? FileManager.default.removeItem(at: badUrl) }
+            controller.resetDetailStatsForSelfTest()
+            controller.setLiftFeatModelPathForSelfTest(badUrl.path)
+            for k in 0..<4 {
+                let fid = nextFid; nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: monotonicNowNs(),
+                    pixelBuffer: loadedFrames[k % loadedFrames.count].pb,
+                    srcWidth: loadedFrames[k % loadedFrames.count].w,
+                    srcHeight: loadedFrames[k % loadedFrames.count].h, mirrored: false
+                ))
+                controller.flushDetailWorkerSync()
+            }
+            _ = pumpDetailMain(0.2) { controller.detailError != nil }
+            let telBadFile = controller.detailTelemetry()
+            let errStatus = renderer.program.statusSummary(
+                reduceMotion: false, detailAvailable: true, detailError: controller.detailError
+            )
+            let unavailStatus = renderer.program.statusSummary(
+                reduceMotion: false, detailAvailable: false, detailError: nil
+            )
+            guard controller.detailError != nil,
+                  telBadFile.failed,
+                  !telBadFile.loaded,
+                  telBadFile.openAttempts == 1,
+                  controller.latestDetailSlot.get() == nil,
+                  errStatus.contains("detail failed"),
+                  unavailStatus.contains("detail unavailable")
+            else {
+                return fail("detail_phase D3h invalid model file check failed: err=\(String(describing: controller.detailError)) tel=\(telBadFile) status=\(errStatus)")
+            }
+            // Verify stopSync() clears the failure latch and error state cleanly.
+            controller.stopSync()
+            _ = pumpDetailMain(0.2) { controller.detailError == nil }
+            guard !controller.detailTelemetry().failed, controller.detailError == nil else {
+                return fail("detail_phase D3h stopSync() did not clear failure latch: err=\(String(describing: controller.detailError)) tel=\(controller.detailTelemetry())")
+            }
+            if let reopenErr3 = controller.openWeightsForSelfTest(dir: weightsDir) {
+                return fail("detail_phase D3h reopen after stopSync() failed: \(reopenErr3)")
+            }
+            controller.setLiftFeatModelPathForSelfTest(realLFPath)
+            let fidPre = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: fidPre, captureNs: monotonicNowNs(),
+                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+            ))
+            controller.flushWorkerSync()
+            if let ovRec = controller.latestOverlaySlot.get() {
+                let recSem = DispatchSemaphore(value: 0)
+                controller.submitSelect(expectedFrameId: ovRec.frameId, u: args.clickU, v: args.clickV) { _, _ in recSem.signal() }
+                recSem.wait()
+            }
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.7)
+            let fidRecover = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: fidRecover, captureNs: monotonicNowNs(),
+                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+            ))
+            controller.flushDetailWorkerSync()
+            guard controller.detailTelemetry().loaded, controller.latestDetailSlot.get() != nil else {
+                return fail("detail_phase D3h restore after invalid model failed")
+            }
+
             liveDetailNote = String(
-                format: "ok (mem=%.1f->%.1fMiB delta=%+.1fMiB, portrait60x80=ok, bounce_discard=%llu, stop_at_0=ok, 30hz_age=%.1f/%.1fms lf=%.1f/%.1fms skew=%.1f/%.1fms bound=%llu stale=%llu, all_three=%@)",
+                format: "ok (mem=%.1f->%.1fMiB delta=%+.1fMiB, portrait60x80=ok, bounce_discard=%llu, stop_at_0=ok, fail_retry=ok, 30hz_age=%.1f/%.1fms lf=%.1f/%.1fms skew=%.1f/%.1fms bound=%llu stale=%llu, all_three=%@)",
                 memBeforeLF, memAfterLF, memAfterLF - memBeforeLF, telAfterBounce.discarded,
                 d3fAge.median, d3fAge.p95, d3fLfMs.median, d3fLfMs.p95,
                 d3fSkew.median, d3fSkew.p95, d3fDr.boundDraws, d3fDr.rejectedStale, allThreeNote

@@ -139,8 +139,13 @@ struct MirrorProgramSnapshot: Equatable {
         self.undoDepth = raw.undo_depth
     }
 
-    /// Honest status summary built strictly from applied Rust program state + system Reduce Motion.
-    func statusSummary(reduceMotion: Bool) -> String {
+    /// Honest status summary built strictly from applied Rust program state, system Reduce Motion,
+    /// and live LiftFeat detail availability/error state.
+    func statusSummary(
+        reduceMotion: Bool,
+        detailAvailable: Bool = true,
+        detailError: String? = nil
+    ) -> String {
         var parts: [String] = []
         switch viewMode {
         case .overlay:
@@ -170,9 +175,18 @@ struct MirrorProgramSnapshot: Equatable {
                 parts.append(String(format: "Trails (%@, %.2fs)", trailsTint.label.lowercased(), trailsHalfLifeS))
             }
             if particlesEnabled {
-                let detailSuffix = particleDetailPull > 0.005
-                    ? ", detail \(Int((particleDetailPull * 100.0).rounded()))%"
-                    : ""
+                let detailSuffix: String
+                if particleDetailPull > 0.005 {
+                    if detailError != nil {
+                        detailSuffix = ", detail failed"
+                    } else if !detailAvailable {
+                        detailSuffix = ", detail unavailable"
+                    } else {
+                        detailSuffix = ", detail \(Int((particleDetailPull * 100.0).rounded()))%"
+                    }
+                } else {
+                    detailSuffix = ""
+                }
                 if targetKind == .none {
                     parts.append("Particles (\(particlesTint.label.lowercased())\(detailSuffix), click to activate)")
                 } else {
