@@ -3882,9 +3882,11 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             return fail("describe_phase C1m warm A->B->A leaked live handle: live=\(jLiveIdentities)")
         }
 
-        // C1n. Lander #1: Failed load after closing an old identity leaves `describeModelLoaded == false`,
-        //      `describeLoadedModel == .off`, surfaces `describeError`, and the next request back
-        //      to the old identity starts in `.loadingModel` (NOT `.describing`).
+        // C1n. Lander #1 + Astra follow-up: Reach a worker-side same-epoch identity mismatch
+        //      WITHOUT a preceding unload, then fail opening the new identity through the shared
+        //      production transition. Verify `describeModelLoaded == false`, `describeLoadedModel
+        //      == .off`, `describeError != nil`, old handle dropped (`jLiveIdentities == 0`), and
+        //      the next request back to the old identity starts in `.loadingModel` (NOT `.describing`).
         controller.setDescribeModel(.gemma412BMlx8Bit)
         controller.setDescribeWeightsPath("/tmp/mock-12b-good", for: .gemma412BMlx8Bit)
         controller.describeCurrentClick(question: "load good dir")
@@ -3899,8 +3901,13 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         controller.describeLoadErrorOverrideForSelfTest = { _, dir in
             dir == "/tmp/mock-12b-broken" ? "simulated open failure on broken dir" : nil
         }
-        controller.setDescribeWeightsPath("/tmp/mock-12b-broken", for: .gemma412BMlx8Bit)
-        controller.describeCurrentClick(question: "try broken dir")
+        // Swap folder WITHOUT unloading or bumping epoch so `describeWorker` itself hits the
+        // same-epoch identity mismatch close + shared failed-open transition!
+        controller.setDescribeWeightsPathWithoutUnloadForSelfTest("/tmp/mock-12b-broken", for: .gemma412BMlx8Bit)
+        guard controller.describeModelLoaded && jLiveIdentities == 1 else {
+            return fail("describe_phase C1n precondition expected warm identity still live before mismatch")
+        }
+        controller.describeCurrentClick(question: "try broken dir same epoch")
         guard pumpMain(1.0, {
             !controller.describeActivity.isBusy && controller.describeError != nil
         }) else {
@@ -3909,7 +3916,8 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         guard !controller.describeModelLoaded && controller.describeLoadedModel == .off && jLiveIdentities == 0 else {
             return fail("describe_phase C1n failed open left stale loaded state: loaded=\(controller.describeModelLoaded) model=\(controller.describeLoadedModel) live=\(jLiveIdentities)")
         }
-        // Switch back to `/tmp/mock-12b-good` with a held load gate and verify it enters `.loadingModel` (NOT `.describing`)!
+        // Switch back to `/tmp/mock-12b-good` WITHOUT unload and verify it enters `.loadingModel`
+        // (NOT `.describing`), proving `lockedDescribeLoadedIdentity` was cleared by the shared worker path!
         let nGate = DispatchSemaphore(value: 0)
         let nRelease = DispatchSemaphore(value: 0)
         controller.describeLoadErrorOverrideForSelfTest = nil
@@ -3917,7 +3925,7 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             nGate.signal()
             nRelease.wait()
         }
-        controller.setDescribeWeightsPath("/tmp/mock-12b-good", for: .gemma412BMlx8Bit)
+        controller.setDescribeWeightsPathWithoutUnloadForSelfTest("/tmp/mock-12b-good", for: .gemma412BMlx8Bit)
         controller.describeCurrentClick(question: "reload good dir")
         if case .loadingModel(_, let m) = controller.describeActivity, m == .gemma412BMlx8Bit {
             // Expected: must reload cleanly after prior failure.

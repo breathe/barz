@@ -2720,6 +2720,20 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
+    /// Test-only helper that swaps the stored weights path without unloading or bumping
+    /// `_describeEpoch`, letting `C1n` exercise a worker-side same-epoch identity mismatch
+    /// followed by a failed open through the shared production transition.
+    func setDescribeWeightsPathWithoutUnloadForSelfTest(_ path: String?, for model: MirrorDescribeModel) {
+        switch model {
+        case .off:
+            return
+        case .qwen4Mlx4Bit:
+            qwen4WeightsPath = path
+        case .gemma412BMlx8Bit:
+            gemma412BWeightsPath = path
+        }
+    }
+
     func chooseDescribeWeightsFolder() {
         let target = describeModel
         guard target != .off else { return }
@@ -3129,72 +3143,30 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 let answerStr: String
                 let errStr: String
 
-                if let runner = self.describeRunnerOverrideForSelfTest {
-                    // Close any previously loaded mock identity before loading a different
-                    // `(model, weightsDir)` identity so two identities never coexist.
-                    if let prev = self.workerLoadedIdentity, prev != targetIdentity {
+                // Shared worker-side identity-mismatch close + lazy open + failed-open transition
+                // used identically by both production (`barz_mirror_describe_open`) and self-tests.
+                let needsClose = (self.workerLoadedIdentity != nil && self.workerLoadedIdentity != targetIdentity)
+                    || (self.describeHandleBox.ptr != nil && self.workerLoadedIdentity != targetIdentity)
+                if needsClose {
+                    if let oldHandle = self.describeHandleBox.ptr {
+                        barz_mirror_describe_close(oldHandle)
+                        self.describeHandleBox.ptr = nil
+                    }
+                    if let prev = self.workerLoadedIdentity {
                         self.workerLoadedIdentity = nil
                         self.onDescribeCloseIdentityForSelfTest?(prev.model, prev.weightsDir)
-                        self.describeStateLock.lock()
-                        if self._describeEpoch == loadEpoch {
-                            self.lockedDescribeLoadedIdentity = nil
-                        }
-                        self.describeStateLock.unlock()
-                        self.syncDescribeLoadedStateOnMain()
                     }
-                    if self.workerLoadedIdentity != targetIdentity {
-                        if isCancelled() {
-                            self.finishDescribeOnMain(
-                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
-                                pinnedClickId: pinned.clickId, outcome: .cancelled
-                            )
-                            return
-                        }
-                        markLoadingOnMain()
-                        self.describeStateLock.lock()
-                        self.lockedDescribeInFlightLoadModel = selectedModel
-                        self.lockedDescribeInFlightLoadIdentity = targetIdentity
-                        self.lockedDescribeInFlightLoadEpoch = loadEpoch
-                        self.describeStateLock.unlock()
-                        self.onDescribeLoadForSelfTest?()
-                        if let mockErr = self.describeLoadErrorOverrideForSelfTest?(selectedModel, weightsDir) {
-                            self.describeStateLock.lock()
-                            self.lockedDescribeInFlightLoadModel = .off
-                            self.lockedDescribeInFlightLoadIdentity = nil
-                            self.lockedDescribeInFlightLoadEpoch = 0
-                            if self._describeEpoch == loadEpoch {
-                                self.lockedDescribeLoadedIdentity = nil
-                            }
-                            self.describeStateLock.unlock()
-                            self.syncDescribeLoadedStateOnMain()
-                            self.finishDescribeOnMain(
-                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
-                                pinnedClickId: pinned.clickId, outcome: .error(mockErr)
-                            )
-                            return
-                        }
-                        self.onDescribeLoadIdentityForSelfTest?(selectedModel, weightsDir)
-                        self.describeStateLock.lock()
-                        self.lockedDescribeInFlightLoadModel = .off
-                        self.lockedDescribeInFlightLoadIdentity = nil
-                        self.lockedDescribeInFlightLoadEpoch = 0
-                        let stillSameEpoch = (self._describeEpoch == loadEpoch)
-                        if stillSameEpoch {
-                            self.lockedDescribeLoadedIdentity = targetIdentity
-                        }
-                        self.describeStateLock.unlock()
-                        guard stillSameEpoch else {
-                            self.onDescribeCloseIdentityForSelfTest?(selectedModel, weightsDir)
-                            self.syncDescribeLoadedStateOnMain()
-                            self.finishDescribeOnMain(
-                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
-                                pinnedClickId: pinned.clickId, outcome: .cancelled
-                            )
-                            return
-                        }
-                        self.workerLoadedIdentity = targetIdentity
-                        self.syncDescribeLoadedStateOnMain()
+                    self.describeStateLock.lock()
+                    if self._describeEpoch == loadEpoch {
+                        self.lockedDescribeLoadedIdentity = nil
                     }
+                    self.describeStateLock.unlock()
+                    self.syncDescribeLoadedStateOnMain()
+                }
+
+                let needsOpen = (self.workerLoadedIdentity != targetIdentity)
+                    || (self.describeRunnerOverrideForSelfTest == nil && self.describeHandleBox.ptr == nil)
+                if needsOpen {
                     if isCancelled() {
                         self.finishDescribeOnMain(
                             seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
@@ -3202,99 +3174,110 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         )
                         return
                     }
-                    markDescribingOnMain()
+                    markLoadingOnMain()
+                    self.describeStateLock.lock()
+                    self.lockedDescribeInFlightLoadModel = selectedModel
+                    self.lockedDescribeInFlightLoadIdentity = targetIdentity
+                    self.lockedDescribeInFlightLoadEpoch = loadEpoch
+                    self.describeStateLock.unlock()
+
+                    enum DescribeOpenOutcome {
+                        case opened(OpaquePointer?)
+                        case failed(String)
+                    }
+                    let openResult: DescribeOpenOutcome
+                    if self.describeRunnerOverrideForSelfTest != nil {
+                        self.onDescribeLoadForSelfTest?()
+                        if let mockErr = self.describeLoadErrorOverrideForSelfTest?(selectedModel, weightsDir) {
+                            openResult = .failed(mockErr)
+                        } else {
+                            self.onDescribeLoadIdentityForSelfTest?(selectedModel, weightsDir)
+                            openResult = .opened(nil)
+                        }
+                    } else {
+                        var openErr = [CChar](repeating: 0, count: 512)
+                        let opened: OpaquePointer? = weightsDir.withCString { cdir in
+                            barz_mirror_describe_open(selectedModel.rawValue, cdir, &openErr, openErr.count)
+                        }
+                        if let qh = opened {
+                            openResult = .opened(qh)
+                        } else {
+                            let msg = String(cString: openErr)
+                            openResult = .failed(
+                                msg.isEmpty ? "Failed to open \(selectedModel.displayName) weights." : msg
+                            )
+                        }
+                    }
+
+                    let openedSucceeded: Bool
+                    if case .opened = openResult {
+                        openedSucceeded = true
+                    } else {
+                        openedSucceeded = false
+                    }
+                    self.describeStateLock.lock()
+                    self.lockedDescribeInFlightLoadModel = .off
+                    self.lockedDescribeInFlightLoadIdentity = nil
+                    self.lockedDescribeInFlightLoadEpoch = 0
+                    let stillSameEpochAfterOpen = (self._describeEpoch == loadEpoch)
+                    if openedSucceeded && stillSameEpochAfterOpen {
+                        self.lockedDescribeLoadedIdentity = targetIdentity
+                    } else if stillSameEpochAfterOpen {
+                        self.lockedDescribeLoadedIdentity = nil
+                    }
+                    self.describeStateLock.unlock()
+
+                    switch openResult {
+                    case .failed(let errText):
+                        self.syncDescribeLoadedStateOnMain()
+                        self.finishDescribeOnMain(
+                            seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                            pinnedClickId: pinned.clickId, outcome: .error(errText)
+                        )
+                        return
+                    case .opened(let maybeHandle):
+                        // If Unload / Off / model switch / folder change / stop happened during
+                        // load, drop the weights immediately BEFORE returning so two models are
+                        // never resident together, and do NOT publish loaded = true.
+                        guard stillSameEpochAfterOpen else {
+                            if let qh = maybeHandle {
+                                barz_mirror_describe_close(qh)
+                            } else {
+                                self.onDescribeCloseIdentityForSelfTest?(selectedModel, weightsDir)
+                            }
+                            self.syncDescribeLoadedStateOnMain()
+                            self.finishDescribeOnMain(
+                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                                pinnedClickId: pinned.clickId, outcome: .cancelled
+                            )
+                            return
+                        }
+                        self.describeHandleBox.ptr = maybeHandle
+                        self.workerLoadedIdentity = targetIdentity
+                        self.syncDescribeLoadedStateOnMain()
+                    }
+                }
+
+                // If ONLY the request was cancelled while the first load finished, keep
+                // the loaded weights warm for the next request and discard only this one.
+                if isCancelled() {
+                    self.finishDescribeOnMain(
+                        seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                        pinnedClickId: pinned.clickId, outcome: .cancelled
+                    )
+                    return
+                }
+                // Always move `.loadingModel` -> `.describing` when work actually starts
+                // on `describeWorker` (fixes queued B staying stuck on "Loading…").
+                markDescribingOnMain()
+
+                if let runner = self.describeRunnerOverrideForSelfTest {
                     let out = runner(seq, selectedModel, pinned, trimmedQ)
                     code = out.code
                     res = out.result
                     answerStr = out.answer.trimmingCharacters(in: .whitespacesAndNewlines)
                     errStr = out.error
                 } else {
-                    // If a different `(model, weightsDir)` handle is still live on this worker,
-                    // ALWAYS drop it, clear locked/published loaded state, and clear MLX cache
-                    // BEFORE opening the new model.
-                    if let oldHandle = self.describeHandleBox.ptr, self.workerLoadedIdentity != targetIdentity {
-                        barz_mirror_describe_close(oldHandle)
-                        self.describeHandleBox.ptr = nil
-                        if let prev = self.workerLoadedIdentity {
-                            self.workerLoadedIdentity = nil
-                            self.onDescribeCloseIdentityForSelfTest?(prev.model, prev.weightsDir)
-                        }
-                        self.describeStateLock.lock()
-                        if self._describeEpoch == loadEpoch {
-                            self.lockedDescribeLoadedIdentity = nil
-                        }
-                        self.describeStateLock.unlock()
-                        self.syncDescribeLoadedStateOnMain()
-                    }
-                    // Lazy-load model if not loaded yet for `targetIdentity`.
-                    if self.describeHandleBox.ptr == nil {
-                        if isCancelled() {
-                            self.finishDescribeOnMain(
-                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
-                                pinnedClickId: pinned.clickId, outcome: .cancelled
-                            )
-                            return
-                        }
-                        markLoadingOnMain()
-                        self.describeStateLock.lock()
-                        self.lockedDescribeInFlightLoadModel = selectedModel
-                        self.lockedDescribeInFlightLoadIdentity = targetIdentity
-                        self.lockedDescribeInFlightLoadEpoch = loadEpoch
-                        self.describeStateLock.unlock()
-                        var openErr = [CChar](repeating: 0, count: 512)
-                        let opened: OpaquePointer? = weightsDir.withCString { cdir in
-                            barz_mirror_describe_open(selectedModel.rawValue, cdir, &openErr, openErr.count)
-                        }
-                        self.describeStateLock.lock()
-                        self.lockedDescribeInFlightLoadModel = .off
-                        self.lockedDescribeInFlightLoadIdentity = nil
-                        self.lockedDescribeInFlightLoadEpoch = 0
-                        let stillSameEpochAfterOpen = (self._describeEpoch == loadEpoch)
-                        if opened != nil && stillSameEpochAfterOpen {
-                            self.lockedDescribeLoadedIdentity = targetIdentity
-                        } else if stillSameEpochAfterOpen {
-                            self.lockedDescribeLoadedIdentity = nil
-                        }
-                        self.describeStateLock.unlock()
-                        guard let qh = opened else {
-                            self.syncDescribeLoadedStateOnMain()
-                            let msg = String(cString: openErr)
-                            let errText = msg.isEmpty ? "Failed to open \(selectedModel.displayName) weights." : msg
-                            self.finishDescribeOnMain(
-                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
-                                pinnedClickId: pinned.clickId, outcome: .error(errText)
-                            )
-                            return
-                        }
-                        // If Unload / Off / model switch / folder change / stop happened during
-                        // load, drop the weights immediately BEFORE returning so two models are
-                        // never resident together, and do NOT publish loaded = true.
-                        if !stillSameEpochAfterOpen {
-                            barz_mirror_describe_close(qh)
-                            self.syncDescribeLoadedStateOnMain()
-                            self.finishDescribeOnMain(
-                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
-                                pinnedClickId: pinned.clickId, outcome: .cancelled
-                            )
-                            return
-                        }
-                        self.describeHandleBox.ptr = qh
-                        self.workerLoadedIdentity = targetIdentity
-                        self.syncDescribeLoadedStateOnMain()
-                    }
-                    // If ONLY the request was cancelled while the first load finished, keep
-                    // the loaded weights warm for the next request and discard only this one.
-                    if isCancelled() {
-                        self.finishDescribeOnMain(
-                            seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
-                            pinnedClickId: pinned.clickId, outcome: .cancelled
-                        )
-                        return
-                    }
-                    // Always move `.loadingModel` -> `.describing` when work actually starts
-                    // on `describeWorker` (fixes queued B staying stuck on "Loading…").
-                    markDescribingOnMain()
-
                     guard let qh = self.describeHandleBox.ptr else { return }
                     var rawRes = BarzMirrorDescribeResult()
                     var ansBuf = [CChar](repeating: 0, count: 4096)
