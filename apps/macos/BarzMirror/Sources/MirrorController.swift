@@ -345,6 +345,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private var nextDescribeSeq: UInt64 = 1           // main-thread-only
     private var activeDescribeSeq: UInt64 = 0         // main-thread-only
     private var activeDescribeClickId: UInt64 = 0     // main-thread-only
+    private var latestDescribeIntentSeq: UInt64 = 0   // main-thread-only; newer button/Send beats older E2B route
     private let latestClickIdLock = NSLock()
     private var _latestActiveClickId: UInt64 = 0
     private let detailStateLock = NSLock()
@@ -1492,8 +1493,29 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             self.hasPinnedClickStill = hasStill
             self.activeClickId = newClickId
             if clickChanged && self.describeActivity.isBusy && self.activeDescribeClickId != newClickId {
-                self.cancelDescribeRequest(postStatus: false)
+                self.stopActiveDescribeOnMain(
+                    reason: newClickId == 0 ? "Stopped: click cleared" : "Stopped: click changed"
+                )
             }
+        }
+    }
+
+    private func readDescribeEpoch() -> UInt64 {
+        describeStateLock.lock()
+        defer { describeStateLock.unlock() }
+        return _describeEpoch
+    }
+
+    /// Stops any active describe request immediately on the main thread, posting an explicit
+    /// status line so the user's question is never left unanswered silently, while keeping
+    /// loaded describer weights resident.
+    private func stopActiveDescribeOnMain(reason: String) {
+        bumpDescribeCancelWatermark(lastAllocatedDescribeSeq)
+        if describeActivity.isBusy {
+            activeDescribeSeq = 0
+            activeDescribeClickId = 0
+            describeActivity = .idle
+            chatMessages.append(MirrorChatEntry(role: .status, text: reason))
         }
     }
 
@@ -1820,6 +1842,9 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         let uiSeq = nextUiChatSeq
         nextUiChatSeq &+= 1
         let epoch = chatTranscriptEpoch
+        let sendDescribeEpoch = readDescribeEpoch()
+        latestDescribeIntentSeq &+= 1
+        let sendDescribeIntentSeq = latestDescribeIntentSeq
         chatError = nil
         activeUiChatSeq = uiSeq
         activeUiChatRequestId = 0
@@ -2058,15 +2083,32 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         }
                         if actionCopy.kind == UInt32(BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK) {
                             // Hand off verbatim user question directly to the describer worker
-                            // bound to `snap.active_click_id`, without E2B paraphrasing Qwen4.
+                            // bound to `snap.active_click_id`, checking the Send-time describe
+                            // epoch (so Unload/Off during E2B routing never silently reloads
+                            // ~22 GB) and intent order (so a newer direct button press wins).
                             DispatchQueue.main.async {
                                 guard epoch == self.chatTranscriptEpoch else { return }
                                 if self.activeUiChatSeq == uiSeq {
                                     self.chatActivity = .idle
                                 }
+                                guard self.readDescribeEpoch() == sendDescribeEpoch else {
+                                    self.chatMessages.append(
+                                        MirrorChatEntry(
+                                            role: .status,
+                                            text: "Stopped: describer was unloaded or changed while routing."
+                                        )
+                                    )
+                                    return
+                                }
+                                guard self.latestDescribeIntentSeq == sendDescribeIntentSeq else {
+                                    // A newer direct "What's this?" button press or Send superseded
+                                    // this older routed question.
+                                    return
+                                }
                                 self.describeCurrentClick(
                                     question: text,
                                     expectedClickId: snap.active_click_id,
+                                    requiredDescribeEpoch: sendDescribeEpoch,
                                     appendUserBubble: false
                                 )
                             }
@@ -2225,10 +2267,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         guard next != describeModel else { return }
         describeModel = next
         describeError = nil
-        if next == .off || (describeModelLoaded && describeLoadedModel != next) {
-            unloadDescribeModel()
+        if next == .off {
+            unloadDescribeModel(reason: "Stopped: What's this? turned Off")
+        } else if describeModelLoaded && describeLoadedModel != next {
+            unloadDescribeModel(reason: "Stopped: switched describer model")
         } else if describeActivity.isBusy {
-            cancelDescribeRequest(postStatus: false)
+            stopActiveDescribeOnMain(reason: "Stopped: describer model changed")
         }
     }
 
@@ -2255,17 +2299,22 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     }
 
     /// Explicitly drops the loaded describer weights and clears MLX's buffer cache on
-    /// `describeWorker`, bumping `_describeEpoch` so any late load or failure is discarded.
-    func unloadDescribeModel() {
+    /// `describeWorker`, bumping `_describeEpoch` so any late load, routed handoff, or failure
+    /// is discarded without reopening weights.
+    func unloadDescribeModel(reason: String = "Stopped: describer unloaded") {
         describeStateLock.lock()
         _describeEpoch &+= 1
         lockedDescribeLoadedModel = .off
         describeStateLock.unlock()
         bumpDescribeCancelWatermark(lastAllocatedDescribeSeq)
+        let wasBusy = describeActivity.isBusy
         activeDescribeSeq = 0
         activeDescribeClickId = 0
         describeActivity = .idle
         describeError = nil
+        if wasBusy {
+            chatMessages.append(MirrorChatEntry(role: .status, text: reason))
+        }
         let qbox = describeHandleBox
         describeWorker.async { [weak self] in
             if let qh = qbox.ptr {
@@ -2279,22 +2328,113 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
     }
 
+    private enum DescribeFinishOutcome {
+        case answer(text: String, detail: String, modelBadge: String)
+        case cancelled
+        case error(String)
+        case status(String)
+    }
+
+    /// Single shared main-thread completion handler for every describe request (success, error,
+    /// or cancellation), cleanly distinguishing three cases:
+    /// 1. Superseded (`transcriptEpoch` or `activeDescribeSeq` moved on) -> do nothing.
+    /// 2. Still current (`activeDescribeSeq == seq`) but cancelled, epoch-invalidated, or click
+    ///    changed (checking both main-thread `activeClickId` and locked `_latestActiveClickId`)
+    ///    -> ALWAYS restore `.idle` and post a cancellation/stop line so Cancel can never stick.
+    /// 3. Current and valid -> restore `.idle` and publish the answer, error, or status.
+    private func finishDescribeOnMain(
+        seq: UInt64,
+        transcriptEpoch: UInt64,
+        loadEpoch: UInt64,
+        pinnedClickId: UInt64,
+        outcome: DescribeFinishOutcome
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            // Case 1: Superseded by a newer describe request, New Chat, Unload, or stop().
+            guard transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq else {
+                return
+            }
+            let cancelledNow: Bool = {
+                if let ptr = self.describeCancelBox.ptr, barz_mirror_chat_cancel_is_cancelled(ptr, seq) {
+                    return true
+                }
+                return false
+            }()
+            let epochMoved = (self.readDescribeEpoch() != loadEpoch)
+            let clickChanged = pinnedClickId != 0
+                && (self.activeClickId != pinnedClickId || self.readLatestActiveClickId() != pinnedClickId)
+
+            // Always restore idle for the current request before returning.
+            self.describeActivity = .idle
+            self.activeDescribeSeq = 0
+            self.activeDescribeClickId = 0
+
+            // Case 2: Still current, but cancelled / epoch-invalidated / click changed before
+            // this main-thread callback ran.
+            if cancelledNow || epochMoved || clickChanged {
+                let note: String
+                if epochMoved {
+                    note = "Stopped: describer unloaded"
+                } else if clickChanged {
+                    note = self.readLatestActiveClickId() == 0
+                        ? "Stopped: click cleared"
+                        : "Stopped: click changed"
+                } else {
+                    note = "Description cancelled"
+                }
+                self.chatMessages.append(MirrorChatEntry(role: .status, text: note))
+                return
+            }
+
+            // Case 3: Current and valid.
+            switch outcome {
+            case .answer(let text, let detail, let badge):
+                self.chatMessages.append(
+                    MirrorChatEntry(role: .assistant, text: text, detail: detail, modelBadge: badge)
+                )
+            case .cancelled:
+                self.chatMessages.append(MirrorChatEntry(role: .status, text: "Description cancelled"))
+            case .error(let errText):
+                self.describeError = errText
+                self.chatMessages.append(MirrorChatEntry(role: .status, text: "Error: \(errText)"))
+            case .status(let msg):
+                self.chatMessages.append(MirrorChatEntry(role: .status, text: msg))
+            }
+        }
+    }
+
     /// Describes the active click using the pinned unmirrored RGB still captured on
     /// `expected_frame_id` when the click was accepted.
     ///
     /// Never auto-loads when `describeModel == .off`; forwards `question` verbatim (or the
-    /// default "What's this?" prompt when nil/empty); cancels any prior in-flight describe
-    /// without discarding loaded weights; prints the model's verbatim answer labelled with
-    /// the model name (`Qwen4 4-bit`).
+    /// default "What's this?" prompt when nil/empty); captures concrete `boundClickId` when
+    /// pressed and always validates against it; replaces any prior in-flight describe with an
+    /// explicit status line without discarding loaded weights; prints the model's verbatim
+    /// answer labelled with the model name (`Qwen4 4-bit`).
     func describeCurrentClick(
         question: String? = nil,
         expectedClickId: UInt64? = nil,
+        requiredDescribeEpoch: UInt64? = nil,
         appendUserBubble: Bool = true
     ) {
         let selectedModel = describeModel
         let useOverride = (describeRunnerOverrideForSelfTest != nil)
         let trimmedQ = (question ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let displayQ = trimmedQ.isEmpty ? "What's this?" : trimmedQ
+
+        // Direct UI button press bumps `latestDescribeIntentSeq` so it beats any older E2B
+        // turn still routing in the background.
+        if appendUserBubble {
+            latestDescribeIntentSeq &+= 1
+        }
+
+        if let reqEpoch = requiredDescribeEpoch, readDescribeEpoch() != reqEpoch {
+            chatMessages.append(
+                MirrorChatEntry(role: .status, text: "Stopped: describer was unloaded or changed while routing.")
+            )
+            return
+        }
 
         guard selectedModel != .off else {
             chatMessages.append(
@@ -2316,8 +2456,23 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             return
         }
 
-        // Cancel any earlier in-flight describe request without unloading weights.
-        if activeDescribeSeq > 0 {
+        // Capture a concrete click ID right when invoked (never skip click validation).
+        let boundClickId = expectedClickId ?? activeClickId
+        guard boundClickId != 0 else {
+            chatMessages.append(
+                MirrorChatEntry(
+                    role: .status,
+                    text: "No pinned frame for this click — click the object again to describe it."
+                )
+            )
+            return
+        }
+
+        // Cancel any earlier in-flight describe request with an explicit status line while
+        // keeping loaded weights warm.
+        if describeActivity.isBusy {
+            stopActiveDescribeOnMain(reason: "Stopped: replaced by newer question")
+        } else if activeDescribeSeq > 0 {
             bumpDescribeCancelWatermark(lastAllocatedDescribeSeq)
         }
 
@@ -2331,7 +2486,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
         describeError = nil
         activeDescribeSeq = seq
-        activeDescribeClickId = expectedClickId ?? activeClickId
+        activeDescribeClickId = boundClickId
         describeActivity = alreadyLoaded
             ? .describing(requestId: seq, model: selectedModel)
             : .loadingModel(requestId: seq, model: selectedModel)
@@ -2339,35 +2494,23 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             chatMessages.append(MirrorChatEntry(role: .user, text: displayQ))
         }
 
-        let finishCancelledOnMain: () -> Void = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
-                    self.describeActivity = .idle
-                    self.activeDescribeSeq = 0
-                    self.activeDescribeClickId = 0
-                    self.chatMessages.append(MirrorChatEntry(role: .status, text: "Description cancelled"))
-                }
-            }
-        }
-
-        // Step 1: Copy the exact pinned still on `inferenceWorker`, validating `expectedClickId`.
+        // Step 1: Copy the exact pinned still on `inferenceWorker`, strictly validating `boundClickId`.
         inferenceWorker.async { [weak self] in
             guard let self = self,
                   let descCancelPtr = self.describeCancelBox.ptr
             else { return }
             if barz_mirror_chat_cancel_is_cancelled(descCancelPtr, seq) {
-                finishCancelledOnMain()
+                self.finishDescribeOnMain(
+                    seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                    pinnedClickId: boundClickId, outcome: .cancelled
+                )
                 return
             }
             guard let mirrorHandle = self.handleBox.ptr else {
-                DispatchQueue.main.async {
-                    if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
-                        self.describeError = "Mirror engine is not open."
-                        self.describeActivity = .idle
-                        self.activeDescribeSeq = 0
-                    }
-                }
+                self.finishDescribeOnMain(
+                    seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                    pinnedClickId: boundClickId, outcome: .error("Mirror engine is not open.")
+                )
                 return
             }
             var rawStill = BarzMirrorPinnedStill()
@@ -2375,35 +2518,19 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                   let rgbPtr = rawStill.rgb,
                   rawStill.rgb_len == rawStill.width * rawStill.height * 3
             else {
-                DispatchQueue.main.async {
-                    if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
-                        self.describeActivity = .idle
-                        self.activeDescribeSeq = 0
-                        self.activeDescribeClickId = 0
-                        self.chatMessages.append(
-                            MirrorChatEntry(
-                                role: .status,
-                                text: "No pinned frame for this click — click the object again to describe it."
-                            )
-                        )
-                    }
-                }
+                self.finishDescribeOnMain(
+                    seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                    pinnedClickId: 0,
+                    outcome: .status("No pinned frame for this click — click the object again to describe it.")
+                )
                 return
             }
-            if let expected = expectedClickId, expected != 0, rawStill.click_id != expected {
-                DispatchQueue.main.async {
-                    if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
-                        self.describeActivity = .idle
-                        self.activeDescribeSeq = 0
-                        self.activeDescribeClickId = 0
-                        self.chatMessages.append(
-                            MirrorChatEntry(
-                                role: .status,
-                                text: "Discarded: click changed before description started."
-                            )
-                        )
-                    }
-                }
+            guard rawStill.click_id == boundClickId else {
+                self.finishDescribeOnMain(
+                    seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                    pinnedClickId: 0,
+                    outcome: .status("Stopped: click changed before description started.")
+                )
                 return
             }
             let pinned = PinnedClickStillSnapshot(
@@ -2415,11 +2542,6 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 height: rawStill.height,
                 rgb: Array(UnsafeBufferPointer(start: rgbPtr, count: rawStill.rgb_len))
             )
-            DispatchQueue.main.async {
-                if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
-                    self.activeDescribeClickId = pinned.clickId
-                }
-            }
 
             // Step 2: Run lazy load + stateless description on `describeWorker`.
             self.describeWorker.async { [weak self] in
@@ -2427,16 +2549,26 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                       let descCancelPtr = self.describeCancelBox.ptr
                 else { return }
                 let isEpochCurrent: () -> Bool = {
-                    self.describeStateLock.lock()
-                    defer { self.describeStateLock.unlock() }
-                    return self._describeEpoch == loadEpoch
+                    self.readDescribeEpoch() == loadEpoch
                 }
                 let isCancelled: () -> Bool = {
                     barz_mirror_chat_cancel_is_cancelled(descCancelPtr, seq)
                         || self.readLatestActiveClickId() != pinned.clickId
                         || !isEpochCurrent()
                 }
+                let markDescribingOnMain: () -> Void = {
+                    DispatchQueue.main.async {
+                        if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq,
+                           case .loadingModel = self.describeActivity {
+                            self.describeActivity = .describing(requestId: seq, model: selectedModel)
+                        }
+                    }
+                }
                 if !isEpochCurrent() {
+                    self.finishDescribeOnMain(
+                        seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                        pinnedClickId: pinned.clickId, outcome: .cancelled
+                    )
                     return
                 }
 
@@ -2446,7 +2578,19 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 let errStr: String
 
                 if let runner = self.describeRunnerOverrideForSelfTest {
-                    if !alreadyLoaded {
+                    // Check live worker-side loaded state (handles request B queued while A was
+                    // still loading so B transitions `.loadingModel -> .describing` immediately).
+                    self.describeStateLock.lock()
+                    let workerAlreadyLoaded = (self.lockedDescribeLoadedModel == selectedModel)
+                    self.describeStateLock.unlock()
+                    if !workerAlreadyLoaded {
+                        if isCancelled() {
+                            self.finishDescribeOnMain(
+                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                                pinnedClickId: pinned.clickId, outcome: .cancelled
+                            )
+                            return
+                        }
                         self.onDescribeLoadForSelfTest?()
                         self.describeStateLock.lock()
                         let stillSameEpoch = (self._describeEpoch == loadEpoch)
@@ -2454,33 +2598,39 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                             self.lockedDescribeLoadedModel = selectedModel
                         }
                         self.describeStateLock.unlock()
-                        guard stillSameEpoch else { return }
+                        guard stillSameEpoch else {
+                            self.finishDescribeOnMain(
+                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                                pinnedClickId: pinned.clickId, outcome: .cancelled
+                            )
+                            return
+                        }
                         DispatchQueue.main.async {
                             self.describeModelLoaded = true
                             self.describeLoadedModel = selectedModel
-                            if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq,
-                               case .loadingModel = self.describeActivity {
-                                self.describeActivity = .describing(requestId: seq, model: selectedModel)
-                            }
                         }
-                        if isCancelled() {
-                            finishCancelledOnMain()
-                            return
-                        }
-                    } else if isCancelled() {
-                        finishCancelledOnMain()
+                    }
+                    if isCancelled() {
+                        self.finishDescribeOnMain(
+                            seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                            pinnedClickId: pinned.clickId, outcome: .cancelled
+                        )
                         return
                     }
+                    markDescribingOnMain()
                     let out = runner(seq, selectedModel, pinned, trimmedQ)
                     code = out.code
                     res = out.result
                     answerStr = out.answer.trimmingCharacters(in: .whitespacesAndNewlines)
                     errStr = out.error
                 } else {
-                    // Lazy-load model if not loaded yet (or if another model was loaded).
+                    // Lazy-load model if not loaded yet.
                     if self.describeHandleBox.ptr == nil {
                         if isCancelled() {
-                            finishCancelledOnMain()
+                            self.finishDescribeOnMain(
+                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                                pinnedClickId: pinned.clickId, outcome: .cancelled
+                            )
                             return
                         }
                         var openErr = [CChar](repeating: 0, count: 512)
@@ -2490,16 +2640,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         guard let qh = opened else {
                             let msg = String(cString: openErr)
                             let errText = msg.isEmpty ? "Failed to open \(selectedModel.displayName) weights." : msg
-                            // Ignore load failure if epoch moved (Unload / Off / stop).
-                            guard isEpochCurrent() else { return }
-                            DispatchQueue.main.async {
-                                if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
-                                    self.describeError = errText
-                                    self.describeActivity = .idle
-                                    self.activeDescribeSeq = 0
-                                    self.chatMessages.append(MirrorChatEntry(role: .status, text: "Error: \(errText)"))
-                                }
-                            }
+                            self.finishDescribeOnMain(
+                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                                pinnedClickId: pinned.clickId, outcome: .error(errText)
+                            )
                             return
                         }
                         // If Unload / Off / model switch / stop happened during load, drop the
@@ -2512,28 +2656,30 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                         self.describeStateLock.unlock()
                         if !stillSameEpoch {
                             barz_mirror_describe_close(qh)
+                            self.finishDescribeOnMain(
+                                seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                                pinnedClickId: pinned.clickId, outcome: .cancelled
+                            )
                             return
                         }
                         self.describeHandleBox.ptr = qh
                         DispatchQueue.main.async {
                             self.describeModelLoaded = true
                             self.describeLoadedModel = selectedModel
-                            if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq,
-                               case .loadingModel = self.describeActivity {
-                                self.describeActivity = .describing(requestId: seq, model: selectedModel)
-                            }
                         }
-                        // If ONLY the request was cancelled (e.g. Cancel pressed or new click)
-                        // while the first load finished, keep the loaded weights warm for the
-                        // next request and discard only this request!
-                        if isCancelled() {
-                            finishCancelledOnMain()
-                            return
-                        }
-                    } else if isCancelled() {
-                        finishCancelledOnMain()
+                    }
+                    // If ONLY the request was cancelled while the first load finished, keep
+                    // the loaded weights warm for the next request and discard only this one.
+                    if isCancelled() {
+                        self.finishDescribeOnMain(
+                            seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                            pinnedClickId: pinned.clickId, outcome: .cancelled
+                        )
                         return
                     }
+                    // Always move `.loadingModel` -> `.describing` when work actually starts
+                    // on `describeWorker` (fixes queued B staying stuck on "Loading…").
+                    markDescribingOnMain()
 
                     guard let qh = self.describeHandleBox.ptr else { return }
                     var rawRes = BarzMirrorDescribeResult()
@@ -2568,22 +2714,19 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     errStr = String(cString: errBuf)
                 }
 
-                // Ignore late failure/result if Unload / Off / stop bumped `_describeEpoch`.
-                guard isEpochCurrent() else { return }
-                if code == BARZ_MIRROR_DESCRIBE_CANCELLED || isCancelled() {
-                    finishCancelledOnMain()
+                if !isEpochCurrent() || code == BARZ_MIRROR_DESCRIBE_CANCELLED || isCancelled() {
+                    self.finishDescribeOnMain(
+                        seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                        pinnedClickId: pinned.clickId, outcome: .cancelled
+                    )
                     return
                 }
                 if code != BARZ_MIRROR_DESCRIBE_OK {
                     let errText = errStr.isEmpty ? "\(selectedModel.displayName) failed." : errStr
-                    DispatchQueue.main.async {
-                        if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
-                            self.describeError = errText
-                            self.describeActivity = .idle
-                            self.activeDescribeSeq = 0
-                            self.chatMessages.append(MirrorChatEntry(role: .status, text: "Error: \(errText)"))
-                        }
-                    }
+                    self.finishDescribeOnMain(
+                        seq: seq, transcriptEpoch: transcriptEpoch, loadEpoch: loadEpoch,
+                        pinnedClickId: pinned.clickId, outcome: .error(errText)
+                    )
                     return
                 }
 
@@ -2603,24 +2746,13 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     res.prefill_ms,
                     res.decode_ms
                 )
-                DispatchQueue.main.async {
-                    guard transcriptEpoch == self.chatTranscriptEpoch,
-                          self.activeDescribeSeq == seq,
-                          self.activeClickId == pinned.clickId,
-                          !barz_mirror_chat_cancel_is_cancelled(descCancelPtr, seq)
-                    else { return }
-                    self.describeActivity = .idle
-                    self.activeDescribeSeq = 0
-                    self.activeDescribeClickId = 0
-                    self.chatMessages.append(
-                        MirrorChatEntry(
-                            role: .assistant,
-                            text: finalText,
-                            detail: detailText,
-                            modelBadge: selectedModel.displayName
-                        )
-                    )
-                }
+                self.finishDescribeOnMain(
+                    seq: seq,
+                    transcriptEpoch: transcriptEpoch,
+                    loadEpoch: loadEpoch,
+                    pinnedClickId: pinned.clickId,
+                    outcome: .answer(text: finalText, detail: detailText, modelBadge: selectedModel.displayName)
+                )
             }
         }
     }

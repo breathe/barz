@@ -934,10 +934,7 @@ and drops the weights and clears MLX's cache on explicit **Unload**, switching t
 window close (`stop()`/`deinit`). E2B's zero-argument `describe_click` tool routes typed visual
 questions about the active click directly to `describeWorker` with the user's verbatim text and
 submit-time `click_id` (refusing mixed turns and recording a fixed short tool result in E2B's
-history with zero orphan calls and no Qwen4 text). `MirrorRenderer` also tracks actual
-presentation / GPU completion gaps (`presentedGapMsStats` via `CAMetalDrawable` presented
-handlers on-screen and `MTLCommandBuffer.gpuEndTime` offscreen) separately from CPU draw-start
-intervals. It shows an onboarding screen with Meta's DINOv3 License acknowledgement ("Built with DINO")
+history with zero orphan calls and no Qwen4 text). `MirrorRenderer` also tracks offscreen GPU completion gaps (`presentedGapMsStats` via `MTLCommandBuffer.gpuEndTime` offscreen, and `CAMetalDrawable` presented handlers on-screen) separately from CPU draw-start intervals. It shows an onboarding screen with Meta's DINOv3 License acknowledgement ("Built with DINO")
 when missing, requests camera permission only after weights load, records nothing, and
 displays display Hz, model ms/img, overlay age, memory and "Built with DINO" in the HUD.
 Because this is a local demo linking Nix's `libmlxc.dylib`/`libmlx.dylib` (where `libmlx`
@@ -965,8 +962,8 @@ latest `N+2` exact RGB pinning, stale refusal preserving prior still, Off defaul
 first load keeping loaded weights while ordinary control edits do not cancel it, verbatim
 attributed answers, click-changing Undo clearing the pinned still, `deinit` from
 `describeWorker`, E2B `describe_click` verbatim routing and stale-click rejection, and when
-`--qwen4-weights` is passed: live cold load, cold/warm answer, actual Metal presentation gaps
-under 60 Hz offscreen draws + 30 Hz DINOv3, and Unload memory reclamation + post-`clear_cache()`
+`--qwen4-weights` is passed: live warm-file-cache load, cold/warm answer, offscreen GPU
+completion gaps under 60 Hz offscreen draws + 30 Hz DINOv3, and Unload memory reclamation + post-`clear_cache()`
 DINOv3 recovery), sustained memory, and optional rendered PNG
 snapshots (`--snapshot`, `--trails-snapshot`, `--particles-snapshot`, `--detail-snapshot`, `--cutout-dir`).
 

@@ -1524,36 +1524,45 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     `256` image tokens. Stills stay unmirrored so printed text remains readable; directional
     references (`left`/`right`) in answers follow the unmirrored source frame (opposite the
     mirrored preview).
-  - **Lifecycle, concurrency, and actual Metal presentation gaps (`BarzMirror --selftest`, M5
-    Max, idle, `NO_BARZ_MIRROR`, 60 Hz offscreen Metal draws + 30 Hz DINOv3):**
+  - **Lifecycle, concurrency, offscreen GPU completion gaps, and overlay lag (`BarzMirror
+    --selftest`, M5 Max, idle, `NO_BARZ_MIRROR`, 60 Hz offscreen Metal draws + 30 Hz DINOv3):**
     Off by default (`DescribeModelKind::Off`, concrete enum ready for Gemma 4 12B in Commit D
     without a general backend trait); UI states `Qwen4 (~22 GB)` before lazy-loading on
     `describeWorker`. Cancelling a request (or clicking elsewhere) during first load discards
     only that request and keeps loaded weights warm; ordinary control edits (`sendChatMessage`)
     run on `chatWorker` without cancelling an in-flight describe; only Unload, switching to Off
     or another model, or `stop()`/`deinit` drops every MLX array before calling
-    `barz_mlx::clear_cache()`. Measuring actual Metal GPU completion gaps (`MTLCommandBuffer.gpuEndTime`)
-    separately from CPU draw-start intervals while 60 Hz draws + 30 Hz DINOv3 ran continuously:
-    - **Cold load:** `1.59 s`, `phys_footprint` `1,142 → 21,973 MiB` (`mlxAct = 21,075`,
-      `mlxCache = 0`), CPU draw-start p95 `22.3 ms`, actual GPU completion gap p95 `22.4 ms` /
-      max `25.3 ms`, DINOv3 overlay age p95 `283.3 ms`.
-    - **Cold first answer (includes Metal shader JIT):** `2,972 ms` (`vision 1,000 + prefill
-      1,600 + decode 371 ms`), draw p95 `21.7 ms`, actual GPU completion gap p95 `22.0 ms` /
-      max `25.0 ms`, overlay age p95 `982.7 ms`.
+    `barz_mlx::clear_cache()`. Measuring offscreen GPU completion gaps
+    (`MTLCommandBuffer.gpuEndTime` of offscreen draws, not live on-screen presentation)
+    separately from CPU draw-start intervals and DINOv3 overlay age while 60 Hz draws + 30 Hz
+    DINOv3 ran continuously:
+    - **Warm-file-cache load:** `1.59 s` (the full BF16 safetensors files were already in
+      macOS's page cache while quantizing on load; a true cold load after reboot is slower and
+      unmeasured), `phys_footprint` `1,142 → 21,973 MiB` (`mlxAct = 21,075`, `mlxCache = 0`),
+      CPU draw-start p95 `22.3 ms`, offscreen GPU completion gap p95 `22.4 ms` / max `25.3 ms`.
+    - **First answer (includes Metal shader JIT):** `2,972 ms` (`vision 1,000 + prefill 1,600
+      + decode 371 ms`; `833 ms` once Metal shaders are cached), draw p95 `21.7 ms`, offscreen
+      GPU completion gap p95 `22.0 ms` / max `25.0 ms`.
     - **Warm answer (`coffee.png`):** `740 ms` (`vision 61 + prefill 347 + decode 331 ms`),
-      draw p95 `19.5 ms`, actual GPU completion gap p95 `19.6 ms` / max `25.2 ms`, overlay age
-      p95 `66.0 ms`. Because actual GPU presentation gaps stayed `<= 25.2 ms` (Apple Silicon
-      Metal interleaves short ~0.2 ms render passes between MLX kernels), prefill chunking was
-      not needed (a `set_prefill_chunk` hook remains available if future models stutter).
+      draw p95 `19.5 ms`, offscreen GPU completion gap p95 `19.6 ms` / max `25.2 ms`. Because
+      offscreen GPU completion gaps stayed `<= 25.2 ms` (Apple Silicon Metal interleaves short
+      ~0.2 ms render passes between MLX kernels), prefill chunking was not needed (a
+      `set_prefill_chunk` hook remains available if future models stutter).
+    - **What the user sees (overlay lag, tracked separately from offscreen GPU gaps):** camera
+      video stays smooth during load and answering, while the DINOv3 semantic overlay lags by
+      **p95 `283.3 ms` during load**, **p95 `982.7 ms` (~1 s) during the first answer** (with
+      cold Metal shader compilation; `64.7 ms` once shaders are cached), and **p95 `66.0 ms`
+      once warm**.
     - **Unload + post-`clear_cache()` recovery:** `79.3 ms`; `mlxAct` dropped immediately to
       `51 MiB` (DINOv3 only), `mlxCache = 0 MiB`; `phys_footprint` dropped `23,827 → 11,586
       (immediate) → 920 (+100 ms, after asynchronous Metal purgeable buffer reclamation) → 979
       MiB` (after 10 DINOv3 steps). First DINOv3 step immediately after `clear_cache()` took
       `14.3 ms` (vs `9.15 ms` steady-state p50).
   - **Image-free E2B `describe_click` routing:** adding zero-argument exclusive `describe_click`
-    (forwarding the user's verbatim question bound to submit-time `click_id`, ending E2B's turn
-    immediately with a fixed closed tool result and zero Qwen4 text in E2B history) scored
-    `20/20` on the image-free control/routing/refusal/near-miss suite (`62–66 ms` per
+    (forwarding the user's verbatim question bound to submit-time `click_id` and Send-time
+    describe epoch, ending E2B's turn immediately with a fixed closed tool result `"passed to
+    the vision model, which replies to the user directly"` and zero Qwen4 text in E2B history)
+    scored `20/20` on the image-free control/routing/refusal/near-miss suite (`62–66 ms` per
     `describe_click` route; `0` false triggers on `"what did I just change?"` and `"what
     settings are active right now?"`) plus `3/3` on multi-turn follow-up (`describe_click` →
     `cyan trails` → `undo`).
