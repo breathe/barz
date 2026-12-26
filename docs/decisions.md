@@ -1507,64 +1507,98 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   in-region translation with composable cumulative carry.**
   - **Single-pass worker cost (M5 Max, idle, `liftfeat_motion_davis.rs`, `blackswan` 40 frames):**
     running LiftFeat **once** per frame (`LiftFeat::run_for_mirror`) and publishing Detail
-    before `Features::of` + Motion matching adds `0.00 ms` to Detail readiness and only
-    `+0.79 ms` total CPU matching work per frame:
+    before `Features::of` + Motion matching showed no measurable median penalty on Detail
+    readiness across separate runs (even with the `both` path copying `heat`/`grid`) and
+    `+0.79 ms` total per frame:
     `detail_only` `4.88 / 7.09 ms` (p50/p95, skips `Features::of` and raw copies),
     `motion_only` `5.45 / 5.52 ms`, `both_detail_ready` `4.85 / 4.94 ms`,
     `both_total` `5.64 / 5.75 ms`.
-  - **Translation-only vs rotation/scale on DAVIS-2017 val (`liftfeat_motion_davis.rs`, 8 clips,
-    up to 50 frames = 1.67 s/clip, DINOv3 clicked on interior frame-0 mask pixel closest to
-    centroid, `MOTION_SIM_THRESH = 0.55` [raw cosine `>= 0.725`] with `s0^2`-weighted robust
-    consensus in isotropic source pixels, `MOTION_MIN_MATCH_SIM = 0.80`, `>= 6` inliers,
-    dead-band `0.002` retaining earlier reference within `0.25 s` so slow steady movement
-    accumulates without jitter):**
+  - **DAVIS-2017 val CPU stand-in (`liftfeat_motion_davis.rs`, up to 50 frames = 1.67 s/clip):**
+    note that this benchmark runs a CPU particle stand-in whose cloud is seeded from the
+    ground-truth frame-0 mask (not the app's Metal shader); DINOv3 is clicked on the interior
+    frame-0 mask pixel closest to centroid, with `MOTION_SIM_THRESH = 0.55` (raw cosine
+    `>= 0.725`), `s0^2`-weighted robust translation consensus in isotropic source pixels,
+    `MOTION_MIN_MATCH_SIM = 0.80`, `>= 6` inliers, and dead-band `0.002` retaining the earlier
+    reference within `0.25 s`. No rotation/scale version was measured; translation-only was
+    chosen to keep this step small.
+    - **Tuning set (8 clips — `0.55` was chosen on these same 8 clips, so these are tuning
+      figures, not held-out):**
 
-    | clip | `OFF_IN` → `ON_IN` | `OFF_ERR` → `ON_ERR` | notes |
-    |---|---:|---:|---|
-    | `blackswan` | 74.5% → **88.0%** | 0.0441 → **0.0168** | smooth glide (`PURE_IN 91.1%`) |
-    | `bike-packing` | 59.3% → **60.0%** | 0.0996 → **0.0928** | multi-part rider + bike |
-    | `bmx-trees` | 14.7% → 2.7% | 0.1127 → 0.3233 | thin wire bike frame < 1 DINOv3 patch; DINOv3 itself highlights background trees |
-    | `car-roundabout` | 99.0% → **99.0%** | 0.0305 → 0.0510 | 180° turn + scale (`PURE_IN 88.9%`) |
-    | `car-shadow` | 76.1% → **79.8%** | 0.0701 → **0.0261** | fast car + shadow |
-    | `dogs-jump` | 26.7% → 17.1% | 0.1434 → **0.1387** | rapid non-rigid articulation |
-    | `horsejump-high` | 23.9% → **56.6%** | 0.1343 → **0.0456** | fast vertical + horizontal leap |
-    | `dance-twirl` | 80.2% → 79.8% | 0.0678 → **0.0646** | spinning dancer |
+      | clip | `OFF_IN` → `ON_IN` | `OFF_ERR` → `ON_ERR` | notes |
+      |---|---:|---:|---|
+      | `blackswan` | 74.5% → 88.0% | 0.0441 → 0.0168 | smooth glide (`PURE_IN 91.1%`) |
+      | `bike-packing` | 59.3% → 60.0% | 0.0996 → 0.0928 | multi-part rider + bike |
+      | `bmx-trees` | 14.7% → 2.7% | 0.1127 → 0.3233 | thin wire bike frame < 1 DINOv3 patch; DINOv3 highlights background trees |
+      | `car-roundabout` | 99.0% → 99.0% | 0.0305 → 0.0510 | 180° turn + scale; cloud stays on car but sits further off centre (error +67%, accepted for now) |
+      | `car-shadow` | 76.1% → 79.8% | 0.0701 → 0.0261 | fast car + shadow |
+      | `dogs-jump` | 26.7% → 17.1% | 0.1434 → 0.1387 | DINOv3 region leaks off the jumping dog |
+      | `horsejump-high` | 23.9% → 56.6% | 0.1343 → 0.0456 | fast vertical + horizontal leap |
+      | `dance-twirl` | 80.2% → 79.8% | 0.0678 → 0.0646 | spinning dancer |
+      | **8-clip mean** | **56.8% → 60.4%** | **0.0878 → 0.0949** | centroid error worsens overall due to `bmx-trees` |
 
-    Across all 8 clips, inside-mask fraction rose `56.8% → 60.4%` (`OFF_ERR 0.0878 → ON_ERR
-    0.0949` dominated by `bmx-trees`); across the 7 non-wire-frame clips where DINOv3 tracks
-    the subject, inside-mask fraction rose `62.8% → 68.6%` (`+5.8 pp`) and centroid error
-    dropped `0.0842 → 0.0622` (`-26%`). Because translation-only already keeps rotating/scaling
-    subjects (`car-roundabout` `99.0%`, `dance-twirl` `79.8%` with lower error) tightly on
-    target without adding rotational jitter or shear, rotation/scale fitting is omitted.
-  - **Composable delivery, timestamp-matched masks, and 1-frame-behind shader support:**
-    each LiftFeat step emits a monotonic cumulative `(motion_seq, cum_du, cum_dv)` per
-    `(motion_epoch, effect_generation)`. `MirrorRenderer` applies `cum - appliedCum` once per
-    newer `motion_seq` outside `p.vel * dt` and `maxStep`, anchors on particle resets without
-    replaying pre-reset deltas, and advances the baseline past stale snapshots (`> 250 ms`)
-    without applying them. `MirrorController` keeps a 4-entry `OverlayMaskRing` so each
-    consecutive frame endpoint uses its closest timestamped DINOv3 mask, and tracks
-    `motionEpoch` independently of `detailEpoch` so toggling Motion `0 → on` while Detail
-    keeps the worker alive resets Motion without disrupting Detail. In `particleUpdateKernel`,
-    evaluating `max(s0, sCarried)` and retaining carried region support when DINOv3 lags 1
-    frame behind LiftFeat prevents stranding narrow fast patches and ensures Detail is
-    resampled at the carried position.
+      Over all 8 tuning clips, inside-mask fraction rose `56.8% → 60.4%`, while mean centroid
+      error worsened `0.0878 → 0.0949`. Motion makes things worse when DINOv3's region is not
+      on the subject (`bmx-trees` `14.7% → 2.7%`, `dogs-jump` `26.7% → 17.1%`), because the
+      cloud is then carried by whatever else sits in the region. (Leaving out the worst failure
+      `bmx-trees` after seeing the result gives 7-clip mean `62.8% → 68.6%` inside-mask and
+      `0.0842 → 0.0622` error.)
+    - **Dropped experiment — minimum winning-group weight share (`>= 0.50`):** requiring the
+      winning consensus group to hold at least half of total in-region weight gave `60.3%`
+      inside-mask and `0.0952` error over the 8 tuning clips (`bmx-trees` `2.8% / 0.3152`,
+      `dogs-jump` `17.2% / 0.1387`, `bike-packing` `59.5% / 0.1035`, `blackswan` and
+      `horsejump-high` unchanged) because background matches already formed the majority on
+      `bmx-trees`. Left out (`min_weight_share = 0.0`).
+    - **Fresh held-out set (8 other DAVIS-2017 val clips, run once with everything fixed):**
+
+      | clip | `OFF_IN` → `ON_IN` | `OFF_ERR` → `ON_ERR` |
+      |---|---:|---:|
+      | `breakdance` | 28.9% → 32.5% | 0.1662 → 0.1550 |
+      | `camel` | 91.2% → 91.4% | 0.0296 → 0.0264 |
+      | `cows` | 94.8% → 95.0% | 0.0203 → 0.0084 |
+      | `dog` | 64.7% → 68.1% | 0.0830 → 0.0628 |
+      | `drift-straight` | 44.0% → 69.2% | 0.2181 → 0.2147 |
+      | `goat` | 62.1% → 78.9% | 0.0937 → 0.0410 |
+      | `parkour` | 61.4% → 73.2% | 0.1359 → 0.1167 |
+      | `soapbox` | 45.9% → 59.1% | 0.0840 → 0.0436 |
+      | **8-clip held-out mean** | **61.6% → 70.9%** | **0.1039 → 0.0836** |
+
+      All `8/8` held-out clips improved on both inside-mask fraction (`+9.3 pp`) and centroid
+      error (`-19.5%`).
+  - **Composable delivery, discontinuity identity, worker-side epoch resets, and 1-frame-behind
+    shader support:**
+    each LiftFeat step emits a monotonic cumulative `(track_id, motion_seq, cum_du, cum_dv)`
+    per `(motion_epoch, effect_generation)`. Every discontinuity (`reset()`, capture gap
+    `> 0.25 s`, non-monotonic timestamp, or geometry change) bumps `track_id` and restarts
+    `(motion_seq, cum_du, cum_dv)` from `0`, so `MirrorRenderer` starts a fresh baseline on
+    any newer `track_id` instead of merging a missed pre-gap step with post-gap motion. On
+    `detailWorker`, Detail and Motion track independent epochs and reset directly before
+    stepping whenever a taken job's epoch differs from the worker's last epoch, preventing an
+    already-queued drain that picks up a replacement frame from running on stale tracker state
+    or letting a late queued reset rewind `motion_seq`. `MirrorController` keeps a 4-entry
+    `OverlayMaskRing` so each consecutive frame endpoint uses its closest timestamped DINOv3
+    mask. In `particleUpdateKernel`, evaluating `max(s0, sCarried)` and retaining carried
+    region support when DINOv3 lags 1 frame behind LiftFeat prevents stranding narrow fast
+    patches and ensures Detail is resampled at the carried position.
   - **App-level verification (`BarzMirror --selftest`, M5 Max, idle, `NO_BARZ_MIRROR`):**
     - Default run: `zero_parity=ok`, `compose_10_11_12_reset_stale=ok` (missed tick 11 composed
       into 12, repeated 60 Hz draws skipped, reset while 12 published never replayed, stale 14
-      rejected without replaying on 15), `hz30_vs_60=0.513/0.513` (off `0.421`),
-      `narrow_lag_detail=ok`, `30.0 Hz` (`90/90` renders, `0` errors).
+      rejected without replaying on 15, and missed `+0.05` → `300 ms` gap → `+0.01` applying
+      only `+0.01`), `hz30_vs_60=0.513/0.513` (off `0.421`), `narrow_lag_detail=ok`, `30.0 Hz`
+      (`90/90` renders, `0` errors).
     - Live `--liftfeat` + `--chat-weights` run: single-pass `8/8` Detail & Motion on a
       counter-moving `+16 px/frame` box over a `-16 px/frame` textured background measured
       `cumDu = +0.175` (exact `7 × 16 / 640`), `cumDv = +0.000`, `spread = 16/16`, LiftFeat
-      net `3.99 / 4.01 ms`, Motion CPU `1.38 / 1.46 ms`; paced 30 Hz DINOv3 + Detail + Motion
-      concurrently ran with overlay age `33.3 / 41.5 ms`, LiftFeat net `6.20 / 7.12 ms`,
-      Motion CPU `0.55 / 0.61 ms`, `0` DINO drops, `0` LiftFeat drops, `60/60` bound draws.
+      net `3.99 / 4.01 ms`, Motion CPU `1.38 / 1.46 ms`, held-worker queued-drain off/on
+      mailbox-replacement reset verified; paced 30 Hz DINOv3 + Detail + Motion concurrently
+      ran with overlay age `33.3 / 41.5 ms`, LiftFeat net `6.20 / 7.12 ms`, Motion CPU
+      `0.55 / 0.61 ms`, `0` DINO drops, `0` LiftFeat drops, `60/60` bound draws.
     - Image-free E2B controls & refusals (`barz-mirror`) with `particle_motion_carry` in the
       schema: `20/20` + `3/3` multi-turn PASS (`6.08 s`).
   Measured at the commit adding this entry (`git log -S 'composable cumulative carry' --
   docs/decisions.md`) on the M5 Max Mac, idle (`BarzMirror` closed):
   `cargo run --release -p barz-mirror --example liftfeat_motion_davis -- LIFTFEAT_TFLITE
-  DINOV3_DIR PREPARED_VAL_DIR DAVIS_ANN_480P_DIR`,
+  DINOV3_DIR PREPARED_VAL_DIR DAVIS_ANN_480P_DIR` (plus `--min-weight-share 0.50` and
+  `--heldout`),
   `BarzMirror --selftest --weights DINOV3_DIR --liftfeat LIFTFEAT_TFLITE --chat-weights E2B_DIR
   --images coffee.png,text.png --duration 3 --click 0.50,0.52`, and
   `BARZ_GPU_REQUIRED=1 BARZ_GEMMA4_MLX_QAT=E2B_DIR cargo nextest run -p barz-mirror --lib

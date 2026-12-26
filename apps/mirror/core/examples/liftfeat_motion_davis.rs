@@ -39,7 +39,7 @@ mod app {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    const CLIPS: &[&str] = &[
+    const TUNING_CLIPS: &[&str] = &[
         "blackswan",
         "bike-packing",
         "bmx-trees",
@@ -48,6 +48,17 @@ mod app {
         "dogs-jump",
         "horsejump-high",
         "dance-twirl",
+    ];
+
+    const HELDOUT_CLIPS: &[&str] = &[
+        "breakdance",
+        "camel",
+        "cows",
+        "dog",
+        "drift-straight",
+        "goat",
+        "parkour",
+        "soapbox",
     ];
 
     struct RgbImg {
@@ -299,132 +310,163 @@ mod app {
         let val_dir = PathBuf::from(&args[3]);
         let ann_dir = PathBuf::from(&args[4]);
 
-        let mut lf = LiftFeatDetailEngine::open(&lf_path).expect("open LiftFeat");
-        let mut dino = MirrorEngine::open(&dino_dir, true).expect("open DINOv3");
-
-        // 1. Worker per-frame timings on blackswan (40 frames): Detail-only vs Motion-only vs Both.
-        let bs_dir = val_dir.join("blackswan");
-        let bs_frames: Vec<RgbImg> = (0..40)
-            .map(|i| load_rgb_png(&bs_dir.join(format!("{i:05}.png"))))
-            .collect();
-        let bs_ann0 = load_davis_mask_png(&ann_dir.join("blackswan").join("00000.png"));
-        let (bs_c0, _) = mask_centroid_and_points(&bs_ann0, 64).expect("blackswan mask0");
-        let mut bs_masks: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(bs_frames.len());
-        for (i, img) in bs_frames.iter().enumerate() {
-            let fid = (i + 1) as u64;
-            let ns = fid * 33_333_333;
-            let ov = dino.step(fid, ns, &img.rgb, img.w, img.h, img.w, img.h, false).unwrap();
-            if i == 0 {
-                match dino.select(fid, bs_c0.0 as f32, bs_c0.1 as f32).unwrap() {
-                    SelectOutcome::Applied(sel_ov) => {
-                        bs_masks.push((sel_ov.width_patches, sel_ov.height_patches, sel_ov.similarity));
-                    }
-                    other => panic!("select failed: {other:?}"),
+        let mut min_weight_share = 0.0f64;
+        let mut use_heldout = false;
+        let mut skip_timing = false;
+        let mut i_arg = 5usize;
+        while i_arg < args.len() {
+            match args[i_arg].as_str() {
+                "--min-weight-share" if i_arg + 1 < args.len() => {
+                    min_weight_share = args[i_arg + 1].parse().expect("parse --min-weight-share");
+                    i_arg += 2;
                 }
-            } else {
-                bs_masks.push((ov.width_patches, ov.height_patches, ov.similarity.clone()));
+                "--heldout" => {
+                    use_heldout = true;
+                    i_arg += 1;
+                }
+                "--skip-timing" => {
+                    skip_timing = true;
+                    i_arg += 1;
+                }
+                other => {
+                    eprintln!("unknown flag {other}");
+                    std::process::exit(2);
+                }
             }
         }
+        let clips = if use_heldout { HELDOUT_CLIPS } else { TUNING_CLIPS };
+        let set_label = if use_heldout { "HELDOUT" } else { "TUNING" };
 
-        // Warm up once.
-        let _ = lf.step_frame(
-            &bs_frames[0].rgb,
-            bs_frames[0].w,
-            bs_frames[0].h,
-            bs_frames[0].w,
-            bs_frames[0].h,
-            1,
-            33_333_333,
-            true,
-            true,
-        );
-        lf.reset();
+        let mut lf = LiftFeatDetailEngine::open(&lf_path).expect("open LiftFeat");
+        lf.set_motion_min_weight_share(min_weight_share);
+        let mut dino = MirrorEngine::open(&dino_dir, true).expect("open DINOv3");
 
-        let mut detail_only_ms = Vec::new();
-        for (i, img) in bs_frames.iter().enumerate() {
-            let t0 = Instant::now();
-            let _ = lf
-                .step_frame(
-                    &img.rgb,
-                    img.w,
-                    img.h,
-                    img.w,
-                    img.h,
-                    (i + 1) as u64,
-                    (i + 1) as u64 * 33_333_333,
-                    true,
-                    false,
-                )
-                .unwrap();
-            detail_only_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        if !skip_timing {
+            // 1. Worker per-frame timings on blackswan (40 frames): Detail-only vs Motion-only vs Both.
+            let bs_dir = val_dir.join("blackswan");
+            let bs_frames: Vec<RgbImg> = (0..40)
+                .map(|i| load_rgb_png(&bs_dir.join(format!("{i:05}.png"))))
+                .collect();
+            let bs_ann0 = load_davis_mask_png(&ann_dir.join("blackswan").join("00000.png"));
+            let (bs_c0, _) = mask_centroid_and_points(&bs_ann0, 64).expect("blackswan mask0");
+            let mut bs_masks: Vec<(usize, usize, Vec<u8>)> = Vec::with_capacity(bs_frames.len());
+            for (i, img) in bs_frames.iter().enumerate() {
+                let fid = (i + 1) as u64;
+                let ns = fid * 33_333_333;
+                let ov = dino.step(fid, ns, &img.rgb, img.w, img.h, img.w, img.h, false).unwrap();
+                if i == 0 {
+                    match dino.select(fid, bs_c0.0 as f32, bs_c0.1 as f32).unwrap() {
+                        SelectOutcome::Applied(sel_ov) => {
+                            bs_masks.push((sel_ov.width_patches, sel_ov.height_patches, sel_ov.similarity));
+                        }
+                        other => panic!("select failed: {other:?}"),
+                    }
+                } else {
+                    bs_masks.push((ov.width_patches, ov.height_patches, ov.similarity.clone()));
+                }
+            }
+
+            // Warm up once.
+            let _ = lf.step_frame(
+                &bs_frames[0].rgb,
+                bs_frames[0].w,
+                bs_frames[0].h,
+                bs_frames[0].w,
+                bs_frames[0].h,
+                1,
+                33_333_333,
+                true,
+                true,
+            );
+            lf.reset();
+
+            let mut detail_only_ms = Vec::new();
+            for (i, img) in bs_frames.iter().enumerate() {
+                let t0 = Instant::now();
+                let _ = lf
+                    .step_frame(
+                        &img.rgb,
+                        img.w,
+                        img.h,
+                        img.w,
+                        img.h,
+                        (i + 1) as u64,
+                        (i + 1) as u64 * 33_333_333,
+                        true,
+                        false,
+                    )
+                    .unwrap();
+                detail_only_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+
+            lf.reset();
+            let mut motion_only_ms = Vec::new();
+            for (i, img) in bs_frames.iter().enumerate() {
+                let fid = (i + 1) as u64;
+                let ns = fid * 33_333_333;
+                let t0 = Instant::now();
+                let _ = lf
+                    .step_frame(&img.rgb, img.w, img.h, img.w, img.h, fid, ns, false, true)
+                    .unwrap();
+                let cur_m = SimMaskRef {
+                    width_patches: bs_masks[i].0,
+                    height_patches: bs_masks[i].1,
+                    capture_ns: ns,
+                    effect_generation: 1,
+                    similarity: &bs_masks[i].2,
+                };
+                let prev_m = (i > 0).then(|| SimMaskRef {
+                    width_patches: bs_masks[i - 1].0,
+                    height_patches: bs_masks[i - 1].1,
+                    capture_ns: (fid - 1) * 33_333_333,
+                    effect_generation: 1,
+                    similarity: &bs_masks[i - 1].2,
+                });
+                let _ = lf.compute_motion(1, prev_m, Some(cur_m)).unwrap();
+                motion_only_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+
+            lf.reset();
+            let mut both_detail_ms = Vec::new();
+            let mut both_total_ms = Vec::new();
+            for (i, img) in bs_frames.iter().enumerate() {
+                let fid = (i + 1) as u64;
+                let ns = fid * 33_333_333;
+                let t0 = Instant::now();
+                let _ = lf
+                    .step_frame(&img.rgb, img.w, img.h, img.w, img.h, fid, ns, true, true)
+                    .unwrap();
+                both_detail_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+                let cur_m = SimMaskRef {
+                    width_patches: bs_masks[i].0,
+                    height_patches: bs_masks[i].1,
+                    capture_ns: ns,
+                    effect_generation: 1,
+                    similarity: &bs_masks[i].2,
+                };
+                let prev_m = (i > 0).then(|| SimMaskRef {
+                    width_patches: bs_masks[i - 1].0,
+                    height_patches: bs_masks[i - 1].1,
+                    capture_ns: (fid - 1) * 33_333_333,
+                    effect_generation: 1,
+                    similarity: &bs_masks[i - 1].2,
+                });
+                let _ = lf.compute_motion(1, prev_m, Some(cur_m)).unwrap();
+                both_total_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+
+            let (d50, d95) = p50_p95(&detail_only_ms);
+            let (m50, m95) = p50_p95(&motion_only_ms);
+            let (bd50, bd95) = p50_p95(&both_detail_ms);
+            let (bt50, bt95) = p50_p95(&both_total_ms);
+            println!(
+                "WORKER_TIMING (blackswan 40f, 1 LiftFeat pass/frame): detail_only={d50:.2}/{d95:.2}ms | motion_only={m50:.2}/{m95:.2}ms | both_detail_ready={bd50:.2}/{bd95:.2}ms both_total={bt50:.2}/{bt95:.2}ms"
+            );
         }
 
-        lf.reset();
-        let mut motion_only_ms = Vec::new();
-        for (i, img) in bs_frames.iter().enumerate() {
-            let fid = (i + 1) as u64;
-            let ns = fid * 33_333_333;
-            let t0 = Instant::now();
-            let _ = lf
-                .step_frame(&img.rgb, img.w, img.h, img.w, img.h, fid, ns, false, true)
-                .unwrap();
-            let cur_m = SimMaskRef {
-                width_patches: bs_masks[i].0,
-                height_patches: bs_masks[i].1,
-                capture_ns: ns,
-                effect_generation: 1,
-                similarity: &bs_masks[i].2,
-            };
-            let prev_m = (i > 0).then(|| SimMaskRef {
-                width_patches: bs_masks[i - 1].0,
-                height_patches: bs_masks[i - 1].1,
-                capture_ns: (fid - 1) * 33_333_333,
-                effect_generation: 1,
-                similarity: &bs_masks[i - 1].2,
-            });
-            let _ = lf.compute_motion(1, prev_m, Some(cur_m)).unwrap();
-            motion_only_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        }
-
-        lf.reset();
-        let mut both_detail_ms = Vec::new();
-        let mut both_total_ms = Vec::new();
-        for (i, img) in bs_frames.iter().enumerate() {
-            let fid = (i + 1) as u64;
-            let ns = fid * 33_333_333;
-            let t0 = Instant::now();
-            let _ = lf
-                .step_frame(&img.rgb, img.w, img.h, img.w, img.h, fid, ns, true, true)
-                .unwrap();
-            both_detail_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-            let cur_m = SimMaskRef {
-                width_patches: bs_masks[i].0,
-                height_patches: bs_masks[i].1,
-                capture_ns: ns,
-                effect_generation: 1,
-                similarity: &bs_masks[i].2,
-            };
-            let prev_m = (i > 0).then(|| SimMaskRef {
-                width_patches: bs_masks[i - 1].0,
-                height_patches: bs_masks[i - 1].1,
-                capture_ns: (fid - 1) * 33_333_333,
-                effect_generation: 1,
-                similarity: &bs_masks[i - 1].2,
-            });
-            let _ = lf.compute_motion(1, prev_m, Some(cur_m)).unwrap();
-            both_total_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        }
-
-        let (d50, d95) = p50_p95(&detail_only_ms);
-        let (m50, m95) = p50_p95(&motion_only_ms);
-        let (bd50, bd95) = p50_p95(&both_detail_ms);
-        let (bt50, bt95) = p50_p95(&both_total_ms);
-        println!(
-            "WORKER_TIMING (blackswan 40f, 1 LiftFeat pass/frame): detail_only={d50:.2}/{d95:.2}ms | motion_only={m50:.2}/{m95:.2}ms | both_detail_ready={bd50:.2}/{bd95:.2}ms both_total={bt50:.2}/{bt95:.2}ms"
-        );
-
-        // 2. DAVIS 8-clip carry evaluation (up to 50 frames = 1.67 s per clip):
-        println!("\nCLIP              FRAMES  EMIT  INL_P50  OFF_IN  ON_IN   PURE_IN  OFF_ERR  ON_ERR   PURE_ERR");
+        // 2. DAVIS 8-clip CPU proxy carry evaluation (up to 50 frames = 1.67 s per clip):
+        println!("\n=== {set_label} (min_weight_share={min_weight_share:.2}) ===");
+        println!("CLIP              FRAMES  EMIT  INL_P50  OFF_IN  ON_IN   PURE_IN  OFF_ERR  ON_ERR   PURE_ERR");
         let mut sum_off_in = 0.0;
         let mut sum_on_in = 0.0;
         let mut sum_pure_in = 0.0;
@@ -434,7 +476,7 @@ mod app {
         let mut clip_cnt = 0usize;
 
         let mut fid_global = 1000u64;
-        for &clip in CLIPS {
+        for &clip in clips {
             let cdir = val_dir.join(clip);
             let adir = ann_dir.join(clip);
             if !cdir.is_dir() || !adir.is_dir() {

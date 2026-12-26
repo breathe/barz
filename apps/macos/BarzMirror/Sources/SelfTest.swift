@@ -3561,9 +3561,16 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                 rgb: synthOv.rgb, similarity: simM0, featureChange: []
             )
         }
-        func publishMotion(seq: UInt64, cumDu: Double, cumDv: Double, capNs: UInt64, epoch: UInt64 = mEpoch) {
+        func publishMotion(
+            seq: UInt64,
+            cumDu: Double,
+            cumDv: Double,
+            capNs: UInt64,
+            epoch: UInt64 = mEpoch,
+            trackId: UInt64 = 1
+        ) {
             controller.latestMotionSlot.set(MotionCarrySnapshot(
-                revision: seq, motionEpoch: epoch, effectGeneration: mGen, frameId: seq,
+                revision: seq, motionEpoch: epoch, effectGeneration: mGen, trackId: trackId, frameId: seq,
                 prevCaptureNs: capNs > 33_333_333 ? (capNs - 33_333_333) : 0,
                 captureNs: capNs, motionSeq: seq,
                 stepDu: Float(cumDu), stepDv: Float(cumDv),
@@ -3656,6 +3663,20 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         let st15 = renderer.motionRenderStats()
         guard st15.applied == 4, abs(st15.appliedSumU - 0.13) < 1e-4 else {
             return fail("motion_phase M1b seq 15 after stale rejection replayed stale jump: \(st15)")
+        }
+        // Discontinuity skip test (Astra #2): missed +0.05 on trackId=1, then 300 ms LiftFeat gap
+        // starts trackId=2 with fresh +0.01 before next draw (< 500 ms renderer particle reset).
+        // Renderer must apply ONLY +0.01 (0.13 -> 0.14), NEVER +0.06 (0.19)!
+        publishMotion(seq: 16, cumDu: 0.26, cumDv: 0.0, capNs: t15Draw + 33_000_000, trackId: 1)
+        let tAfterGapDraw = t15Draw + 366_000_000
+        publishMotion(seq: 1, cumDu: 0.01, cumDv: 0.0, capNs: tAfterGapDraw, trackId: 2)
+        _ = renderer.renderOffscreen(
+            cameraBuffer: loadedFrames[0].pb, overlay: makeOvAt(tAfterGapDraw, rev: 99_009),
+            outputWidth: 320, outputHeight: 180, readbackImage: false, nowNsOverride: tAfterGapDraw
+        )
+        let stGap = renderer.motionRenderStats()
+        guard stGap.applied == 5, abs(stGap.appliedSumU - 0.14) < 1e-4 else {
+            return fail("motion_phase M1b discontinuity skip merged pre-gap +0.05 with post-gap +0.01: \(stGap)")
         }
         controller.latestMotionSlot.set(nil)
         renderer.waitForInFlightDraws()
@@ -3924,6 +3945,85 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                 return fail("motion_phase M2 moving cloud collapsed or NaN: \(mGrid)")
             }
             if let err = verifyAndResetRenderStats("motion_phase_M2_seq") { return fail(err) }
+
+            // Astra #1: Held worker + queued drain + off/on toggle + mailbox replacement.
+            // Hold `detailWorker`, queue a drain with an old-epoch frame, toggle Motion (and
+            // Detail) off then on (bumping epochs), replace the mailbox frame with a new-epoch
+            // frame, release the worker. Verify the worker resets BEFORE stepping (so zero old
+            // cumulative carry leaks under the new epoch, and the subsequent new-epoch step emits
+            // with `motionSeq == 1` and is applied by `MirrorRenderer` immediately!).
+            let holdEntered = DispatchSemaphore(value: 0)
+            let holdRelease = DispatchSemaphore(value: 0)
+            controller.enqueueDetailWorkerTask {
+                holdEntered.signal()
+                holdRelease.wait()
+            }
+            guard holdEntered.wait(timeout: .now() + .seconds(2)) == .success else {
+                return fail("motion_phase M2 held-worker gate did not start")
+            }
+            guard let pbOld = makeCounterMovingFrame(step: 7),
+                  let pbRep1 = makeCounterMovingFrame(step: 1),
+                  let pbRep2 = makeCounterMovingFrame(step: 2)
+            else {
+                holdRelease.signal()
+                return fail("motion_phase M2 failed to synthesize replacement frames")
+            }
+            let tHoldBase = t0 + 10 * 33_333_333
+            // 1. Enqueue an old-epoch frame while worker is held -> queues a drain closure!
+            let fidOld = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: fidOld, captureNs: tHoldBase, pixelBuffer: pbOld, srcWidth: 640, srcHeight: 360, mirrored: false
+            ))
+            // 2. Toggle Motion OFF then ON while Detail stays ON (bumps motionEpoch without
+            //    clearing detailMailbox, so the replacement frame overwrites `pbOld` in place
+            //    and is consumed by the ALREADY-QUEUED drain!).
+            _ = controller.setParticleMotionCarrySyncForSelfTest(0.0)
+            _ = controller.setParticleMotionCarrySyncForSelfTest(1.0)
+            let newMotionEpoch = controller.motionTelemetry().motionEpoch
+            // 3. Enqueue replacement frame (new epoch) overwriting `pbOld` in mailbox and release!
+            let fidRep1 = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: fidRep1, captureNs: tHoldBase + 33_333_333, pixelBuffer: pbRep1, srcWidth: 640, srcHeight: 360, mirrored: false
+            ))
+            controller.flushWorkerSync()
+            holdRelease.signal()
+            controller.flushDetailWorkerSync()
+            // The very first frame of the new epoch must have reset the tracker before stepping,
+            // setting reference cleanly with NO leaked old cumulative carry!
+            if let leaked = controller.latestMotionSlot.get() {
+                return fail("motion_phase M2 held-worker replacement leaked pre-reset carry: \(leaked)")
+            }
+            // Feed the second frame of the new epoch -> must emit with motionSeq == 1 (fresh track)
+            // and MirrorRenderer must accept & apply it immediately!
+            let fidRep2 = nextFid; nextFid &+= 1
+            let tRep2 = tHoldBase + 66_666_666
+            controller.enqueueFrame(CapturedFrame(
+                frameId: fidRep2, captureNs: tRep2, pixelBuffer: pbRep2, srcWidth: 640, srcHeight: 360, mirrored: false
+            ))
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            guard let freshSnap = controller.latestMotionSlot.get(),
+                  freshSnap.motionEpoch == newMotionEpoch,
+                  freshSnap.motionSeq == 1,
+                  freshSnap.cumDu > 0.01 && freshSnap.cumDu < 0.06
+            else {
+                return fail("motion_phase M2 held-worker post-reset frame did not start fresh seq=1: \(String(describing: controller.latestMotionSlot.get()))")
+            }
+            // Make sure a draw at tHoldBase happened within 500ms so renderer is NOT particle-resetting!
+            renderer.resetRenderStats()
+            if let ovRep2 = controller.latestOverlaySlot.get() {
+                _ = renderer.renderOffscreen(
+                    cameraBuffer: pbRep2, overlay: ovRep2,
+                    outputWidth: 640, outputHeight: 360,
+                    readbackImage: false, nowNsOverride: tRep2 + 5_000_000
+                )
+            }
+            renderer.waitForInFlightDraws()
+            let repRen = renderer.motionRenderStats()
+            guard repRen.applied == 1 else {
+                return fail("motion_phase M2 renderer ignored post-bounce seq=1 snapshot: \(repRen)")
+            }
+            if let err = verifyAndResetRenderStats("motion_phase_M2_held_bounce") { return fail(err) }
 
             // Paced 30 Hz concurrency check with DINOv3 + Detail + Motion all running (60 ticks = 2 s).
             controller.resetDetailStatsForSelfTest()

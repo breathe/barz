@@ -133,6 +133,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var particlesWereActive: Bool = false
     private var appliedMotionEpoch: UInt64 = 0
     private var appliedMotionGen: UInt64 = 0
+    private var appliedMotionTrackId: UInt64 = 0
     private var lastAppliedMotionSeq: UInt64 = 0
     private var appliedCumDu: Double = 0.0
     private var appliedCumDv: Double = 0.0
@@ -390,6 +391,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         particlesWereActive = false
         appliedMotionEpoch = 0
         appliedMotionGen = 0
+        appliedMotionTrackId = 0
         lastAppliedMotionSeq = 0
         appliedCumDu = 0.0
         appliedCumDv = 0.0
@@ -1218,10 +1220,12 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                    snap.motionEpoch == activeMotionEpoch,
                    snap.effectGeneration == ov.effectGeneration
                 {
+                    appliedMotionTrackId = snap.trackId
                     lastAppliedMotionSeq = snap.motionSeq
                     appliedCumDu = snap.cumDu
                     appliedCumDv = snap.cumDv
                 } else {
+                    appliedMotionTrackId = 0
                     lastAppliedMotionSeq = 0
                     appliedCumDu = 0.0
                     appliedCumDv = 0.0
@@ -1230,51 +1234,66 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                 if appliedMotionEpoch != activeMotionEpoch || appliedMotionGen != ov.effectGeneration {
                     appliedMotionEpoch = activeMotionEpoch
                     appliedMotionGen = ov.effectGeneration
+                    appliedMotionTrackId = 0
                     lastAppliedMotionSeq = 0
                     appliedCumDu = 0.0
                     appliedCumDv = 0.0
                 }
                 if let snap = latestMotionSlot.get() {
-                    if snap.motionEpoch != activeMotionEpoch || snap.effectGeneration != ov.effectGeneration {
+                    if snap.motionEpoch != activeMotionEpoch
+                        || snap.effectGeneration != ov.effectGeneration
+                        || (appliedMotionTrackId != 0 && snap.trackId < appliedMotionTrackId)
+                    {
                         stateLock.lock()
                         _motionRejectedStaleCount &+= 1
                         stateLock.unlock()
-                    } else if snap.motionSeq <= lastAppliedMotionSeq {
-                        stateLock.lock()
-                        _motionSkippedDupCount &+= 1
-                        stateLock.unlock()
                     } else {
-                        let ageNs: UInt64 = nowNs > snap.captureNs ? (nowNs - snap.captureNs) : 0
-                        let skewNs: Int64 = (ov.captureNs >= snap.captureNs)
-                            ? Int64(clamping: ov.captureNs - snap.captureNs)
-                            : Int64(clamping: snap.captureNs - ov.captureNs)
-                        let rawDu = snap.cumDu - appliedCumDu
-                        let rawDv = snap.cumDv - appliedCumDv
-                        lastAppliedMotionSeq = snap.motionSeq
-                        appliedCumDu = snap.cumDu
-                        appliedCumDv = snap.cumDv
-                        if ageNs <= Self.maxMotionAgeNs && skewNs <= Self.maxDetailSkewNs && rawDu.isFinite && rawDv.isFinite {
-                            var dU = Float(rawDu)
-                            var dV = Float(rawDv)
-                            let mag = hypot(dU, dV)
-                            if mag > Self.maxComposedMotionDeltaUV && mag > 1e-6 {
-                                let s = Self.maxComposedMotionDeltaUV / mag
-                                dU *= s
-                                dV *= s
-                            }
-                            if abs(dU) > 1e-6 || abs(dV) > 1e-6 {
-                                motionCarryDelta = SIMD2<Float>(dU, dV)
-                                hasMotionCarryFlag = 1
+                        // A new `trackId` means LiftFeat crossed a discontinuity (gap > 250 ms or
+                        // geometry change) and restarted cumulative totals from 0. Start a fresh
+                        // baseline so a missed pre-gap delta can never merge with post-gap motion.
+                        if snap.trackId > appliedMotionTrackId {
+                            appliedMotionTrackId = snap.trackId
+                            lastAppliedMotionSeq = 0
+                            appliedCumDu = 0.0
+                            appliedCumDv = 0.0
+                        }
+                        if snap.motionSeq <= lastAppliedMotionSeq {
+                            stateLock.lock()
+                            _motionSkippedDupCount &+= 1
+                            stateLock.unlock()
+                        } else {
+                            let ageNs: UInt64 = nowNs > snap.captureNs ? (nowNs - snap.captureNs) : 0
+                            let skewNs: Int64 = (ov.captureNs >= snap.captureNs)
+                                ? Int64(clamping: ov.captureNs - snap.captureNs)
+                                : Int64(clamping: snap.captureNs - ov.captureNs)
+                            let rawDu = snap.cumDu - appliedCumDu
+                            let rawDv = snap.cumDv - appliedCumDv
+                            lastAppliedMotionSeq = snap.motionSeq
+                            appliedCumDu = snap.cumDu
+                            appliedCumDv = snap.cumDv
+                            if ageNs <= Self.maxMotionAgeNs && skewNs <= Self.maxDetailSkewNs && rawDu.isFinite && rawDv.isFinite {
+                                var dU = Float(rawDu)
+                                var dV = Float(rawDv)
+                                let mag = hypot(dU, dV)
+                                if mag > Self.maxComposedMotionDeltaUV && mag > 1e-6 {
+                                    let s = Self.maxComposedMotionDeltaUV / mag
+                                    dU *= s
+                                    dV *= s
+                                }
+                                if abs(dU) > 1e-6 || abs(dV) > 1e-6 {
+                                    motionCarryDelta = SIMD2<Float>(dU, dV)
+                                    hasMotionCarryFlag = 1
+                                    stateLock.lock()
+                                    _motionAppliedCount &+= 1
+                                    _motionAppliedDeltaSumU += Double(dU)
+                                    _motionAppliedDeltaSumV += Double(dV)
+                                    stateLock.unlock()
+                                }
+                            } else {
                                 stateLock.lock()
-                                _motionAppliedCount &+= 1
-                                _motionAppliedDeltaSumU += Double(dU)
-                                _motionAppliedDeltaSumV += Double(dV)
+                                _motionRejectedStaleCount &+= 1
                                 stateLock.unlock()
                             }
-                        } else {
-                            stateLock.lock()
-                            _motionRejectedStaleCount &+= 1
-                            stateLock.unlock()
                         }
                     }
                 }

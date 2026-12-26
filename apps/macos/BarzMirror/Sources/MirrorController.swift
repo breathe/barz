@@ -373,6 +373,8 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private var _motionEmittedCount: UInt64 = 0
     private var _motionDiscardedCount: UInt64 = 0
     private var motionLastCaptureNs: UInt64 = 0 // detailWorker-only
+    private var workerLastDetailEpoch: UInt64 = 0 // detailWorker-only
+    private var workerLastMotionEpoch: UInt64 = 0 // detailWorker-only
     private let detailShrinker = FrameShrinker()
     let detailModelMsStats = RollingStats(capacity: 2000)
     let detailNetworkMsStats = RollingStats(capacity: 2000)
@@ -628,6 +630,9 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
         let dbox = detailHandleBox
         detailWorker.async { [weak self] in
+            self?.motionLastCaptureNs = 0
+            self?.workerLastDetailEpoch = 0
+            self?.workerLastMotionEpoch = 0
             if let dh = dbox.ptr {
                 barz_mirror_detail_close(dh)
                 dbox.ptr = nil
@@ -714,6 +719,9 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
         let dbox = detailHandleBox
         detailWorker.sync { [weak self] in
+            self?.motionLastCaptureNs = 0
+            self?.workerLastDetailEpoch = 0
+            self?.workerLastMotionEpoch = 0
             if let dh = dbox.ptr {
                 barz_mirror_detail_close(dh)
                 dbox.ptr = nil
@@ -890,6 +898,8 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         let dbox = detailHandleBox
         detailWorker.async { [weak self] in
             self?.motionLastCaptureNs = 0
+            self?.workerLastDetailEpoch = 0
+            self?.workerLastMotionEpoch = 0
             if let dh = dbox.ptr {
                 barz_mirror_detail_close(dh)
                 dbox.ptr = nil
@@ -926,6 +936,8 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         renderer?.setActiveMotionEpoch(newMotionEpoch)
         detailWorker.sync {
             self.motionLastCaptureNs = 0
+            self.workerLastDetailEpoch = 0
+            self.workerLastMotionEpoch = 0
             if let dh = self.detailHandleBox.ptr {
                 barz_mirror_detail_close(dh)
                 self.detailHandleBox.ptr = nil
@@ -1279,13 +1291,6 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         overlayMaskRing.clear()
         renderer?.setActiveDetailEpoch(newDetailEpoch)
         renderer?.setActiveMotionEpoch(newMotionEpoch)
-        let dbox = detailHandleBox
-        detailWorker.async { [weak self] in
-            self?.motionLastCaptureNs = 0
-            if let dh = dbox.ptr {
-                barz_mirror_detail_reset(dh)
-            }
-        }
     }
 
     /// Halts repeated LiftFeat work after an open or step failure, invalidates any published
@@ -1376,25 +1381,13 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         if !shouldRun {
             detailMailbox.clear()
         }
-        let dbox = detailHandleBox
         if let de = newDetailEpoch {
             latestDetailSlot.set(nil)
             renderer?.setActiveDetailEpoch(de)
-            detailWorker.async {
-                if let dh = dbox.ptr {
-                    barz_mirror_detail_reset_detail(dh)
-                }
-            }
         }
         if let me = newMotionEpoch {
             latestMotionSlot.set(nil)
             renderer?.setActiveMotionEpoch(me)
-            detailWorker.async { [weak self] in
-                self?.motionLastCaptureNs = 0
-                if let dh = dbox.ptr {
-                    barz_mirror_detail_reset_motion(dh)
-                }
-            }
         }
     }
 
@@ -1505,6 +1498,20 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         }
         guard let handle = detailHandleBox.ptr else { return }
         onBeforeDetailStepForSelfTest?()
+
+        // Reset Detail / Motion state directly on `detailWorker` whenever the taken job's epoch
+        // differs from the last epoch this worker ran, strictly BEFORE stepping. This guarantees
+        // an already-queued drain that consumes a replacement frame of a new epoch never runs on
+        // stale tracker state or lets a separately queued reset rewind `motion_seq` afterwards.
+        if item.runDetail && workerLastDetailEpoch != item.detailEpoch {
+            barz_mirror_detail_reset_detail(handle)
+            workerLastDetailEpoch = item.detailEpoch
+        }
+        if item.runMotion && workerLastMotionEpoch != item.motionEpoch {
+            barz_mirror_detail_reset_motion(handle)
+            motionLastCaptureNs = 0
+            workerLastMotionEpoch = item.motionEpoch
+        }
 
         if failNextDetailStepForSelfTest {
             failNextDetailStepForSelfTest = false
@@ -1680,6 +1687,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     revision: mrev,
                     motionEpoch: item.motionEpoch,
                     effectGeneration: rawMotion.effect_generation,
+                    trackId: rawMotion.track_id,
                     frameId: rawMotion.frame_id,
                     prevCaptureNs: rawMotion.prev_capture_ns,
                     captureNs: rawMotion.capture_ns,
