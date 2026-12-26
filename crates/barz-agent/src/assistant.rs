@@ -379,8 +379,11 @@ impl Assistant {
                     })?;
                     vision = Some(takes(config, loaded)?);
                 }
-                let format =
-                    Gemma4::new(tokenizer, vision, config.image_tokens).thinking_tokens(config.thinking_tokens);
+                let render_options = barz_gen::models::gemma4::RenderOptions::from_dir(&config.model)
+                    .map_err(|e| format!("{}: {e}", config.model.display()))?;
+                let format = Gemma4::new(tokenizer, vision, config.image_tokens)
+                    .render_options(render_options)
+                    .thinking_tokens(config.thinking_tokens);
                 Ok((Box::new(lm), Box::new(format)))
             }
             Family::Qwen4 => {

@@ -6,6 +6,7 @@
 use barz_agent::gemma4::Gemma4;
 use barz_agent::{Agent, AgentOptions, Error as AgentError, Image, Media, Video};
 use barz_gen::causal_lm::Input;
+use barz_gen::models::gemma4::RenderOptions;
 use barz_gen::models::gemma4::mlx::vision::Gemma4MlxVision;
 use barz_gen::models::gemma4::mlx::{Device, Gemma4Mlx, Options, Weights};
 use barz_gen::tokenizer::Tokenizer;
@@ -61,8 +62,13 @@ fn gemma4_12b_mlx_agent_runs_tool_grammar_with_images_and_reuses_image_prefix_on
         },
     )
     .unwrap();
+    let render_options = RenderOptions::from_dir(&dir).unwrap();
+    assert!(
+        render_options.close_empty_thought,
+        "12B model directory must enable close_empty_thought from chat_template.jinja"
+    );
     let vision = Gemma4MlxVision::load(&dir, Device::Gpu, Weights::Stored).unwrap();
-    let format = Gemma4::new(tokenizer, Some(Box::new(vision)), 140);
+    let format = Gemma4::new(tokenizer, Some(Box::new(vision)), 140).render_options(render_options);
     let mut agent = Agent::new(
         lm,
         format,

@@ -437,7 +437,9 @@ struct SuiteResults {
     post_image_all: Measures,
     plain_text_straddle: Measures,
     per_case: Vec<(String, Measures)>,
-    incremental: Vec<(String, Measures)>,
+    /// `(case_name, measures_vs_ref, max_kl_vs_whole)` for incremental decode from image end.
+    incremental: Vec<(String, Measures, f64)>,
+    /// `(case_name, measures_vs_ref, max_kl_vs_whole)` for post-rewind decode past image end.
     post_rewind: Vec<(String, Measures, f64)>,
 }
 
@@ -508,22 +510,26 @@ fn run_vision_suite(data: &Data, vision: &mut dyn Vision, lm: &mut Gemma4Mlx) ->
             lm.truncate(0).unwrap();
             lm.prefill_inputs(&inputs[..last_img_end]).unwrap();
             let mut inc = Measures::default();
+            let mut inc_max_vs_whole = 0.0f64;
             for (pos, input) in inputs.iter().enumerate().take(r.ids.len() - 1).skip(last_img_end) {
                 let logits = lm.decode_input(input).unwrap();
                 if pos >= r.prompt_len - 1 {
                     inc.add(r, pos, logits);
+                    let w = &whole_logits[pos - (r.prompt_len - 1)];
+                    inc_max_vs_whole = inc_max_vs_whole.max(kl_full(w, logits));
                 }
             }
             eprintln!(
-                "incr  {:>14}: {:>3} post-img pos (from {last_img_end}), top-1 {:.4}, mean KL {:.5}, max KL {:.5}@{}",
+                "incr  {:>14}: {:>3} post-img pos (from {last_img_end}), top-1 {:.4}, mean KL {:.5}, max KL {:.5}@{}, max KL vs whole {:.6}",
                 r.name,
                 inc.positions,
                 inc.top1(),
                 inc.mean_kl(),
                 inc.kl_max,
-                inc.kl_max_at
+                inc.kl_max_at,
+                inc_max_vs_whole
             );
-            incremental.push((r.name.clone(), inc));
+            incremental.push((r.name.clone(), inc, inc_max_vs_whole));
 
             // Post-rewind: cache currently holds 0..ids.len()-1; rewind to a point strictly past
             // the last image (last_img_end + 3, after <image|> and first question tokens), then
@@ -750,6 +756,12 @@ fn eight_bit_vision_matches_reference_whole_incremental_and_post_rewind_on_the_g
     // - post-image (198 pos across 6 cases): top-1 0.9798, mean KL 0.00208, max KL 0.03108, ppl 0.9888.
     // - mid-prose plain-text (64 pos in straddle_1024): top-1 0.9062, mean KL 0.03835, ppl 1.0594.
     // - incremental / post-rewind on two_images_70 & straddle_1024: mean KL <= 0.00185, max KL vs whole <= 0.00413.
+    assert_eq!(res.per_case.len(), 6, "expected 6 reference cases");
+    assert_eq!(res.post_image_all.positions, 198, "expected 198 post-image positions");
+    assert_eq!(
+        res.plain_text_straddle.positions, 64,
+        "expected 64 mid-prose plain-text positions in straddle_1024"
+    );
     assert!(
         res.post_image_all.top1() >= 0.94,
         "8-bit post-image top-1 {:.4}",
@@ -765,14 +777,33 @@ fn eight_bit_vision_matches_reference_whole_incremental_and_post_rewind_on_the_g
         "8-bit post-image ppl ratio {:.4}",
         res.post_image_all.ppl_ratio()
     );
+    assert!(
+        res.plain_text_straddle.top1() >= 0.85,
+        "8-bit plain-text top-1 {:.4}",
+        res.plain_text_straddle.top1()
+    );
+    assert!(
+        res.plain_text_straddle.mean_kl() <= 0.08,
+        "8-bit plain-text mean KL {:.5}",
+        res.plain_text_straddle.mean_kl()
+    );
+    assert!(
+        (res.plain_text_straddle.ppl_ratio() - 1.0).abs() <= 0.12,
+        "8-bit plain-text ppl ratio {:.4}",
+        res.plain_text_straddle.ppl_ratio()
+    );
     for (name, m) in &res.per_case {
         assert!(m.mean_kl() <= 0.03, "8-bit {name}: mean KL {:.5}", m.mean_kl());
     }
-    for (name, m) in &res.incremental {
+    for (name, m, max_vs_whole) in &res.incremental {
         assert!(
             m.mean_kl() <= 0.03,
             "8-bit incremental {name}: mean KL {:.5}",
             m.mean_kl()
+        );
+        assert!(
+            *max_vs_whole <= 0.03,
+            "8-bit incremental vs whole {name}: max KL {max_vs_whole:.5}"
         );
     }
     for (name, m, max_vs_whole) in &res.post_rewind {
@@ -1109,12 +1140,16 @@ fn float32_vision_matches_reference_whole_incremental_and_post_rewind_on_the_gpu
         "float32 plain-text mean KL {:.6}",
         res.plain_text_straddle.mean_kl()
     );
-    for (name, m) in &res.incremental {
+    for (name, m, max_vs_whole) in &res.incremental {
         assert_eq!(m.top1, m.positions, "float32 incremental {name} top-1");
         assert!(
             m.mean_kl() < 5e-5,
             "float32 incremental {name} mean KL {:.6}",
             m.mean_kl()
+        );
+        assert!(
+            *max_vs_whole < 5e-5,
+            "float32 incremental vs whole {name} max KL {max_vs_whole:.6}"
         );
     }
     for (name, m, max_vs_whole) in &res.post_rewind {
