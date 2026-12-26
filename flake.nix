@@ -229,6 +229,14 @@
                 qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
                 gemma-4-12b-it-hf = self.packages.${system pkgs}.gemma-4-12b-it-hf;
               };
+          # Gemma 4 12B (`gemma4_unified`) image embedder outputs and bidirectional-vision
+          # decoder distributions (single-image, two-image, and 1,024 sliding-window straddle).
+          BARZ_GEMMA4_12B_VISION_REFERENCE_TESTDATA =
+            pkgs.callPackage ./nix/testdata/gemma4-12b-vision-reference.nix
+              {
+                qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
+                gemma-4-12b-it-hf = self.packages.${system pkgs}.gemma-4-12b-it-hf;
+              };
           # Qwen4-35B-A3B as Alibaba publishes it (114 GB), read by barz on MLX, and
           # transformers' distributions on it in float32 over the reference texts, with the
           # residual streams after each layer for the first text's first tokens.
@@ -273,6 +281,10 @@
               # The images are Gemma 4's.
               "barz-agent.qwen4_agent" = [
                 "BARZ_QWEN4_BUNDLE"
+                "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+              ];
+              "barz-agent.gemma4_12b_mlx_agent" = mac [
+                "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
               ];
               "barz-agent.qwen4_mlx_agent" = mac [
@@ -328,6 +340,10 @@
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_12B_REFERENCE_TESTDATA"
                 "BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.gemma4_12b_vision" = mac [
+                "BARZ_GEMMA4_12B_MLX_8BIT"
+                "BARZ_GEMMA4_12B_VISION_REFERENCE_TESTDATA"
               ];
               "barz-gen.gemma4_reference" = [
                 "BARZ_GEMMA4_BUNDLE"

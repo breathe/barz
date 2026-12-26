@@ -153,6 +153,15 @@ pub trait CausalLm {
         true
     }
 
+    /// Shortens a planned reusable prefix length `keep` (`<= self.position()`) when keeping
+    /// `keep` inputs would split an atomic multi-token block (such as a bidirectional vision
+    /// embedding run) in either the cached sequence or `wanted`. Runs before any cache
+    /// mutation. Default: `keep` unchanged.
+    fn safe_prefix(&self, wanted: &[Input], keep: usize) -> usize {
+        let _ = wanted;
+        keep
+    }
+
     /// Whether remembering one cache checkpoint via [`CausalLm::checkpoint`] is cheap and
     /// supported. Non-rewindable runtimes whose save is a cheap reference clone (Qwen4 on
     /// MLX) return `true`; rewindable caches and copy-based drivers stay `false`.
@@ -239,6 +248,10 @@ impl<M: CausalLm + ?Sized> CausalLm for Box<M> {
 
     fn rewindable(&self) -> bool {
         (**self).rewindable()
+    }
+
+    fn safe_prefix(&self, wanted: &[Input], keep: usize) -> usize {
+        (**self).safe_prefix(wanted, keep)
     }
 
     fn can_checkpoint(&self) -> bool {

@@ -27,6 +27,10 @@ pub const PATCH: usize = 16;
 pub const POOL: usize = 3;
 /// Floats in a patch.
 pub const PATCH_FLOATS: usize = PATCH * PATCH * 3;
+/// Pixels on a side of a merged super-patch (`POOL × PATCH = 48`) used by Gemma 4 unified models.
+pub const MERGED_PATCH: usize = PATCH * POOL;
+/// Floats in a merged super-patch (`48 × 48 × 3 = 6,912`).
+pub const MERGED_PATCH_FLOATS: usize = MERGED_PATCH * MERGED_PATCH * 3;
 /// The soft-token budgets Gemma 4's processor accepts.
 pub const BUDGETS: [usize; 5] = [70, 140, 280, 560, 1120];
 
@@ -43,6 +47,120 @@ pub struct Patches {
     pub positions: Vec<i32>,
     /// The soft tokens the image takes: its patches over 9.
     pub soft_tokens: usize,
+}
+
+impl Patches {
+    /// Packs this image's valid `16×16` patches into `soft_tokens` row-major `48×48×3`
+    /// super-patches (`[0, 1]` float32) and their `(x, y)` merged-grid positions, matching
+    /// transformers' `Gemma4UnifiedImageProcessor::patches_merge` bit-for-bit.
+    pub fn merged_48(&self) -> (Vec<f32>, Vec<[i32; 2]>) {
+        let pw = self.width / PATCH;
+        let mw = self.width / MERGED_PATCH;
+        let mh = self.height / MERGED_PATCH;
+        let n = mw * mh;
+        debug_assert_eq!(n, self.soft_tokens);
+        let mut out = vec![0.0f32; n * MERGED_PATCH_FLOATS];
+        let mut positions = Vec::with_capacity(n);
+        for my in 0..mh {
+            for mx in 0..mw {
+                let dst_patch = &mut out[(my * mw + mx) * MERGED_PATCH_FLOATS..][..MERGED_PATCH_FLOATS];
+                for ky in 0..POOL {
+                    let py = my * POOL + ky;
+                    for kx in 0..POOL {
+                        let px = mx * POOL + kx;
+                        let src_patch = &self.patches[(py * pw + px) * PATCH_FLOATS..][..PATCH_FLOATS];
+                        for y in 0..PATCH {
+                            let dst_row = ((ky * PATCH + y) * MERGED_PATCH + kx * PATCH) * 3;
+                            let src_row = y * PATCH * 3;
+                            dst_patch[dst_row..dst_row + PATCH * 3]
+                                .copy_from_slice(&src_patch[src_row..src_row + PATCH * 3]);
+                        }
+                    }
+                }
+                positions.push([mx as i32, my as i32]);
+            }
+        }
+        (out, positions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merged_48_preserves_row_major_pixel_and_grid_order() {
+        let (w, h) = (96usize, 48usize);
+        let mut pixels = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                pixels[i] = x as u8;
+                pixels[i + 1] = y as u8;
+                pixels[i + 2] = ((x + y) % 251) as u8;
+            }
+        }
+        let patches = preprocess(
+            Rgb8 {
+                width: w,
+                height: h,
+                pixels: &pixels,
+            },
+            70,
+        )
+        .unwrap();
+        // 96x48 at budget 70 grows (e.g. to 336x144 or similar); build a direct Patches at 96x48
+        // to test exact pixel placement independent of resize.
+        let scale = 1.0f32 / 255.0;
+        let pw = w / PATCH;
+        let ph = h / PATCH;
+        let mut pdata = vec![0.0f32; pw * ph * PATCH_FLOATS];
+        let mut ppos = vec![-1i32; pw * ph * 2];
+        for py in 0..ph {
+            for px in 0..pw {
+                let p = py * pw + px;
+                let dst = &mut pdata[p * PATCH_FLOATS..][..PATCH_FLOATS];
+                for y in 0..PATCH {
+                    let row = ((py * PATCH + y) * w + px * PATCH) * 3;
+                    for (d, &b) in dst[y * PATCH * 3..][..PATCH * 3]
+                        .iter_mut()
+                        .zip(&pixels[row..row + PATCH * 3])
+                    {
+                        *d = b as f32 * scale;
+                    }
+                }
+                ppos[p * 2] = px as i32;
+                ppos[p * 2 + 1] = py as i32;
+            }
+        }
+        let direct = Patches {
+            budget: 70,
+            width: w,
+            height: h,
+            patches: pdata,
+            positions: ppos,
+            soft_tokens: 2,
+        };
+        let (merged, mpos) = direct.merged_48();
+        assert_eq!(mpos, vec![[0, 0], [1, 0]]);
+        assert_eq!(merged.len(), 2 * MERGED_PATCH_FLOATS);
+        for my in 0..1 {
+            for mx in 0..2 {
+                let block = &merged[(my * 2 + mx) * MERGED_PATCH_FLOATS..][..MERGED_PATCH_FLOATS];
+                for y in 0..MERGED_PATCH {
+                    for x in 0..MERGED_PATCH {
+                        let gx = mx * MERGED_PATCH + x;
+                        let gy = my * MERGED_PATCH + y;
+                        let o = (y * MERGED_PATCH + x) * 3;
+                        assert_eq!(block[o], gx as f32 * scale);
+                        assert_eq!(block[o + 1], gy as f32 * scale);
+                        assert_eq!(block[o + 2], ((gx + gy) % 251) as f32 * scale);
+                    }
+                }
+            }
+        }
+        assert!(patches.soft_tokens > 0);
+    }
 }
 
 /// Gemma 4's vision models on a runtime: an image's patches to the embeddings the decoder

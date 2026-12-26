@@ -116,7 +116,14 @@ impl<M: CausalLm> Session<M> {
             return Ok(self.logits.as_deref().expect("checked"));
         }
         let raw = plan(&self.inputs, wanted);
-        let mut p = raw;
+        // Allow models with atomic multi-token blocks (e.g. Gemma 4 12B bidirectional vision
+        // spans) to shorten `keep` before any cache mutation or the `keep == 1` replay rule.
+        let safe_keep = self.lm.safe_prefix(wanted, raw.keep).min(raw.keep);
+        let mut p = Plan {
+            keep: safe_keep,
+            rewind: self.inputs.len() - safe_keep,
+            prefill: wanted.len() - safe_keep,
+        };
         // Rewinding a rewindable cache down to a single shared token (typically `<bos>`) saves
         // only one position while exposing quantized models (e.g. Gemma 4 12B 8-bit) to
         // batch-size KV drift at position 0 (docs/decisions.md); replay from 0 instead.
@@ -133,7 +140,7 @@ impl<M: CausalLm> Session<M> {
             let keep = self
                 .lm
                 .checkpoint_position()
-                .filter(|&k| k > 0 && k <= raw.keep && k < wanted.len())
+                .filter(|&k| k > 0 && k <= safe_keep && k < wanted.len())
                 .unwrap_or(0);
             p = Plan {
                 keep,
@@ -319,5 +326,229 @@ fn drawn(sampler: &mut SamplerState, allowed: Allowed<'_>) -> f64 {
     match allowed {
         Allowed::Only([_]) => 0.0,
         _ => sampler.draw(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Minimal fake `CausalLm` implementing the same atomic bidirectional embedding span rules
+    /// as Gemma 4 12B (`image_spans`, mid-span `truncate` refusal, split-embedding refusal,
+    /// `decode_input(Embedding)` refusal, and `safe_prefix`).
+    #[derive(Default)]
+    struct AtomicVisionLm {
+        seen: Vec<Input>,
+        spans: Vec<(usize, usize)>,
+        logits: Vec<f32>,
+    }
+
+    impl AtomicVisionLm {
+        fn new() -> Self {
+            Self {
+                seen: Vec::new(),
+                spans: Vec::new(),
+                logits: vec![0.0; 16],
+            }
+        }
+    }
+
+    impl CausalLm for AtomicVisionLm {
+        fn max_positions(&self) -> usize {
+            256
+        }
+        fn vocab_size(&self) -> usize {
+            16
+        }
+        fn position(&self) -> usize {
+            self.seen.len()
+        }
+        fn truncate(&mut self, position: usize) -> Result<()> {
+            if position > self.seen.len() {
+                return Err(Error::Invalid("past end".into()));
+            }
+            if let Some(&(s, e)) = self.spans.iter().find(|&&(s, e)| s < position && position < e) {
+                return Err(Error::Invalid(format!("cut inside {s}..{e}")));
+            }
+            self.seen.truncate(position);
+            self.spans.retain(|&(_, e)| e <= position);
+            Ok(())
+        }
+        fn safe_prefix(&self, wanted: &[Input], keep: usize) -> usize {
+            let keep = keep.min(self.seen.len()).min(wanted.len());
+            if let Some(&(s, _)) = self.spans.iter().find(|&&(s, e)| s < keep && keep < e) {
+                return s;
+            }
+            if keep < wanted.len()
+                && wanted[keep].token().is_none()
+                && let Some(&(s, _)) = self.spans.iter().find(|&&(_, e)| e == keep)
+            {
+                return s;
+            }
+            keep
+        }
+        fn prefill(&mut self, tokens: &[TokenId]) -> Result<()> {
+            self.prefill_inputs(&Input::tokens(tokens))
+        }
+        fn decode(&mut self, token: TokenId) -> Result<&[f32]> {
+            self.decode_input(&Input::Token(token))
+        }
+        fn prefill_inputs(&mut self, inputs: &[Input]) -> Result<()> {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+            let start = self.seen.len();
+            if inputs[0].token().is_none() && self.spans.last().is_some_and(|&(_, e)| e == start) {
+                return Err(Error::Invalid("split embedding span across calls".into()));
+            }
+            let mut i = 0;
+            while i < inputs.len() {
+                if inputs[i].token().is_none() {
+                    let s = i;
+                    while i < inputs.len() && inputs[i].token().is_none() {
+                        i += 1;
+                    }
+                    self.spans.push((start + s, start + i));
+                } else {
+                    i += 1;
+                }
+            }
+            self.seen.extend_from_slice(inputs);
+            Ok(())
+        }
+        fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
+            if input.token().is_none() {
+                return Err(Error::Invalid("cannot decode embedding".into()));
+            }
+            self.seen.push(input.clone());
+            Ok(&self.logits)
+        }
+    }
+
+    fn emb(v: f32) -> Input {
+        Input::Embedding(Arc::from([v, v + 1.0]), None)
+    }
+
+    #[test]
+    fn session_safe_prefix_handles_all_image_boundaries() {
+        let mut s = Session::new(AtomicVisionLm::new()).unwrap();
+        let (bos, boi, eoi) = (2u32, 10u32, 11u32);
+
+        // 1. Prompt ending right at END_IMAGE (`decode_input(eoi)` after `prefill_inputs` ending in emb).
+        let p_end_eoi = vec![
+            Input::Token(bos),
+            Input::Token(boi),
+            emb(1.0),
+            emb(2.0),
+            Input::Token(eoi),
+        ];
+        s.feed(&p_end_eoi).unwrap();
+        assert_eq!(s.lm().spans, vec![(2, 4)]);
+
+        // 2. Complete image reuse when text after END_IMAGE is appended (keep == 5, zero image rerun!).
+        let p_text_a = vec![
+            Input::Token(bos),
+            Input::Token(boi),
+            emb(1.0),
+            emb(2.0),
+            Input::Token(eoi),
+            Input::Token(5),
+        ];
+        s.feed(&p_text_a).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 5);
+        assert_eq!(s.last_plan().unwrap().rewind, 0);
+
+        // 3. Text-only edit after image keeps the whole image (keep == 5, rewind == 1).
+        let p_text_b = vec![
+            Input::Token(bos),
+            Input::Token(boi),
+            emb(1.0),
+            emb(2.0),
+            Input::Token(eoi),
+            Input::Token(6),
+        ];
+        s.feed(&p_text_b).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 5);
+        assert_eq!(s.last_plan().unwrap().rewind, 1);
+
+        // 4. First patch changed right after BEGIN_IMAGE (`keep == s == 2` reuses bos+boi).
+        let p_first_diff = vec![
+            Input::Token(bos),
+            Input::Token(boi),
+            emb(9.0),
+            emb(2.0),
+            Input::Token(eoi),
+            Input::Token(6),
+        ];
+        s.feed(&p_first_diff).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 2);
+        assert_eq!(s.lm().spans, vec![(2, 4)]);
+
+        // 5. Last patch changed (shared leading patch: raw keep = 3 inside 2..4 -> shortened to 2!).
+        let p_last_diff = vec![
+            Input::Token(bos),
+            Input::Token(boi),
+            emb(9.0),
+            emb(8.0),
+            Input::Token(eoi),
+            Input::Token(6),
+        ];
+        s.feed(&p_last_diff).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 2);
+        assert_eq!(s.lm().spans, vec![(2, 4)]);
+
+        // 6. Unequal image lengths with common rows: shorter (2) -> longer (3) steps back to 2!
+        let p_longer = vec![
+            Input::Token(bos),
+            Input::Token(boi),
+            emb(9.0),
+            emb(8.0),
+            emb(7.0),
+            Input::Token(eoi),
+            Input::Token(6),
+        ];
+        s.feed(&p_longer).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 2);
+        assert_eq!(s.lm().spans, vec![(2, 5)]);
+
+        // 7. Longer (3) -> shorter (2) sharing first 2 rows steps back to 2!
+        s.feed(&p_last_diff).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 2);
+        assert_eq!(s.lm().spans, vec![(2, 4)]);
+
+        // 8. Adjacent images (`eoi` then `boi`) keep two distinct spans!
+        let p_two = vec![
+            Input::Token(bos),
+            Input::Token(boi),
+            emb(9.0),
+            emb(8.0),
+            Input::Token(eoi),
+            Input::Token(boi),
+            emb(3.0),
+            emb(4.0),
+            Input::Token(eoi),
+            Input::Token(6),
+        ];
+        s.feed(&p_two).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 5);
+        assert_eq!(s.lm().spans, vec![(2, 4), (6, 8)]);
+
+        // 9. Appending an image to a cached BEGIN_IMAGE (`rewind == 0`).
+        let p_only_boi = vec![Input::Token(bos), Input::Token(3), Input::Token(boi)];
+        s.feed(&p_only_boi).unwrap();
+        let p_after_boi = vec![
+            Input::Token(bos),
+            Input::Token(3),
+            Input::Token(boi),
+            emb(1.0),
+            emb(2.0),
+            Input::Token(eoi),
+            Input::Token(7),
+        ];
+        s.feed(&p_after_boi).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 3);
+        assert_eq!(s.last_plan().unwrap().rewind, 0);
+        assert_eq!(s.lm().spans, vec![(3, 5)]);
     }
 }
