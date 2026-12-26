@@ -68,6 +68,7 @@ struct MotionCarrySnapshot {
     let revision: UInt64
     let motionEpoch: UInt64
     let effectGeneration: UInt64
+    let trackId: UInt64
     let frameId: UInt64
     let prevCaptureNs: UInt64
     let captureNs: UInt64

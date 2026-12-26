@@ -562,6 +562,7 @@ typedef struct BarzMirrorMotionStep {
     uint64_t prev_capture_ns;
     uint64_t capture_ns;
     uint64_t effect_generation;
+    uint64_t track_id;
     uint64_t motion_seq;
     float step_du;
     float step_dv;

@@ -344,6 +344,11 @@ impl LiftFeatDetailEngine {
         self.pending_motion = None;
     }
 
+    /// Configures an optional minimum inlier weight share for Motion consensus (benchmarking).
+    pub fn set_motion_min_weight_share(&mut self, share: f64) {
+        self.motion.set_min_weight_share(share);
+    }
+
     /// Runs LiftFeat **once** on `rgb` (`width × height`):
     /// - When `want_detail` is `true`, updates the capture-time-smoothed Detail UV gradient
     ///   field immediately and returns it so the caller can publish Detail BEFORE running

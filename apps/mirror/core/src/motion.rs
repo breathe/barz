@@ -156,8 +156,13 @@ pub struct MotionStepOutput {
     pub prev_capture_ns: u64,
     pub capture_ns: u64,
     pub effect_generation: u64,
+    /// Discontinuity identity bumped on every `reset()`, `effect_generation` change, capture
+    /// gap (`> MOTION_MAX_GAP_S`), non-monotonic timestamp, or geometry/orientation change.
+    /// Allows the renderer to start a fresh cumulative baseline across discontinuities instead
+    /// of merging a missed pre-gap displacement with a post-gap step.
+    pub track_id: u64,
     /// Strictly monotonic sequence number incremented whenever a non-zero displacement is
-    /// emitted (reset to 0 on discontinuity / generation change / explicit `reset()`).
+    /// emitted (reset to 0 on every discontinuity).
     pub motion_seq: u64,
     /// Step UV displacement emitted on this frame (`0.0` when rejected or below dead-band).
     pub step_du: f32,
@@ -189,12 +194,14 @@ struct RefState {
 #[derive(Debug)]
 pub struct MotionTracker {
     ref_state: Option<RefState>,
+    track_id: u64,
     motion_seq: u64,
     cum_du: f64,
     cum_dv: f64,
     active_effect_generation: u64,
     reset_count: u64,
     sim_thresh: f32,
+    min_weight_share: f64,
 }
 
 impl Default for MotionTracker {
@@ -211,24 +218,39 @@ impl MotionTracker {
     pub fn with_sim_thresh(sim_thresh: f32) -> Self {
         Self {
             ref_state: None,
+            track_id: 1,
             motion_seq: 0,
             cum_du: 0.0,
             cum_dv: 0.0,
             active_effect_generation: 0,
             reset_count: 0,
             sim_thresh,
+            min_weight_share: 0.0,
         }
+    }
+
+    pub fn set_min_weight_share(&mut self, share: f64) {
+        self.min_weight_share = share.clamp(0.0, 1.0);
+    }
+
+    fn start_new_track(&mut self) {
+        self.track_id = self.track_id.wrapping_add(1).max(1);
+        self.motion_seq = 0;
+        self.cum_du = 0.0;
+        self.cum_dv = 0.0;
+        self.reset_count = self.reset_count.saturating_add(1);
     }
 
     /// Resets reference features and cumulative displacement state (call on Motion `0 → on`,
     /// Clear Click, Reset, camera switch, or toggle off/on).
     pub fn reset(&mut self) {
         self.ref_state = None;
-        self.motion_seq = 0;
-        self.cum_du = 0.0;
-        self.cum_dv = 0.0;
         self.active_effect_generation = 0;
-        self.reset_count = self.reset_count.saturating_add(1);
+        self.start_new_track();
+    }
+
+    pub fn track_id(&self) -> u64 {
+        self.track_id
     }
 
     pub fn reset_count(&self) -> u64 {
@@ -264,9 +286,7 @@ impl MotionTracker {
         // Effect-generation change (new click, clear, reset, toggle) resets cumulative state
         // cleanly so pre-reset deltas can never carry over.
         if effect_generation != self.active_effect_generation {
-            self.motion_seq = 0;
-            self.cum_du = 0.0;
-            self.cum_dv = 0.0;
+            self.start_new_track();
             self.active_effect_generation = effect_generation;
             self.ref_state = Some(RefState {
                 features,
@@ -277,12 +297,12 @@ impl MotionTracker {
                 effect_generation,
                 mask: valid_cur_mask.map(SimMaskRef::to_owned),
             });
-            self.reset_count = self.reset_count.saturating_add(1);
             return MotionStepOutput {
                 frame_id,
                 prev_capture_ns: capture_ns,
                 capture_ns,
                 effect_generation,
+                track_id: self.track_id,
                 motion_seq: self.motion_seq,
                 cum_du: self.cum_du,
                 cum_dv: self.cum_dv,
@@ -305,6 +325,7 @@ impl MotionTracker {
                 prev_capture_ns: capture_ns,
                 capture_ns,
                 effect_generation,
+                track_id: self.track_id,
                 motion_seq: self.motion_seq,
                 cum_du: self.cum_du,
                 cum_dv: self.cum_dv,
@@ -320,6 +341,10 @@ impl MotionTracker {
             && ref_st.effect_generation == effect_generation;
 
         if !gap_ok || !geom_ok || src_width == 0 || src_height == 0 {
+            // Discontinuity (capture gap > 250 ms, non-monotonic timestamp, or geometry change):
+            // bump `track_id` and restart `(motion_seq, cum_du, cum_dv)` from 0 so the renderer
+            // never merges a missed pre-gap displacement with the first post-gap step.
+            self.start_new_track();
             self.ref_state = Some(RefState {
                 features,
                 transposed,
@@ -329,12 +354,12 @@ impl MotionTracker {
                 effect_generation,
                 mask: valid_cur_mask.map(SimMaskRef::to_owned),
             });
-            self.reset_count = self.reset_count.saturating_add(1);
             return MotionStepOutput {
                 frame_id,
                 prev_capture_ns: capture_ns,
                 capture_ns,
                 effect_generation,
+                track_id: self.track_id,
                 motion_seq: self.motion_seq,
                 cum_du: self.cum_du,
                 cum_dv: self.cum_dv,
@@ -384,6 +409,7 @@ impl MotionTracker {
                 prev_capture_ns,
                 capture_ns,
                 effect_generation,
+                track_id: self.track_id,
                 motion_seq: self.motion_seq,
                 cum_du: self.cum_du,
                 cum_dv: self.cum_dv,
@@ -446,7 +472,7 @@ impl MotionTracker {
         let region_matches = region_deltas_px.len() as u32;
         let min_dim = w_f.min(h_f);
         let tol_px = (0.012 * min_dim).max(6.0);
-        let fit = fit_robust_translation_px(&region_deltas_px, tol_px);
+        let fit = fit_robust_translation_px_weighted(&region_deltas_px, tol_px, self.min_weight_share);
 
         let Some((tx_px, ty_px, inlier_count, rms_inlier_px)) = fit else {
             // Fewer than MOTION_MIN_INLIERS agreeing matches: emit zero and advance reference so
@@ -465,6 +491,7 @@ impl MotionTracker {
                 prev_capture_ns,
                 capture_ns,
                 effect_generation,
+                track_id: self.track_id,
                 motion_seq: self.motion_seq,
                 cum_du: self.cum_du,
                 cum_dv: self.cum_dv,
@@ -492,6 +519,7 @@ impl MotionTracker {
                 prev_capture_ns,
                 capture_ns,
                 effect_generation,
+                track_id: self.track_id,
                 motion_seq: self.motion_seq,
                 cum_du: self.cum_du,
                 cum_dv: self.cum_dv,
@@ -514,6 +542,7 @@ impl MotionTracker {
                 prev_capture_ns,
                 capture_ns,
                 effect_generation,
+                track_id: self.track_id,
                 motion_seq: self.motion_seq,
                 cum_du: self.cum_du,
                 cum_dv: self.cum_dv,
@@ -542,6 +571,7 @@ impl MotionTracker {
                 prev_capture_ns,
                 capture_ns,
                 effect_generation,
+                track_id: self.track_id,
                 motion_seq: self.motion_seq,
                 cum_du: self.cum_du,
                 cum_dv: self.cum_dv,
@@ -560,6 +590,7 @@ impl MotionTracker {
             prev_capture_ns,
             capture_ns,
             effect_generation,
+            track_id: self.track_id,
             motion_seq: self.motion_seq,
             step_du: du as f32,
             step_dv: dv as f32,
@@ -576,9 +607,20 @@ impl MotionTracker {
 /// Returns `Some((tx_px, ty_px, inlier_count, rms_inlier_px))` when at least
 /// `MOTION_MIN_INLIERS` matches agree within `tol_px`, else `None`.
 pub fn fit_robust_translation_px(deltas: &[(f64, f64, f64)], tol_px: f64) -> Option<(f64, f64, usize, f64)> {
+    fit_robust_translation_px_weighted(deltas, tol_px, 0.0)
+}
+
+/// Same as [`fit_robust_translation_px`], optionally requiring the winning consensus group to
+/// hold at least `min_weight_share` of total in-region match weight.
+pub fn fit_robust_translation_px_weighted(
+    deltas: &[(f64, f64, f64)],
+    tol_px: f64,
+    min_weight_share: f64,
+) -> Option<(f64, f64, usize, f64)> {
     if deltas.len() < MOTION_MIN_INLIERS {
         return None;
     }
+    let total_weight: f64 = deltas.iter().map(|&(_, _, w)| w).sum();
     let tol2 = tol_px * tol_px;
     let max_cands = 96usize;
     let stride = (deltas.len() / max_cands).max(1);
@@ -614,6 +656,9 @@ pub fn fit_robust_translation_px(deltas: &[(f64, f64, f64)], tol_px: f64) -> Opt
     }
 
     if best_count < MOTION_MIN_INLIERS {
+        return None;
+    }
+    if min_weight_share > 0.0 && total_weight > 0.0 && best_weight < min_weight_share * total_weight {
         return None;
     }
 
@@ -1050,7 +1095,10 @@ mod tests {
         assert_eq!(o12.motion_seq, 2);
         assert!((o12.cum_du - 0.07).abs() < 1e-3 && (o12.cum_dv - 0.02).abs() < 1e-3);
 
-        // Gap > 250 ms emits zero and preserves cumulative state without false jump.
+        // Gap > 250 ms starts a new discontinuity track (`track_id` bumped, `motion_seq = 0`,
+        // `cum_du = 0.0`) so a missed pre-gap +0.05 step is never merged with a post-gap +0.01
+        // step on the renderer.
+        let track_before_gap = o12.track_id;
         let pts8_13: Vec<(f64, f64)> = pts8_12.iter().map(|&(u, v)| (u + 0.05, v)).collect();
         let o13 = tracker.update(
             13,
@@ -1063,10 +1111,13 @@ mod tests {
             Some(mk_mask(600_000_000, 2)),
         );
         assert!(!o13.emitted);
-        assert_eq!(o13.motion_seq, 2);
+        assert!(o13.track_id > track_before_gap);
+        assert_eq!(o13.motion_seq, 0);
+        assert_eq!(o13.cum_du, 0.0);
+        assert_eq!(o13.cum_dv, 0.0);
 
-        // Stale mask (> 250 ms skew) emits zero.
-        let pts8_14: Vec<(f64, f64)> = pts8_13.iter().map(|&(u, v)| (u + 0.05, v)).collect();
+        // Fresh +0.01 step after the 300 ms gap emits ONLY +0.01 on the new track!
+        let pts8_14: Vec<(f64, f64)> = pts8_13.iter().map(|&(u, v)| (u + 0.01, v)).collect();
         let o14 = tracker.update(
             14,
             633_000_000,
@@ -1074,11 +1125,15 @@ mod tests {
             720,
             2,
             make_features(&pts8_14, false, 0),
-            Some(mk_mask(100_000_000, 2)),
-            Some(mk_mask(100_000_000, 2)),
+            Some(mk_mask(600_000_000, 2)),
+            Some(mk_mask(633_000_000, 2)),
         );
-        // Note: ref_state from frame 13 saved a fresh mask at 600 ms, so let's test generation 3 with ONLY stale mask!
-        let _ = o14;
+        assert!(o14.emitted);
+        assert_eq!(o14.track_id, o13.track_id);
+        assert_eq!(o14.motion_seq, 1);
+        assert!((o14.cum_du - 0.01).abs() < 1e-3 && o14.cum_dv.abs() < 1e-3);
+
+        // Stale mask (> 250 ms skew) emits zero.
         let _ = tracker.update(
             20,
             900_000_000,
