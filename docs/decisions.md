@@ -1033,6 +1033,94 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Measured at the commit adding this entry (`git log -S '300-frame following run' --
   docs/decisions.md`) on the iPhone 16 Pro: `scripts/ios/app.sh selftest DEVICE coffee.png`
   (three runs) and `scripts/ios/app.sh selftest DEVICE coffee.png 300`.
+- **2026-12-26 — The camera app keeps `.vga640x480` capture; a `1440×1920` still photo missed
+  the pre-registered ship bar against a clean `480×640` downscale.**
+  - **Pre-registered ship bar & verdict (`FAIL`):** Pass required either `(real_text net
+    exact-read delta >= +3 and real_object net Succ@0.5 delta >= 0)` or `(real_object net
+    Succ@0.5 delta >= +3 and real_text net exact-read delta >= 0)` on a frozen 28-case CC0
+    3:4 portrait set (`manifest_frozen.json`, SHA-256
+    `4831fb6639644f902cc803e09808d579dc90fef4c58a39a051a602b909719228`: 14 real text across
+    11 photos — `t01`, `t03` and `t04` carry two questions each and are not independent — plus
+    14 disjoint real objects), comparing `1440×1920` stills against clean Lanczos `480×640`
+    downscales through `barz-camera`'s system prompt, `detect_objects` (`Ask::detect`, greedy,
+    thinking off, `boxes[0]` IoU `>= 0.50`), and barz's LiteRT E2B GPU bundle (`budget = 280`,
+    `672×912`). Primary result: **`+0` text and `+0` objects (`FAIL`)**. No capture or tracker
+    change enters `apps/camera/core/src` or `apps/ios/BarzCamera`; the evaluation harness is
+    kept as `apps/camera/core/examples/sharper_photo_eval.rs`.
+  - **Primary LiteRT E2B (`gemma-4-e2b-it-litertlm`, `budget = 280`):**
+    - **Real text (14):** `small = 9/14`, `sharp = 9/14`, **`net = +0`** (`win = 1`,
+      `loss = 1`, `both = 8`, `none = 4`; `small_text` `6/11 -> 7/11`, `control` `3/3 -> 2/3`).
+      Win: `t05_coffee_espresso` (`£2.90`, cap 16 px @ 1920: `"$3.50" -> "$2.90"`). Loss:
+      control `t12_bus_hume` (`Hume Street - 16`, cap 33 px: `"Hume Street - 16" ->
+      "humestreet - 16"`, a spacing-only miss under the frozen word-boundary rule; kept visible
+      without rescoring — counting it would give `+1`, still a miss). Both failed (4):
+      `t01_drinks_orange`, `t01_sandwiches_special`, `t17_footnote_ae`, `e13_poem_pushkin`.
+    - **Real objects (14, `boxes[0]` IoU `>= 0.50`):** `small = 7/14`, `sharp = 7/14`,
+      **`net = +0`** (`win = 1`, `loss = 1`, `both = 6`, `none = 6`). Win: `e12_trash` (`white
+      van`, 3.15% area: `0.000 -> 0.776`). Loss: `o13_sarah_st_sidewalk` (`pair of hanging
+      flower baskets`, 1.40%: `0.521 -> 0.494`). By area: `<1% (n=4)` `0/4 (0.1794) -> 0/4
+      (0.1703)`, `1-2% (n=5)` `4/5 (0.5857) -> 3/5 (0.6333)`, `>2% (n=5)` `3/5 (0.4737) -> 4/5
+      (0.6677)`. Overall `meanIoU` rose `0.4296 -> 0.5133` (`+0.0837`), but `e12_trash` alone
+      supplies `+0.0554` (~66% of the summed IoU gain), leaving `+0.0283` across the other 13
+      scenes (`0.4627 -> 0.4931`, `+0.0305` mean on those 13).
+    - Median turn time: text `305 -> 310 ms`, objects `991 -> 1032 ms`.
+  - **Controlled `280` vs `560` diagnostic on MLX 4-bit QAT (`gemma-4-e2b-it-qat-mlx-4bit`,
+    not the phone's LiteRT bundle):**
+    - `budget = 280` (`672×912`): text `7/14 -> 7/14` (`net = +0`, `win = 0`, `loss = 0`;
+      `small_text` `4/11 -> 4/11`, `control` `3/3 -> 3/3`); objects `6/14 (0.4392) -> 7/14
+      (0.4584)` (`net = +1`, `win = 1` `e05_fountain` `0.490 -> 0.538`, `loss = 0`); median ms
+      text `92 -> 101`, objects `422 -> 439`.
+    - `budget = 560` (`960×1296`): text `7/14 -> 7/14` (`net = +0`, `win = 0`, `loss = 0`);
+      objects `7/14 (0.4026) -> 8/14 (0.4687)` (`net = +1`, `win = 2` `e05_fountain`
+      `0.304 -> 0.633` and `e12_trash` `0.457 -> 0.503`, `loss = 1` `e16_direction`
+      `0.573 -> 0.360`; `1-2%` area `0.3958 -> 0.5951`); median ms text `151 -> 165`, objects
+      `501 -> 526`.
+    - **Separate synthetic 5×7 charts (6 cases, heights `14, 21, 28, 35 px @ 1920`, diagnostic
+      only):** LiteRT `280` `2/6 -> 2/6`; MLX `280` `2/6 -> 4/6` (both 14 px codes `K7M4P9` and
+      `R3W8N2` flipped wrong to exact right); MLX `560` `2/6 -> 4/6`.
+    - **Interpretation:** On these photos, neither the sharper input nor doubling soft tokens
+      to `560` raised exact real-text reads, so there is no case here to re-convert the phone's
+      bundle for `560` tokens. E2B's small-text reading rather than `budget = 280` alone is a
+      likely explanation, not a direct proof on the LiteRT bundle, since the `560` run used
+      MLX 4-bit QAT.
+  - **Cross-resolution LiftFeat tracking parity (mixed; 14 real object scenes × 3
+    shifted/scaled `480×640` live frames = 42 frames):** comparing `reference(480×640)` against
+    `reference(area_shrink(1440×1920 -> 480×640))`, identical-frame max corner drift passed
+    (`0.00000` vs `0.00324`, limit `<= 0.01`) and `By::Own` was `34/42 -> 35/42`, while
+    transformed `meanIoU` dipped slightly (`0.9587 -> 0.9552`) and mean agreed inliers dropped
+    (`120.9 -> 102.5`); `area_shrink` median was `5.93 ms` (M5 Max CPU).
+  - **What stays untested:** Real `.vga640x480` handheld live video frames against real stills
+    (video softness, compression, handheld motion blur, framing and shutter lag). A clean
+    Lanczos downscale can understate a real-world gain, not establish one; reopening capture
+    would require a paired handheld video-vs-still check (or a separate product decision for a
+    crisper frozen photo on screen).
+  - **Dataset provenance:** All 25 Wikimedia Commons CC0 originals stay local under
+    `target/history/` (three object scenes — `o09`, `o18`, `e05` — contain people; no images or
+    crops are committed). To rebuild `manifest_frozen.json`, center-crop 3:4 after EXIF
+    transpose and Lanczos-scale to `1440×1920` and `480×640` from these Commons titles:
+    text (11): `File:Breakfast menu - Café Belchers.jpg`, `File:Menu (Bistro) - Mange
+    Tout.jpg`, `File:Menu of Bardsley's (2) 2023-08-29.jpg`, `File:Menu of Oui Crêperie
+    2025-08-22.jpg`, `File:LNER Train Timetable Cambridge 1936 Timetable.jpg`, `File:Boîte aux
+    lettres à Cressieu (Chazey-Bons).jpg`, `File:Elytis House Museum, information board.jpg`,
+    `File:Information board ArtPark Tegel mural Collin van der Sluijs Super A The Starling
+    Berlin.jpg`, `File:Auchenflower Bus Stop, Hume Street.jpg`, `File:Santa Rosa Junior
+    College, Paratransit Bus Stop 3.jpg`, `File:Lower Township direction signs.jpg`;
+    objects (14): `File:Boat ramp in Sämstad harbor.jpg`, `File:Bench next to Credit
+    River.jpg`, `File:Cat says hi from the side of a bay window 2024-12-29.jpg`, `File:An
+    inactive traffic signal pole with 4 different signal light units in Hanoi.jpg`,
+    `File:Diversity-themed traffic lights in Vienna.jpg`, `File:Miffy's traffic light on the
+    north side of Lange Viestraat 2024-11-28.jpg`, `File:Bakery food display area.jpg`,
+    `File:Sidewalk of Sarah Street, South Side, 2023-06-03, 01.jpg`, `File:Dog walkers in
+    Hastings Country Park.jpg`, `File:Champlain Lighthouse.jpg`, `File:Boy and Dolphin fountain
+    - Hyde Park - London, UK - DSC06541.jpg`, `File:Golden Triangle trash can.jpg`,
+    `File:Dobrca, direction signs at Stine junction.jpg`, `File:South Main Baptist Church - 14
+    - Clock Sign.jpg`.
+  Measured at the commit adding this entry
+  (`git log -S 'the pre-registered ship bar against a clean' -- docs/decisions.md`) on the M5
+  Max Mac, idle (`BarzMirror` closed):
+  `cargo run --release -p barz-camera --example sharper_photo_eval -- --eval
+  MANIFEST_FROZEN.json --model MODEL --budget 280|560 --out RAW.jsonl`, `--synthetic --model
+  MODEL --budget 280|560`, and `--track-parity MANIFEST_FROZEN.json --tracker LIFTFEAT_TFLITE`.
 
 ## Tracking
 
