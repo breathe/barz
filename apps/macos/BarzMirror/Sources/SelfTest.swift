@@ -344,7 +344,11 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         return fail("failed to load 1280x720 / 640x480 alternating-grid fixtures")
     }
 
-    let controller = MirrorController(explicitWeightsArg: weightsDir)
+    let controller = MirrorController(
+        explicitWeightsArg: weightsDir,
+        explicitChatWeightsArg: args.chatWeightsDir,
+        explicitLiftFeatArg: args.liftfeatModelPath
+    )
     guard let renderer = controller.renderer else {
         return fail("failed to initialize Metal MirrorRenderer")
     }
@@ -1963,9 +1967,9 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
         controller.newChat()
 
         // 5d. Releasing the last strong reference to `MirrorController` from inside its own
-        //     `inferenceWorker` AND from inside its own `chatWorker` must complete `deinit`
+        //     `inferenceWorker`, `detailWorker`, AND `chatWorker` must complete `deinit`
         //     without self-wait deadlock (bounded 2 s wait each).
-        for workerName in ["inferenceWorker", "chatWorker"] {
+        for workerName in ["inferenceWorker", "detailWorker", "chatWorker"] {
             let deinitDone = DispatchSemaphore(value: 0)
             let dropScheduled = DispatchSemaphore(value: 0)
             do {
@@ -1982,6 +1986,8 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                 }
                 if workerName == "inferenceWorker" {
                     captured.enqueueWorkerTask(dropBlock)
+                } else if workerName == "detailWorker" {
+                    captured.enqueueDetailWorkerTask(dropBlock)
                 } else {
                     captured.enqueueChatWorkerTask(dropBlock)
                 }
@@ -2086,6 +2092,518 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             )
         }
         print("chat_check: superseded=ok stale_rev=ok cancel_prestart=ok hand_chat_undo_isolation=ok late_cancel_commit=ok new_chat_queued=ok reopen_chat=ok live_e2b=\(liveChatNote)")
+    }
+
+    // --- Phase 2d: LiftFeat Detail particle pull (synthetic GPU shader + live LiftFeat worker) ---
+    do {
+        // Helper: synthetic vertical detail ridge gradient on a `w × h` grid pulling toward `ridgeU`.
+        func makeRidgeGrad(w: Int, h: Int, ridgeU: Float, sigmaU: Float = 0.08) -> [Float] {
+            var out = [Float](repeating: 0.0, count: w * h * 2)
+            for y in 0..<h {
+                let edgeY = min(y, h - 1 - y)
+                for x in 0..<w {
+                    let edgeX = min(x, w - 1 - x)
+                    if min(edgeX, edgeY) <= 2 { continue }
+                    let u = (Float(x) + 0.5) / Float(w)
+                    let d = ridgeU - u
+                    let wgt = exp(-0.5 * (d / sigmaU) * (d / sigmaU))
+                    let mag = min(1.0, abs(d) / (sigmaU * 0.5)) * wgt
+                    out[(y * w + x) * 2] = d >= 0 ? mag : -mag
+                    out[(y * w + x) * 2 + 1] = 0.0
+                }
+            }
+            return out
+        }
+
+        // Helper: synthetic BGRA image with a high-contrast textured stripe at `stripeU` (for real
+        // LiftFeat landscape & portrait orientation verification).
+        func makeTexturedStripeBuffer(width: Int, height: Int, stripeU: Float) -> CVPixelBuffer? {
+            var pbOpt: CVPixelBuffer?
+            let attrs: [CFString: Any] = [
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                kCVPixelBufferMetalCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any],
+            ]
+            guard CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt
+            ) == kCVReturnSuccess, let pb = pbOpt else { return nil }
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+            let strideBytes = CVPixelBufferGetBytesPerRow(pb)
+            let sx = Int(Float(width) * stripeU)
+            let halfW = max(12, width / 20)
+            for y in 0..<height {
+                let row = base.advanced(by: y * strideBytes).assumingMemoryBound(to: UInt8.self)
+                for x in 0..<width {
+                    let inStripe = abs(x - sx) <= halfW && y >= height / 6 && y <= (5 * height) / 6
+                    // Sharp checkerboard inside the stripe gives LiftFeat dense keypoints there;
+                    // smooth flat mid-grey elsewhere gives near-zero heatmap.
+                    let val: UInt8 = inStripe ? (((x / 6 + y / 6) % 2 == 0) ? 245 : 15) : 120
+                    row[x * 4] = val
+                    row[x * 4 + 1] = val
+                    row[x * 4 + 2] = val
+                    row[x * 4 + 3] = 255
+                }
+            }
+            return pb
+        }
+
+        // D1. Flat-topped region [0.15, 0.85]^2 + sharp ridge at u = 0.65:
+        //     detailPull == 0 must match no-detail identically; detailPull == 0.8 must gather
+        //     measurably more particles on the ridge while preserving broad spread (no collapse).
+        let (sw, sh) = (32, 24)
+        var flatSim = [UInt8](repeating: 0, count: sw * sh)
+        for y in 0..<sh {
+            let v = (Float(y) + 0.5) / Float(sh)
+            for x in 0..<sw {
+                let u = (Float(x) + 0.5) / Float(sw)
+                if u >= 0.15 && u <= 0.85 && v >= 0.15 && v <= 0.85 {
+                    flatSim[y * sw + x] = 230
+                }
+            }
+        }
+        let ridge65 = makeRidgeGrad(w: 80, h: 60, ridgeU: 0.65)
+        guard renderer.stepSyntheticParticlesForSelfTest(
+            simValues: flatSim, width: sw, height: sh, peakSim: 0.88,
+            ticks: 90, dtSec: 1.0 / 60.0, resetFirst: true, hasQuery: true,
+            seedSalt: 0xD100_0001, detailGradXY: nil, detailPull: 0.0
+        ) else { return fail("detail_phase D1 zero-detail step failed") }
+        let baseRidge = renderer.readParticleBoxStatsForSelfTest(uMin: 0.57, uMax: 0.73, vMin: 0.15, vMax: 0.85)
+
+        guard renderer.stepSyntheticParticlesForSelfTest(
+            simValues: flatSim, width: sw, height: sh, peakSim: 0.88,
+            ticks: 90, dtSec: 1.0 / 60.0, resetFirst: true, hasQuery: true,
+            seedSalt: 0xD100_0001, detailGradXY: ridge65, detailWidth: 80, detailHeight: 60, detailPull: 0.0
+        ) else { return fail("detail_phase D1 detailPull=0 parity step failed") }
+        let zeroPullRidge = renderer.readParticleBoxStatsForSelfTest(uMin: 0.57, uMax: 0.73, vMin: 0.15, vMax: 0.85)
+        guard zeroPullRidge.count == baseRidge.count,
+              abs(zeroPullRidge.meanU - baseRidge.meanU) < 1e-6,
+              abs(zeroPullRidge.meanV - baseRidge.meanV) < 1e-6
+        else {
+            return fail("detail_phase D1 detailPull=0 diverged from region-only particles: \(zeroPullRidge) vs \(baseRidge)")
+        }
+
+        guard renderer.stepSyntheticParticlesForSelfTest(
+            simValues: flatSim, width: sw, height: sh, peakSim: 0.88,
+            ticks: 90, dtSec: 1.0 / 60.0, resetFirst: true, hasQuery: true,
+            seedSalt: 0xD100_0001, detailGradXY: ridge65, detailWidth: 80, detailHeight: 60, detailPull: 0.8
+        ) else { return fail("detail_phase D1 detailPull=0.8 step failed") }
+        let pulledRidge = renderer.readParticleBoxStatsForSelfTest(uMin: 0.57, uMax: 0.73, vMin: 0.15, vMax: 0.85)
+        let pulledGrid = renderer.readParticleRegionGridForSelfTest(
+            uMin: 0.18, uMax: 0.82, vMin: 0.18, vMax: 0.82, cols: 4, rows: 4
+        )
+        guard pulledRidge.nanCount == 0, pulledRidge.oobCount == 0,
+              pulledRidge.count > Int(Double(baseRidge.count) * 1.25),
+              pulledGrid.occupiedCells >= 14,
+              pulledGrid.maxToFairRatio < 3.2
+        else {
+            return fail("detail_phase D1 ridge pull/spread failed: ridgeCount=\(pulledRidge.count) (base=\(baseRidge.count)) occ=\(pulledGrid.occupiedCells)/16 ratio=\(String(format: "%.2f", pulledGrid.maxToFairRatio))")
+        }
+
+        // D2. Moving ridge tracking with 30 Hz and 15 Hz detail-field updates on a 60 Hz display
+        //     clock (`dt = 1/60 s`): settle on a ridge at u=0.30, sweep smoothly to u=0.70 over
+        //     2.0 s (0.20 UV/s) + 0.5 s settle, and verify the particle enrichment leaves
+        //     [0.22, 0.38] and follows the moving ridge to [0.62, 0.78] at both update cadences.
+        for (rateLabel, sweepUpdates, ticksPerUpdate) in [
+            ("30Hz", 60, 2),
+            ("15Hz", 30, 4),
+        ] {
+            let startGrad = makeRidgeGrad(w: 80, h: 60, ridgeU: 0.30)
+            guard renderer.stepSyntheticParticlesForSelfTest(
+                simValues: flatSim, width: sw, height: sh, peakSim: 0.88,
+                ticks: 60, dtSec: 1.0 / 60.0, resetFirst: true, hasQuery: true,
+                seedSalt: 0xD200_0002, detailGradXY: startGrad, detailWidth: 80, detailHeight: 60, detailPull: 0.85
+            ) else { return fail("detail_phase D2 \(rateLabel) init failed") }
+            let startLeft = renderer.readParticleBoxStatsForSelfTest(uMin: 0.22, uMax: 0.38, vMin: 0.15, vMax: 0.85)
+            let startRight = renderer.readParticleBoxStatsForSelfTest(uMin: 0.62, uMax: 0.78, vMin: 0.15, vMax: 0.85)
+            guard startLeft.count > Int(Double(startRight.count) * 1.25) else {
+                return fail("detail_phase D2 \(rateLabel) initial ridge at 0.30 not enriched: left=\(startLeft.count) right=\(startRight.count)")
+            }
+            for k in 1...sweepUpdates {
+                let uNow: Float = 0.30 + 0.40 * (Float(k) / Float(sweepUpdates))
+                let gNow = makeRidgeGrad(w: 80, h: 60, ridgeU: uNow)
+                guard renderer.stepSyntheticParticlesForSelfTest(
+                    simValues: flatSim, width: sw, height: sh, peakSim: 0.88,
+                    ticks: ticksPerUpdate, dtSec: 1.0 / 60.0, resetFirst: false, hasQuery: true,
+                    seedSalt: 0xD200_0002, detailGradXY: gNow, detailWidth: 80, detailHeight: 60, detailPull: 0.85
+                ) else { return fail("detail_phase D2 \(rateLabel) step \(k) failed") }
+            }
+            let endGrad = makeRidgeGrad(w: 80, h: 60, ridgeU: 0.70)
+            guard renderer.stepSyntheticParticlesForSelfTest(
+                simValues: flatSim, width: sw, height: sh, peakSim: 0.88,
+                ticks: 30, dtSec: 1.0 / 60.0, resetFirst: false, hasQuery: true,
+                seedSalt: 0xD200_0002, detailGradXY: endGrad, detailWidth: 80, detailHeight: 60, detailPull: 0.85
+            ) else { return fail("detail_phase D2 \(rateLabel) settle failed") }
+            let endLeft = renderer.readParticleBoxStatsForSelfTest(uMin: 0.22, uMax: 0.38, vMin: 0.15, vMax: 0.85)
+            let endRight = renderer.readParticleBoxStatsForSelfTest(uMin: 0.62, uMax: 0.78, vMin: 0.15, vMax: 0.85)
+            guard endLeft.nanCount == 0, endLeft.oobCount == 0,
+                  endRight.count > Int(Double(endLeft.count) * 1.25),
+                  endRight.count > Int(Double(startRight.count) * 1.25),
+                  endLeft.count < Int(Double(startLeft.count) * 0.85)
+            else {
+                return fail("detail_phase D2 \(rateLabel) moving ridge did not follow: start=(\(startLeft.count),\(startRight.count)) end=(\(endLeft.count),\(endRight.count))")
+            }
+        }
+
+        // D3. Live LiftFeat end-to-end checks when LiftFeat model is resolved (`--liftfeat` or env).
+        var liveDetailNote = "skipped (no --liftfeat)"
+        if controller.liftfeatModelPath != nil {
+            _ = controller.resetProgramSync()
+            controller.resetDetailStatsForSelfTest()
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+
+            // D3a. Lazy-off & active-only gating: even with `particleDetailPull = 0.7`, NO click
+            //      active means LiftFeat must NOT load or process any frame.
+            let telInit = controller.detailTelemetry()
+            guard !telInit.loaded, telInit.processed == 0 else {
+                return fail("detail_phase D3a LiftFeat loaded eagerly before activation: \(telInit)")
+            }
+            let memBeforeLF = Double(barz_mirror_memory_bytes()) / (1024.0 * 1024.0)
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.7)
+            for k in 0..<5 {
+                let item = loadedFrames[k % loadedFrames.count]
+                let fid = nextFid
+                nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: monotonicNowNs(),
+                    pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                ))
+            }
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            let telUnclicked = controller.detailTelemetry()
+            guard !telUnclicked.loaded, telUnclicked.processed == 0 else {
+                return fail("detail_phase D3a LiftFeat ran without an active click: \(telUnclicked)")
+            }
+
+            // D3b. Click activates LiftFeat lazily; verify landscape 80×60 field and real memory delta.
+            guard let ovPreClick = controller.latestOverlaySlot.get() else {
+                return fail("detail_phase D3b missing overlay before click")
+            }
+            let clickSemD = DispatchSemaphore(value: 0)
+            var clickCodeD: Int32 = Int32(BARZ_MIRROR_SELECT_ERROR)
+            controller.submitSelect(expectedFrameId: ovPreClick.frameId, u: args.clickU, v: args.clickV) { code, _ in
+                clickCodeD = code
+                clickSemD.signal()
+            }
+            clickSemD.wait()
+            guard clickCodeD == BARZ_MIRROR_SELECT_APPLIED else {
+                return fail("detail_phase D3b click failed: \(clickCodeD)")
+            }
+            let tBaseDetail = monotonicNowNs()
+            for k in 0..<6 {
+                let item = loadedFrames[k % loadedFrames.count]
+                let fid = nextFid
+                nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: tBaseDetail &+ UInt64(k) &* 33_333_333,
+                    pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                ))
+                controller.flushDetailWorkerSync()
+            }
+            controller.flushWorkerSync()
+            let telActive = controller.detailTelemetry()
+            let memAfterLF = Double(barz_mirror_memory_bytes()) / (1024.0 * 1024.0)
+            guard telActive.loaded, telActive.processed >= 4,
+                  let landDetail = controller.latestDetailSlot.get(),
+                  landDetail.fieldW == 80, landDetail.fieldH == 60
+            else {
+                return fail("detail_phase D3b LiftFeat landscape activation failed: tel=\(telActive) detail=\(String(describing: controller.latestDetailSlot.get().map { "\($0.fieldW)x\($0.fieldH)" }))")
+            }
+
+            // D3c. Portrait 9:16 + mirrored UV direction & border-taper check through real LiftFeat!
+            //      High-contrast stripe at u = 0.72 in a 720×1280 portrait image must produce an
+            //      un-transposed 60×80 field pulling rightward from u∈[0.54,0.65] and leftward from
+            //      u∈[0.79,0.90], with strictly zero pull on the outer 3 border cells.
+            guard let portraitPB = makeTexturedStripeBuffer(width: 720, height: 1280, stripeU: 0.72) else {
+                return fail("detail_phase D3c failed to allocate portrait fixture")
+            }
+            let portFid = nextFid
+            nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: portFid, captureNs: monotonicNowNs(),
+                pixelBuffer: portraitPB, srcWidth: 720, srcHeight: 1280, mirrored: true
+            ))
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            guard let portDetail = controller.latestDetailSlot.get(),
+                  portDetail.fieldW == 60, portDetail.fieldH == 80
+            else {
+                return fail("detail_phase D3c portrait detail field not un-transposed 60x80")
+            }
+            var leftSum: Double = 0; var leftN = 0
+            var rightSum: Double = 0; var rightN = 0
+            for y in 0..<portDetail.fieldH {
+                let v = (Float(y) + 0.5) / Float(portDetail.fieldH)
+                for x in 0..<portDetail.fieldW {
+                    let i = (y * portDetail.fieldW + x) * 2
+                    let gx = portDetail.gradXY[i]
+                    let gy = portDetail.gradXY[i + 1]
+                    if min(min(x, portDetail.fieldW - 1 - x), min(y, portDetail.fieldH - 1 - y)) <= 2 {
+                        guard gx == 0.0 && gy == 0.0 else {
+                            return fail("detail_phase D3c portrait border cell (\(x),\(y)) non-zero: (\(gx),\(gy))")
+                        }
+                    }
+                    if v >= 0.25 && v <= 0.75 {
+                        let u = (Float(x) + 0.5) / Float(portDetail.fieldW)
+                        if u >= 0.63 && u <= 0.70 { leftSum += Double(gx); leftN += 1 }
+                        if u >= 0.74 && u <= 0.81 { rightSum += Double(gx); rightN += 1 }
+                    }
+                }
+            }
+            let leftMean = leftSum / Double(max(1, leftN))
+            let rightMean = rightSum / Double(max(1, rightN))
+            guard leftMean > 0.05 && rightMean < -0.05 else {
+                let row40 = (30..<55).map { x in
+                    String(format: "%d:%+.2f", x, portDetail.gradXY[(40 * portDetail.fieldW + x) * 2])
+                }.joined(separator: " ")
+                return fail("detail_phase D3c portrait stripe pull direction wrong: leftMean=\(String(format: "%.4f", leftMean)) rightMean=\(String(format: "%.4f", rightMean)) row40=[\(row40)]")
+            }
+            // Verify mirrored view click mapping aligns with portrait stripe UV (0.72 -> displayed rel.x = 0.28).
+            var mappedU: Float = 0; var mappedV: Float = 0
+            guard barz_mirror_view_to_uv(720, 1280, 720, 1280, true, Int32(BARZ_MIRROR_FIT), 720.0 * 0.28, 1280.0 * 0.5, &mappedU, &mappedV),
+                  abs(mappedU - 0.72) < 0.01
+            else {
+                return fail("detail_phase D3c mirrored portrait UV mapping mismatch: u=\(mappedU)")
+            }
+
+            // D3d. In-flight map rejection across disable → re-enable: pause `detailWorker`
+            //      AFTER taking the old-epoch job (right before `barz_mirror_detail_step`), toggle
+            //      off then on, let the old-epoch step complete, and assert it is discarded.
+            let holdEntered = DispatchSemaphore(value: 0)
+            let holdRelease = DispatchSemaphore(value: 0)
+            let epochBeforeHold = controller.detailTelemetry().epoch
+            let discardedBeforeHold = controller.detailTelemetry().discarded
+            controller.onBeforeDetailStepForSelfTest = {
+                holdEntered.signal()
+                holdRelease.wait()
+            }
+            let inflightFid = nextFid
+            nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: inflightFid, captureNs: monotonicNowNs(),
+                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+            ))
+            holdEntered.wait()
+            controller.onBeforeDetailStepForSelfTest = nil
+            // Disable then re-enable while the old-epoch map is actively in flight on `detailWorker`.
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.0)
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.7)
+            holdRelease.signal()
+            controller.flushDetailWorkerSync()
+            let telAfterBounce = controller.detailTelemetry()
+            let epochAfterBounce = telAfterBounce.epoch
+            if let leaked = controller.latestDetailSlot.get(), leaked.epoch == epochBeforeHold {
+                return fail("detail_phase D3d stale pre-disable detail map leaked into latestDetailSlot (epoch \(leaked.epoch) vs \(epochAfterBounce))")
+            }
+            guard telAfterBounce.discarded > discardedBeforeHold else {
+                return fail("detail_phase D3d expected in-flight stale map discard > \(discardedBeforeHold), got \(telAfterBounce.discarded)")
+            }
+
+            // D3e. Setting slider back to 0.0 stops all LiftFeat work immediately.
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.0)
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            let processedAtZero = controller.detailTelemetry().processed
+            for k in 0..<8 {
+                let item = loadedFrames[k % loadedFrames.count]
+                let fid = nextFid
+                nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: monotonicNowNs(),
+                    pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                ))
+            }
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            guard controller.detailTelemetry().processed == processedAtZero,
+                  controller.latestDetailSlot.get() == nil
+            else {
+                return fail("detail_phase D3e slider=0 did not stop LiftFeat work: before=\(processedAtZero) after=\(controller.detailTelemetry().processed)")
+            }
+
+            // D3f. Paced 30 Hz app-level concurrency: DINOv3 + LiftFeat Detail + Metal rendering
+            //      (3.0 s = 90 ticks) — measures displayed frame age, late updates, and DINO/LF
+            //      timestamp skew. Also saves `--detail-snapshot` if requested.
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.75)
+            // Re-establish landscape frame and click on loadedFrames[0] after portrait fixture.
+            let rFid = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: rFid, captureNs: monotonicNowNs(),
+                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+            ))
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            if let ovR = controller.latestOverlaySlot.get() {
+                let sSem = DispatchSemaphore(value: 0)
+                controller.submitSelect(expectedFrameId: ovR.frameId, u: args.clickU, v: args.clickV) { _, _ in sSem.signal() }
+                sSem.wait()
+            }
+            controller.resetStatsForSelfTest()
+            controller.resetDetailStatsForSelfTest()
+            renderer.resetParticlesForSelfTest()
+
+            let pStart = monotonicNowNs()
+            let pPeriod: UInt64 = 33_333_333
+            for tickD in 0..<90 {
+                let nowD = monotonicNowNs()
+                let item = loadedFrames[tickD % loadedFrames.count]
+                let fid = nextFid; nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: fid, captureNs: nowD,
+                    pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                ))
+                if let ov = controller.latestOverlaySlot.get() {
+                    let (ok, _) = renderer.renderOffscreen(
+                        cameraBuffer: item.pb, overlay: ov,
+                        viewMode: .overlay, blend: 0.55,
+                        outputWidth: 640, outputHeight: 360,
+                        readbackImage: false
+                    )
+                    if !ok { return fail("detail_phase D3f renderOffscreen failed at tick \(tickD)") }
+                }
+                let nextD = pStart &+ UInt64(tickD + 1) &* pPeriod
+                let afterD = monotonicNowNs()
+                if nextD > afterD { usleep(UInt32((nextD - afterD) / 1_000)) }
+            }
+            controller.flushWorkerSync()
+            controller.flushDetailWorkerSync()
+            renderer.waitForInFlightDraws()
+            let d3fAge = renderer.overlayAgeMsStats.percentiles()
+            let d3fSkew = renderer.detailSkewMsStats.percentiles()
+            let d3fLfMs = controller.detailModelMsStats.percentiles()
+            let d3fDr = renderer.detailRenderStats()
+            let d3fTel = controller.detailTelemetry()
+            guard d3fDr.boundDraws > 0, d3fTel.processed > 0 else {
+                return fail("detail_phase D3f detail field was never bound during paced 30 Hz run: bound=\(d3fDr.boundDraws) proc=\(d3fTel.processed)")
+            }
+            if let err = verifyAndResetRenderStats("detail_phase_30hz") { return fail(err) }
+
+            // Optional visual comparison snapshot on `loadedFrames[0]` (same frame as
+            // `--particles-snapshot`, with `particleDetailPull = 0.75`).
+            if let snapPath = args.detailSnapshotPath {
+                renderer.resetParticlesForSelfTest()
+                let item0 = loadedFrames[0]
+                let sfid = nextFid; nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: sfid, captureNs: monotonicNowNs(),
+                    pixelBuffer: item0.pb, srcWidth: item0.w, srcHeight: item0.h, mirrored: false
+                ))
+                controller.flushWorkerSync()
+                controller.flushDetailWorkerSync()
+                var detailSnapCg: CGImage?
+                if let ov0 = controller.latestOverlaySlot.get() {
+                    for sTick in 0..<45 {
+                        let (ok, cg) = renderer.renderOffscreen(
+                            cameraBuffer: item0.pb, overlay: ov0,
+                            viewMode: .overlay, blend: 0.55,
+                            outputWidth: 640, outputHeight: 480,
+                            readbackImage: sTick == 44
+                        )
+                        if !ok { return fail("detail_phase D3f snapshot render failed") }
+                        if sTick == 44 { detailSnapCg = cg }
+                        usleep(16_667)
+                    }
+                }
+                guard let cg = detailSnapCg, writePNG(cg, to: URL(fileURLWithPath: snapPath)) else {
+                    return fail("detail_phase D3f failed to write --detail-snapshot to \(snapPath)")
+                }
+                if let err = verifyAndResetRenderStats("detail_phase_snapshot") { return fail(err) }
+            }
+
+            // D3g. All three together (Lander #3): DINOv3 + LiftFeat Detail + live E2B chat reply
+            //      running concurrently while paced 30 Hz offscreen rendering continues.
+            var allThreeNote = "skipped (no --chat-weights)"
+            if let chatDir = args.chatWeightsDir {
+                if let openErr = controller.openChatModelSync(dir: chatDir) {
+                    return fail("detail_phase D3g live E2B open failed: \(openErr)")
+                }
+                defer { controller.closeChatModelSync() }
+                // Push one fresh frame after model open so tick 0 measures concurrent overlay age
+                // rather than the preceding one-time E2B load duration.
+                let wFid = nextFid; nextFid &+= 1
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: wFid, captureNs: monotonicNowNs(),
+                    pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+                ))
+                controller.flushWorkerSync()
+                controller.flushDetailWorkerSync()
+                controller.resetStatsForSelfTest()
+                controller.resetDetailStatsForSelfTest()
+                let chatDone = DispatchSemaphore(value: 0)
+                var chatTurnMs = 0.0
+                var chatOk = false
+                DispatchQueue.global(qos: .userInitiated).async {
+                    if let snap3 = controller.beginChatRequestSync() {
+                        let t3 = controller.runChatTurnSync(snapshot: snap3, userText: "make the particles cyan")
+                        chatTurnMs = t3.result.total_ms
+                        if t3.code == BARZ_MIRROR_CHAT_TURN_OK {
+                            let c3 = controller.commitChatActionSync(
+                                requestId: snap3.request_id, submitRevision: snap3.submit_revision, action: t3.result.action
+                            )
+                            if c3.ok {
+                                _ = controller.acceptChatTurnSync(snap3.request_id)
+                                chatOk = true
+                            }
+                        }
+                    }
+                    chatDone.signal()
+                }
+                let t3Start = monotonicNowNs()
+                var t3Tick: UInt64 = 0
+                while chatDone.wait(timeout: .now()) == .timedOut && t3Tick < 150 {
+                    let now3 = monotonicNowNs()
+                    let item = loadedFrames[Int(t3Tick) % loadedFrames.count]
+                    let fid = nextFid; nextFid &+= 1
+                    controller.enqueueFrame(CapturedFrame(
+                        frameId: fid, captureNs: now3,
+                        pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                    ))
+                    if let ov = controller.latestOverlaySlot.get() {
+                        let (ok, _) = renderer.renderOffscreen(
+                            cameraBuffer: item.pb, overlay: ov,
+                            viewMode: .overlay, blend: 0.55,
+                            outputWidth: 640, outputHeight: 360,
+                            readbackImage: false
+                        )
+                        if !ok { return fail("detail_phase D3g renderOffscreen failed at tick \(t3Tick)") }
+                    }
+                    t3Tick &+= 1
+                    let next3 = t3Start &+ t3Tick &* pPeriod
+                    let after3 = monotonicNowNs()
+                    if next3 > after3 { usleep(UInt32((next3 - after3) / 1_000)) }
+                }
+                _ = chatDone.wait(timeout: .now() + .seconds(15))
+                controller.flushWorkerSync()
+                controller.flushDetailWorkerSync()
+                renderer.waitForInFlightDraws()
+                guard chatOk else {
+                    return fail("detail_phase D3g concurrent E2B chat turn failed")
+                }
+                let t3Age = renderer.overlayAgeMsStats.percentiles()
+                let t3Disp = renderer.displayFrameMsStats.percentiles()
+                let t3Skew = renderer.detailSkewMsStats.percentiles()
+                let t3Drop = controller.mailbox.droppedCount
+                let t3LfDrop = controller.detailTelemetry().dropped
+                if let err = verifyAndResetRenderStats("detail_phase_all_three") { return fail(err) }
+                allThreeNote = String(
+                    format: "ok (e2b=%.0fms ticks=%llu age=%.1f/%.1fms disp=%.1f/%.1fms skew=%.1f/%.1fms dinoDrop=%llu lfDrop=%llu)",
+                    chatTurnMs, t3Tick, t3Age.median, t3Age.p95, t3Disp.median, t3Disp.p95, t3Skew.median, t3Skew.p95, t3Drop, t3LfDrop
+                )
+            }
+
+            liveDetailNote = String(
+                format: "ok (mem=%.1f->%.1fMiB delta=%+.1fMiB, portrait60x80=ok, bounce_discard=%llu, stop_at_0=ok, 30hz_age=%.1f/%.1fms lf=%.1f/%.1fms skew=%.1f/%.1fms bound=%llu stale=%llu, all_three=%@)",
+                memBeforeLF, memAfterLF, memAfterLF - memBeforeLF, telAfterBounce.discarded,
+                d3fAge.median, d3fAge.p95, d3fLfMs.median, d3fLfMs.p95,
+                d3fSkew.median, d3fSkew.p95, d3fDr.boundDraws, d3fDr.rejectedStale, allThreeNote
+            )
+            _ = controller.setParticleDetailPullSyncForSelfTest(0.0)
+        }
+        print("detail_check: zero_parity=ok ridge_pull=\(pulledRidge.count)(base=\(baseRidge.count)) spread=\(pulledGrid.occupiedCells)/16(\(String(format: "%.2f", pulledGrid.maxToFairRatio))x) moving_30_15=ok live=\(liveDetailNote)")
     }
 
     // Reset back to default state for the sustained loop check (app opens looking like v1).

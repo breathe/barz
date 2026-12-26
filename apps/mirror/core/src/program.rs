@@ -159,6 +159,10 @@ pub struct VisualProgram {
     pub trails_tint: TintKind,
     pub particles_enabled: bool,
     pub particles_tint: TintKind,
+    /// LiftFeat fine-detail gradient pull strength inside the clicked DINOv3 region (`0.0..=1.0`,
+    /// default `0.0`). When `0.0`, LiftFeat does not run and particles behave identically to
+    /// region-only mode.
+    pub particle_detail_pull: f32,
 }
 
 impl Default for VisualProgram {
@@ -175,6 +179,7 @@ impl Default for VisualProgram {
             trails_tint: TintKind::Semantic,
             particles_enabled: false,
             particles_tint: TintKind::Semantic,
+            particle_detail_pull: 0.0,
         }
     }
 }
@@ -251,6 +256,14 @@ impl VisualProgram {
         if let Some(pt) = patch.particles_tint {
             next.particles_tint = pt;
         }
+        if let Some(dp) = patch.particle_detail_pull {
+            if !dp.is_finite() || !(0.0..=1.0).contains(&dp) {
+                return Err(ProgramError::InvalidValue(format!(
+                    "particle_detail_pull must be within 0.0..=1.0, got {dp}"
+                )));
+            }
+            next.particle_detail_pull = dp;
+        }
 
         // Auto-fill implied companion fields instead of refusing recoverable omissions.
         let configures_trails =
@@ -272,14 +285,16 @@ impl VisualProgram {
             }
         }
 
-        let configures_particles = patch.particles_tint.is_some();
-        let particles_reset_to_default =
-            patch.particles_enabled == Some(false) && patch.particles_tint.is_none_or(|t| t == TintKind::Semantic);
+        let configures_particles =
+            patch.particles_tint.is_some() || patch.particle_detail_pull.is_some_and(|v| v > 0.0);
+        let particles_reset_to_default = patch.particles_enabled == Some(false)
+            && patch.particles_tint.is_none_or(|t| t == TintKind::Semantic)
+            && patch.particle_detail_pull.is_none_or(|v| v.abs() < 1e-4);
         if configures_particles && !next.particles_enabled {
             if patch.particles_enabled == Some(false) {
                 if !particles_reset_to_default {
                     return Err(ProgramError::InvalidCombination(
-                        "particles_enabled=false conflicts with non-default particles_tint".into(),
+                        "particles_enabled=false conflicts with non-default particle settings".into(),
                     ));
                 }
             } else {
@@ -336,6 +351,7 @@ pub enum CoalesceField {
     DimBackground,
     TrailsHalfLife,
     TrailsIntensity,
+    ParticleDetailPull,
 }
 
 /// Origin of a program mutation: controls whether consecutive edits to the same scalar slider
@@ -375,6 +391,7 @@ pub struct VisualProgramPatch {
     pub trails_tint: Option<TintKind>,
     pub particles_enabled: Option<bool>,
     pub particles_tint: Option<TintKind>,
+    pub particle_detail_pull: Option<f32>,
 }
 
 impl VisualProgramPatch {
@@ -418,6 +435,9 @@ impl VisualProgramPatch {
         if other.particles_tint.is_some() {
             self.particles_tint = other.particles_tint;
         }
+        if other.particle_detail_pull.is_some() {
+            self.particle_detail_pull = other.particle_detail_pull;
+        }
     }
 
     /// Builds a patch setting every field explicitly to match `program`.
@@ -434,6 +454,7 @@ impl VisualProgramPatch {
             trails_tint: Some(program.trails_tint),
             particles_enabled: Some(program.particles_enabled),
             particles_tint: Some(program.particles_tint),
+            particle_detail_pull: Some(program.particle_detail_pull),
         }
     }
 
@@ -456,11 +477,13 @@ impl VisualProgramPatch {
             self.dim_background.is_some(),
             self.trails_half_life_s.is_some(),
             self.trails_intensity.is_some(),
+            self.particle_detail_pull.is_some(),
         ) {
-            (true, false, false, false) => Some(CoalesceField::Blend),
-            (false, true, false, false) => Some(CoalesceField::DimBackground),
-            (false, false, true, false) => Some(CoalesceField::TrailsHalfLife),
-            (false, false, false, true) => Some(CoalesceField::TrailsIntensity),
+            (true, false, false, false, false) => Some(CoalesceField::Blend),
+            (false, true, false, false, false) => Some(CoalesceField::DimBackground),
+            (false, false, true, false, false) => Some(CoalesceField::TrailsHalfLife),
+            (false, false, false, true, false) => Some(CoalesceField::TrailsIntensity),
+            (false, false, false, false, true) => Some(CoalesceField::ParticleDetailPull),
             _ => None,
         }
     }
@@ -857,5 +880,58 @@ mod tests {
             );
             assert_eq!(prog, expected, "step {:?} mutated unexpected fields", step.label);
         }
+    }
+
+    #[test]
+    fn particle_detail_pull_validation_autofill_and_coalescing() {
+        let mut prog = VisualProgram::default();
+        assert_eq!(prog.particle_detail_pull, 0.0);
+
+        // Out-of-range and non-finite values fail without mutating state.
+        for bad in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            let patch = VisualProgramPatch {
+                particle_detail_pull: Some(bad),
+                ..Default::default()
+            };
+            assert!(prog.apply_patch(&patch, false, false).is_err());
+            assert_eq!(prog, VisualProgram::default());
+        }
+
+        // Single scalar patch reports ParticleDetailPull for undo coalescing.
+        let scalar = VisualProgramPatch {
+            particle_detail_pull: Some(0.5),
+            ..Default::default()
+        };
+        assert_eq!(scalar.single_scalar_field(), Some(CoalesceField::ParticleDetailPull));
+
+        // Setting detail pull > 0 auto-enables particles; in Camera mode also switches to Overlay(0).
+        prog.view_mode = ViewMode::Camera;
+        let filled = prog.apply_patch(&scalar, false, false).unwrap();
+        assert!(prog.particles_enabled);
+        assert_eq!(prog.particle_detail_pull, 0.5);
+        assert_eq!(prog.view_mode, ViewMode::Overlay);
+        assert_eq!(prog.blend, 0.0);
+        assert_eq!(filled.len(), 2);
+
+        // Setting detail pull back to 0.0 keeps particles enabled and does not conflict with disabling particles.
+        let zero_off = VisualProgramPatch {
+            particles_enabled: Some(false),
+            particle_detail_pull: Some(0.0),
+            ..Default::default()
+        };
+        assert!(prog.apply_patch(&zero_off, false, false).unwrap().is_empty());
+        assert!(!prog.particles_enabled);
+        assert_eq!(prog.particle_detail_pull, 0.0);
+
+        // Explicitly disabling particles while requesting non-zero detail pull is rejected.
+        let conflict = VisualProgramPatch {
+            particles_enabled: Some(false),
+            particle_detail_pull: Some(0.4),
+            ..Default::default()
+        };
+        assert!(matches!(
+            prog.apply_patch(&conflict, false, false),
+            Err(ProgramError::InvalidCombination(_))
+        ));
     }
 }

@@ -158,6 +158,10 @@ pub fn mirror_chat_tools() -> Vec<Tool> {
                             "type": "string",
                             "enum": ["semantic", "gold", "cyan", "magenta", "white"],
                             "description": "Particle colour tint."
+                        },
+                        "particle_detail_pull": {
+                            "type": "number",
+                            "description": "Strength (0.0 to 1.0) of LiftFeat fine-detail attraction pulling particles toward edges and texture inside the clicked region."
                         }
                     }
                 }
@@ -203,7 +207,11 @@ pub fn format_user_turn(user_text: &str, state: &ChatStateSnapshot) -> String {
         "off".to_string()
     };
     let particles = if p.particles_enabled {
-        format!("on (tint={})", p.particles_tint.as_str())
+        format!(
+            "on (tint={}, detail_pull={:.2})",
+            p.particles_tint.as_str(),
+            p.particle_detail_pull
+        )
     } else {
         "off".to_string()
     };
@@ -303,6 +311,12 @@ pub fn parse_set_program_args(args: &Map<String, Value>) -> Result<VisualProgram
                     TintKind::parse(s).ok_or_else(|| (format!("unknown particles_tint '{s}'"), "particles_tint"))?,
                 );
             }
+            "particle_detail_pull" => {
+                let n = v
+                    .as_f64()
+                    .ok_or_else(|| ("particle_detail_pull must be a number".into(), "particle_detail_pull"))?;
+                patch.particle_detail_pull = Some(n as f32);
+            }
             other => {
                 return Err((format!("unknown parameter '{other}'"), "parameters"));
             }
@@ -322,6 +336,7 @@ fn error_field_hint(err: &crate::program::ProgramError) -> &'static str {
         "trails_intensity",
         "trails_enabled",
         "particles_enabled",
+        "particle_detail_pull",
         "target_kind",
         "view_mode",
     ] {

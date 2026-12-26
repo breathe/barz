@@ -63,7 +63,7 @@ struct ParticleState {
     var life: Float
 }
 
-/// Layout-matched to `ParticleUpdateUniforms` in `MirrorShaders.metal` (32 bytes).
+/// Layout-matched to `ParticleUpdateUniforms` in `MirrorShaders.metal` (48 bytes).
 struct ParticleUpdateUniforms {
     var dt: Float
     var peakSim: Float
@@ -73,6 +73,10 @@ struct ParticleUpdateUniforms {
     var reset: UInt32
     var hasQuery: UInt32
     var seedSalt: UInt32
+    var detailPull: Float = 0.0
+    var hasDetailField: UInt32 = 0
+    var _pad0: UInt32 = 0
+    var _pad1: UInt32 = 0
 }
 
 /// Layout-matched to `ParticleDrawUniforms` in `MirrorShaders.metal` (48 bytes, 16-byte aligned).
@@ -104,10 +108,13 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
 
     private let displayedFrameSlot: LatestSlot<CapturedFrame>
     private let latestOverlaySlot: LatestSlot<OverlaySnapshot>
+    private let latestDetailSlot: LatestSlot<DetailFieldSnapshot>
 
     private var semanticTex: MTLTexture?
     private var simTex: MTLTexture?
     private var changeTex: MTLTexture?
+    private var detailGradTex: MTLTexture?
+    private var lastUploadedDetailRevision: UInt64 = 0
     private var trailTexA: MTLTexture?
     private var trailTexB: MTLTexture?
     private var trailReadIsA: Bool = true
@@ -123,6 +130,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var offscreenTarget: MTLTexture?
     private let fallbackRGBA: MTLTexture
     private let fallbackR8: MTLTexture
+    private let fallbackRG32F: MTLTexture
     private var rgbaScratch: [UInt8] = []
     private var lastUploadedRevision: UInt64 = 0
 
@@ -146,12 +154,16 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var _particlesNeedReset: Bool = true
     private var _displayedMeta: DisplayedOverlayMeta?
     private var _clickTimeNs: UInt64 = 0
+    private var _activeDetailEpoch: UInt64 = 0
 
     // Telemetry: display rate, overlay age at draw start, Metal GPU time, and completed renders.
     private var lastDrawNs: UInt64 = 0
     let displayFrameMsStats = RollingStats(capacity: 2000)
     let overlayAgeMsStats = RollingStats(capacity: 2000)
     let gpuDrawMsStats = RollingStats(capacity: 2000)
+    let detailSkewMsStats = RollingStats(capacity: 2000)
+    private var _detailBoundDrawCount: UInt64 = 0
+    private var _detailRejectedStaleCount: UInt64 = 0
     private var _submittedDrawCount: UInt64 = 0
     private var _completedRenderCount: UInt64 = 0
     private var _completedByGrid: [String: UInt64] = [:]
@@ -160,9 +172,14 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var _lastRenderError: String?
     private let inFlightDraws = DispatchGroup()
 
+    /// Maximum allowed capture-timestamp skew between DINOv3 overlay and LiftFeat detail field
+    /// before the detail field is treated as stale and ignored (`250 ms`).
+    static let maxDetailSkewNs: Int64 = 250_000_000
+
     init?(
         displayedFrameSlot: LatestSlot<CapturedFrame>,
-        latestOverlaySlot: LatestSlot<OverlaySnapshot>
+        latestOverlaySlot: LatestSlot<OverlaySnapshot>,
+        latestDetailSlot: LatestSlot<DetailFieldSnapshot> = LatestSlot<DetailFieldSnapshot>()
     ) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue(),
@@ -213,16 +230,25 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false
         )
         r8Desc.usage = [.shaderRead]
+        let rg32Desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg32Float, width: 1, height: 1, mipmapped: false
+        )
+        rg32Desc.usage = [.shaderRead]
         guard let fallbackRGBA = device.makeTexture(descriptor: rgbaDesc),
-              let fallbackR8 = device.makeTexture(descriptor: r8Desc)
+              let fallbackR8 = device.makeTexture(descriptor: r8Desc),
+              let fallbackRG32F = device.makeTexture(descriptor: rg32Desc)
         else { return nil }
         let zeroRGBA: [UInt8] = [0, 0, 0, 255]
         let zeroR8: [UInt8] = [0]
+        let zeroRG32F: [Float] = [0.0, 0.0]
         fallbackRGBA.replace(
             region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: zeroRGBA, bytesPerRow: 4
         )
         fallbackR8.replace(
             region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: zeroR8, bytesPerRow: 1
+        )
+        fallbackRG32F.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: zeroRG32F, bytesPerRow: 8
         )
 
         var cache: CVMetalTextureCache?
@@ -237,8 +263,10 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         self.textureCache = cache
         self.displayedFrameSlot = displayedFrameSlot
         self.latestOverlaySlot = latestOverlaySlot
+        self.latestDetailSlot = latestDetailSlot
         self.fallbackRGBA = fallbackRGBA
         self.fallbackR8 = fallbackR8
+        self.fallbackRG32F = fallbackRG32F
         super.init()
     }
 
@@ -274,6 +302,18 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         if oldTrails != newTrails { _trailsNeedReset = true }
         if oldParticles != newParticles { _particlesNeedReset = true }
         stateLock.unlock()
+    }
+
+    func setActiveDetailEpoch(_ epoch: UInt64) {
+        stateLock.lock()
+        _activeDetailEpoch = epoch
+        stateLock.unlock()
+    }
+
+    func detailRenderStats() -> (boundDraws: UInt64, rejectedStale: UInt64) {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return (_detailBoundDrawCount, _detailRejectedStaleCount)
     }
 
     /// Test-only helper to start an independent `--selftest` trail sub-check from a blank slate
@@ -314,7 +354,11 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         dtSec: Float,
         resetFirst: Bool,
         hasQuery: Bool = true,
-        seedSalt: UInt32 = 0x5A17_0001
+        seedSalt: UInt32 = 0x5A17_0001,
+        detailGradXY: [Float]? = nil,
+        detailWidth: Int = 0,
+        detailHeight: Int = 0,
+        detailPull: Float = 0.0
     ) -> Bool {
         waitForInFlightDraws()
         guard width > 0, height > 0, simValues.count == width * height, ensureParticleBuffer(),
@@ -333,6 +377,29 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             bytesPerRow: width
         )
 
+        var synthDetailTex: MTLTexture = fallbackRG32F
+        var hasDetail: UInt32 = 0
+        if let dg = detailGradXY, detailWidth > 0, detailHeight > 0,
+           dg.count == detailWidth * detailHeight * 2
+        {
+            let ddesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rg32Float, width: detailWidth, height: detailHeight, mipmapped: false
+            )
+            ddesc.usage = [.shaderRead]
+            guard let dt = device.makeTexture(descriptor: ddesc) else { return false }
+            dg.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                dt.replace(
+                    region: MTLRegionMake2D(0, 0, detailWidth, detailHeight),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: detailWidth * 2 * MemoryLayout<Float>.stride
+                )
+            }
+            synthDetailTex = dt
+            hasDetail = 1
+        }
+
         guard let cmd = commandQueue.makeCommandBuffer(),
               let cenc = cmd.makeComputeCommandEncoder()
         else { return false }
@@ -349,11 +416,14 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                 count: UInt32(Self.particleCount),
                 reset: 1,
                 hasQuery: hasQuery ? 1 : 0,
-                seedSalt: seedSalt
+                seedSalt: seedSalt,
+                detailPull: detailPull,
+                hasDetailField: hasDetail
             )
             cenc.setBytes(&ru, length: MemoryLayout<ParticleUpdateUniforms>.stride, index: 0)
             cenc.setBuffer(pbuf, offset: 0, index: 1)
             cenc.setTexture(synthSimTex, index: 0)
+            cenc.setTexture(synthDetailTex, index: 1)
             cenc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
         }
 
@@ -366,11 +436,14 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                 count: UInt32(Self.particleCount),
                 reset: 0,
                 hasQuery: hasQuery ? 1 : 0,
-                seedSalt: seedSalt
+                seedSalt: seedSalt,
+                detailPull: detailPull,
+                hasDetailField: hasDetail
             )
             cenc.setBytes(&pu, length: MemoryLayout<ParticleUpdateUniforms>.stride, index: 0)
             cenc.setBuffer(pbuf, offset: 0, index: 1)
             cenc.setTexture(synthSimTex, index: 0)
+            cenc.setTexture(synthDetailTex, index: 1)
             cenc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
         }
         cenc.endEncoding()
@@ -463,6 +536,40 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         return (total, occupied, ratio, nanCount, oobCount)
     }
 
+    /// Reads back particle count and mean `(u, v)` inside a UV rectangle (`--selftest` detail
+    /// ridge pull, moving-ridge lag, and border-safety checks).
+    func readParticleBoxStatsForSelfTest(
+        uMin: Float,
+        uMax: Float,
+        vMin: Float,
+        vMax: Float
+    ) -> (count: Int, meanU: Double, meanV: Double, nanCount: Int, oobCount: Int) {
+        waitForInFlightDraws()
+        guard let pbuf = particleBuffer else { return (0, 0, 0, 0, 0) }
+        let ptr = pbuf.contents().bindMemory(to: ParticleState.self, capacity: Self.particleCount)
+        var count = 0
+        var sumU = 0.0
+        var sumV = 0.0
+        var nanCount = 0
+        var oobCount = 0
+        for i in 0..<Self.particleCount {
+            let p = ptr[i]
+            if !p.pos.x.isFinite || !p.pos.y.isFinite || !p.vel.x.isFinite || !p.vel.y.isFinite || !p.alpha.isFinite {
+                nanCount += 1
+                continue
+            }
+            if p.pos.x < 0.0 || p.pos.x > 1.0 || p.pos.y < 0.0 || p.pos.y > 1.0 {
+                oobCount += 1
+            }
+            if p.pos.x >= uMin && p.pos.x <= uMax && p.pos.y >= vMin && p.pos.y <= vMax {
+                count += 1
+                sumU += Double(p.pos.x)
+                sumV += Double(p.pos.y)
+            }
+        }
+        return (count, count > 0 ? sumU / Double(count) : 0.0, count > 0 ? sumV / Double(count) : 0.0, nanCount, oobCount)
+    }
+
     var lifetimeRenderErrors: UInt64 {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -502,6 +609,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         displayFrameMsStats.reset()
         overlayAgeMsStats.reset()
         gpuDrawMsStats.reset()
+        detailSkewMsStats.reset()
         lastDrawNs = 0
         stateLock.lock()
         _submittedDrawCount = 0
@@ -509,6 +617,8 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         _completedByGrid.removeAll()
         _renderErrorCount = 0
         _lastRenderError = nil
+        _detailBoundDrawCount = 0
+        _detailRejectedStaleCount = 0
         stateLock.unlock()
     }
 
@@ -844,6 +954,7 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         _trailsNeedReset = false
         let needParticleReset = _particlesNeedReset
         _particlesNeedReset = false
+        let activeDetailEpoch = _activeDetailEpoch
         stateLock.unlock()
 
         let viewMode = program.viewMode
@@ -961,6 +1072,33 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             lastParticleTickNs = nowNs
             particlesWereActive = true
 
+            var activeDetailTex: MTLTexture = fallbackRG32F
+            var hasDetailFlag: UInt32 = 0
+            let detailPull = max(0.0, min(1.0, program.particleDetailPull))
+            if detailPull > 0.001, let detail = latestDetailSlot.get() {
+                let skewNs: Int64 = (ov.captureNs >= detail.captureNs)
+                    ? Int64(clamping: ov.captureNs - detail.captureNs)
+                    : Int64(clamping: detail.captureNs - ov.captureNs)
+                let epochOk = (activeDetailEpoch == 0 || detail.epoch == activeDetailEpoch)
+                let dimsOk = (detail.srcWidth == ov.srcWidth && detail.srcHeight == ov.srcHeight)
+                let skewOk = (skewNs <= Self.maxDetailSkewNs)
+                let lenOk = (detail.fieldW > 0 && detail.fieldH > 0 && detail.gradXY.count == detail.fieldW * detail.fieldH * 2)
+                if epochOk && dimsOk && skewOk && lenOk {
+                    if let tex = uploadDetailFieldIfNeeded(detail) {
+                        activeDetailTex = tex
+                        hasDetailFlag = 1
+                        detailSkewMsStats.add(Double(skewNs) / 1_000_000.0)
+                        stateLock.lock()
+                        _detailBoundDrawCount &+= 1
+                        stateLock.unlock()
+                    }
+                } else {
+                    stateLock.lock()
+                    _detailRejectedStaleCount &+= 1
+                    stateLock.unlock()
+                }
+            }
+
             if let cenc = cmd.makeComputeCommandEncoder() {
                 var pu = ParticleUpdateUniforms(
                     dt: dtClamped,
@@ -970,12 +1108,15 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
                     count: UInt32(Self.particleCount),
                     reset: doReset ? 1 : 0,
                     hasQuery: 1,
-                    seedSalt: UInt32(truncatingIfNeeded: ov.effectGeneration &* 2_654_435_761)
+                    seedSalt: UInt32(truncatingIfNeeded: ov.effectGeneration &* 2_654_435_761),
+                    detailPull: detailPull,
+                    hasDetailField: hasDetailFlag
                 )
                 cenc.setComputePipelineState(particleUpdatePipeline)
                 cenc.setBytes(&pu, length: MemoryLayout<ParticleUpdateUniforms>.stride, index: 0)
                 cenc.setBuffer(pbuf, offset: 0, index: 1)
                 cenc.setTexture(curSimTex, index: 0)
+                cenc.setTexture(activeDetailTex, index: 1)
                 let tg = MTLSize(width: 64, height: 1, depth: 1)
                 let grid = MTLSize(width: (Self.particleCount + 63) / 64, height: 1, depth: 1)
                 cenc.dispatchThreadgroups(grid, threadsPerThreadgroup: tg)
@@ -1156,6 +1297,34 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             changeTex = nil
         }
         lastUploadedRevision = overlay.revision
+    }
+
+    /// Allocates a fresh tiny immutable `RG32Float` texture (`fieldW × fieldH`, ~38 KB) on each
+    /// new LiftFeat detail revision so in-flight GPU draws never race with CPU uploads.
+    private func uploadDetailFieldIfNeeded(_ detail: DetailFieldSnapshot) -> MTLTexture? {
+        if detail.revision == lastUploadedDetailRevision, let existing = detailGradTex {
+            return existing
+        }
+        guard detail.fieldW > 0, detail.fieldH > 0,
+              detail.gradXY.count == detail.fieldW * detail.fieldH * 2
+        else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg32Float, width: detail.fieldW, height: detail.fieldH, mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        detail.gradXY.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(
+                region: MTLRegionMake2D(0, 0, detail.fieldW, detail.fieldH),
+                mipmapLevel: 0,
+                withBytes: base,
+                bytesPerRow: detail.fieldW * 2 * MemoryLayout<Float>.stride
+            )
+        }
+        detailGradTex = tex
+        lastUploadedDetailRevision = detail.revision
+        return tex
     }
 
     /// Exact aspect-fit rectangle in normalized view coordinates `[0, 1]^2`, matching

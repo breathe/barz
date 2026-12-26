@@ -1420,6 +1420,85 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   --self-check`, `--synthetic-gpu LIFTFEAT_TFLITE DINOV3_DIR coffee.png`,
   `--record PREPARED_DIR train_tune ... train_tune_lf.jsonl --sweep-train`,
   `--record PREPARED_DIR val ... val_v2.jsonl`, and `--score val_v2.jsonl`.
+- **2026-12-25 — LiftFeat's auxiliary `depth_head` ("normals") is not usable for surface
+  steering; Surface particles are dropped with LiftFeat.** Before exporting `normals` as a
+  third output in `models/converters/liftfeat/convert.py`, we inspected `net.forward1(image)`
+  on the pinned `LiftFeat.pth` weights (`models/converters/liftfeat/check_normals.py`, using
+  only LiftFeat's own sample photos `assert/ref.jpg`, `assert/query.jpg`, a uniform `0.5`
+  grey image, and a synthetic 3D perspective room box):
+  - `DepthHead.forward` in LiftFeat's `models/model.py` applies `LeakyReLU(0.1)` right before
+    `F.normalize(x, p=2, dim=1)`, crushing negative coordinates by 10× and collapsing output
+    into a tight cone around `(+0.08, -0.11, +0.99)` dominated by U-Net zero-padding border
+    bias.
+  - Both `assert/ref.jpg` and `assert/query.jpg` differ from the blank `0.5` grey image by
+    only `1.06°` and `1.03°` median (`3.32°` / `3.40°` p95), and `ref` vs `query` differs by
+    `0.94°` median (channel correlations `+0.747, +0.820, +0.529`).
+  - Under horizontal mirroring, `ch0` correlates positively (`+0.872` on `ref`, `+0.916` on
+    `query`; residual vs blank `+0.824` / `+0.929`), whereas real surface normals must negate
+    sign (`≈ -1`), and synthetic opposite left/right room walls give near-identical means
+    (`(+0.093, -0.128, +0.987)` vs `(+0.095, -0.148, +0.983)`).
+  - `convert.py` stays untouched (no third output exported). A future surface-sliding effect
+    would need a dedicated monocular normal/depth model rather than LiftFeat's `depth_head`.
+  Measured at the commit adding this entry (`git log -S 'Surface particles are dropped with LiftFeat' --
+  docs/decisions.md`) on the M5 Max Mac:
+  `python -I models/converters/liftfeat/check_normals.py LIFTFEAT_SOURCE` (using the flake's
+  `litert-torch` Python and pinned LiftFeat source).
+- **2026-12-25 — Mac mirror LiftFeat Detail particle pull (`apps/mirror/core` +
+  `apps/macos/BarzMirror`): LiteRT Metal GPU at 30 Hz on a dedicated worker, capture-time
+  motion-adaptive smoothing, and strict active-only gating.**
+  - **Runtime (no MLX port warranted):** on the M5 Max Mac (`liftfeat_particles_bench.rs`,
+    `blackswan` 854×480 → 480×640, 50 frames), LiteRT Metal GPU FP32 runs in `5.92 / 6.54 /
+    6.85 ms` total with `Features::of` and drops to **`4.21 / 4.67 / 4.88 ms`** (net `2.98 /
+    3.40 / 3.49 ms`) via `LiftFeat::pooled_heatmap` (borrowing the LiteRT heatmap slice,
+    skipping keypoint NMS and descriptors, and pooling `8×8` in place into source-image
+    orientation `80×60` landscape / `60×80` portrait), vs `43.86 / 44.36 / 44.72 ms` on LiteRT
+    CPU. In paced 30 Hz worker concurrency beside DINOv3 MLX FP16 (`90` ticks = `3.0 s`,
+    1-slot mailboxes): DINOv3 alone stepped `13.17 / 16.84 / 18.19 ms` (`0` drop / `0` late);
+    DINOv3 + LF-GPU @30Hz stepped `9.92 / 11.63 / 12.00 ms` with LF `8.17 / 9.26 / 9.77 ms`
+    (`0` drop / `0` late for both; GPU clock-state boost is a guess for solo DINOv3 running
+    slightly slower than 30 Hz concurrent); LF-GPU @15Hz gave no DINOv3 gain (`12.14 / 17.90 /
+    19.97 ms`, LF `11.35 / 14.97 / 16.33 ms`); LF-CPU @30Hz dropped `22/90` frames (`44.6 ms`
+    p50). Consecutive-frame matching preview (`blackswan`, `bike-packing`, `bmx-trees`):
+    `5.03–5.12 ms` CPU p50, `93–163` median inliers, `0/34` lock losses.
+  - **Capture-time motion-adaptive smoothing and geometry (`apps/mirror/core/src/detail.rs`):**
+    raw `60×80` heatmap gradients jitter badly on still scenes with synthetic webcam noise
+    (`σ = 3/255` on `coffee` / `blackswan_f0`: `29.2% / 26.5%` heat RMS, `91.2° / 64.9°` p95
+    gradient angle). Fixed slow EMA (`τ = 110 ms`) cuts jitter to `2.12% / 1.92%` (`10.1° /
+    8.7°`) but lags moving peaks by `5.44 / 8.56` cells on `bmx-trees` at 30 Hz (`4.49 / 8.33`
+    at 15 Hz). Capture-time-based motion-adaptive smoothing (`3×3` Gaussian with outer-2-cell
+    interior clamp + `τ_still = 0.11 s → τ_move = 0.020 s` over `|cur - prev| / p95 ∈
+    [0.08, 0.35]`, resetting on gaps `> 0.25 s`, size/orientation change, or toggle/clear)
+    keeps still `σ = 3/255` jitter near fixed slow EMA (`2.87% / 2.50%`, `12.4° / 10.1°` p95)
+    while cutting `bmx-trees` lag ~3× (`1.87 / 3.71` cells at 30 Hz, `0.73 / 1.29` at 15 Hz;
+    `blackswan` `1.66` / `1.48`, `bike-packing` `1.71` / `1.04`). Gradients taper strictly to
+    `0.0` over the outer 3 cells so picture/letterbox edges never attract particles, and
+    compute pixel-isotropic gradients converted back to UV so pull direction stays screen-
+    perpendicular across 16:9, 4:3, portrait 9:16 (`Lie`-transposed), and mirrored displays.
+  - **App-level verification (`BarzMirror --selftest`, M5 Max, idle, `NO_BARZ_MIRROR`):**
+    - Default run (no `--liftfeat`): zero LiftFeat load, `zero_parity=ok` (`detailPull = 0.0`
+      bit-identical to region-only particles), flat-region ridge pull `659` vs `444` baseline
+      with `16/16` occupied cells (`1.34×` max/fair, no collapse), moving-ridge tracking at
+      30 Hz and 15 Hz, `30.0 Hz` (`90/90` renders, `0` errors), end memory `1,060.8 MiB`.
+    - Live `--liftfeat` + `--chat-weights` run: LiteRT Metal residency set setting is `12 MiB`,
+      while **measured process physical footprint (`phys_footprint`)** rose `817.3 → 1,043.6 MiB`
+      (`+226.2 MiB`; `1,075.8 → 1,325.8 MiB` / `+250.0 MiB` on an adjacent run) upon lazy load.
+      Verified `0` loads when slider `> 0` without a click, `720×1280` portrait `60×80` pull
+      direction and zero border pull, in-flight stale map discard across disable → re-enable,
+      and `0` LiftFeat work after returning the slider to `0.0`. Paced 30 Hz with rendering:
+      displayed overlay age `p50 33.3 / p95 38.1 ms`, LiftFeat `7.8 / 9.4 ms`, DINO/LiftFeat
+      capture-timestamp skew `0.0 / 0.0 ms` (`90/90` bound draws, `0` stale rejections, `0`
+      errors). All three concurrently (DINOv3 + LiftFeat Detail + live Gemma 4 E2B chat turn):
+      E2B `254 ms`, displayed overlay age `33.3 / 43.4 ms`, display step `33.3 / 43.3 ms`,
+      skew `0.0 / 0.0 ms`, `0` DINO drops, `0` LiftFeat drops, `0` errors. Image-free E2B
+      control suite (`barz-mirror`) stayed `15/15` with `particle_detail_pull` in the schema.
+  Measured at the commit adding this entry (`git log -S 'strict active-only gating' --
+  docs/decisions.md`) on the M5 Max Mac, idle (`BarzMirror` closed):
+  `cargo run --release -p barz-track --features "litert mlx" --example liftfeat_particles_bench --
+  LIFTFEAT_TFLITE DINOV3_DIR PREPARED_VAL_DIR coffee.png` (and `--lag-only`),
+  `BarzMirror --selftest --weights DINOV3_DIR --liftfeat LIFTFEAT_TFLITE --chat-weights E2B_DIR
+  --images coffee.png,text.png --duration 3 --click 0.50,0.52`, and
+  `BARZ_GPU_REQUIRED=1 BARZ_GEMMA4_MLX_QAT=E2B_DIR cargo nextest run -p barz-mirror
+  image_free_e2b_controls_and_refusals_on_the_gpu --run-ignored all`.
 
 ## Correctness and references
 

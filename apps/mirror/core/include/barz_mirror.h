@@ -19,6 +19,7 @@ extern "C" {
 typedef struct BarzMirror BarzMirror;
 typedef struct BarzMirrorChat BarzMirrorChat;
 typedef struct BarzMirrorChatCancel BarzMirrorChatCancel;
+typedef struct BarzMirrorDetail BarzMirrorDetail;
 
 // Result codes for barz_mirror_select.
 enum {
@@ -96,6 +97,7 @@ typedef struct BarzMirrorProgram {
     uint32_t trails_tint;
     bool particles_enabled;
     uint32_t particles_tint;
+    float particle_detail_pull;
     bool can_undo;
     uint32_t undo_depth;
 } BarzMirrorProgram;
@@ -125,6 +127,8 @@ typedef struct BarzMirrorProgramPatch {
     bool particles_enabled;
     bool has_particles_tint;
     uint32_t particles_tint;
+    bool has_particle_detail_pull;
+    float particle_detail_pull;
 } BarzMirrorProgramPatch;
 
 // Snapshot captured on the engine worker when a chat turn begins, pairing its monotonic
@@ -416,6 +420,57 @@ void barz_mirror_chat_clear_history(BarzMirrorChat *chat);
 
 // Number of completed turns currently retained in E2B's working history.
 uint32_t barz_mirror_chat_retained_turns(const BarzMirrorChat *chat);
+
+// --- LiftFeat fine-detail particle field worker (BarzMirrorDetail*, single OS thread) ---
+
+// Borrowed output of one processed LiftFeat detail field, aligned to source-image UV [0, 1]^2.
+// `grad_xy` points to `field_w * field_h * 2` interleaved float32 (du, dv) pull vectors and
+// remains valid until the next call on the handle.
+typedef struct BarzMirrorDetailField {
+    uint64_t frame_id;
+    uint64_t capture_ns;
+    size_t src_width;
+    size_t src_height;
+    size_t field_w;
+    size_t field_h;
+    double model_ms;
+    const float *grad_xy;
+    size_t grad_xy_len;
+} BarzMirrorDetailField;
+
+// Opens LiftFeat (`liftfeat_480x640.tflite`) on LiteRT Metal GPU (FP32). Must be created,
+// driven, and closed on its own dedicated OS thread (separate from DINOv3's inferenceWorker
+// and E2B's chatWorker). Returns NULL on failure.
+BarzMirrorDetail *barz_mirror_detail_open(
+    const char *model_path,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Closes a handle returned by barz_mirror_detail_open. NULL is a no-op.
+void barz_mirror_detail_close(BarzMirrorDetail *detail);
+
+// Resets temporal detail-field smoothing (call on disable/re-enable, camera switch, rotation,
+// or clear selection). NULL is a no-op.
+void barz_mirror_detail_reset(BarzMirrorDetail *detail);
+
+// Runs LiftFeat's pooled-heatmap fast path on one RGB8 frame (`width` x `height`, where
+// `src_width` x `src_height` is the original camera frame size for aspect-isotropic gradients)
+// and writes the capture-time-smoothed UV gradient field into `*out_field`. Returns true on
+// success.
+bool barz_mirror_detail_step(
+    BarzMirrorDetail *detail,
+    uint64_t frame_id,
+    uint64_t capture_ns,
+    const uint8_t *rgb,
+    size_t width,
+    size_t height,
+    size_t src_width,
+    size_t src_height,
+    BarzMirrorDetailField *out_field,
+    char *err_buf,
+    size_t err_cap
+);
 
 // Current process physical memory footprint in bytes (0 if unavailable on this platform).
 uint64_t barz_mirror_memory_bytes(void);

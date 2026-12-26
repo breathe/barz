@@ -5,12 +5,14 @@ struct LaunchArgs {
     var selftest = false
     var weightsDir: String?
     var chatWeightsDir: String?
+    var liftfeatModelPath: String?
     var imagePaths: [String] = []
     var durationSec: Double = 10.0
     var targetHz: Double = 30.0
     var snapshotPath: String?
     var trailsSnapshotPath: String?
     var particlesSnapshotPath: String?
+    var detailSnapshotPath: String?
     var cutoutDir: String?
     var clickU: Float = 0.50
     var clickV: Float = 0.50
@@ -31,6 +33,8 @@ struct LaunchArgs {
                 if i + 1 < args.count { i += 1; out.weightsDir = args[i] }
             case "--chat-weights":
                 if i + 1 < args.count { i += 1; out.chatWeightsDir = args[i] }
+            case "--liftfeat":
+                if i + 1 < args.count { i += 1; out.liftfeatModelPath = args[i] }
             case "--images":
                 if i + 1 < args.count {
                     i += 1
@@ -46,6 +50,8 @@ struct LaunchArgs {
                 if i + 1 < args.count { i += 1; out.trailsSnapshotPath = args[i] }
             case "--particles-snapshot":
                 if i + 1 < args.count { i += 1; out.particlesSnapshotPath = args[i] }
+            case "--detail-snapshot":
+                if i + 1 < args.count { i += 1; out.detailSnapshotPath = args[i] }
             case "--cutout-dir":
                 if i + 1 < args.count { i += 1; out.cutoutDir = args[i] }
             case "--scale":
@@ -95,7 +101,8 @@ struct BarzMirrorApp: App {
         _controller = StateObject(
             wrappedValue: MirrorController(
                 explicitWeightsArg: parsed.weightsDir,
-                explicitChatWeightsArg: parsed.chatWeightsDir
+                explicitChatWeightsArg: parsed.chatWeightsDir,
+                explicitLiftFeatArg: parsed.liftfeatModelPath
             )
         )
     }
