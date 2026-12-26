@@ -315,7 +315,385 @@ private func verifySwiftMailbox() -> Bool {
 ///    offscreen Metal `MirrorRenderer`, draining all async GPU draws, failing on any command-buffer
 ///    error, and reporting completed renders, paced model ms/img, file-fed overlay age
 ///    (file push -> draw start), and memory at start/mid/end.
+/// Exact whole-word substring matcher matching Rust `program::contains_term` (case-insensitive,
+/// whitespace-normalized, ASCII alphanumeric word boundaries).
+private func containsClickTerm(_ text: String, _ term: String) -> Bool {
+    let hay = text.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    let needle = term.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    guard !needle.isEmpty, !hay.isEmpty else { return false }
+    let hayBytes = Array(hay.utf8)
+    let needleBytes = Array(needle.utf8)
+    guard needleBytes.count <= hayBytes.count else { return false }
+    func isAlnum(_ b: UInt8) -> Bool {
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    }
+    let lastStart = hayBytes.count - needleBytes.count
+    var i = 0
+    while i <= lastStart {
+        var matched = true
+        for j in 0..<needleBytes.count {
+            if hayBytes[i + j] != needleBytes[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let leftOk = (i == 0) || !isAlnum(hayBytes[i - 1])
+            let rightIdx = i + needleBytes.count
+            let rightOk = (rightIdx == hayBytes.count) || !isAlnum(hayBytes[rightIdx])
+            if leftOk && rightOk {
+                return true
+            }
+        }
+        i += 1
+    }
+    return false
+}
+
+/// Runs a frozen click-QA manifest through the REAL BarzMirror pipeline:
+/// `loadImageAsPixelBuffer` -> `MirrorController.enqueueFrame` (Accelerate `vImage` shrink) ->
+/// `MirrorEngine` 4-frame ring -> `barz_mirror_select` -> `barz_mirror_get_pinned_still` ->
+/// `barz_mirror_describe_click_eval` for whichever of `--gemma4-12b-weights` and `--qwen4-weights`
+/// are supplied.
+private func runClickEval(args: LaunchArgs) -> Int32 {
+    guard let manifestPath = args.clickEvalManifestPath,
+          let framesDir = args.clickEvalFramesDir
+    else {
+        return fail("click_eval requires both --click-eval-manifest and --click-eval-frames")
+    }
+    let resolved = resolveWeightsDir(explicitArg: args.weightsDir)
+    guard let weightsDir = resolved.found else {
+        return fail("DINOv3 weights not found for click_eval")
+    }
+    var modelsToRun: [(label: String, model: MirrorDescribeModel, dir: String)] = []
+    if let d12b = args.gemma412BWeightsDir {
+        modelsToRun.append(("gemma4_12b_mlx_8bit", .gemma412BMlx8Bit, d12b))
+    }
+    if let dqwen = args.qwen4WeightsDir {
+        modelsToRun.append(("qwen4_mlx_4bit", .qwen4Mlx4Bit, dqwen))
+    }
+    guard !modelsToRun.isEmpty else {
+        return fail("click_eval requires --gemma4-12b-weights and/or --qwen4-weights")
+    }
+
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+          let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let prompt = root["prompt"] as? String,
+          let clicksRaw = root["clicks"] as? [[String: Any]]
+    else {
+        return fail("click_eval failed to parse manifest \(manifestPath)")
+    }
+    let useSystemPrompt = (root["use_system_prompt"] as? Bool) ?? false
+    let maxTokens = (root["max_answer_tokens"] as? Int) ?? 48
+    let framesMeta = (root["frames"] as? [String: [String: Any]]) ?? [:]
+    let pairedRaw = (root["paired_stills"] as? [[String: Any]]) ?? []
+    let pairs: [(pairId: String, clickA: String, clickB: String)] = pairedRaw.compactMap { p in
+        guard let pid = p["pair_id"] as? String,
+              let a = p["click_a"] as? String,
+              let b = p["click_b"] as? String
+        else { return nil }
+        return (pid, a, b)
+    }
+
+    struct EvalClick {
+        let id: String
+        let image: String
+        let u: Float
+        let v: Float
+        let expected: String
+        let accepted: [String]
+        let wrong: [String]
+        let noPriorModelRun: Bool
+    }
+    var clicks: [EvalClick] = []
+    for c in clicksRaw {
+        guard let id = c["id"] as? String,
+              let img = c["image"] as? String,
+              let uv = c["click_uv"] as? [Double], uv.count == 2,
+              let accepted = c["accepted_names"] as? [String],
+              let wrong = c["wrong_names"] as? [String]
+        else {
+            return fail("click_eval invalid click entry in \(manifestPath)")
+        }
+        let expected = (c["expected_answer"] as? String) ?? ""
+        let priorRuns = (framesMeta[img]?["prior_model_runs_on_other_tasks"] as? [String]) ?? []
+        clicks.append(EvalClick(
+            id: id,
+            image: img,
+            u: Float(uv[0]),
+            v: Float(uv[1]),
+            expected: expected,
+            accepted: accepted,
+            wrong: wrong,
+            noPriorModelRun: priorRuns.isEmpty
+        ))
+    }
+
+    // Preload each unique still once and pin every click through the real MirrorController
+    // (`vImage` FrameShrinker -> MirrorEngine feature ring -> select -> get_pinned_still) so
+    // both models receive bit-identical real-app pinned stills!
+    let controller = MirrorController(
+        explicitWeightsArg: weightsDir,
+        explicitChatWeightsArg: args.chatWeightsDir,
+        explicitLiftFeatArg: args.liftfeatModelPath,
+        explicitQwen4WeightsArg: args.qwen4WeightsDir,
+        explicitGemma412BWeightsArg: args.gemma412BWeightsDir
+    )
+    if let openErr = controller.openWeightsForSelfTest(dir: weightsDir) {
+        return fail("click_eval openWeightsForSelfTest failed: \(openErr)")
+    }
+    defer { controller.stopSync() }
+
+    var loadedPB: [String: (pb: CVPixelBuffer, w: Int, h: Int)] = [:]
+    var pinnedStills: [String: PinnedClickStillSnapshot] = [:]
+    var nextFid: UInt64 = 1
+    for click in clicks {
+        let item: (pb: CVPixelBuffer, w: Int, h: Int)
+        if let cached = loadedPB[click.image] {
+            item = cached
+        } else {
+            let url = URL(fileURLWithPath: framesDir).appendingPathComponent(click.image)
+            guard let loaded = loadImageAsPixelBuffer(url: url, overrideSize: nil) else {
+                return fail("click_eval failed to load frame \(url.path)")
+            }
+            loadedPB[click.image] = loaded
+            item = loaded
+        }
+        let fid = nextFid
+        nextFid &+= 1
+        controller.enqueueFrame(CapturedFrame(
+            frameId: fid,
+            captureNs: monotonicNowNs(),
+            pixelBuffer: item.pb,
+            srcWidth: item.w,
+            srcHeight: item.h,
+            mirrored: false
+        ))
+        controller.flushWorkerSync()
+        let selSem = DispatchSemaphore(value: 0)
+        var selCode: Int32 = Int32(BARZ_MIRROR_SELECT_ERROR)
+        controller.submitSelect(expectedFrameId: fid, u: click.u, v: click.v) { code, _ in
+            selCode = code
+            selSem.signal()
+        }
+        selSem.wait()
+        guard selCode == BARZ_MIRROR_SELECT_APPLIED,
+              let still = controller.getPinnedStillSync(),
+              still.frameId == fid
+        else {
+            return fail("click_eval failed to pin still for \(click.id) (code=\(selCode))")
+        }
+        pinnedStills[click.id] = still
+    }
+
+    var jsonlLines: [String] = []
+    var strictByModel: [String: [String: Bool]] = [:]
+
+    var liveH: Int = 0
+    var maxH: Int = 0
+    barz_mirror_describe_live_handle_stats(&liveH, &maxH, true)
+
+    for entry in modelsToRun {
+        let memBefore = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+        let tOpen0 = monotonicNowNs()
+        if let err = controller.openDescribeModelSync(model: entry.model, dir: entry.dir) {
+            return fail("click_eval open \(entry.label) failed: \(err)")
+        }
+        let loadMs = Double(monotonicNowNs() - tOpen0) / 1_000_000.0
+        let memAfterLoad = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+        var mlxActLoad: Int = 0
+        var mlxCacheLoad: Int = 0
+        barz_mirror_mlx_memory_bytes(&mlxActLoad, &mlxCacheLoad)
+
+        var strictHits = 0
+        var wrongObjMisses = 0
+        var vagueMisses = 0
+        var strict17 = 0
+        var wrong17 = 0
+        var vague17 = 0
+        var total17 = 0
+        var strictMap: [String: Bool] = [:]
+        var visTimes: [Double] = []
+        var preTimes: [Double] = []
+        var decTimes: [Double] = []
+        var totTimes: [Double] = []
+        var peakMemMiB = memAfterLoad
+        var peakMlxActMiB = Double(mlxActLoad) / 1_048_576.0
+        var missLogs: [String] = []
+
+        for click in clicks {
+            guard let still = pinnedStills[click.id] else {
+                return fail("click_eval missing pinned still for \(click.id)")
+            }
+            let out = controller.describePinnedStillSync(
+                still: still,
+                question: prompt,
+                useSystemPrompt: useSystemPrompt,
+                maxAnswerTokens: UInt32(maxTokens)
+            )
+            guard out.code == BARZ_MIRROR_DESCRIBE_OK else {
+                controller.closeDescribeModelSync()
+                return fail("click_eval \(entry.label) failed on \(click.id): code=\(out.code) err=\(out.error)")
+            }
+            let ans = out.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchedAcc = click.accepted.filter { containsClickTerm(ans, $0) }
+            let matchedWrg = click.wrong.filter { containsClickTerm(ans, $0) }
+            let isStrict = !matchedAcc.isEmpty && matchedWrg.isEmpty
+            let isWrongObj = matchedAcc.isEmpty && !matchedWrg.isEmpty
+            let isVague = !isStrict && !isWrongObj
+            strictMap[click.id] = isStrict
+            if isStrict { strictHits += 1 }
+            if isWrongObj { wrongObjMisses += 1 }
+            if isVague { vagueMisses += 1 }
+            if click.noPriorModelRun {
+                total17 += 1
+                if isStrict { strict17 += 1 }
+                if isWrongObj { wrong17 += 1 }
+                if isVague { vague17 += 1 }
+            }
+            visTimes.append(out.result.vision_ms)
+            preTimes.append(out.result.prefill_ms)
+            decTimes.append(out.result.decode_ms)
+            totTimes.append(out.result.total_ms)
+
+            let curMem = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+            if curMem > peakMemMiB { peakMemMiB = curMem }
+            var curAct: Int = 0
+            var curCache: Int = 0
+            barz_mirror_mlx_memory_bytes(&curAct, &curCache)
+            let curActMiB = Double(curAct) / 1_048_576.0
+            if curActMiB > peakMlxActMiB { peakMlxActMiB = curActMiB }
+
+            if !isStrict {
+                let kind = isWrongObj ? "WRONG_OBJ" : "VAGUE"
+                missLogs.append("  MISS[\(kind)] \(click.id) (\(still.width)x\(still.height)) exp=\"\(click.expected)\" got=\"\(ans)\" acc=\(matchedAcc) wrg=\(matchedWrg)")
+            }
+
+            let row: [String: Any] = [
+                "model": entry.label,
+                "id": click.id,
+                "image": click.image,
+                "click_uv": [Double(click.u), Double(click.v)],
+                "pinned_width": still.width,
+                "pinned_height": still.height,
+                "no_prior_model_run": click.noPriorModelRun,
+                "expected_answer": click.expected,
+                "answer": ans,
+                "strict_hit": isStrict,
+                "wrong_object_miss": isWrongObj,
+                "vague_miss": isVague,
+                "matched_accepted": matchedAcc,
+                "matched_wrong": matchedWrg,
+                "vision_ms": out.result.vision_ms,
+                "prefill_ms": out.result.prefill_ms,
+                "decode_ms": out.result.decode_ms,
+                "total_ms": out.result.total_ms,
+                "image_tokens": Int(out.result.image_tokens),
+                "answer_tokens": Int(out.result.answer_tokens),
+                "truncated": out.result.truncated,
+            ]
+            if let jb = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]),
+               let js = String(data: jb, encoding: .utf8)
+            {
+                jsonlLines.append(js)
+            }
+        }
+
+        strictByModel[entry.label] = strictMap
+        let pairHits = pairs.filter { (strictMap[$0.clickA] ?? false) && (strictMap[$0.clickB] ?? false) }.count
+        controller.closeDescribeModelSync()
+        let memAfterClose = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+
+        func pct(_ arr: [Double], _ q: Double) -> Double {
+            guard !arr.isEmpty else { return 0 }
+            let s = arr.sorted()
+            let idx = min(s.count - 1, max(0, Int((Double(s.count - 1) * q).rounded())))
+            return s[idx]
+        }
+
+        let subsetStr = framesMeta.isEmpty
+            ? "n/a"
+            : "\(strict17)/\(total17) (wrong_obj=\(wrong17), vague=\(vague17))"
+        print(String(
+            format: "click_eval[%@]: strict=%d/%d wrong_obj=%d/%d vague=%d/%d pairs=%d/%d no_prior_subset=%@ | load=%.2fs vis=%.0f/%.0f pre=%.0f/%.0f dec=%.0f/%.0f tot=%.0f/%.0fms | mem=%.0f->%.0f(peak %.0f)->%.0fMiB mlxActLoad=%.0f(peak %.0f)MiB",
+            entry.label,
+            strictHits, clicks.count,
+            wrongObjMisses, clicks.count,
+            vagueMisses, clicks.count,
+            pairHits, pairs.count,
+            subsetStr,
+            loadMs / 1000.0,
+            pct(visTimes, 0.50), pct(visTimes, 0.95),
+            pct(preTimes, 0.50), pct(preTimes, 0.95),
+            pct(decTimes, 0.50), pct(decTimes, 0.95),
+            pct(totTimes, 0.50), pct(totTimes, 0.95),
+            memBefore, memAfterLoad, peakMemMiB, memAfterClose,
+            Double(mlxActLoad) / 1_048_576.0, peakMlxActMiB
+        ))
+        for p in pairs {
+            let aOk = strictMap[p.clickA] ?? false
+            let bOk = strictMap[p.clickB] ?? false
+            print("  PAIR \(p.pairId): \(p.clickA)=\(aOk ? "HIT" : "MISS") \(p.clickB)=\(bOk ? "HIT" : "MISS") -> \((aOk && bOk) ? "BOTH" : "FAIL")")
+        }
+        for line in missLogs {
+            print(line)
+        }
+    }
+
+    barz_mirror_describe_live_handle_stats(&liveH, &maxH, false)
+    guard liveH == 0 && maxH <= 1 else {
+        return fail("click_eval live handle invariant violated: live=\(liveH) max=\(maxH)")
+    }
+
+    if let m12 = strictByModel["gemma4_12b_mlx_8bit"], let mq = strictByModel["qwen4_mlx_4bit"] {
+        var bothHit = 0, bothMiss = 0, only12B = 0, onlyQwen = 0
+        var wins12B: [String] = []
+        var winsQwen: [String] = []
+        var bothHit17 = 0, only12B17 = 0, onlyQwen17 = 0, bothMiss17 = 0
+        for click in clicks {
+            let a = m12[click.id] ?? false
+            let b = mq[click.id] ?? false
+            switch (a, b) {
+            case (true, true):
+                bothHit += 1
+                if click.noPriorModelRun { bothHit17 += 1 }
+            case (true, false):
+                only12B += 1
+                wins12B.append(click.id)
+                if click.noPriorModelRun { only12B17 += 1 }
+            case (false, true):
+                onlyQwen += 1
+                winsQwen.append(click.id)
+                if click.noPriorModelRun { onlyQwen17 += 1 }
+            case (false, false):
+                bothMiss += 1
+                if click.noPriorModelRun { bothMiss17 += 1 }
+            }
+        }
+        print("click_eval_paired_24: both_hit=\(bothHit) 12b_only=\(only12B) qwen4_only=\(onlyQwen) both_miss=\(bothMiss) | 12b_wins=\(wins12B) qwen4_wins=\(winsQwen)")
+        if !framesMeta.isEmpty {
+            print("click_eval_paired_17: both_hit=\(bothHit17) 12b_only=\(only12B17) qwen4_only=\(onlyQwen17) both_miss=\(bothMiss17)")
+        }
+    }
+
+    if let outPath = args.clickEvalOutPath {
+        let outText = jsonlLines.joined(separator: "\n") + (jsonlLines.isEmpty ? "" : "\n")
+        do {
+            try outText.write(toFile: outPath, atomically: true, encoding: .utf8)
+            print("click_eval_out: wrote \(jsonlLines.count) rows to \(outPath)")
+        } catch {
+            return fail("click_eval failed to write \(outPath): \(error)")
+        }
+    }
+    print("click_eval: ok (max_simultaneous_handles=\(maxH))")
+    return 0
+}
+
 func runSelfTest(args: LaunchArgs) -> Int32 {
+    if args.clickEvalManifestPath != nil {
+        return runClickEval(args: args)
+    }
+
     guard verifySwiftMailbox() else {
         return fail("FrameMailbox drop/overwrite invariant failed")
     }
@@ -353,7 +731,9 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
     let controller = MirrorController(
         explicitWeightsArg: weightsDir,
         explicitChatWeightsArg: args.chatWeightsDir,
-        explicitLiftFeatArg: args.liftfeatModelPath
+        explicitLiftFeatArg: args.liftfeatModelPath,
+        explicitQwen4WeightsArg: args.qwen4WeightsDir,
+        explicitGemma412BWeightsArg: args.gemma412BWeightsDir
     )
     guard let renderer = controller.renderer else {
         return fail("failed to initialize Metal MirrorRenderer")
@@ -3245,18 +3625,238 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             return fail("describe_phase C1i clicked-away B unexpectedly printed answer")
         }
 
+        // C1j. Commit D lifecycle (Astra #2): held A load -> B -> A mid-load switch, waiting
+        //      message, close-before-open (never two identities live at once), and stale load
+        //      callback never relabelling current state.
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        _ = pumpMain(0.2) { !controller.describeModelLoaded }
+        controller.newChat()
+        let jLock = NSLock()
+        var jLiveIdentities = 0
+        var jMaxIdentities = 0
+        var jLoadedLog: [(MirrorDescribeModel, String)] = []
+        var jClosedLog: [(MirrorDescribeModel, String)] = []
+        let jLoadAGate = DispatchSemaphore(value: 0)
+        let jLoadARelease = DispatchSemaphore(value: 0)
+        var jBlockNextLoad = true
+        controller.onDescribeLoadForSelfTest = {
+            let shouldBlock: Bool = {
+                jLock.lock()
+                defer { jLock.unlock() }
+                let b = jBlockNextLoad
+                jBlockNextLoad = false
+                return b
+            }()
+            if shouldBlock {
+                jLoadAGate.signal()
+                jLoadARelease.wait()
+            }
+        }
+        controller.onDescribeLoadIdentityForSelfTest = { model, dir in
+            jLock.lock()
+            jLiveIdentities += 1
+            if jLiveIdentities > jMaxIdentities { jMaxIdentities = jLiveIdentities }
+            jLoadedLog.append((model, dir))
+            jLock.unlock()
+        }
+        controller.onDescribeCloseIdentityForSelfTest = { model, dir in
+            jLock.lock()
+            jLiveIdentities = max(0, jLiveIdentities - 1)
+            jClosedLog.append((model, dir))
+            jLock.unlock()
+        }
+        controller.describeRunnerOverrideForSelfTest = { _, model, _, q in
+            var res = BarzMirrorDescribeResult()
+            res.model_kind = model.rawValue
+            res.total_ms = 9.0
+            return (Int32(BARZ_MIRROR_DESCRIBE_OK), res, "Mock \(model.displayName): \(q)", "")
+        }
+        controller.setDescribeModel(.qwen4Mlx4Bit)
+        controller.setDescribeWeightsPath("/tmp/mock-qwen4", for: .qwen4Mlx4Bit)
+        controller.setDescribeWeightsPath("/tmp/mock-12b-a", for: .gemma412BMlx8Bit)
+        controller.describeCurrentClick(question: "load A first")
+        guard jLoadAGate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1j load A did not enter worker")
+        }
+        // Switch A -> B while A is STILL loading -> must show closing old model!
+        controller.setDescribeModel(.gemma412BMlx8Bit)
+        guard controller.describeClosingOldModel == .qwen4Mlx4Bit else {
+            jLoadARelease.signal()
+            return fail("describe_phase C1j expected describeClosingOldModel == .qwen4Mlx4Bit, got \(String(describing: controller.describeClosingOldModel))")
+        }
+        // Queue a request on B while A is still loading -> activity MUST be `.waitingToClose`.
+        controller.describeCurrentClick(question: "request on B while A closes")
+        if case .waitingToClose(_, let m, let prev) = controller.describeActivity,
+           m == .gemma412BMlx8Bit && prev == .qwen4Mlx4Bit
+        {
+            // Expected waiting state.
+        } else {
+            jLoadARelease.signal()
+            return fail("describe_phase C1j expected .waitingToClose(12B, prev: Qwen4), got \(controller.describeActivity)")
+        }
+        // Switch BACK B -> A BEFORE A finishes loading (`held A -> B -> A`).
+        controller.setDescribeModel(.qwen4Mlx4Bit)
+        jLoadARelease.signal()
+        controller.flushWorkerSync()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(1.0, { !controller.describeActivity.isBusy && controller.describeClosingOldModel == nil }) else {
+            return fail("describe_phase C1j held A->B->A did not clear waiting state")
+        }
+        // Stale A load MUST have closed immediately without leaving `describeModelLoaded == true`.
+        guard !controller.describeModelLoaded, controller.describeLoadedModel == .off, jLiveIdentities == 0, jMaxIdentities == 1 else {
+            return fail("describe_phase C1j stale A load left model loaded or overlapped: loaded=\(controller.describeModelLoaded) model=\(controller.describeLoadedModel) live=\(jLiveIdentities) max=\(jMaxIdentities)")
+        }
+        // Now a fresh request on A loads cleanly and answers, then switching to B closes A BEFORE
+        // opening B (`jMaxIdentities == 1`) and labels the answer with `"Gemma 4 12B 8-bit"`.
+        controller.describeCurrentClick(question: "fresh on A")
+        guard pumpMain(1.0, {
+            !controller.describeActivity.isBusy && controller.describeModelLoaded && controller.describeLoadedModel == .qwen4Mlx4Bit
+        }) else {
+            return fail("describe_phase C1j fresh A request failed")
+        }
+        controller.setDescribeModel(.gemma412BMlx8Bit)
+        controller.flushDescribeWorkerSync()
+        _ = pumpMain(0.5) { !controller.describeModelLoaded }
+        controller.describeCurrentClick(question: "fresh on B")
+        guard pumpMain(1.0, {
+            !controller.describeActivity.isBusy
+                && controller.describeModelLoaded
+                && controller.describeLoadedModel == .gemma412BMlx8Bit
+                && controller.chatMessages.contains(where: { $0.modelBadge == "Gemma 4 12B 8-bit" })
+        }) else {
+            return fail("describe_phase C1j fresh B request failed or wrong badge: msgs=\(controller.chatMessages.map(\.modelBadge))")
+        }
+        guard jMaxIdentities == 1, jLiveIdentities == 1 else {
+            return fail("describe_phase C1j live identities overlapped: live=\(jLiveIdentities) max=\(jMaxIdentities)")
+        }
+
+        // C1k. Commit D lifecycle (Astra #2): same-kind folder change while loading
+        //      (`(Gemma412B, dirA) -> (Gemma412B, dirB)`).
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        _ = pumpMain(0.2) { !controller.describeModelLoaded }
+        let kGate = DispatchSemaphore(value: 0)
+        let kRelease = DispatchSemaphore(value: 0)
+        var kBlockFirst = true
+        controller.onDescribeLoadForSelfTest = {
+            let b: Bool = {
+                jLock.lock()
+                defer { jLock.unlock() }
+                let cur = kBlockFirst
+                kBlockFirst = false
+                return cur
+            }()
+            if b {
+                kGate.signal()
+                kRelease.wait()
+            }
+        }
+        jLoadedLog.removeAll()
+        jClosedLog.removeAll()
+        controller.setDescribeWeightsPath("/tmp/mock-12b-dirA", for: .gemma412BMlx8Bit)
+        controller.describeCurrentClick(question: "load dirA")
+        guard kGate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1k dirA load did not start")
+        }
+        controller.setDescribeWeightsPath("/tmp/mock-12b-dirB", for: .gemma412BMlx8Bit)
+        guard controller.describeClosingOldModel == .gemma412BMlx8Bit else {
+            kRelease.signal()
+            return fail("describe_phase C1k folder change while loading did not set describeClosingOldModel")
+        }
+        kRelease.signal()
+        controller.flushWorkerSync()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(1.0, { !controller.describeActivity.isBusy && controller.describeClosingOldModel == nil }) else {
+            return fail("describe_phase C1k folder change did not settle")
+        }
+        guard !controller.describeModelLoaded, jLiveIdentities == 0 else {
+            return fail("describe_phase C1k dirA stayed loaded after folder change: loaded=\(controller.describeModelLoaded) live=\(jLiveIdentities)")
+        }
+        controller.describeCurrentClick(question: "load dirB")
+        guard pumpMain(1.0, { !controller.describeActivity.isBusy && controller.describeModelLoaded }) else {
+            return fail("describe_phase C1k dirB did not load after folder change")
+        }
+        guard jLoadedLog.last?.1 == "/tmp/mock-12b-dirB", jMaxIdentities == 1 else {
+            return fail("describe_phase C1k expected last loaded dirB with max=1, got log=\(jLoadedLog) max=\(jMaxIdentities)")
+        }
+
+        // C1l. Pre-allocation weights folder validation (`validateDescribeWeightsDir`): verifies
+        //      model_type and stored quantization before any MLX allocation.
+        do {
+            let fm = FileManager.default
+            let tmpRoot = fm.temporaryDirectory.appendingPathComponent("barz_desc_val_\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: tmpRoot) }
+            let g12bTemplate = "{%- if add_generation_prompt -%}{{- '<|turn>model\\n' -}}{%- if not enable_thinking -%}{{- '<|channel>thought\\n<channel|>' -}}{%- endif -%}{%- endif -%}"
+            func makeStubDir(_ name: String, configJson: String, files: [String]) throws -> String {
+                let d = tmpRoot.appendingPathComponent(name)
+                try fm.createDirectory(at: d, withIntermediateDirectories: true)
+                try configJson.write(to: d.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+                for f in files {
+                    let body = (f == "chat_template.jinja") ? g12bTemplate : "{}"
+                    try body.write(to: d.appendingPathComponent(f), atomically: true, encoding: .utf8)
+                }
+                return d.path
+            }
+            let dir12b8 = try makeStubDir(
+                "12b_8bit",
+                configJson: #"{"model_type":"gemma4_unified","quantization":{"bits":8,"group_size":64}}"#,
+                files: ["model.safetensors", "tokenizer.json", "chat_template.jinja"]
+            )
+            let dir12bBf16 = try makeStubDir(
+                "12b_bf16",
+                configJson: #"{"model_type":"gemma4_unified"}"#,
+                files: ["model.safetensors", "tokenizer.json", "chat_template.jinja"]
+            )
+            let dir12b4 = try makeStubDir(
+                "12b_4bit",
+                configJson: #"{"model_type":"gemma4_unified","quantization":{"bits":4,"group_size":64}}"#,
+                files: ["model.safetensors", "tokenizer.json", "chat_template.jinja"]
+            )
+            let dirE2b = try makeStubDir(
+                "e2b_4bit",
+                configJson: #"{"model_type":"gemma4","quantization":{"bits":4,"group_size":64}}"#,
+                files: ["model.safetensors", "tokenizer.json", "chat_template.jinja"]
+            )
+            let dirQwen = try makeStubDir(
+                "qwen4",
+                configJson: #"{"model_type":"qwen4_moe"}"#,
+                files: ["model.safetensors.index.json", "tokenizer.json"]
+            )
+            guard validateDescribeWeightsDir(model: .gemma412BMlx8Bit, path: dir12b8) == nil,
+                  validateDescribeWeightsDir(model: .qwen4Mlx4Bit, path: dirQwen) == nil,
+                  validateDescribeWeightsDir(model: .gemma412BMlx8Bit, path: dir12bBf16) != nil,
+                  validateDescribeWeightsDir(model: .gemma412BMlx8Bit, path: dir12b4) != nil,
+                  validateDescribeWeightsDir(model: .gemma412BMlx8Bit, path: dirE2b) != nil,
+                  validateDescribeWeightsDir(model: .gemma412BMlx8Bit, path: dirQwen) != nil,
+                  validateDescribeWeightsDir(model: .qwen4Mlx4Bit, path: dir12b8) != nil,
+                  validateDescribeWeightsDir(model: .qwen4Mlx4Bit, path: dirE2b) != nil
+            else {
+                return fail("describe_phase C1l validateDescribeWeightsDir mismatch")
+            }
+        } catch {
+            return fail("describe_phase C1l temp fixture creation failed: \(error)")
+        }
+
         controller.unloadDescribeModel()
         controller.flushDescribeWorkerSync()
         controller.setDescribeModel(.off)
         controller.onDescribeLoadForSelfTest = nil
+        controller.onDescribeLoadIdentityForSelfTest = nil
+        controller.onDescribeCloseIdentityForSelfTest = nil
         controller.describeRunnerOverrideForSelfTest = nil
         controller.chatTurnRunnerOverrideForSelfTest = nil
+        // Restore explicit CLI weights paths after C1j/C1k mock paths.
+        controller.setDescribeWeightsPath(args.qwen4WeightsDir, for: .qwen4Mlx4Bit)
+        controller.setDescribeWeightsPath(args.gemma412BWeightsDir, for: .gemma412BMlx8Bit)
 
-        // C2. Live Qwen4 4-bit cold load, cold answer, warm answer, optional chunked-prefill test,
-        //     and unload + post-clear_cache() DINOv3 step & presentation-gap measurement (60 Hz
-        //     offscreen Metal draws + 30 Hz DINOv3 running continuously).
-        var liveDescribeNote = "skipped (no --qwen4-weights)"
-        if let qwenDir = args.qwen4WeightsDir {
+        // C2. Live side-by-side describer measurements (Qwen4 4-bit and/or Gemma 4 12B 8-bit):
+        //     load, first answer, warm answer, overlay lag, offscreen GPU presentation gaps
+        //     (`MTLCommandBuffer.gpuEndTime`), unload + post-clear_cache() DINOv3 step, plus live
+        //     Qwen4 <-> Gemma 4 12B switching (proving `max_simultaneous_handles == 1` and non-
+        //     overlapping MLX active memory) and E2B `describe_click` handoff to 12B!
+        var liveDescribeParts: [String] = []
+        if args.qwen4WeightsDir != nil || args.gemma412BWeightsDir != nil {
             // Helper: run a paced 60 Hz offscreen Metal draw loop (with 30 Hz DINOv3 pushes every
             // 2nd tick) on the calling thread while `work` runs concurrently on a background thread.
             // Measures CPU draw-start gap (`displayFrameMsStats`) AND actual Metal GPU completion
@@ -3330,7 +3930,7 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
                 return (workWallMs, ticks, drawP.median, drawP.p95, presP.median, presP.p95, presP.max, ageP.p95)
             }
 
-            // Prepare a real clicked frame (e.g. coffee.png) pinned in MirrorEngine's ring.
+            // Prepare a real clicked frame pinned in MirrorEngine's ring.
             let realFid = nextFid; nextFid &+= 1
             controller.enqueueFrame(CapturedFrame(
                 frameId: realFid, captureNs: monotonicNowNs(),
@@ -3345,133 +3945,211 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             guard let realStill = controller.getPinnedStillSync() else {
                 return fail("describe_phase C2 failed to pin real clicked still")
             }
-
-            let memBeforeLoad = Double(barz_mirror_memory_bytes()) / 1_048_576.0
-            var mlxActBefore: Int = 0
-            var mlxCacheBefore: Int = 0
-            barz_mirror_mlx_memory_bytes(&mlxActBefore, &mlxCacheBefore)
-
-            // 1. Cold load while 60 Hz display + 30 Hz DINOv3 run.
-            var openErrStr: String?
-            guard let loadMeas = measureWith60HzDisplay(label: "cold_load", work: {
-                openErrStr = controller.openDescribeModelSync(model: .qwen4Mlx4Bit, dir: qwenDir)
-            }) else {
-                return fail("describe_phase C2 cold_load measurement failed")
-            }
-            if let err = openErrStr {
-                return fail("describe_phase C2 Qwen4 open failed: \(err)")
-            }
-            defer { controller.closeDescribeModelSync() }
-            let memAfterLoad = Double(barz_mirror_memory_bytes()) / 1_048_576.0
-            var mlxActLoad: Int = 0
-            var mlxCacheLoad: Int = 0
-            barz_mirror_mlx_memory_bytes(&mlxActLoad, &mlxCacheLoad)
-
-            // 2. First (cold) answer while 60 Hz display + 30 Hz DINOv3 run.
-            var coldOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
-            guard let coldMeas = measureWith60HzDisplay(label: "cold_answer", work: {
-                coldOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
-            }) else {
-                return fail("describe_phase C2 cold_answer measurement failed")
-            }
-            guard let cOut = coldOut, cOut.code == BARZ_MIRROR_DESCRIBE_OK, !cOut.answer.isEmpty else {
-                return fail("describe_phase C2 cold answer failed: \(String(describing: coldOut))")
+            guard pumpMain(1.0, { controller.activeClickId == realStill.clickId }) else {
+                return fail("describe_phase C2 main activeClickId did not sync to pinned still \(realStill.clickId) (got \(controller.activeClickId))")
             }
 
-            // 3. Warm answer while 60 Hz display + 30 Hz DINOv3 run.
-            var warmOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
-            guard let warmMeas = measureWith60HzDisplay(label: "warm_answer", work: {
-                warmOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
-            }) else {
-                return fail("describe_phase C2 warm_answer measurement failed")
-            }
-            guard let wOut = warmOut, wOut.code == BARZ_MIRROR_DESCRIBE_OK, !wOut.answer.isEmpty else {
-                return fail("describe_phase C2 warm answer failed: \(String(describing: warmOut))")
-            }
-
-            // 4. If actual presentation gap exceeded 50 ms during warm answer, measure chunked
-            //    prefill (64 tokens/chunk) on the same still to check whether chunking reduces
-            //    GPU display stutter.
-            var chunkNote = "not_needed"
-            if warmMeas.presMax > 50.0 {
-                controller.setDescribePrefillChunkSync(64)
-                var chOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
-                if let chMeas = measureWith60HzDisplay(label: "warm_chunk64", work: {
-                    chOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
-                }), let co = chOut, co.code == BARZ_MIRROR_DESCRIBE_OK {
-                    chunkNote = String(
-                        format: "chunk64(vis=%.0f pre=%.0f dec=%.0f presP95=%.1f presMax=%.1fms)",
-                        co.result.vision_ms, co.result.prefill_ms, co.result.decode_ms, chMeas.presP95, chMeas.presMax
-                    )
+            func runLiveDescribeBench(tag: String, model: MirrorDescribeModel, dir: String) -> String? {
+                let memBeforeLoad = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+                var openErrStr: String?
+                guard let loadMeas = measureWith60HzDisplay(label: "\(tag)_load", work: {
+                    openErrStr = controller.openDescribeModelSync(model: model, dir: dir)
+                }) else {
+                    return nil
                 }
-                controller.setDescribePrefillChunkSync(0)
-            }
+                if let err = openErrStr {
+                    fputs("describe_phase C2 \(tag) open failed: \(err)\n", stderr)
+                    return nil
+                }
+                defer { controller.closeDescribeModelSync() }
+                let memAfterLoad = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+                var mlxActLoad: Int = 0
+                var mlxCacheLoad: Int = 0
+                barz_mirror_mlx_memory_bytes(&mlxActLoad, &mlxCacheLoad)
 
-            // 5. Unload (explicit drop + barz_mlx::clear_cache()) and post-unload DINOv3 step +
-            //    display gap!
-            let memBeforeUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
-            let tUnload0 = monotonicNowNs()
-            controller.closeDescribeModelSync()
-            let unloadMs = Double(monotonicNowNs() - tUnload0) / 1_000_000.0
-            let memRightAfterUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
-            var mlxActAfterUnload: Int = 0
-            var mlxCacheAfterUnload: Int = 0
-            barz_mirror_mlx_memory_bytes(&mlxActAfterUnload, &mlxCacheAfterUnload)
-            usleep(100_000)
-            let memAfterPauseUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+                var firstOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
+                guard let firstMeas = measureWith60HzDisplay(label: "\(tag)_first", work: {
+                    firstOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
+                }) else { return nil }
+                guard let cOut = firstOut, cOut.code == BARZ_MIRROR_DESCRIBE_OK, !cOut.answer.isEmpty else {
+                    fputs("describe_phase C2 \(tag) first answer failed: \(String(describing: firstOut))\n", stderr)
+                    return nil
+                }
 
-            // Measure first DINOv3 step immediately after `clear_cache()` plus 10 warm frames.
-            controller.resetStatsForSelfTest()
-            let tPost0 = monotonicNowNs()
-            let postFid0 = nextFid; nextFid &+= 1
-            controller.enqueueFrame(CapturedFrame(
-                frameId: postFid0, captureNs: tPost0,
-                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
-            ))
-            controller.flushWorkerSync()
-            let firstPostUnloadStepMs = controller.modelMsStats.percentiles().median
-            for k in 0..<10 {
-                let pfid = nextFid; nextFid &+= 1
-                let item = loadedFrames[k % loadedFrames.count]
+                var warmOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
+                guard let warmMeas = measureWith60HzDisplay(label: "\(tag)_warm", work: {
+                    warmOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
+                }) else { return nil }
+                guard let wOut = warmOut, wOut.code == BARZ_MIRROR_DESCRIBE_OK, !wOut.answer.isEmpty else {
+                    fputs("describe_phase C2 \(tag) warm answer failed: \(String(describing: warmOut))\n", stderr)
+                    return nil
+                }
+
+                var chunkNote = "not_needed"
+                if model == .qwen4Mlx4Bit && warmMeas.presMax > 50.0 {
+                    controller.setDescribePrefillChunkSync(64)
+                    var chOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
+                    if let chMeas = measureWith60HzDisplay(label: "\(tag)_chunk64", work: {
+                        chOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
+                    }), let co = chOut, co.code == BARZ_MIRROR_DESCRIBE_OK {
+                        chunkNote = String(
+                            format: "chunk64(vis=%.0f pre=%.0f dec=%.0f presP95=%.1f presMax=%.1fms)",
+                            co.result.vision_ms, co.result.prefill_ms, co.result.decode_ms, chMeas.presP95, chMeas.presMax
+                        )
+                    }
+                    controller.setDescribePrefillChunkSync(0)
+                }
+
+                let memBeforeUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+                let tUnload0 = monotonicNowNs()
+                controller.closeDescribeModelSync()
+                let unloadMs = Double(monotonicNowNs() - tUnload0) / 1_000_000.0
+                let memRightAfterUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+                var mlxActAfterUnload: Int = 0
+                var mlxCacheAfterUnload: Int = 0
+                barz_mirror_mlx_memory_bytes(&mlxActAfterUnload, &mlxCacheAfterUnload)
+                usleep(100_000)
+                let memAfterPauseUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+
+                controller.resetStatsForSelfTest()
+                let postFid0 = nextFid; nextFid &+= 1
                 controller.enqueueFrame(CapturedFrame(
-                    frameId: pfid, captureNs: monotonicNowNs(),
-                    pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                    frameId: postFid0, captureNs: monotonicNowNs(),
+                    pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
                 ))
                 controller.flushWorkerSync()
-                if let ov = controller.latestOverlaySlot.get() {
-                    let (ok, _) = renderer.renderOffscreen(
-                        cameraBuffer: item.pb, overlay: ov,
-                        viewMode: .overlay, blend: 0.55,
-                        outputWidth: 640, outputHeight: 360,
-                        readbackImage: false
-                    )
-                    if !ok { return fail("describe_phase C2 post-unload render failed") }
+                let firstPostUnloadStepMs = controller.modelMsStats.percentiles().median
+                for k in 0..<10 {
+                    let pfid = nextFid; nextFid &+= 1
+                    let item = loadedFrames[k % loadedFrames.count]
+                    controller.enqueueFrame(CapturedFrame(
+                        frameId: pfid, captureNs: monotonicNowNs(),
+                        pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                    ))
+                    controller.flushWorkerSync()
+                    if let ov = controller.latestOverlaySlot.get() {
+                        let (ok, _) = renderer.renderOffscreen(
+                            cameraBuffer: item.pb, overlay: ov,
+                            viewMode: .overlay, blend: 0.55,
+                            outputWidth: 640, outputHeight: 360,
+                            readbackImage: false
+                        )
+                        if !ok { return nil }
+                    }
+                    usleep(16_667)
                 }
-                usleep(16_667)
-            }
-            renderer.waitForInFlightDraws()
-            let postPres = renderer.presentedGapStats()
-            let memAfterPostDino = Double(barz_mirror_memory_bytes()) / 1_048_576.0
-            if let err = verifyAndResetRenderStats("describe_post_unload") { return fail(err) }
+                renderer.waitForInFlightDraws()
+                let postPres = renderer.presentedGapStats()
+                let memAfterPostDino = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+                if verifyAndResetRenderStats("describe_\(tag)_post_unload") != nil { return nil }
 
-            liveDescribeNote = String(
-                format: "ok | load=%.2fs mem=%.0f->%.0fMiB(mlxAct=%.0f cache=%.0f) drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms | cold(vis=%.0f pre=%.0f dec=%.0f tot=%.0f drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms) | warm(vis=%.0f pre=%.0f dec=%.0f tot=%.0f drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms) | %@ | unload=%.1fms mem=%.0f->%.0f->%.0f->%.0fMiB(mlxAct=%.0f cache=%.0f) postDino1=%.1fms postPresMax=%.1fms | ans=%@",
-                loadMeas.wallMs / 1000.0, memBeforeLoad, memAfterLoad,
-                Double(mlxActLoad) / 1_048_576.0, Double(mlxCacheLoad) / 1_048_576.0,
-                loadMeas.drawP95, loadMeas.presP95, loadMeas.presMax, loadMeas.ageP95,
-                cOut.result.vision_ms, cOut.result.prefill_ms, cOut.result.decode_ms, cOut.result.total_ms,
-                coldMeas.drawP95, coldMeas.presP95, coldMeas.presMax, coldMeas.ageP95,
-                wOut.result.vision_ms, wOut.result.prefill_ms, wOut.result.decode_ms, wOut.result.total_ms,
-                warmMeas.drawP95, warmMeas.presP95, warmMeas.presMax, warmMeas.ageP95,
-                chunkNote,
-                unloadMs, memBeforeUnload, memRightAfterUnload, memAfterPauseUnload, memAfterPostDino,
-                Double(mlxActAfterUnload) / 1_048_576.0, Double(mlxCacheAfterUnload) / 1_048_576.0,
-                firstPostUnloadStepMs, postPres.max,
-                wOut.answer
-            )
-            _ = (mlxActBefore, mlxCacheBefore)
+                return String(
+                    format: "%@[load=%.2fs mem=%.0f->%.0fMiB(mlxAct=%.0f cache=%.0f) drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms | first(vis=%.0f pre=%.0f dec=%.0f tot=%.0f drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms) | warm(vis=%.0f pre=%.0f dec=%.0f tot=%.0f drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms) | %@ | unload=%.1fms mem=%.0f->%.0f->%.0f->%.0fMiB(mlxAct=%.0f cache=%.0f) postDino1=%.1fms postPresMax=%.1fms | ans=%@]",
+                    tag,
+                    loadMeas.wallMs / 1000.0, memBeforeLoad, memAfterLoad,
+                    Double(mlxActLoad) / 1_048_576.0, Double(mlxCacheLoad) / 1_048_576.0,
+                    loadMeas.drawP95, loadMeas.presP95, loadMeas.presMax, loadMeas.ageP95,
+                    cOut.result.vision_ms, cOut.result.prefill_ms, cOut.result.decode_ms, cOut.result.total_ms,
+                    firstMeas.drawP95, firstMeas.presP95, firstMeas.presMax, firstMeas.ageP95,
+                    wOut.result.vision_ms, wOut.result.prefill_ms, wOut.result.decode_ms, wOut.result.total_ms,
+                    warmMeas.drawP95, warmMeas.presP95, warmMeas.presMax, warmMeas.ageP95,
+                    chunkNote,
+                    unloadMs, memBeforeUnload, memRightAfterUnload, memAfterPauseUnload, memAfterPostDino,
+                    Double(mlxActAfterUnload) / 1_048_576.0, Double(mlxCacheAfterUnload) / 1_048_576.0,
+                    firstPostUnloadStepMs, postPres.max,
+                    wOut.answer
+                )
+            }
+
+            if let d12b = args.gemma412BWeightsDir {
+                guard let summary = runLiveDescribeBench(tag: "gemma4_12b", model: .gemma412BMlx8Bit, dir: d12b) else {
+                    return fail("describe_phase C2 gemma4_12b live benchmark failed")
+                }
+                liveDescribeParts.append(summary)
+            }
+            if let qwenDir = args.qwen4WeightsDir {
+                guard let summary = runLiveDescribeBench(tag: "qwen4", model: .qwen4Mlx4Bit, dir: qwenDir) else {
+                    return fail("describe_phase C2 qwen4 live benchmark failed")
+                }
+                liveDescribeParts.append(summary)
+            }
+
+            // C2-Switch: live Qwen4 -> Gemma 4 12B switch through real MirrorController UI methods,
+            // asserting `max_simultaneous_handles == 1` and MLX active memory drops from Qwen4
+            // (~19+ GiB) to 12B (~12 GiB) so both models are NEVER resident simultaneously!
+            if args.qwen4WeightsDir != nil && args.gemma412BWeightsDir != nil {
+                var liveH: Int = 0
+                var maxH: Int = 0
+                barz_mirror_describe_live_handle_stats(&liveH, &maxH, true)
+                controller.newChat()
+                controller.setDescribeModel(.qwen4Mlx4Bit)
+                controller.describeCurrentClick(question: "What is this?")
+                guard pumpMain(30.0, {
+                    !controller.describeActivity.isBusy
+                        && controller.describeModelLoaded
+                        && controller.describeLoadedModel == .qwen4Mlx4Bit
+                        && controller.chatMessages.contains(where: { $0.modelBadge == "Qwen4 4-bit" })
+                }) else {
+                    return fail("describe_phase C2-Switch Qwen4 load/answer failed: act=\(controller.describeActivity) err=\(controller.describeError ?? "nil") msgs=\(controller.chatMessages.map(\.text))")
+                }
+                var mlxActQwen: Int = 0
+                var mlxCacheQwen: Int = 0
+                barz_mirror_mlx_memory_bytes(&mlxActQwen, &mlxCacheQwen)
+
+                controller.setDescribeModel(.gemma412BMlx8Bit)
+                controller.describeCurrentClick(question: "What is this?")
+                guard pumpMain(30.0, {
+                    !controller.describeActivity.isBusy
+                        && controller.describeModelLoaded
+                        && controller.describeLoadedModel == .gemma412BMlx8Bit
+                        && controller.chatMessages.contains(where: { $0.modelBadge == "Gemma 4 12B 8-bit" })
+                }) else {
+                    return fail("describe_phase C2-Switch 12B load/answer failed: act=\(controller.describeActivity) err=\(controller.describeError ?? "nil")")
+                }
+                var mlxAct12B: Int = 0
+                var mlxCache12B: Int = 0
+                barz_mirror_mlx_memory_bytes(&mlxAct12B, &mlxCache12B)
+                barz_mirror_describe_live_handle_stats(&liveH, &maxH, false)
+                guard liveH == 1 && maxH == 1 && mlxAct12B < mlxActQwen else {
+                    controller.unloadDescribeModel()
+                    controller.flushDescribeWorkerSync()
+                    return fail("describe_phase C2-Switch overlap detected: live=\(liveH) max=\(maxH) mlxQwen=\(mlxActQwen) mlx12B=\(mlxAct12B)")
+                }
+
+                // If E2B chat weights are also present, verify live E2B `describe_click` handoff
+                // to the currently selected Gemma 4 12B 8-bit model!
+                var e2b12bNote = "skipped"
+                if args.chatWeightsDir != nil {
+                    let beforeCount = controller.chatMessages.filter { $0.modelBadge == "Gemma 4 12B 8-bit" }.count
+                    controller.sendChatMessage("what is that thing I clicked on?")
+                    guard pumpMain(30.0, {
+                        !controller.chatActivity.isBusy && !controller.describeActivity.isBusy
+                    }) else {
+                        return fail("describe_phase C2-Switch E2B->12B handoff timed out")
+                    }
+                    let afterCount = controller.chatMessages.filter { $0.modelBadge == "Gemma 4 12B 8-bit" }.count
+                    guard afterCount == beforeCount + 1 else {
+                        return fail("describe_phase C2-Switch E2B->12B handoff did not produce 12B answer: msgs=\(controller.chatMessages.map { "\($0.role):\($0.modelBadge ?? ""):\($0.text)" })")
+                    }
+                    e2b12bNote = "ok"
+                }
+
+                controller.unloadDescribeModel()
+                controller.flushDescribeWorkerSync()
+                controller.setDescribeModel(.off)
+                _ = pumpMain(1.0) { !controller.describeModelLoaded }
+                barz_mirror_describe_live_handle_stats(&liveH, &maxH, false)
+                guard liveH == 0 && maxH == 1 else {
+                    return fail("describe_phase C2-Switch unload left handle live: live=\(liveH) max=\(maxH)")
+                }
+                liveDescribeParts.append(String(
+                    format: "switch_qwen_to_12b[maxHandles=%d mlxAct=%.0f->%.0fMiB e2b_to_12b=%@]",
+                    maxH, Double(mlxActQwen) / 1_048_576.0, Double(mlxAct12B) / 1_048_576.0, e2b12bNote
+                ))
+            }
         }
-        print("describe_check: pin_N_vs_N2=ok stale_preserve=ok off_default=ok cancel_load_keeps_weights=ok control_no_cancel=ok warm_badge=ok undo_clears_still=ok deinit_worker=ok e2b_route=ok late_cancel_idle=ok unload_blocks_e2b_reopen=ok queued_loading_to_describing=ok click_away_status=ok live=\(liveDescribeNote)")
+        let liveDescribeNote = liveDescribeParts.isEmpty ? "skipped (no --qwen4-weights or --gemma4-12b-weights)" : liveDescribeParts.joined(separator: " ; ")
+        print("describe_check: pin_N_vs_N2=ok stale_preserve=ok off_default=ok cancel_load_keeps_weights=ok control_no_cancel=ok warm_badge=ok undo_clears_still=ok deinit_worker=ok e2b_route=ok late_cancel_idle=ok unload_blocks_e2b_reopen=ok queued_loading_to_describing=ok click_away_status=ok held_A_B_A=ok folder_change_while_loading=ok validate_dir=ok live=\(liveDescribeNote)")
     }
 
     // --- Phase M: LiftFeat Step 2 — In-Region Motion Carry (zero parity, composable missed-tick

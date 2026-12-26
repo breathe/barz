@@ -44,8 +44,15 @@ fn measured(model: &str, weights: Weights, against: Against) -> Option<Measured>
     let texts = reference(&barz_testing::data_path(against.reference));
     let source = barz_testing::data_path(against.weights);
     let tokenizer = Tokenizer::from_hf_json(&std::fs::read(source.join("tokenizer.json")).unwrap()).unwrap();
+    let model_dir = barz_testing::data_path(model);
+    let render_options = barz_gen::models::gemma4::RenderOptions::from_dir(&model_dir)
+        .unwrap_or_else(|e| panic!("{model}: RenderOptions::from_dir failed: {e}"));
+    assert!(
+        !render_options.close_empty_thought,
+        "{model}: E2B chat_template.jinja must keep close_empty_thought = false"
+    );
     let mut lm = Gemma4Mlx::load(
-        &barz_testing::data_path(model),
+        &model_dir,
         Options {
             device: Device::Gpu,
             weights,

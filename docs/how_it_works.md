@@ -953,8 +953,10 @@ with uploads or buffer recycling. It discovers local DINOv3 ViT-S/16 weights (`-
 and optional local Gemma 4 E2B MLX 4-bit chat weights (`--chat-weights`,
 `BARZ_GEMMA4_MLX_QAT`, `BARZ_GEMMA4_MLX`, saved folder or
 `~/Library/Application Support/BarzMirror/gemma-4-e2b-it-mlx-4bit`), plus optional local
-Qwen4 35B-A3B HF weights (`--qwen4-weights`, `BARZ_QWEN4_HF`, saved folder or
-`~/Library/Application Support/BarzMirror/qwen4-35b-a3b`). A collapsible right-hand
+click-describer weights for Qwen4 35B-A3B HF (`--qwen4-weights`, `BARZ_QWEN4_HF`, saved
+folder or `~/Library/Application Support/BarzMirror/qwen4-35b-a3b`) and Gemma 4 12B 8-bit MLX
+(`--gemma4-12b-weights`, `BARZ_GEMMA4_12B_MLX_8BIT`, saved folder or
+`~/Library/Application Support/BarzMirror/gemma-4-12b-it-mlx-8bit`). A collapsible right-hand
 **Chat** side panel (collapsed by default, zero extra work or memory while closed) loads E2B
 lazily on its own `DedicatedWorkerThread` (`org.barz.mirror.chat`) on the first Send, sends
 image-free text plus the applied `VisualProgram` snapshot, enforces strictly one in-flight
@@ -967,18 +969,29 @@ bump never hides its reply), and offers **New Chat** (unconditionally cancelling
 in-flight request and invalidating older callbacks) and **Unload** alongside the applied
 status line, Undo, and Reset. Inside the same panel (and via a direct **"What's this?"**
 button on the toolbar whenever a click still is pinned), an opt-in click describer starts
-**Off** by default, states **`Qwen4 (~22 GB)`** upfront before anything loads, lazily loads
-Qwen4 4-bit on its own `DedicatedWorkerThread` (`org.barz.mirror.describe`) only on the first
-description request, draws the green crosshair onto the unmirrored pinned source still (so text
-on objects remains readable; directional words like `"left"`/`"right"` in the model's answer
-follow the unmirrored source frame, opposite the mirrored preview), prints Qwen4's exact
-verbatim answer labelled **`Qwen4 4-bit`**, lets ordinary control turns run without cancelling
-an in-flight load/description, keeps loaded weights resident if only a request is cancelled,
-and drops the weights and clears MLX's cache on explicit **Unload**, switching to **Off**, or
-window close (`stop()`/`deinit`). E2B's zero-argument `describe_click` tool routes typed visual
-questions about the active click directly to `describeWorker` with the user's verbatim text and
-submit-time `click_id` (refusing mixed turns and recording a fixed short tool result in E2B's
-history with zero orphan calls and no Qwen4 text). `MirrorRenderer` also tracks offscreen GPU completion gaps (`presentedGapMsStats` via `MTLCommandBuffer.gpuEndTime` offscreen, and `CAMetalDrawable` presented handlers on-screen) separately from CPU draw-start intervals. It shows an onboarding screen with Meta's DINOv3 License acknowledgement ("Built with DINO")
+**Off** by default and chooses between two concrete models behind one `MirrorDescriber` enum
+(`describe.rs`, no general backend trait): **`Gemma 4 12B (~12 GB)`** (`gemma4_unified`,
+stored 8-bit MLX, `280` soft vision tokens, plain-span `gemma4::prompt_with_options` +
+`expand_images` so literal control/media tokens in user questions cannot forge extra images
+or roles, and single-pass atomic vision prefill) and **`Qwen4 (~22 GB)`** (`qwen4_moe`, 4-bit
+MLX, `256` vision tokens). Each folder is validated against `config.json` (`model_type` and
+stored quantization, `barz_mirror_describe_validate_dir`) before any MLX weights allocate.
+At most one describer model is loaded at a time on `DedicatedWorkerThread`
+(`org.barz.mirror.describe`), keyed by `(model, weights_dir)`: switching models or changing
+the active model's folder closes the old handle and clears MLX's cache before opening the new
+one (showing `"Waiting for <old> to finish and close…"` if a prior load is still running).
+It loads lazily only on the first description request, draws the green crosshair onto the
+unmirrored pinned source still (so text on objects remains readable; directional words like
+`"left"`/`"right"` in the model's answer follow the unmirrored source frame, opposite the
+mirrored preview), prints the chosen model's exact verbatim answer labelled **`Gemma 4 12B
+8-bit`** or **`Qwen4 4-bit`**, lets ordinary control turns run without cancelling an
+in-flight load/description, keeps loaded weights resident if only a request is cancelled, and
+drops the weights and clears MLX's cache on explicit **Unload**, switching models or to
+**Off**, folder change, or window close (`stop()`/`deinit`). E2B's zero-argument
+`describe_click` tool routes typed visual questions about the active click directly to
+`describeWorker` with the user's verbatim text and submit-time `click_id` (refusing mixed
+turns and recording a fixed short tool result in E2B's history with zero orphan calls and no
+describer text). `MirrorRenderer` also tracks offscreen GPU completion gaps (`presentedGapMsStats` via `MTLCommandBuffer.gpuEndTime` offscreen, and `CAMetalDrawable` presented handlers on-screen) separately from CPU draw-start intervals. It shows an onboarding screen with Meta's DINOv3 License acknowledgement ("Built with DINO")
 when missing, requests camera permission only after weights load, records nothing, and
 displays display Hz, model ms/img, overlay age, memory and "Built with DINO" in the HUD.
 Because this is a local demo linking Nix's `libmlxc.dylib`/`libmlx.dylib` (where `libmlx`
@@ -1005,10 +1018,14 @@ concurrently with bound detail draws), click-describer checks (overlay `N` vs ca
 latest `N+2` exact RGB pinning, stale refusal preserving prior still, Off default, cancel during
 first load keeping loaded weights while ordinary control edits do not cancel it, verbatim
 attributed answers, click-changing Undo clearing the pinned still, `deinit` from
-`describeWorker`, E2B `describe_click` verbatim routing and stale-click rejection, and when
-`--qwen4-weights` is passed: live warm-file-cache load, cold/warm answer, offscreen GPU
-completion gaps under 60 Hz offscreen draws + 30 Hz DINOv3, and Unload memory reclamation + post-`clear_cache()`
-DINOv3 recovery), LiftFeat motion-carry checks (zero-carry bit parity, composable missed-tick
+`describeWorker`, E2B `describe_click` verbatim routing and stale-click rejection, held
+`A → B → A` mid-load switching and same-kind folder changes while loading, pre-allocation
+weights-folder validation, and when `--qwen4-weights` and/or `--gemma4-12b-weights` are
+passed: live load, first/warm answer, offscreen GPU completion gaps under 60 Hz offscreen
+draws + 30 Hz DINOv3, Unload memory reclamation + post-`clear_cache()` DINOv3 recovery, live
+Qwen4 → Gemma 4 12B switching proving `max_simultaneous_handles == 1` and non-overlapping MLX
+active memory, live E2B `describe_click` handoff to 12B, plus `--click-eval-manifest` to
+benchmark frozen click sets through the real `vImage` pinned-still path), LiftFeat motion-carry checks (zero-carry bit parity, composable missed-tick
 `10 → 11 → 12` carry + repeated-draw suppression + reset-while-published non-replay + stale
 rejection + discontinuity skip across a `300 ms` gap, 30 Hz vs 60 Hz identical carry distance, narrow translating patch with 1-frame-lagged
 overlay + Detail resampling at the carried position, independent Motion `0 → on` reset while

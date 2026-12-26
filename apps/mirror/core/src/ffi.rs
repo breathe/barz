@@ -58,6 +58,7 @@ pub const BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK: u32 = 4;
 
 pub const BARZ_MIRROR_DESCRIBE_MODEL_OFF: u32 = 0;
 pub const BARZ_MIRROR_DESCRIBE_MODEL_QWEN4_4BIT: u32 = 1;
+pub const BARZ_MIRROR_DESCRIBE_MODEL_GEMMA4_12B_8BIT: u32 = 2;
 
 pub const BARZ_MIRROR_DESCRIBE_OK: i32 = 0;
 pub const BARZ_MIRROR_DESCRIBE_CANCELLED: i32 = 1;
@@ -1624,8 +1625,9 @@ pub unsafe extern "C" fn barz_mirror_get_pinned_still(
     .unwrap_or(false)
 }
 
-/// Opens a click describer model (`BARZ_MIRROR_DESCRIBE_MODEL_QWEN4_4BIT`) from `weights_dir`
-/// on its own dedicated OS thread.
+/// Opens a click describer model (`BARZ_MIRROR_DESCRIBE_MODEL_QWEN4_4BIT` or
+/// `BARZ_MIRROR_DESCRIBE_MODEL_GEMMA4_12B_8BIT`) from `weights_dir` on its own dedicated OS
+/// thread. Validates `config.json` model type and stored quantization before allocating weights.
 ///
 /// # Safety
 /// `weights_dir` is a NUL-terminated UTF-8 path; `err_buf` may be NULL or writable for `err_cap`.
@@ -1647,22 +1649,17 @@ pub unsafe extern "C" fn barz_mirror_describe_open(
         };
         #[cfg(target_os = "macos")]
         {
-            match DescribeModelKind::from_u32(model_kind) {
-                Some(DescribeModelKind::Qwen4Mlx4Bit) => {
-                    match MirrorDescriber::open_qwen4(std::path::Path::new(path)) {
-                        Ok(describer) => Box::into_raw(Box::new(BarzMirrorDescribe { describer })),
-                        Err(e) => {
-                            write_error(err_buf, err_cap, &e);
-                            ptr::null_mut()
-                        }
-                    }
+            let res = match DescribeModelKind::from_u32(model_kind) {
+                Some(DescribeModelKind::Qwen4Mlx4Bit) => MirrorDescriber::open_qwen4(std::path::Path::new(path)),
+                Some(DescribeModelKind::Gemma412BMlx8Bit) => {
+                    MirrorDescriber::open_gemma4_12b(std::path::Path::new(path))
                 }
-                Some(DescribeModelKind::Off) | None => {
-                    write_error(
-                        err_buf,
-                        err_cap,
-                        &format!("unsupported describer model kind {model_kind}"),
-                    );
+                Some(DescribeModelKind::Off) | None => Err(format!("unsupported describer model kind {model_kind}")),
+            };
+            match res {
+                Ok(describer) => Box::into_raw(Box::new(BarzMirrorDescribe { describer })),
+                Err(e) => {
+                    write_error(err_buf, err_cap, &e);
                     ptr::null_mut()
                 }
             }
@@ -1678,6 +1675,74 @@ pub unsafe extern "C" fn barz_mirror_describe_open(
         write_error(err_buf, err_cap, "panic in barz_mirror_describe_open");
         ptr::null_mut()
     })
+}
+
+/// Validates that `weights_dir` holds the expected model type, stored quantization, and required
+/// files for `model_kind` without loading any MLX weights.
+///
+/// # Safety
+/// `weights_dir` is a NUL-terminated UTF-8 path; `err_buf` may be NULL or writable for `err_cap`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_describe_validate_dir(
+    model_kind: u32,
+    weights_dir: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if weights_dir.is_null() {
+            write_error(err_buf, err_cap, "weights_dir is null");
+            return false;
+        }
+        let Ok(path) = (unsafe { CStr::from_ptr(weights_dir) }).to_str() else {
+            write_error(err_buf, err_cap, "weights_dir is not valid UTF-8");
+            return false;
+        };
+        let Some(kind) = DescribeModelKind::from_u32(model_kind) else {
+            write_error(
+                err_buf,
+                err_cap,
+                &format!("unsupported describer model kind {model_kind}"),
+            );
+            return false;
+        };
+        match crate::describe::validate_weights_dir(kind, std::path::Path::new(path)) {
+            Ok(()) => {
+                write_error(err_buf, err_cap, "");
+                true
+            }
+            Err(e) => {
+                write_error(err_buf, err_cap, &e);
+                false
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic in barz_mirror_describe_validate_dir");
+        false
+    })
+}
+
+/// Reports `(current_live_handles, max_simultaneous_live_handles)` across all `BarzMirrorDescribe`
+/// handles in this process. When `reset_max` is true, resets the max to the current live count.
+///
+/// # Safety
+/// Output pointers may be NULL or valid writable pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_mirror_describe_live_handle_stats(
+    out_live: *mut usize,
+    out_max: *mut usize,
+    reset_max: bool,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let (live, max) = crate::describe::live_describer_handle_stats(reset_max);
+        if !out_live.is_null() {
+            unsafe { *out_live = live };
+        }
+        if !out_max.is_null() {
+            unsafe { *out_max = max };
+        }
+    }));
 }
 
 /// Closes a describer handle, dropping every MLX array and clearing MLX's buffer cache.
@@ -1713,6 +1778,101 @@ pub unsafe extern "C" fn barz_mirror_describe_set_prefill_chunk(
     }));
 }
 
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn describe_click_impl(
+    describer: *mut BarzMirrorDescribe,
+    cancel: *const BarzMirrorChatCancel,
+    request_id: u64,
+    still_rgb: *const u8,
+    width: usize,
+    height: usize,
+    u: f32,
+    v: f32,
+    question: *const c_char,
+    use_system_prompt: bool,
+    max_answer_tokens: u32,
+    out_result: *mut BarzMirrorDescribeResult,
+    answer_buf: *mut c_char,
+    answer_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    let Some(d) = (unsafe { describer.as_mut() }) else {
+        write_error(err_buf, err_cap, "describer handle is null");
+        return BARZ_MIRROR_DESCRIBE_ERROR;
+    };
+    let Some(cancel_ref) = (unsafe { cancel.as_ref() }) else {
+        write_error(err_buf, err_cap, "cancel handle is null");
+        return BARZ_MIRROR_DESCRIBE_ERROR;
+    };
+    if still_rgb.is_null() {
+        write_error(err_buf, err_cap, "still_rgb is null");
+        return BARZ_MIRROR_DESCRIBE_ERROR;
+    }
+    let Some(len) = width.checked_mul(height).and_then(|n| n.checked_mul(3)) else {
+        write_error(err_buf, err_cap, "image size overflow");
+        return BARZ_MIRROR_DESCRIBE_ERROR;
+    };
+    let rgb = unsafe { std::slice::from_raw_parts(still_rgb, len) };
+    let q_str = if question.is_null() {
+        ""
+    } else {
+        match (unsafe { CStr::from_ptr(question) }).to_str() {
+            Ok(s) => s,
+            Err(_) => {
+                write_error(err_buf, err_cap, "question is not valid UTF-8");
+                return BARZ_MIRROR_DESCRIBE_ERROR;
+            }
+        }
+    };
+    let max_toks = if max_answer_tokens == 0 {
+        crate::describe::DESCRIBE_MAX_ANSWER_TOKENS
+    } else {
+        max_answer_tokens as usize
+    };
+    match d.describer.describe_click(
+        request_id,
+        rgb,
+        width,
+        height,
+        u,
+        v,
+        q_str,
+        use_system_prompt,
+        max_toks,
+        &cancel_ref.cancelled_up_to,
+    ) {
+        Ok(out) => {
+            if !out_result.is_null() {
+                unsafe {
+                    out_result.write(BarzMirrorDescribeResult {
+                        model_kind: out.model as u32,
+                        truncated: out.truncated,
+                        vision_ms: out.vision_ms,
+                        prefill_ms: out.prefill_ms,
+                        decode_ms: out.decode_ms,
+                        total_ms: out.total_ms,
+                        image_tokens: out.image_tokens as u32,
+                        answer_tokens: out.answer_tokens as u32,
+                    });
+                }
+            }
+            write_error(answer_buf, answer_cap, &out.answer);
+            BARZ_MIRROR_DESCRIBE_OK
+        }
+        Err(DescribeError::Cancelled) => BARZ_MIRROR_DESCRIBE_CANCELLED,
+        Err(DescribeError::QuestionTooLong(msg)) => {
+            write_error(err_buf, err_cap, &msg);
+            BARZ_MIRROR_DESCRIBE_QUESTION_TOO_LONG
+        }
+        Err(e) => {
+            write_error(err_buf, err_cap, &e.to_string());
+            BARZ_MIRROR_DESCRIBE_ERROR
+        }
+    }
+}
+
 /// Runs one stateless click-grounded description on `still_rgb` (`width × height`) marked at
 /// unmirrored source coordinates `(u, v)`, forwarding `question` verbatim (or the default
 /// "What's this?" question when NULL/empty).
@@ -1742,78 +1902,25 @@ pub unsafe extern "C" fn barz_mirror_describe_click(
     catch_unwind(AssertUnwindSafe(|| {
         #[cfg(target_os = "macos")]
         {
-            let Some(d) = (unsafe { describer.as_mut() }) else {
-                write_error(err_buf, err_cap, "describer handle is null");
-                return BARZ_MIRROR_DESCRIBE_ERROR;
-            };
-            let Some(cancel_ref) = (unsafe { cancel.as_ref() }) else {
-                write_error(err_buf, err_cap, "cancel handle is null");
-                return BARZ_MIRROR_DESCRIBE_ERROR;
-            };
-            if still_rgb.is_null() {
-                write_error(err_buf, err_cap, "still_rgb is null");
-                return BARZ_MIRROR_DESCRIBE_ERROR;
-            }
-            let Some(len) = width.checked_mul(height).and_then(|n| n.checked_mul(3)) else {
-                write_error(err_buf, err_cap, "image size overflow");
-                return BARZ_MIRROR_DESCRIBE_ERROR;
-            };
-            let rgb = unsafe { std::slice::from_raw_parts(still_rgb, len) };
-            let q_str = if question.is_null() {
-                ""
-            } else {
-                match (unsafe { CStr::from_ptr(question) }).to_str() {
-                    Ok(s) => s,
-                    Err(_) => {
-                        write_error(err_buf, err_cap, "question is not valid UTF-8");
-                        return BARZ_MIRROR_DESCRIBE_ERROR;
-                    }
-                }
-            };
-            let max_toks = if max_answer_tokens == 0 {
-                crate::describe::DESCRIBE_MAX_ANSWER_TOKENS
-            } else {
-                max_answer_tokens as usize
-            };
-            match d.describer.describe_click(
-                request_id,
-                rgb,
-                width,
-                height,
-                u,
-                v,
-                q_str,
-                true,
-                max_toks,
-                &cancel_ref.cancelled_up_to,
-            ) {
-                Ok(out) => {
-                    if !out_result.is_null() {
-                        unsafe {
-                            out_result.write(BarzMirrorDescribeResult {
-                                model_kind: out.model as u32,
-                                truncated: out.truncated,
-                                vision_ms: out.vision_ms,
-                                prefill_ms: out.prefill_ms,
-                                decode_ms: out.decode_ms,
-                                total_ms: out.total_ms,
-                                image_tokens: out.image_tokens as u32,
-                                answer_tokens: out.answer_tokens as u32,
-                            });
-                        }
-                    }
-                    write_error(answer_buf, answer_cap, &out.answer);
-                    BARZ_MIRROR_DESCRIBE_OK
-                }
-                Err(DescribeError::Cancelled) => BARZ_MIRROR_DESCRIBE_CANCELLED,
-                Err(DescribeError::QuestionTooLong(msg)) => {
-                    write_error(err_buf, err_cap, &msg);
-                    BARZ_MIRROR_DESCRIBE_QUESTION_TOO_LONG
-                }
-                Err(e) => {
-                    write_error(err_buf, err_cap, &e.to_string());
-                    BARZ_MIRROR_DESCRIBE_ERROR
-                }
+            unsafe {
+                describe_click_impl(
+                    describer,
+                    cancel,
+                    request_id,
+                    still_rgb,
+                    width,
+                    height,
+                    u,
+                    v,
+                    question,
+                    true,
+                    max_answer_tokens,
+                    out_result,
+                    answer_buf,
+                    answer_cap,
+                    err_buf,
+                    err_cap,
+                )
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -1839,6 +1946,84 @@ pub unsafe extern "C" fn barz_mirror_describe_click(
     }))
     .unwrap_or_else(|_| {
         write_error(err_buf, err_cap, "panic in barz_mirror_describe_click");
+        BARZ_MIRROR_DESCRIBE_ERROR
+    })
+}
+
+/// Evaluation entry point matching [`barz_mirror_describe_click`] with explicit
+/// `use_system_prompt` control (used by self-test click-QA benchmarks that supply their own
+/// frozen prompt without an extra system message).
+///
+/// # Safety
+/// Same safety preconditions as [`barz_mirror_describe_click`].
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn barz_mirror_describe_click_eval(
+    describer: *mut BarzMirrorDescribe,
+    cancel: *const BarzMirrorChatCancel,
+    request_id: u64,
+    still_rgb: *const u8,
+    width: usize,
+    height: usize,
+    u: f32,
+    v: f32,
+    question: *const c_char,
+    use_system_prompt: bool,
+    max_answer_tokens: u32,
+    out_result: *mut BarzMirrorDescribeResult,
+    answer_buf: *mut c_char,
+    answer_cap: usize,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe {
+                describe_click_impl(
+                    describer,
+                    cancel,
+                    request_id,
+                    still_rgb,
+                    width,
+                    height,
+                    u,
+                    v,
+                    question,
+                    use_system_prompt,
+                    max_answer_tokens,
+                    out_result,
+                    answer_buf,
+                    answer_cap,
+                    err_buf,
+                    err_cap,
+                )
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (
+                describer,
+                cancel,
+                request_id,
+                still_rgb,
+                width,
+                height,
+                u,
+                v,
+                question,
+                use_system_prompt,
+                max_answer_tokens,
+                out_result,
+                answer_buf,
+                answer_cap,
+            );
+            write_error(err_buf, err_cap, "BarzMirror describer requires MLX on macOS");
+            BARZ_MIRROR_DESCRIBE_ERROR
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_error(err_buf, err_cap, "panic in barz_mirror_describe_click_eval");
         BARZ_MIRROR_DESCRIBE_ERROR
     })
 }
@@ -2446,6 +2631,15 @@ mod tests {
             assert!(
                 barz_mirror_describe_open(BARZ_MIRROR_DESCRIBE_MODEL_OFF, ptr::null(), ptr::null_mut(), 0).is_null()
             );
+            assert!(!barz_mirror_describe_validate_dir(
+                BARZ_MIRROR_DESCRIBE_MODEL_GEMMA4_12B_8BIT,
+                ptr::null(),
+                ptr::null_mut(),
+                0
+            ));
+            let mut live_handles = 99usize;
+            let mut max_handles = 99usize;
+            barz_mirror_describe_live_handle_stats(&mut live_handles, &mut max_handles, false);
             barz_mirror_describe_set_prefill_chunk(ptr::null_mut(), 0);
             barz_mirror_describe_close(ptr::null_mut());
             assert_eq!(
@@ -2459,6 +2653,27 @@ mod tests {
                     0.5,
                     0.5,
                     ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    0
+                ),
+                BARZ_MIRROR_DESCRIBE_ERROR
+            );
+            assert_eq!(
+                barz_mirror_describe_click_eval(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    1,
+                    ptr::null(),
+                    0,
+                    0,
+                    0.5,
+                    0.5,
+                    ptr::null(),
+                    false,
                     0,
                     ptr::null_mut(),
                     ptr::null_mut(),

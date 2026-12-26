@@ -73,6 +73,7 @@ enum {
 enum {
     BARZ_MIRROR_DESCRIBE_MODEL_OFF = 0,
     BARZ_MIRROR_DESCRIBE_MODEL_QWEN4_4BIT = 1,
+    BARZ_MIRROR_DESCRIBE_MODEL_GEMMA4_12B_8BIT = 2,
 };
 
 // Result status codes for barz_mirror_describe_click.
@@ -320,13 +321,31 @@ bool barz_mirror_get_pinned_still(
 
 // --- Dedicated click describer worker (BarzMirrorDescribe*, single OS thread) ---
 
-// Opens a click describer model (BARZ_MIRROR_DESCRIBE_MODEL_QWEN4_4BIT) from `weights_dir` on
-// its own dedicated OS thread. Returns NULL on failure.
+// Opens a click describer model (BARZ_MIRROR_DESCRIBE_MODEL_QWEN4_4BIT or
+// BARZ_MIRROR_DESCRIBE_MODEL_GEMMA4_12B_8BIT) from `weights_dir` on its own dedicated OS
+// thread, validating config.json model_type and quantization before allocating weights.
+// Returns NULL on failure.
 BarzMirrorDescribe *barz_mirror_describe_open(
     uint32_t model_kind,
     const char *weights_dir,
     char *err_buf,
     size_t err_cap
+);
+
+// Validates that `weights_dir` matches `model_kind` (model_type, quantization, required files)
+// without loading any MLX weights.
+bool barz_mirror_describe_validate_dir(
+    uint32_t model_kind,
+    const char *weights_dir,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Reports current and maximum simultaneous live BarzMirrorDescribe handles in this process.
+void barz_mirror_describe_live_handle_stats(
+    size_t *out_live,
+    size_t *out_max,
+    bool reset_max
 );
 
 // Closes a describer handle, dropping every MLX array and clearing MLX's buffer cache.
@@ -351,6 +370,27 @@ int32_t barz_mirror_describe_click(
     float u,
     float v,
     const char *question,
+    uint32_t max_answer_tokens,
+    BarzMirrorDescribeResult *out_result,
+    char *answer_buf,
+    size_t answer_cap,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Evaluation entry point matching barz_mirror_describe_click with explicit `use_system_prompt`
+// control (used by self-test click-QA benchmarks with a frozen prompt).
+int32_t barz_mirror_describe_click_eval(
+    BarzMirrorDescribe *describer,
+    const BarzMirrorChatCancel *cancel,
+    uint64_t request_id,
+    const uint8_t *still_rgb,
+    size_t width,
+    size_t height,
+    float u,
+    float v,
+    const char *question,
+    bool use_system_prompt,
     uint32_t max_answer_tokens,
     BarzMirrorDescribeResult *out_result,
     char *answer_buf,
