@@ -263,6 +263,51 @@ final class SelfTest {
             let minPx = unrelated.rgb.min(), let maxPx = unrelated.rgb.max(), maxPx - minPx > 100
         else { return "moving helper: unrelatedPatternImage lacks contrast" }
 
+        // Case 6: Strict `parseFirstTrackBox` rejects missing/empty boxes, missing `found`,
+        // invalid `by`, or missing/non-finite corners instead of silently returning `found=false`.
+        let malformedEvents: [(String, BarzEvent)] = [
+            ("missing-boxes", syntheticEvent(seq: 10, name: "track_frame", fields: ["keypoints": 0])),
+            ("empty-boxes", syntheticEvent(seq: 11, name: "track_frame", fields: ["boxes": []])),
+            ("missing-found", syntheticEvent(seq: 12, name: "track_frame", fields: ["boxes": [["label": "cup"]]])),
+            (
+                "bad-by",
+                syntheticEvent(
+                    seq: 13, name: "track_frame",
+                    fields: ["boxes": [["label": "cup", "found": true, "by": "other", "corners": corners]]])
+            ),
+            (
+                "short-corners",
+                syntheticEvent(
+                    seq: 14, name: "track_frame",
+                    fields: ["boxes": [["label": "cup", "found": true, "by": "own", "corners": [[0.1, 0.1], [0.2, 0.2]]]]])
+            ),
+            (
+                "non-finite-corner",
+                BarzEvent(
+                    seq: 15, ms: 500, name: "track_frame",
+                    fields: [
+                        "boxes": [
+                            [
+                                "label": "cup", "found": true, "by": "own",
+                                "corners": [[Double.nan, 0.2], [0.5, 0.2], [0.5, 0.6], [0.2, 0.6]],
+                            ]
+                        ]
+                    ],
+                    line: "{}")
+            ),
+        ]
+        for (name, ev) in malformedEvents {
+            if case .ok = Self.parseFirstTrackBox(ev) {
+                return "parseFirstTrackBox \(name): malformed event unexpectedly succeeded"
+            }
+        }
+        guard case .ok(let validMissing) = Self.parseFirstTrackBox(evNone), !validMissing.found else {
+            return "parseFirstTrackBox valid-not-found failed"
+        }
+        guard case .ok(let validOwn) = Self.parseFirstTrackBox(evOwn1), validOwn.found, validOwn.by == "own",
+            validOwn.corners.count == 4
+        else { return "parseFirstTrackBox valid-own failed" }
+
         return nil
     }
 
@@ -331,9 +376,42 @@ final class SelfTest {
         return RGBImage(width: width, height: height, rgb: out)
     }
 
-    private static func firstTrackBox(_ event: BarzEvent?) -> (found: Bool, by: String?, corners: [[Double]]?) {
-        guard let box = (event?.fields["boxes"] as? [[String: Any]])?.first else { return (false, nil, nil) }
-        return (box["found"] as? Bool ?? false, box["by"] as? String, box["corners"] as? [[Double]])
+    struct ParsedTrackBox {
+        let found: Bool
+        let by: String?
+        let corners: [[Double]]
+    }
+
+    enum TrackBoxParseResult {
+        case ok(ParsedTrackBox)
+        case invalid(String)
+    }
+
+    static func parseFirstTrackBox(_ event: BarzEvent?) -> TrackBoxParseResult {
+        guard let event else { return .invalid("missing track_frame event") }
+        guard let boxes = event.fields["boxes"] as? [[String: Any]], let box = boxes.first else {
+            return .invalid("missing or empty boxes in track_frame")
+        }
+        guard let found = box["found"] as? Bool else {
+            return .invalid("missing Bool 'found' in track_frame box")
+        }
+        if !found {
+            return .ok(ParsedTrackBox(found: false, by: nil, corners: []))
+        }
+        guard let by = box["by"] as? String, by == "own" || by == "whole" else {
+            return .invalid("invalid 'by' for found box: \(box["by"] ?? "nil")")
+        }
+        guard let corners = box["corners"] as? [[Double]], corners.count == 4,
+            corners.allSatisfy({ $0.count == 2 && $0[0].isFinite && $0[1].isFinite })
+        else {
+            return .invalid("invalid or non-finite 4x2 corners for found box")
+        }
+        return .ok(ParsedTrackBox(found: true, by: by, corners: corners))
+    }
+
+    static func maxCornerError(_ actual: [[Double]], expected: [[Double]]) -> Double {
+        guard actual.count == 4, expected.count == 4 else { return .infinity }
+        return zip(actual, expected).map { max(abs($0[0] - $1[0]), abs($0[1] - $1[1])) }.max() ?? .infinity
     }
 
     /// Nil if the session did all it should; else what it did not.
@@ -411,6 +489,7 @@ final class SelfTest {
         let dy = ((y0 + y1) * 0.5 < 0.5) ? stepY : -stepY
         let fx = Double(dx) / Double(image.width)
         let fy = Double(dy) / Double(image.height)
+        let expectedOrig: [[Double]] = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
         let expectedShifted: [[Double]] = [[x0 + fx, y0 + fy], [x1 + fx, y0 + fy], [x1 + fx, y1 + fy], [x0 + fx, y1 + fy]]
 
         let moveStart = events.count
@@ -424,43 +503,64 @@ final class SelfTest {
         let moveFrames = since(moveStart, "track_frame")
         guard moveFrames.count == 5 else { return "expected 5 moving-sequence track_frame events, got \(moveFrames.count)" }
 
-        let rShift = Self.firstTrackBox(moveFrames[0])
-        guard rShift.found, rShift.by == "own", let sc = rShift.corners, sc.count == 4 else {
+        let rShift: ParsedTrackBox
+        switch Self.parseFirstTrackBox(moveFrames[0]) {
+        case .ok(let b): rShift = b
+        case .invalid(let e): return "moving shifted: \(e)"
+        }
+        guard rShift.found, rShift.by == "own" else {
             return "moving shifted: expected found by own, got found=\(rShift.found) by=\(rShift.by ?? "nil")"
         }
-        let maxShiftErr = zip(sc, expectedShifted).map { max(abs($0[0] - $1[0]), abs($0[1] - $1[1])) }.max() ?? 1.0
+        let maxShiftErr = Self.maxCornerError(rShift.corners, expected: expectedShifted)
         if maxShiftErr > 0.03 {
             return String(format: "moving shifted: max corner err %.4f > 0.03 (dx=%d dy=%d)", maxShiftErr, dx, dy)
         }
 
-        let rMask = Self.firstTrackBox(moveFrames[1])
+        let rMask: ParsedTrackBox
+        switch Self.parseFirstTrackBox(moveFrames[1]) {
+        case .ok(let b): rMask = b
+        case .invalid(let e): return "moving masked: \(e)"
+        }
         if rMask.found && rMask.by == "own" {
             return "moving masked: unexpectedly matched by own"
         }
         let maskState = rMask.found ? (rMask.by ?? "other") : "none"
 
-        let rBlank = Self.firstTrackBox(moveFrames[2])
+        let rBlank: ParsedTrackBox
+        switch Self.parseFirstTrackBox(moveFrames[2]) {
+        case .ok(let b): rBlank = b
+        case .invalid(let e): return "moving blank: \(e)"
+        }
         if rBlank.found {
             return "moving blank: expected found=false, got by=\(rBlank.by ?? "nil")"
         }
 
-        let rUnrel = Self.firstTrackBox(moveFrames[3])
+        let rUnrel: ParsedTrackBox
+        switch Self.parseFirstTrackBox(moveFrames[3]) {
+        case .ok(let b): rUnrel = b
+        case .invalid(let e): return "moving unrelated: \(e)"
+        }
         if rUnrel.found && rUnrel.by == "own" {
             return "moving unrelated: unexpectedly matched by own"
         }
         let unrelState = rUnrel.found ? (rUnrel.by ?? "other") : "none"
 
-        let rRecov = Self.firstTrackBox(moveFrames[4])
-        guard rRecov.found, rRecov.by == "own", let rc = rRecov.corners?.first else {
+        let rRecov: ParsedTrackBox
+        switch Self.parseFirstTrackBox(moveFrames[4]) {
+        case .ok(let b): rRecov = b
+        case .invalid(let e): return "moving recovered: \(e)"
+        }
+        guard rRecov.found, rRecov.by == "own" else {
             return "moving recovered: expected found by own, got found=\(rRecov.found) by=\(rRecov.by ?? "nil")"
         }
-        if abs(rc[0] - x0) > 0.01 || abs(rc[1] - y0) > 0.01 {
-            return "moving recovered: box drifted to \(rc) from (\(x0), \(y0))"
+        let maxRecovErr = Self.maxCornerError(rRecov.corners, expected: expectedOrig)
+        if maxRecovErr > 0.01 {
+            return String(format: "moving recovered: max corner err %.4f > 0.01", maxRecovErr)
         }
         print(
             String(
-                format: "selftest: moving seq ok (shifted own err=%.4f dx=%d dy=%d, masked=%@, blank=none, unrelated=%@, recovered=own)",
-                maxShiftErr, dx, dy, maskState, unrelState))
+                format: "selftest: moving seq ok (shifted own err=%.4f dx=%d dy=%d, masked=%@, blank=none, synthetic-unrelated=%@, recovered own err=%.4f)",
+                maxShiftErr, dx, dy, maskState, unrelState, maxRecovErr))
 
         let totalFrames = frameCount + 5
         let stopFrom = events.count
