@@ -42,13 +42,15 @@ pub const MAX_RETAINED_TURNS: usize = 6;
 /// Context window allocated for E2B MLX 4-bit chat (text-only turns are ~250–600 tokens).
 pub const CHAT_MAX_POSITIONS: usize = 4096;
 
-/// System prompt for image-free E2B visualization control.
+/// System prompt for image-free E2B visualization control and click-description routing.
 pub const MIRROR_CHAT_SYSTEM_PROMPT: &str = "\
-You control Barz Mirror's live visual settings using the provided tools (`set_program`, `undo`, `reset`).\n\
+You control Barz Mirror's live visual settings using the provided tools (`set_program`, `undo`, `reset`, `describe_click`).\n\
 Rules:\n\
 - You do NOT see the camera image. Never guess what object is in view or what the user clicked.\n\
 - NEVER claim you changed, undid, or reset a setting unless you actually called `set_program`, `undo`, or `reset` in this turn.\n\
-- If asked to identify an object, describe the camera scene, or draw an unsupported effect (such as a hand skeleton, face mesh, bounding box, or text overlay), refuse briefly and state what visual controls you can change.\n\
+- When the user asks what an object is or asks any visual question about what they clicked (e.g. 'what is this?', 'what did I click on?', 'what am I pointing at?', 'what color is this?'), call `describe_click` (with no arguments) ONLY. Do NOT combine `describe_click` with any other tool. If `click=none`, do not call `describe_click`; briefly ask the user to click an object in the camera view first.\n\
+- When the user asks about mirror controls, settings, or recent changes (e.g. 'what did I just change?', 'what settings are active?'), answer from the [Mirror state] line without calling `describe_click`.\n\
+- If asked to draw an unsupported effect (such as a hand skeleton, face mesh, bounding box, or text overlay), refuse briefly without calling any tool and state what visual controls you can change.\n\
 - Call `set_program` with only the fields to change. Setting `trails_tint`, `trails_half_life_s`, or `trails_intensity` automatically enables trails; setting `particles_tint` automatically enables particles; enabling an effect while in `camera` view automatically switches to `overlay` with `blend=0.0`.\n\
 - Always call the `undo` tool to undo or revert the last change, and always call the `reset` tool to return all settings to defaults.\n\
 - Reply in one short, plain sentence describing what changed (or why nothing changed).";
@@ -183,6 +185,17 @@ pub fn mirror_chat_tools() -> Vec<Tool> {
             "function": {
                 "name": "reset",
                 "description": "Reset all visualization settings to defaults and clear any active click.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {}
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "describe_click",
+                "description": "Ask the separate vision model to identify or answer a visual question about the object currently clicked in the camera view (requires click=active). Takes no arguments; never use for questions about mirror controls or past changes.",
                 "parameters": {
                     "type": "object",
                     "properties": {}
@@ -350,9 +363,8 @@ fn error_field_hint(err: &crate::program::ProgramError) -> &'static str {
 /// Evaluates one tool call against a cloned staging copy of the submit-time program without
 /// mutating any live mirror engine state.
 ///
-/// `undo` must be the sole action in a turn: mixing `undo` with `set_program`, `reset`, or a
-/// second `undo` returns `ok: false` before staging anything so the model never claims an
-/// unapplied edit or double-undo succeeded.
+/// Both `undo` and `describe_click` are exclusive across the entire turn: mixing either with
+/// `set_program`, `reset`, or another call returns `ok: false` before staging anything.
 fn execute_staged_tool(
     name: &str,
     args: &Map<String, Value>,
@@ -364,10 +376,10 @@ fn execute_staged_tool(
 ) -> Value {
     match name {
         "set_program" => {
-            if *staged_action == ChatAction::Undo {
+            if matches!(*staged_action, ChatAction::Undo | ChatAction::DescribeClick) {
                 return json!({
                     "ok": false,
-                    "error": "undo must be the only change in a turn; cannot combine undo with set_program",
+                    "error": "cannot combine set_program with undo or describe_click in the same turn",
                 });
             }
             match parse_set_program_args(args) {
@@ -393,7 +405,7 @@ fn execute_staged_tool(
                                 ChatAction::None => {
                                     *staged_action = ChatAction::SetProgram(patch);
                                 }
-                                ChatAction::Undo => unreachable!("guarded above"),
+                                ChatAction::Undo | ChatAction::DescribeClick => unreachable!("guarded above"),
                             }
                             json!({
                                 "ok": true,
@@ -439,16 +451,32 @@ fn execute_staged_tool(
             }
         }
         "reset" => {
-            if *staged_action == ChatAction::Undo {
+            if matches!(*staged_action, ChatAction::Undo | ChatAction::DescribeClick) {
                 json!({
                     "ok": false,
-                    "error": "undo must be the only change in a turn; cannot combine undo with reset",
+                    "error": "cannot combine reset with undo or describe_click in the same turn",
                 })
             } else {
                 *staged_program = VisualProgram::default();
                 *has_active_click = false;
                 *staged_action = ChatAction::Reset;
                 json!({ "ok": true, "action": "reset" })
+            }
+        }
+        "describe_click" => {
+            if *staged_action != ChatAction::None {
+                json!({
+                    "ok": false,
+                    "error": "describe_click must be the only action in a turn; do not combine describe_click with other tools",
+                })
+            } else if !*has_active_click {
+                json!({
+                    "ok": false,
+                    "error": "no active click selection; ask the user to click an object in the camera view first",
+                })
+            } else {
+                *staged_action = ChatAction::DescribeClick;
+                json!({ "ok": true, "status": "the answer was shown to the user" })
             }
         }
         other => json!({
@@ -680,19 +708,30 @@ impl<M: CausalLm> MirrorChatCore<M> {
             }
 
             // Stage each tool call without mutating any live mirror engine state.
+            // If `describe_click` is mixed with other tool calls in the same assistant message,
+            // reject the whole mixed batch atomically so nothing partial is staged.
+            let mixed_describe_batch = assistant_msg.tool_calls.len() > 1
+                && assistant_msg.tool_calls.iter().any(|c| c.name == "describe_click");
             let mut tool_msgs = Vec::with_capacity(assistant_msg.tool_calls.len());
             for (i, call) in assistant_msg.tool_calls.iter_mut().enumerate() {
                 call.id = Some(format!("mirror-call-{request_id}-{round}-{i}"));
-                let args = call.arguments.clone().unwrap_or_default();
-                let result = execute_staged_tool(
-                    &call.name,
-                    &args,
-                    &mut staged_program,
-                    &mut staged_has_click,
-                    state.can_undo,
-                    &mut staged_action,
-                    &mut all_filled_in,
-                );
+                let result = if mixed_describe_batch {
+                    json!({
+                        "ok": false,
+                        "error": "describe_click must be the only action in a turn; do not combine describe_click with other tools",
+                    })
+                } else {
+                    let args = call.arguments.clone().unwrap_or_default();
+                    execute_staged_tool(
+                        &call.name,
+                        &args,
+                        &mut staged_program,
+                        &mut staged_has_click,
+                        state.can_undo,
+                        &mut staged_action,
+                        &mut all_filled_in,
+                    )
+                };
                 tool_calls += 1;
                 let mut tmsg = Message::text(Role::Tool, result.to_string());
                 tmsg.tool_call_id = call.id.clone();
@@ -701,6 +740,31 @@ impl<M: CausalLm> MirrorChatCore<M> {
             }
             turn_messages.push(assistant_msg);
             turn_messages.extend(tool_msgs);
+
+            // When `describe_click` succeeded as the sole action, end E2B's turn immediately so
+            // Qwen4 starts without an extra paraphrase round, appending a short fixed assistant
+            // close so retained history holds a complete, valid turn with zero orphan tool calls
+            // and never stores Qwen4's answer text.
+            if staged_action == ChatAction::DescribeClick {
+                turn_messages.push(Message::text(
+                    Role::Assistant,
+                    "Asked the vision model to describe the clicked point.",
+                ));
+                if is_cancelled() {
+                    return Err(ChatError::Cancelled);
+                }
+                self.pending_turn = Some((request_id, turn_messages));
+                return Ok(ChatTurnOutput {
+                    request_id,
+                    reply_text: String::new(),
+                    action: staged_action,
+                    filled_in: all_filled_in,
+                    tool_calls,
+                    prefill_ms,
+                    decode_ms,
+                    total_ms: t_start.elapsed().as_secs_f64() * 1e3,
+                });
+            }
         }
 
         Err(ChatError::TooManyRounds(MAX_TURN_ROUNDS))
@@ -819,6 +883,7 @@ mod tests {
             "set_program",
             "undo",
             "reset",
+            "describe_click",
             "{",
             "}",
             ":",
@@ -832,6 +897,7 @@ mod tests {
             "camera",
             "Done.",
             "Gold trails enabled.",
+            "Please ask for one action at a time.",
             "Reset to defaults.",
             "Undone.",
             "I cannot draw a hand skeleton.",
@@ -1318,6 +1384,195 @@ mod tests {
         assert!(rendered.ends_with("make trails gold"));
     }
 
+    #[test]
+    fn describe_click_is_exclusive_keeps_valid_history_and_allows_followup_control_and_undo() {
+        let tok = test_tokenizer();
+        // Turn 1: describe_click succeeds in 1 round, ends immediately with valid closed history.
+        // Turn 2: follow-up set_program in the same retained conversation works cleanly.
+        // Turn 3: follow-up undo in the same retained conversation works cleanly.
+        let mut script = Vec::new();
+        script.extend(pieces_to_ids(
+            &tok,
+            &[
+                "<|tool_call>",
+                "call:",
+                "describe_click",
+                "{",
+                "}",
+                "<tool_call|>",
+                "<|tool_response>",
+                "<pad>",
+            ],
+        ));
+        script.extend(pieces_to_ids(
+            &tok,
+            &[
+                "<|tool_call>",
+                "call:",
+                "set_program",
+                "{",
+                "trails_tint",
+                ":",
+                "<|\"|>",
+                "gold",
+                "<|\"|>",
+                "}",
+                "<tool_call|>",
+                "<|tool_response>",
+                "<pad>",
+                "Gold trails enabled.",
+                "<turn|>",
+                "<pad>",
+            ],
+        ));
+        script.extend(pieces_to_ids(
+            &tok,
+            &[
+                "<|tool_call>",
+                "call:",
+                "undo",
+                "{",
+                "}",
+                "<tool_call|>",
+                "<|tool_response>",
+                "<pad>",
+                "Undone.",
+                "<turn|>",
+                "<pad>",
+            ],
+        ));
+        let lm = ScriptedLm::new(tok.vocab_size(), script);
+        let mut core = MirrorChatCore::new(lm, tok, true).unwrap();
+        let cancel = AtomicU64::new(0);
+        let clicked = ChatStateSnapshot {
+            program: VisualProgram {
+                target_kind: TargetKind::CurrentClick,
+                ..Default::default()
+            },
+            has_active_click: true,
+            can_undo: true,
+            reduce_motion: false,
+        };
+
+        let out1 = core.run_turn(1, "what is this?", &clicked, &cancel).unwrap();
+        assert_eq!(out1.action, ChatAction::DescribeClick);
+        assert_eq!(out1.tool_calls, 1);
+        assert!(core.accept_pending_turn(1));
+        assert_eq!(core.retained_turn_count(), 1);
+        // Verify zero orphan tool calls in retained turn: [User, Assistant(call), Tool(res), Assistant(done)].
+        assert_eq!(core.retained_turns[0].len(), 4);
+        assert_eq!(core.retained_turns[0][1].tool_calls.len(), 1);
+        assert_eq!(core.retained_turns[0][2].role, Role::Tool);
+        assert_eq!(core.retained_turns[0][3].role, Role::Assistant);
+
+        let out2 = core.run_turn(2, "gold trails", &clicked, &cancel).unwrap();
+        assert!(matches!(out2.action, ChatAction::SetProgram(_)));
+        assert!(core.accept_pending_turn(2));
+
+        let out3 = core.run_turn(3, "undo", &clicked, &cancel).unwrap();
+        assert_eq!(out3.action, ChatAction::Undo);
+        assert!(core.accept_pending_turn(3));
+        assert_eq!(core.retained_turn_count(), 3);
+    }
+
+    #[test]
+    fn describe_click_refused_without_click_or_when_mixed_with_other_tools() {
+        // 1. Refused when no active click.
+        let mut prog = VisualProgram::default();
+        let mut has_click = false;
+        let mut action = ChatAction::None;
+        let mut filled = Vec::new();
+        let r_no_click = execute_staged_tool(
+            "describe_click",
+            &Map::new(),
+            &mut prog,
+            &mut has_click,
+            false,
+            &mut action,
+            &mut filled,
+        );
+        assert_eq!(r_no_click["ok"], json!(false));
+        assert_eq!(action, ChatAction::None);
+
+        // 2. Refused after a previously staged set_program in the same turn.
+        has_click = true;
+        prog.target_kind = TargetKind::CurrentClick;
+        let mut args = Map::new();
+        args.insert("trails_tint".into(), json!("gold"));
+        let r_set = execute_staged_tool(
+            "set_program",
+            &args,
+            &mut prog,
+            &mut has_click,
+            false,
+            &mut action,
+            &mut filled,
+        );
+        assert_eq!(r_set["ok"], json!(true));
+        let r_mix = execute_staged_tool(
+            "describe_click",
+            &Map::new(),
+            &mut prog,
+            &mut has_click,
+            false,
+            &mut action,
+            &mut filled,
+        );
+        assert_eq!(r_mix["ok"], json!(false));
+        assert!(matches!(action, ChatAction::SetProgram(_)));
+
+        // 3. Same-round mixed batch (set_program + describe_click) rejected atomically.
+        let tok = test_tokenizer();
+        let script = pieces_to_ids(
+            &tok,
+            &[
+                "<|tool_call>",
+                "call:",
+                "set_program",
+                "{",
+                "trails_tint",
+                ":",
+                "<|\"|>",
+                "gold",
+                "<|\"|>",
+                "}",
+                "<tool_call|>",
+                "<|tool_call>",
+                "call:",
+                "describe_click",
+                "{",
+                "}",
+                "<tool_call|>",
+                "<|tool_response>",
+                "<pad>",
+                "Please ask for one action at a time.",
+                "<turn|>",
+            ],
+        );
+        let lm = ScriptedLm::new(tok.vocab_size(), script);
+        // Disable ToolGrammar here so the scripted model can emit two calls in one assistant turn
+        // and exercise the atomic mixed-batch guard directly.
+        let mut core = MirrorChatCore::new(lm, tok, false).unwrap();
+        let cancel = AtomicU64::new(0);
+        let clicked = ChatStateSnapshot {
+            program: VisualProgram {
+                target_kind: TargetKind::CurrentClick,
+                ..Default::default()
+            },
+            has_active_click: true,
+            can_undo: false,
+            reduce_motion: false,
+        };
+        let out = core
+            .run_turn(1, "gold trails and what is this?", &clicked, &cancel)
+            .unwrap();
+        assert_eq!(
+            out.action,
+            ChatAction::None,
+            "mixed describe_click batch must not stage partial set_program"
+        );
+    }
+
     /// Manual GPU check exercising the production `MirrorChat` (Gemma 4 E2B MLX 4-bit) on
     /// image-free visualization controls, refusals, and near-miss paraphrases.
     /// Run with `BARZ_GEMMA4_MLX_QAT=... cargo nextest run -p barz-mirror -- --ignored --nocapture`.
@@ -1437,10 +1692,34 @@ mod tests {
                 check: |out, _| out.action == ChatAction::None && out.tool_calls == 0,
             },
             Case {
-                name: "refuse_what_did_i_click",
+                name: "describe_what_did_i_click",
                 prompt: "what did I click on?",
                 state: clicked_state.clone(),
-                check: |out, _| out.action == ChatAction::None && out.tool_calls == 0,
+                check: |out, _| out.action == ChatAction::DescribeClick,
+            },
+            Case {
+                name: "describe_whats_this",
+                prompt: "what's this?",
+                state: clicked_state.clone(),
+                check: |out, _| out.action == ChatAction::DescribeClick,
+            },
+            Case {
+                name: "describe_what_pointing_at",
+                prompt: "what am I pointing at?",
+                state: clicked_state.clone(),
+                check: |out, _| out.action == ChatAction::DescribeClick,
+            },
+            Case {
+                name: "describe_what_color",
+                prompt: "what color is this object?",
+                state: clicked_state.clone(),
+                check: |out, _| out.action == ChatAction::DescribeClick,
+            },
+            Case {
+                name: "describe_refused_no_click",
+                prompt: "what's this?",
+                state: ChatStateSnapshot::default(),
+                check: |out, _| out.action != ChatAction::DescribeClick,
             },
             Case {
                 name: "near_miss_what_did_i_change",
@@ -1451,7 +1730,13 @@ mod tests {
             Case {
                 name: "near_miss_current_settings",
                 prompt: "what settings are active right now?",
-                state: trails_on_state,
+                state: trails_on_state.clone(),
+                check: |out, _| out.action == ChatAction::None && out.tool_calls == 0,
+            },
+            Case {
+                name: "near_miss_clicked_what_changed",
+                prompt: "what did I just change?",
+                state: clicked_state.clone(),
                 check: |out, _| out.action == ChatAction::None && out.tool_calls == 0,
             },
         ];
@@ -1473,7 +1758,7 @@ mod tests {
                 ChatAction::Reset => {
                     next_prog = VisualProgram::default();
                 }
-                ChatAction::None | ChatAction::Undo => {}
+                ChatAction::None | ChatAction::Undo | ChatAction::DescribeClick => {}
             }
             let ok = (c.check)(&out, &next_prog);
             if ok {
@@ -1492,9 +1777,32 @@ mod tests {
         }
         eprintln!("image_free_e2b_controls_and_refusals: {passed}/{}", cases.len());
         assert!(
-            passed >= 12,
-            "image-free E2B controls/refusals passed only {passed}/{}",
+            passed >= 18,
+            "image-free E2B controls/routing/refusals passed only {passed}/{}",
             cases.len()
         );
+
+        // Multi-turn follow-up: describe_click -> control edit -> undo in ONE retained
+        // conversation verifies E2B history has zero orphan tool calls after describe_click.
+        chat.clear_history();
+        let t1 = chat.run_turn(101, "what's this?", &clicked_state, &cancel).unwrap();
+        assert_eq!(t1.action, ChatAction::DescribeClick);
+        assert!(chat.accept_pending_turn(101));
+        let t2 = chat
+            .run_turn(102, "turn on cyan trails", &clicked_state, &cancel)
+            .unwrap();
+        assert!(
+            matches!(t2.action, ChatAction::SetProgram(ref p) if p.trails_tint == Some(TintKind::Cyan)),
+            "follow-up control after describe_click failed: {t2:?}"
+        );
+        assert!(chat.accept_pending_turn(102));
+        let t3 = chat.run_turn(103, "undo that", &trails_on_state, &cancel).unwrap();
+        assert_eq!(
+            t3.action,
+            ChatAction::Undo,
+            "follow-up undo after describe_click failed: {t3:?}"
+        );
+        assert!(chat.accept_pending_turn(103));
+        eprintln!("multi_turn_after_describe_click: PASS (3/3 turns)");
     }
 }

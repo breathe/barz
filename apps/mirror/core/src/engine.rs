@@ -6,6 +6,7 @@
 //! features even when the worker is 1–3 frames ahead, applying the query immediately to the
 //! newest overlay, while clicks older than the ring are explicitly refused as stale.
 
+use crate::describe::PinnedClickStill;
 use crate::program::{
     ChatAction, CoalesceField, EditOrigin, MAX_UNDO_HISTORY, ProgramError, ProgramUndoEntry, TargetKind, VisualProgram,
     VisualProgramPatch,
@@ -29,6 +30,11 @@ use std::time::{Duration, Instant};
 /// high-water mark, and prevents a late commit from a closed engine from matching a new
 /// engine's request ID.
 static NEXT_CHAT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Process-wide monotonic click ID counter pinned alongside every accepted click still so
+/// describe requests, E2B routing, Clear Click, New Chat, and Undo can verify exact click
+/// identity without ever reusing an ID across clicks or reopened windows.
+static NEXT_CLICK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Bounded GPU feature ring capacity (4 frames × ~1,032 × 384 × 4 B ≈ 6.3 MiB total).
 pub const FEATURE_RING_CAPACITY: usize = 4;
@@ -57,6 +63,12 @@ struct CachedGrid {
     /// Last rendered semantic RGB bytes so `select` / `clear_selection` can immediately return
     /// an updated overlay for the displayed frame without re-running DINOv3.
     rgb: Vec<u8>,
+    /// Bounded unmirrored RGB8 input still at DINOv3 input size (`target_w × target_h`, ~792 KB
+    /// for 16:9), evicted automatically with this 4-frame ring entry (~3.1 MiB total) and
+    /// cloned into `pinned_click_still` ONLY when `select` matches this exact `frame_id`.
+    input_width: usize,
+    input_height: usize,
+    input_rgb: Vec<u8>,
     basis_ready: bool,
     model_ms: f64,
 }
@@ -68,6 +80,7 @@ struct CachedGrid {
 pub struct ChatRequestSnapshot {
     pub request_id: u64,
     pub submit_revision: u64,
+    pub active_click_id: u64,
     pub program: VisualProgram,
     pub has_active_click: bool,
     pub can_undo: bool,
@@ -84,6 +97,8 @@ pub struct MirrorEngine {
     query: Option<Array>,
     selected_patch: Option<(usize, usize)>,
     selected_uv: Option<(f32, f32)>,
+    active_click_id: u64,
+    pinned_click_still: Option<PinnedClickStill>,
     color_ema: EmaBuffer,
     sim_ema: EmaBuffer,
     program: VisualProgram,
@@ -117,6 +132,8 @@ impl MirrorEngine {
             query: None,
             selected_patch: None,
             selected_uv: None,
+            active_click_id: 0,
+            pinned_click_still: None,
             color_ema: EmaBuffer::new(),
             sim_ema: EmaBuffer::new(),
             program: VisualProgram::default(),
@@ -170,6 +187,17 @@ impl MirrorEngine {
         self.query.is_some()
     }
 
+    pub fn active_click_id(&self) -> u64 {
+        self.active_click_id
+    }
+
+    /// Returns the unmirrored source still pinned at the exact clicked frame (`expected_frame_id`),
+    /// if the active click still has one. Cleared on Clear Click, Reset, target-clearing patch,
+    /// or Undo that changes the click; never fabricated from a newer frame.
+    pub fn pinned_click_still(&self) -> Option<&PinnedClickStill> {
+        self.pinned_click_still.as_ref()
+    }
+
     pub fn active_chat_request_id(&self) -> u64 {
         self.active_chat_request_id
     }
@@ -183,6 +211,7 @@ impl MirrorEngine {
         ChatRequestSnapshot {
             request_id: id,
             submit_revision: self.control_revision,
+            active_click_id: self.active_click_id,
             program: self.program.clone(),
             has_active_click: self.query.is_some(),
             can_undo: self.can_undo(),
@@ -235,7 +264,7 @@ impl MirrorEngine {
             });
         }
         let outcome = match action {
-            ChatAction::None => Ok((self.control_revision, None)),
+            ChatAction::None | ChatAction::DescribeClick => Ok((self.control_revision, None)),
             ChatAction::SetProgram(patch) => self.apply_program_patch_at(patch, true, EditOrigin::Chat, now),
             ChatAction::Undo => match self.undo_program() {
                 Ok(Some((rev, ov))) => Ok((rev, ov)),
@@ -265,6 +294,7 @@ impl MirrorEngine {
             query: self.query.clone(),
             selected_patch: self.selected_patch,
             selected_uv: self.selected_uv,
+            click_id: self.active_click_id,
         });
     }
 
@@ -471,6 +501,23 @@ impl MirrorEngine {
             };
 
         let model_ms = t0.elapsed().as_secs_f64() * 1e3;
+        // Retain a bounded unmirrored RGB8 copy at DINOv3 input size (`target_w × target_h`,
+        // ~792 KB for 16:9). On the fast path where the caller already pre-shrunk via vImage,
+        // this is a plain byte copy with zero extra resize cost.
+        let (ring_w, ring_h, ring_rgb) = if width == target_w && height == target_h {
+            (width, height, rgb.to_vec())
+        } else {
+            let shrunk = barz_gen::image::resize(
+                barz_gen::image::Rgb8 {
+                    width,
+                    height,
+                    pixels: rgb,
+                },
+                target_h,
+                target_w,
+            );
+            (target_w, target_h, shrunk)
+        };
         if self.ring.len() == FEATURE_RING_CAPACITY {
             self.ring.pop_front();
         }
@@ -484,6 +531,9 @@ impl MirrorEngine {
             mirrored,
             patches_unit,
             rgb: out_rgb.clone(),
+            input_width: ring_w,
+            input_height: ring_h,
+            input_rgb: ring_rgb,
             basis_ready,
             model_ms,
         });
@@ -545,6 +595,19 @@ impl MirrorEngine {
         let sim_vals = self.encoder.read_f32(&sim)?;
 
         let selected_uv = patch_center_uv(py, px, clicked.height_patches, clicked.width_patches);
+        // Pin the exact clicked frame's unmirrored RGB still (by `expected_frame_id`, NEVER
+        // `latest.frame_id`) together with the exact clamped click UV so "What's this?" marks
+        // the exact pixels shown when the user clicked.
+        let click_id = NEXT_CLICK_ID.fetch_add(1, Ordering::Relaxed);
+        let pinned_still = PinnedClickStill {
+            click_id,
+            frame_id: clicked.frame_id,
+            u: u.clamp(0.0, 1.0),
+            v: v.clamp(0.0, 1.0),
+            width: clicked.input_width,
+            height: clicked.input_height,
+            rgb: clicked.input_rgb.clone(),
+        };
         let latest_frame_id = latest.frame_id;
         let latest_capture_ns = latest.capture_ns;
         let latest_src_width = latest.src_width;
@@ -563,6 +626,8 @@ impl MirrorEngine {
         // Compute normalized UV from the *clicked* grid's dimensions so the fading ring stays
         // accurately positioned and in-bounds even if `latest` has a different grid shape.
         self.selected_uv = Some(selected_uv);
+        self.active_click_id = click_id;
+        self.pinned_click_still = Some(pinned_still);
         // A new query always restarts similarity smoothing and effect history atomically.
         self.sim_ema.clear();
         self.effect_generation = self.effect_generation.wrapping_add(1).max(1);
@@ -609,6 +674,8 @@ impl MirrorEngine {
         self.query = None;
         self.selected_patch = None;
         self.selected_uv = None;
+        self.active_click_id = 0;
+        self.pinned_click_still = None;
         self.sim_ema.clear();
         self.effect_generation = self.effect_generation.wrapping_add(1).max(1);
         self.control_revision = self.control_revision.wrapping_add(1).max(1);
@@ -781,6 +848,10 @@ impl MirrorEngine {
         self.query = next_query;
         self.selected_patch = next_patch;
         self.selected_uv = next_uv;
+        if self.query.is_none() {
+            self.active_click_id = 0;
+            self.pinned_click_still = None;
+        }
         if smoothing_changed {
             self.color_ema.set_enabled(self.program.smoothing);
         }
@@ -819,11 +890,19 @@ impl MirrorEngine {
             next_effect_gen,
         )?;
         let prev = self.undo_stack.pop().expect("checked above");
+        let click_changed = prev.click_id != self.active_click_id || prev.query.is_none();
         self.last_coalesce = None;
         self.program = prev.program;
         self.query = prev.query;
         self.selected_patch = prev.selected_patch;
         self.selected_uv = prev.selected_uv;
+        self.active_click_id = prev.click_id;
+        // Preserve the pinned still across unrelated Undo steps (e.g. undoing Blend or Trails),
+        // but clear it whenever Undo clears or switches the click so "What's this?" never marks
+        // an old point on a newer frame and honestly asks for a fresh click instead.
+        if click_changed {
+            self.pinned_click_still = None;
+        }
         self.color_ema.set_enabled(self.program.smoothing);
         self.sim_ema = candidate_sim_ema;
         self.effect_generation = next_effect_gen;
@@ -854,6 +933,8 @@ impl MirrorEngine {
         self.query = None;
         self.selected_patch = None;
         self.selected_uv = None;
+        self.active_click_id = 0;
+        self.pinned_click_still = None;
         self.color_ema.set_enabled(self.program.smoothing);
         self.sim_ema = candidate_sim_ema;
         self.effect_generation = next_effect_gen;
@@ -1689,6 +1770,105 @@ mod tests {
             .unwrap();
         assert_eq!(rev_e, snap_e.submit_revision + 1);
         assert_eq!(reopened.program().trails_tint, TintKind::Cyan);
+
+        // 13. Pinned click still identity across overlay N, camera N+1, latest N+2, stale refusal
+        //     preserving prior selection, unrelated patch + Undo preserving still, and
+        //     click-changing Undo / Clear / Reset clearing the still.
+        let make_solid = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let mut v = Vec::with_capacity(64 * 64 * 3);
+            for _ in 0..(64 * 64) {
+                v.extend_from_slice(&[r, g, b]);
+            }
+            v
+        };
+        let frame_100 = make_solid(210, 40, 30); // N
+        let frame_101 = make_solid(30, 210, 40); // N+1
+        let frame_102 = make_solid(30, 40, 210); // N+2 (latest)
+        reopened
+            .step(100, 100_000_000, &frame_100, 64, 64, 64, 64, true)
+            .unwrap();
+        reopened
+            .step(101, 133_000_000, &frame_101, 64, 64, 64, 64, true)
+            .unwrap();
+        reopened
+            .step(102, 166_000_000, &frame_102, 64, 64, 64, 64, true)
+            .unwrap();
+        assert!(reopened.pinned_click_still().is_none());
+
+        // Click on displayed overlay N=100 while latest is N+2=102: returned overlay has
+        // frame_id=102, but pinned still MUST be frame 100's exact RGB (red), NOT frame 102!
+        let out_100 = reopened.select(100, 0.25, 0.75).unwrap();
+        match out_100 {
+            SelectOutcome::Applied(ov) => assert_eq!(ov.frame_id, 102),
+            other => panic!("expected Applied for ring frame 100, got {other:?}"),
+        }
+        let still_100 = reopened.pinned_click_still().expect("still pinned").clone();
+        assert_eq!(still_100.frame_id, 100);
+        assert!(still_100.click_id > 0);
+        assert!((still_100.u - 0.25).abs() < 1e-5 && (still_100.v - 0.75).abs() < 1e-5);
+        assert_eq!(
+            &still_100.rgb[0..3],
+            &[210, 40, 30],
+            "must pin frame N=100 pixels, not N+2"
+        );
+
+        // Stale refusal on evicted frame 1 must preserve the prior selection and pinned still.
+        let stale = reopened.select(1, 0.5, 0.5).unwrap();
+        assert!(matches!(
+            stale,
+            SelectOutcome::StaleFrame {
+                requested: 1,
+                current: 102
+            }
+        ));
+        assert_eq!(reopened.pinned_click_still(), Some(&still_100));
+
+        // Unrelated patch (blend) and undoing it must preserve the pinned still and click_id.
+        reopened
+            .apply_program_patch(
+                &VisualProgramPatch {
+                    blend: Some(0.25),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(reopened.pinned_click_still(), Some(&still_100));
+        assert!(reopened.undo_program().unwrap().is_some());
+        assert_eq!(reopened.pinned_click_still(), Some(&still_100));
+
+        // Second click on N+1=101 updates pinned still to green with a higher click_id;
+        // undoing back to the earlier click clears pinned_click_still (never fabricates/re-marks).
+        let out_101 = reopened.select(101, 0.60, 0.40).unwrap();
+        assert!(matches!(out_101, SelectOutcome::Applied(_)));
+        let still_101 = reopened.pinned_click_still().expect("still 101").clone();
+        assert_eq!(still_101.frame_id, 101);
+        assert!(still_101.click_id > still_100.click_id);
+        assert_eq!(&still_101.rgb[0..3], &[30, 210, 40]);
+
+        assert!(reopened.undo_program().unwrap().is_some());
+        assert!(reopened.has_query(), "undo restored click 100's DINOv3 query");
+        assert!(
+            reopened.pinned_click_still().is_none(),
+            "click-changing undo must clear pinned still so describer asks for a fresh click"
+        );
+
+        // Re-click and verify clear_selection and reset_program clear pinned_click_still.
+        assert!(matches!(
+            reopened.select(102, 0.5, 0.5).unwrap(),
+            SelectOutcome::Applied(_)
+        ));
+        assert_eq!(reopened.pinned_click_still().unwrap().frame_id, 102);
+        reopened.clear_selection();
+        assert!(reopened.pinned_click_still().is_none());
+
+        assert!(matches!(
+            reopened.select(102, 0.5, 0.5).unwrap(),
+            SelectOutcome::Applied(_)
+        ));
+        assert!(reopened.pinned_click_still().is_some());
+        reopened.reset_program().unwrap();
+        assert!(reopened.pinned_click_still().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

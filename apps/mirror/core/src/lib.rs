@@ -5,6 +5,7 @@
 //! captures camera frames, owns the 1-slot latest-frame mailbox, and draws.
 
 pub mod chat;
+pub mod describe;
 pub mod detail;
 #[cfg(target_os = "macos")]
 pub mod engine;

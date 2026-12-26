@@ -19,6 +19,7 @@ extern "C" {
 typedef struct BarzMirror BarzMirror;
 typedef struct BarzMirrorChat BarzMirrorChat;
 typedef struct BarzMirrorChatCancel BarzMirrorChatCancel;
+typedef struct BarzMirrorDescribe BarzMirrorDescribe;
 typedef struct BarzMirrorDetail BarzMirrorDetail;
 
 // Result codes for barz_mirror_select.
@@ -65,6 +66,21 @@ enum {
     BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM = 1,
     BARZ_MIRROR_CHAT_ACTION_UNDO = 2,
     BARZ_MIRROR_CHAT_ACTION_RESET = 3,
+    BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK = 4,
+};
+
+// Concrete click-describer model kinds.
+enum {
+    BARZ_MIRROR_DESCRIBE_MODEL_OFF = 0,
+    BARZ_MIRROR_DESCRIBE_MODEL_QWEN4_4BIT = 1,
+};
+
+// Result status codes for barz_mirror_describe_click.
+enum {
+    BARZ_MIRROR_DESCRIBE_OK = 0,
+    BARZ_MIRROR_DESCRIBE_CANCELLED = 1,
+    BARZ_MIRROR_DESCRIBE_QUESTION_TOO_LONG = 2,
+    BARZ_MIRROR_DESCRIBE_ERROR = -1,
 };
 
 // Result status codes for barz_mirror_chat_commit_action.
@@ -132,15 +148,41 @@ typedef struct BarzMirrorProgramPatch {
 } BarzMirrorProgramPatch;
 
 // Snapshot captured on the engine worker when a chat turn begins, pairing its monotonic
-// request_id and submit_revision with the applied image-free program state.
+// request_id, submit_revision, and active_click_id with the applied image-free program state.
 typedef struct BarzMirrorChatSnapshot {
     uint64_t request_id;
     uint64_t submit_revision;
+    uint64_t active_click_id;
     BarzMirrorProgram program;
     bool has_active_click;
     bool can_undo;
     bool reduce_motion;
 } BarzMirrorChatSnapshot;
+
+// Unmirrored RGB8 source still pinned when a click was accepted on `expected_frame_id`.
+// `rgb` borrows the engine's buffer until the next call on `mirror`.
+typedef struct BarzMirrorPinnedStill {
+    uint64_t click_id;
+    uint64_t frame_id;
+    float u;
+    float v;
+    size_t width;
+    size_t height;
+    const uint8_t *rgb;
+    size_t rgb_len;
+} BarzMirrorPinnedStill;
+
+// Timing and metadata returned by barz_mirror_describe_click.
+typedef struct BarzMirrorDescribeResult {
+    uint32_t model_kind;
+    bool truncated;
+    double vision_ms;
+    double prefill_ms;
+    double decode_ms;
+    double total_ms;
+    uint32_t image_tokens;
+    uint32_t answer_tokens;
+} BarzMirrorDescribeResult;
 
 // Validated action staged by one chat turn.
 typedef struct BarzMirrorChatAction {
@@ -265,6 +307,57 @@ int32_t barz_mirror_select(
 // Clears any active click selection and resets similarity smoothing history. If an overlay
 // exists and `out_overlay` is non-NULL, populates it with `has_query = false`.
 bool barz_mirror_clear_selection(BarzMirror *mirror, BarzMirrorOverlay *out_overlay);
+
+// Reads the unmirrored source RGB still pinned when the active click was applied on
+// `expected_frame_id`. Returns false if no click still is currently pinned.
+bool barz_mirror_get_pinned_still(
+    const BarzMirror *mirror,
+    BarzMirrorPinnedStill *out_still
+);
+
+// --- Dedicated click describer worker (BarzMirrorDescribe*, single OS thread) ---
+
+// Opens a click describer model (BARZ_MIRROR_DESCRIBE_MODEL_QWEN4_4BIT) from `weights_dir` on
+// its own dedicated OS thread. Returns NULL on failure.
+BarzMirrorDescribe *barz_mirror_describe_open(
+    uint32_t model_kind,
+    const char *weights_dir,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Closes a describer handle, dropping every MLX array and clearing MLX's buffer cache.
+void barz_mirror_describe_close(BarzMirrorDescribe *describer);
+
+// Sets an optional prefill chunk size in tokens (0 = single-pass full prompt prefill).
+void barz_mirror_describe_set_prefill_chunk(
+    BarzMirrorDescribe *describer,
+    size_t chunk_tokens
+);
+
+// Runs one stateless click-grounded description on `still_rgb` (width x height) marked at
+// unmirrored source coordinates (u, v), forwarding `question` verbatim (or using the default
+// "What's this?" question when NULL/empty).
+int32_t barz_mirror_describe_click(
+    BarzMirrorDescribe *describer,
+    const BarzMirrorChatCancel *cancel,
+    uint64_t request_id,
+    const uint8_t *still_rgb,
+    size_t width,
+    size_t height,
+    float u,
+    float v,
+    const char *question,
+    uint32_t max_answer_tokens,
+    BarzMirrorDescribeResult *out_result,
+    char *answer_buf,
+    size_t answer_cap,
+    char *err_buf,
+    size_t err_cap
+);
+
+// Reports current MLX active and cache memory in bytes (0 on non-macOS).
+void barz_mirror_mlx_memory_bytes(size_t *out_active, size_t *out_cache);
 
 // Clears the locked semantic colour basis (and colour EMA history) so the next non-degenerate
 // frame fits and locks a fresh basis. Also bumps control_revision and effect_generation.

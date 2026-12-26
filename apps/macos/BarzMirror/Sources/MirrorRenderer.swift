@@ -156,12 +156,17 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
     private var _clickTimeNs: UInt64 = 0
     private var _activeDetailEpoch: UInt64 = 0
 
-    // Telemetry: display rate, overlay age at draw start, Metal GPU time, and completed renders.
+    // Telemetry: display draw-start rate, actual presentation / GPU-completion gaps, overlay age
+    // at draw start, Metal GPU draw duration, and completed renders.
     private var lastDrawNs: UInt64 = 0
     let displayFrameMsStats = RollingStats(capacity: 2000)
+    let presentedGapMsStats = RollingStats(capacity: 2000)
     let overlayAgeMsStats = RollingStats(capacity: 2000)
     let gpuDrawMsStats = RollingStats(capacity: 2000)
     let detailSkewMsStats = RollingStats(capacity: 2000)
+    private var _lastPresentedTimeSec: Double = 0
+    private var _maxPresentedGapMs: Double = 0
+    private var _presentedCount: Int = 0
     private var _detailBoundDrawCount: UInt64 = 0
     private var _detailRejectedStaleCount: UInt64 = 0
     private var _submittedDrawCount: UInt64 = 0
@@ -604,14 +609,47 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         return (_submittedDrawCount, _completedRenderCount, _completedByGrid, _renderErrorCount, _lastRenderError)
     }
 
+    func presentedGapStats() -> (median: Double, p95: Double, max: Double, count: Int) {
+        let p = presentedGapMsStats.percentiles()
+        stateLock.lock()
+        let mx = _maxPresentedGapMs
+        let cnt = _presentedCount
+        stateLock.unlock()
+        return (p.median, p.p95, mx, cnt)
+    }
+
+    private func recordPresentedTimestamp(_ tSec: Double) {
+        guard tSec.isFinite && tSec > 0 else { return }
+        stateLock.lock()
+        let prev = _lastPresentedTimeSec
+        if tSec > prev {
+            _lastPresentedTimeSec = tSec
+            if prev > 0 {
+                let gapMs = (tSec - prev) * 1000.0
+                if gapMs > _maxPresentedGapMs {
+                    _maxPresentedGapMs = gapMs
+                }
+                _presentedCount += 1
+                stateLock.unlock()
+                presentedGapMsStats.add(gapMs)
+                return
+            }
+        }
+        stateLock.unlock()
+    }
+
     func resetRenderStats() {
         waitForInFlightDraws()
         displayFrameMsStats.reset()
+        presentedGapMsStats.reset()
         overlayAgeMsStats.reset()
         gpuDrawMsStats.reset()
         detailSkewMsStats.reset()
         lastDrawNs = 0
         stateLock.lock()
+        _lastPresentedTimeSec = 0
+        _maxPresentedGapMs = 0
+        _presentedCount = 0
         _submittedDrawCount = 0
         _completedRenderCount = 0
         _completedByGrid.removeAll()
@@ -1186,7 +1224,12 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
         }
         enc.endEncoding()
 
+        let hasDrawable = (drawable != nil)
         if let drawable = drawable {
+            drawable.addPresentedHandler { [weak self] presented in
+                let ts = presented.presentedTime > 0 ? presented.presentedTime : CACurrentMediaTime()
+                self?.recordPresentedTimestamp(ts)
+            }
             cmd.present(drawable)
         }
         let group = inFlightDraws
@@ -1201,6 +1244,13 @@ final class MirrorRenderer: NSObject, MTKViewDelegate {
             if let self = self {
                 if buffer.status == .completed && buffer.gpuEndTime > buffer.gpuStartTime {
                     self.gpuDrawMsStats.add((buffer.gpuEndTime - buffer.gpuStartTime) * 1000.0)
+                }
+                if !hasDrawable && buffer.status == .completed {
+                    // For offscreen draws (no CAMetalDrawable), track actual GPU completion
+                    // timestamps separately from CPU draw-start intervals to expose GPU queue
+                    // stalls caused by concurrent MLX work.
+                    let ts = buffer.gpuEndTime > 0 ? buffer.gpuEndTime : CACurrentMediaTime()
+                    self.recordPresentedTimestamp(ts)
                 }
                 self.stateLock.lock()
                 if buffer.status == .completed {

@@ -201,6 +201,76 @@ struct MirrorProgramSnapshot: Equatable {
     }
 }
 
+/// Immutable unmirrored RGB8 source still pinned at the exact clicked frame (`expected_frame_id`).
+struct PinnedClickStillSnapshot {
+    let clickId: UInt64
+    let frameId: UInt64
+    let u: Float
+    let v: Float
+    let width: Int
+    let height: Int
+    let rgb: [UInt8]
+}
+
+/// Concrete click-describer model choice (no general backend layer; Commit D adds Gemma 4 12B).
+enum MirrorDescribeModel: UInt32, CaseIterable, Identifiable, Equatable {
+    case off = 0
+    case qwen4Mlx4Bit = 1
+
+    var id: UInt32 { rawValue }
+
+    var pickerLabel: String {
+        switch self {
+        case .off: return "Off"
+        case .qwen4Mlx4Bit: return "Qwen4 (~22 GB)"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .off: return "Off"
+        case .qwen4Mlx4Bit: return "Qwen4 4-bit"
+        }
+    }
+
+    var estimatedMemoryGB: Int {
+        switch self {
+        case .off: return 0
+        case .qwen4Mlx4Bit: return 22
+        }
+    }
+}
+
+/// Honest live status of the single active click-description request (independent of E2B chat).
+enum MirrorDescribeActivity: Equatable {
+    case idle
+    case loadingModel(requestId: UInt64, model: MirrorDescribeModel)
+    case describing(requestId: UInt64, model: MirrorDescribeModel)
+    case cancelling(requestId: UInt64, model: MirrorDescribeModel)
+
+    var isBusy: Bool {
+        self != .idle
+    }
+
+    var isCancelling: Bool {
+        if case .cancelling = self { return true }
+        return false
+    }
+
+    var label: String {
+        switch self {
+        case .idle:
+            return ""
+        case .loadingModel(_, let model):
+            return "Loading \(model.displayName) (~\(model.estimatedMemoryGB) GB)…"
+        case .describing(_, let model):
+            return "Describing with \(model.displayName)…"
+        case .cancelling:
+            return "Cancelling… (discarding result)"
+        }
+    }
+}
+
 /// One entry in the mirror's collapsible chat transcript (UI only; model history lives in Rust).
 struct MirrorChatEntry: Identifiable, Equatable {
     enum Role: Equatable {
@@ -213,12 +283,20 @@ struct MirrorChatEntry: Identifiable, Equatable {
     let role: Role
     let text: String
     let detail: String?
+    let modelBadge: String?
     let appliedRevision: UInt64?
 
-    init(role: Role, text: String, detail: String? = nil, appliedRevision: UInt64? = nil) {
+    init(
+        role: Role,
+        text: String,
+        detail: String? = nil,
+        modelBadge: String? = nil,
+        appliedRevision: UInt64? = nil
+    ) {
         self.role = role
         self.text = text
         self.detail = detail
+        self.modelBadge = modelBadge
         self.appliedRevision = appliedRevision
     }
 }

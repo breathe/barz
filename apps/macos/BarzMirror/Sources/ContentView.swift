@@ -69,6 +69,13 @@ struct ContentView: View {
         )
     }
 
+    private var describeModelBinding: Binding<MirrorDescribeModel> {
+        Binding(
+            get: { controller.describeModel },
+            set: { controller.setDescribeModel($0) }
+        )
+    }
+
     var body: some View {
         ZStack {
             Color(red: 0.06, green: 0.06, blue: 0.07).ignoresSafeArea()
@@ -275,6 +282,97 @@ struct ContentView: View {
             .padding(8)
             .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
 
+            // Click-grounded "What's this?" describer card (Off by default; explicit ~22 GB note).
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("What's this?")
+                        .font(.caption.weight(.semibold))
+                    Spacer()
+                    Picker("Describer", selection: describeModelBinding) {
+                        ForEach(MirrorDescribeModel.allCases) { model in
+                            Text(model.pickerLabel).tag(model)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .controlSize(.small)
+                    .frame(width: 145)
+                }
+
+                HStack(spacing: 6) {
+                    Button("What's this?") {
+                        controller.describeCurrentClick()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                    .disabled(
+                        !controller.hasPinnedClickStill
+                            || controller.describeModel == .off
+                            || controller.describeActivity.isBusy
+                    )
+                    .help(
+                        controller.describeModel == .off
+                            ? "Select Qwen4 (~22 GB) above to enable click description."
+                            : (controller.hasPinnedClickStill
+                                ? "Describe the exact clicked object using the pinned still."
+                                : "Click an object in the camera view first.")
+                    )
+
+                    if controller.describeActivity.isBusy {
+                        Button("Cancel") {
+                            controller.cancelDescribeRequest()
+                        }
+                        .controlSize(.mini)
+                        .disabled(controller.describeActivity.isCancelling)
+                    }
+
+                    if controller.describeModelLoaded {
+                        Button("Unload") {
+                            controller.unloadDescribeModel()
+                        }
+                        .controlSize(.mini)
+                        .help("Drop \(controller.describeLoadedModel.displayName) weights from GPU memory.")
+                    }
+
+                    Spacer()
+                    if controller.describeModel == .off {
+                        Text("Off")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    } else if controller.describeModelLoaded {
+                        Text("\(controller.describeLoadedModel.displayName) loaded")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Text("Loads on first use (~\(controller.describeModel.estimatedMemoryGB) GB)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                if controller.describeModel != .off && controller.describeWeightsPath == nil {
+                    HStack(spacing: 6) {
+                        Text("Qwen4 folder not found.")
+                            .font(.caption2)
+                            .foregroundColor(.orange)
+                        Spacer()
+                        Button("Choose Folder…") {
+                            controller.chooseQwen4WeightsFolder()
+                        }
+                        .controlSize(.mini)
+                    }
+                }
+
+                if let err = controller.describeError {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(8)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
             if controller.chatWeightsPath == nil {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Gemma 4 E2B MLX 4-bit weights not found")
@@ -344,6 +442,17 @@ struct ContentView: View {
                             .padding(.vertical, 4)
                             .id("chat-busy-row")
                         }
+                        if controller.describeActivity.isBusy {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(controller.describeActivity.label)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                            .id("describe-busy-row")
+                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -355,6 +464,11 @@ struct ContentView: View {
                 .onChange(of: controller.chatActivity) { _, act in
                     if act.isBusy {
                         withAnimation { proxy.scrollTo("chat-busy-row", anchor: .bottom) }
+                    }
+                }
+                .onChange(of: controller.describeActivity) { _, act in
+                    if act.isBusy {
+                        withAnimation { proxy.scrollTo("describe-busy-row", anchor: .bottom) }
                     }
                 }
             }
@@ -393,6 +507,12 @@ struct ContentView: View {
 
     private func chatBubble(_ msg: MirrorChatEntry) -> some View {
         VStack(alignment: msg.role == .user ? .trailing : .leading, spacing: 3) {
+            if let badge = msg.modelBadge, !badge.isEmpty {
+                Text(badge)
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 4)
+            }
             Text(msg.text)
                 .font(msg.role == .status ? .caption : .callout)
                 .foregroundColor(msg.role == .status ? .secondary : .primary)
@@ -570,6 +690,20 @@ struct ContentView: View {
             .keyboardShortcut(.escape, modifiers: [])
             .disabled(controller.program.targetKind == .none)
             .controlSize(.small)
+
+            if controller.hasPinnedClickStill {
+                Button("What's this?") {
+                    showChat = true
+                    controller.describeCurrentClick()
+                }
+                .controlSize(.small)
+                .disabled(controller.describeActivity.isBusy)
+                .help(
+                    controller.describeModel == .off
+                        ? "Open Chat panel and choose Qwen4 (~22 GB) to describe the clicked point."
+                        : "Ask \(controller.describeModel.displayName) what is under the clicked point."
+                )
+            }
 
             Button(showChat ? "Hide Chat" : "Chat") {
                 showChat.toggle()

@@ -68,9 +68,9 @@ private func transformPixelBuffer(
     return dst
 }
 
-/// Creates a solid black `kCVPixelFormatType_32BGRA` `CVPixelBuffer` for measuring rendered
-/// trail glow over a fixed dark background (`blend = 0.0`).
-private func makeSolidBlackPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+/// Creates a solid-colour `kCVPixelFormatType_32BGRA` `CVPixelBuffer` for exact frame-pinning
+/// and dark-background tests.
+private func makeSolidColorPixelBuffer(width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) -> CVPixelBuffer? {
     var dstOpt: CVPixelBuffer?
     let attrs: [CFString: Any] = [
         kCVPixelBufferCGImageCompatibilityKey: true,
@@ -90,13 +90,19 @@ private func makeSolidBlackPixelBuffer(width: Int, height: Int) -> CVPixelBuffer
     for y in 0..<height {
         let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
         for x in 0..<width {
-            row[x * 4] = 0
-            row[x * 4 + 1] = 0
-            row[x * 4 + 2] = 0
+            row[x * 4] = b
+            row[x * 4 + 1] = g
+            row[x * 4 + 2] = r
             row[x * 4 + 3] = 255
         }
     }
     return dst
+}
+
+/// Creates a solid black `kCVPixelFormatType_32BGRA` `CVPixelBuffer` for measuring rendered
+/// trail glow over a fixed dark background (`blend = 0.0`).
+private func makeSolidBlackPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+    makeSolidColorPixelBuffer(width: width, height: height, r: 0, g: 0, b: 0)
 }
 
 /// Composites a feathered elliptical cut-out from `obj` (centered at `(objCx, objCy)` with radii
@@ -2757,6 +2763,520 @@ func runSelfTest(args: LaunchArgs) -> Int32 {
             _ = controller.setParticleDetailPullSyncForSelfTest(0.0)
         }
         print("detail_check: zero_parity=ok ridge_pull=\(pulledRidge.count)(base=\(baseRidge.count)) spread=\(pulledGrid.occupiedCells)/16(\(String(format: "%.2f", pulledGrid.maxToFairRatio))x) moving_30_15=ok live=\(liveDetailNote)")
+    }
+
+    // --- Phase C: Click-grounded "What's this?" describer (direct button, exact ring still
+    //     pinning, lifecycle/cancel invariants, and optional live Qwen4 4-bit 60 Hz presentation
+    //     gap measurements) ---
+    do {
+        let pumpMain: (Double, () -> Bool) -> Bool = { timeoutSec, pred in
+            let deadline = Date().addingTimeInterval(timeoutSec)
+            while !pred() && Date() < deadline {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.005))
+            }
+            return pred()
+        }
+
+        // C1a. Exact frame identity across overlay N, camera N+1, latest N+2 + stale refusal
+        //      preserving prior selection and pinned still.
+        guard let pbRed = makeSolidColorPixelBuffer(width: 640, height: 360, r: 215, g: 35, b: 25),
+              let pbGreen = makeSolidColorPixelBuffer(width: 640, height: 360, r: 30, g: 215, b: 40),
+              let pbBlue = makeSolidColorPixelBuffer(width: 640, height: 360, r: 35, g: 45, b: 220)
+        else {
+            return fail("describe_phase C1a failed to create solid test frames")
+        }
+        let fidN = nextFid; nextFid &+= 1
+        controller.enqueueFrame(CapturedFrame(
+            frameId: fidN, captureNs: monotonicNowNs(), pixelBuffer: pbRed, srcWidth: 640, srcHeight: 360, mirrored: true
+        ))
+        controller.flushWorkerSync()
+        let fidN1 = nextFid; nextFid &+= 1
+        controller.enqueueFrame(CapturedFrame(
+            frameId: fidN1, captureNs: monotonicNowNs(), pixelBuffer: pbGreen, srcWidth: 640, srcHeight: 360, mirrored: true
+        ))
+        controller.flushWorkerSync()
+        let fidN2 = nextFid; nextFid &+= 1
+        controller.enqueueFrame(CapturedFrame(
+            frameId: fidN2, captureNs: monotonicNowNs(), pixelBuffer: pbBlue, srcWidth: 640, srcHeight: 360, mirrored: true
+        ))
+        controller.flushWorkerSync()
+
+        // Click on overlay N (red) while displayed/latest is N+2 (blue): returned overlay is N+2,
+        // but pinned still MUST be frame N's red RGB!
+        var selCodeN: Int32 = -1
+        var selOvN: OverlaySnapshot?
+        let selSemN = DispatchSemaphore(value: 0)
+        controller.submitSelect(expectedFrameId: fidN, u: 0.22, v: 0.34) { code, ov in
+            selCodeN = code
+            selOvN = ov
+            selSemN.signal()
+        }
+        selSemN.wait()
+        guard selCodeN == BARZ_MIRROR_SELECT_APPLIED, let ovN = selOvN, ovN.frameId == fidN2 else {
+            return fail("describe_phase C1a expected Applied with latest overlay \(fidN2), got code=\(selCodeN) ov=\(String(describing: selOvN?.frameId))")
+        }
+        guard let stillN = controller.getPinnedStillSync(),
+              stillN.frameId == fidN,
+              stillN.rgb.count >= 3,
+              Int(stillN.rgb[0]) > 180 && Int(stillN.rgb[1]) < 60 && Int(stillN.rgb[2]) < 60
+        else {
+            return fail("describe_phase C1a pinned still did not capture frame N's red pixels")
+        }
+        _ = pumpMain(0.2) { controller.hasPinnedClickStill && controller.activeClickId == stillN.clickId }
+
+        // Stale click refusal on evicted frame must preserve frame N's pinned still & clickId.
+        var staleCode: Int32 = -1
+        let staleSem = DispatchSemaphore(value: 0)
+        controller.submitSelect(expectedFrameId: 1, u: 0.5, v: 0.5) { code, _ in
+            staleCode = code
+            staleSem.signal()
+        }
+        staleSem.wait()
+        guard staleCode == BARZ_MIRROR_SELECT_STALE_FRAME,
+              let stillAfterStale = controller.getPinnedStillSync(),
+              stillAfterStale.clickId == stillN.clickId,
+              stillAfterStale.frameId == fidN
+        else {
+            return fail("describe_phase C1a stale refusal did not preserve prior pinned still")
+        }
+
+        // C1b. Off by default and never auto-loads when Off.
+        guard controller.describeModel == .off, !controller.describeModelLoaded else {
+            return fail("describe_phase C1b describer must start Off and unloaded")
+        }
+        let msgCountBeforeOff = controller.chatMessages.count
+        controller.describeCurrentClick()
+        guard !controller.describeModelLoaded,
+              controller.chatMessages.count == msgCountBeforeOff + 1,
+              controller.chatMessages.last?.text.contains("Off") == true
+        else {
+            return fail("describe_phase C1b describe while Off behaved unexpectedly")
+        }
+
+        // C1c. Cancel during first load keeps loaded weights warm AND an ordinary control chat
+        //      message during load runs without cancelling the in-flight description.
+        controller.newChat()
+        controller.setDescribeModel(.qwen4Mlx4Bit)
+        let loadEntered = DispatchSemaphore(value: 0)
+        let loadRelease = DispatchSemaphore(value: 0)
+        controller.onDescribeLoadForSelfTest = {
+            loadEntered.signal()
+            loadRelease.wait()
+        }
+        var mockRunnerCalls = 0
+        controller.describeRunnerOverrideForSelfTest = { _, model, still, q in
+            mockRunnerCalls += 1
+            var res = BarzMirrorDescribeResult()
+            res.model_kind = model.rawValue
+            res.vision_ms = 12.0
+            res.prefill_ms = 20.0
+            res.decode_ms = 15.0
+            res.total_ms = 47.0
+            let qTag = q.isEmpty ? "default" : q
+            return (Int32(BARZ_MIRROR_DESCRIBE_OK), res, "Red patch on frame \(still.frameId) (\(qTag))", "")
+        }
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_SET_PROGRAM)
+            res.action.patch.has_trails_tint = true
+            res.action.patch.trails_tint = UInt32(BARZ_MIRROR_TINT_GOLD)
+            res.total_ms = 5.0
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "Turned on gold trails.", "trails_enabled=true", "")
+        }
+        defer {
+            controller.onDescribeLoadForSelfTest = nil
+            controller.describeRunnerOverrideForSelfTest = nil
+            controller.chatTurnRunnerOverrideForSelfTest = nil
+        }
+
+        controller.describeCurrentClick()
+        guard loadEntered.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1c mock load did not start")
+        }
+        // Send an ordinary control command while Qwen4 is loading: must commit AND leave
+        // describeActivity busy (NOT cancelled!).
+        controller.sendChatMessage("gold trails")
+        guard pumpMain(1.0, { !controller.chatActivity.isBusy && controller.program.trailsTint == .gold }) else {
+            return fail("describe_phase C1c control edit during describe load failed")
+        }
+        guard controller.describeActivity.isBusy else {
+            return fail("describe_phase C1c ordinary control edit must not cancel in-flight describe")
+        }
+
+        // Now cancel the describe request during load: loaded weights must remain loaded, while
+        // the cancelled request produces no answer and posts "Description cancelled".
+        controller.cancelDescribeRequest()
+        loadRelease.signal()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(1.0, { !controller.describeActivity.isBusy && controller.describeModelLoaded }) else {
+            return fail("describe_phase C1c cancel during load did not keep loaded state")
+        }
+        guard mockRunnerCalls == 0,
+              controller.chatMessages.contains(where: { $0.text == "Description cancelled" })
+        else {
+            return fail("describe_phase C1c cancelled load unexpectedly ran inference (\(mockRunnerCalls))")
+        }
+
+        // C1d. Warm answer prints verbatim with Qwen4 4-bit model badge; click-changing Undo
+        //      clears pinned still and asks for a fresh click; Unload clears loaded state.
+        controller.onDescribeLoadForSelfTest = nil
+        controller.describeCurrentClick()
+        guard pumpMain(1.0, { !controller.describeActivity.isBusy && mockRunnerCalls == 1 }) else {
+            return fail("describe_phase C1d warm describe did not complete")
+        }
+        guard let lastAns = controller.chatMessages.last,
+              lastAns.modelBadge == "Qwen4 4-bit",
+              lastAns.text.contains("Red patch on frame \(fidN)")
+        else {
+            return fail("describe_phase C1d missing verbatim attributed answer: \(String(describing: controller.chatMessages.last))")
+        }
+
+        // Second click on N+1, then Undo back to N: pinned still clears so we never mark a newer frame.
+        let selSemN1 = DispatchSemaphore(value: 0)
+        controller.submitSelect(expectedFrameId: fidN1, u: 0.5, v: 0.5) { _, _ in selSemN1.signal() }
+        selSemN1.wait()
+        let undoRes = controller.undoProgramSync()
+        guard undoRes.didUndo, controller.getPinnedStillSync() == nil else {
+            return fail("describe_phase C1d click-changing Undo did not clear pinned still")
+        }
+        _ = pumpMain(0.2) { !controller.hasPinnedClickStill }
+        controller.describeCurrentClick()
+        guard pumpMain(1.0, {
+            !controller.describeActivity.isBusy
+                && controller.chatMessages.contains(where: { $0.text.contains("No pinned frame") })
+        }) else {
+            return fail("describe_phase C1d describe after click-changing Undo did not ask for a fresh click")
+        }
+
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(0.5, { !controller.describeModelLoaded && controller.describeLoadedModel == .off }) else {
+            return fail("describe_phase C1d unloadDescribeModel did not clear loaded state")
+        }
+        controller.setDescribeModel(.off)
+        controller.describeRunnerOverrideForSelfTest = nil
+        controller.chatTurnRunnerOverrideForSelfTest = nil
+
+        // C1e. Releasing the last strong reference to MirrorController from inside `describeWorker`
+        //      must complete cleanly without self-wait deadlock.
+        let descDeinitDone = DispatchSemaphore(value: 0)
+        do {
+            var tempCtrl: MirrorController? = MirrorController(explicitWeightsArg: weightsDir)
+            tempCtrl?.onDeinitForSelfTest = { descDeinitDone.signal() }
+            if let c = tempCtrl {
+                c.enqueueDescribeWorkerTask {
+                    _ = c
+                }
+            }
+            tempCtrl = nil
+        }
+        guard descDeinitDone.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1e MirrorController.deinit from describeWorker deadlocked")
+        }
+
+        // C1f. E2B -> describe_click routing: forwards user's verbatim question bound to
+        //      snap.active_click_id, prints Qwen4's verbatim attributed answer; rejects stale
+        //      click change during E2B routing without invoking describer; New Chat cancels
+        //      in-flight describe cleanly.
+        let selSemF = DispatchSemaphore(value: 0)
+        controller.submitSelect(expectedFrameId: fidN2, u: 0.40, v: 0.60) { _, _ in selSemF.signal() }
+        selSemF.wait()
+        guard let stillF = controller.getPinnedStillSync(), stillF.frameId == fidN2 else {
+            return fail("describe_phase C1f failed to pin fidN2")
+        }
+        _ = pumpMain(0.2) { controller.hasPinnedClickStill && controller.activeClickId == stillF.clickId }
+        controller.newChat()
+        controller.setDescribeModel(.qwen4Mlx4Bit)
+        var capturedVerbatimQ = ""
+        var capturedClickId: UInt64 = 0
+        var routedCalls = 0
+        controller.describeRunnerOverrideForSelfTest = { _, model, still, q in
+            routedCalls += 1
+            capturedVerbatimQ = q
+            capturedClickId = still.clickId
+            var res = BarzMirrorDescribeResult()
+            res.model_kind = model.rawValue
+            res.total_ms = 31.0
+            return (Int32(BARZ_MIRROR_DESCRIBE_OK), res, "Blue surface at (\(still.frameId))", "")
+        }
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK)
+            res.tool_calls = 1
+            res.total_ms = 8.0
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "", "", "")
+        }
+        controller.sendChatMessage("What exact shade of blue is this?")
+        guard pumpMain(1.0, {
+            !controller.chatActivity.isBusy && !controller.describeActivity.isBusy && routedCalls == 1
+        }) else {
+            return fail("describe_phase C1f E2B->describe_click handoff did not complete")
+        }
+        guard capturedVerbatimQ == "What exact shade of blue is this?",
+              capturedClickId == stillF.clickId,
+              controller.chatMessages.last?.modelBadge == "Qwen4 4-bit",
+              controller.chatMessages.last?.text == "Blue surface at (\(fidN2))"
+        else {
+            return fail("describe_phase C1f verbatim/clickId check failed: q=\(capturedVerbatimQ) clickId=\(capturedClickId) last=\(String(describing: controller.chatMessages.last))")
+        }
+
+        // Click changed while E2B was deciding to call describe_click -> rejected as stale
+        // revision, describer NOT invoked.
+        let chatMidGate = DispatchSemaphore(value: 0)
+        let chatMidRelease = DispatchSemaphore(value: 0)
+        controller.chatTurnRunnerOverrideForSelfTest = { snap, _ in
+            chatMidGate.signal()
+            chatMidRelease.wait()
+            var res = BarzMirrorChatTurnResult()
+            res.request_id = snap.request_id
+            res.action.kind = UInt32(BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK)
+            res.tool_calls = 1
+            return (Int32(BARZ_MIRROR_CHAT_TURN_OK), res, "", "", "")
+        }
+        controller.sendChatMessage("what is this now?")
+        guard chatMidGate.wait(timeout: .now() + .seconds(2)) == .success else {
+            return fail("describe_phase C1f stale-route E2B mock did not start")
+        }
+        let selSemStale = DispatchSemaphore(value: 0)
+        controller.submitSelect(expectedFrameId: fidN1, u: 0.30, v: 0.30) { _, _ in selSemStale.signal() }
+        selSemStale.wait()
+        chatMidRelease.signal()
+        controller.flushWorkerSync()
+        controller.flushDescribeWorkerSync()
+        guard pumpMain(1.0, { !controller.chatActivity.isBusy && !controller.describeActivity.isBusy }) else {
+            return fail("describe_phase C1f stale-route did not settle")
+        }
+        guard routedCalls == 1 else {
+            return fail("describe_phase C1f stale E2B route must not invoke describer (routedCalls=\(routedCalls))")
+        }
+        controller.unloadDescribeModel()
+        controller.flushDescribeWorkerSync()
+        controller.setDescribeModel(.off)
+        controller.describeRunnerOverrideForSelfTest = nil
+        controller.chatTurnRunnerOverrideForSelfTest = nil
+
+        // C2. Live Qwen4 4-bit cold load, cold answer, warm answer, optional chunked-prefill test,
+        //     and unload + post-clear_cache() DINOv3 step & presentation-gap measurement (60 Hz
+        //     offscreen Metal draws + 30 Hz DINOv3 running continuously).
+        var liveDescribeNote = "skipped (no --qwen4-weights)"
+        if let qwenDir = args.qwen4WeightsDir {
+            // Helper: run a paced 60 Hz offscreen Metal draw loop (with 30 Hz DINOv3 pushes every
+            // 2nd tick) on the calling thread while `work` runs concurrently on a background thread.
+            // Measures CPU draw-start gap (`displayFrameMsStats`) AND actual Metal GPU completion
+            // gap (`presentedGapStats`, via `MTLCommandBuffer.gpuEndTime`) separately!
+            func measureWith60HzDisplay(
+                label: String,
+                maxTicks: UInt64 = 1800,
+                work: @escaping () -> Void
+            ) -> (
+                wallMs: Double,
+                ticks: UInt64,
+                drawP50: Double,
+                drawP95: Double,
+                presP50: Double,
+                presP95: Double,
+                presMax: Double,
+                ageP95: Double
+            )? {
+                controller.resetStatsForSelfTest()
+                let doneGroup = DispatchGroup()
+                doneGroup.enter()
+                let tWork0 = monotonicNowNs()
+                var workWallMs = 0.0
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer {
+                        workWallMs = Double(monotonicNowNs() - tWork0) / 1_000_000.0
+                        doneGroup.leave()
+                    }
+                    work()
+                }
+                let period60Ns: UInt64 = 16_666_667
+                let tLoop0 = monotonicNowNs()
+                var ticks: UInt64 = 0
+                var finishedInLoop = false
+                while ticks < maxTicks {
+                    if doneGroup.wait(timeout: .now()) == .success {
+                        finishedInLoop = true
+                        break
+                    }
+                    let now = monotonicNowNs()
+                    let item = loadedFrames[Int(ticks / 2) % loadedFrames.count]
+                    if ticks % 2 == 0 {
+                        let fid = nextFid; nextFid &+= 1
+                        controller.enqueueFrame(CapturedFrame(
+                            frameId: fid, captureNs: now,
+                            pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                        ))
+                    }
+                    if let ov = controller.latestOverlaySlot.get() {
+                        let (ok, _) = renderer.renderOffscreen(
+                            cameraBuffer: item.pb, overlay: ov,
+                            viewMode: .overlay, blend: 0.55,
+                            outputWidth: 640, outputHeight: 360,
+                            readbackImage: false
+                        )
+                        if !ok { return nil }
+                    }
+                    ticks &+= 1
+                    let nextDl = tLoop0 &+ ticks &* period60Ns
+                    let after = monotonicNowNs()
+                    if nextDl > after { usleep(UInt32((nextDl - after) / 1_000)) }
+                }
+                if !finishedInLoop {
+                    guard doneGroup.wait(timeout: .now() + .seconds(60)) == .success else { return nil }
+                }
+                renderer.waitForInFlightDraws()
+                let drawP = renderer.displayFrameMsStats.percentiles()
+                let presP = renderer.presentedGapStats()
+                let ageP = renderer.overlayAgeMsStats.percentiles()
+                if verifyAndResetRenderStats("describe_\(label)") != nil { return nil }
+                return (workWallMs, ticks, drawP.median, drawP.p95, presP.median, presP.p95, presP.max, ageP.p95)
+            }
+
+            // Prepare a real clicked frame (e.g. coffee.png) pinned in MirrorEngine's ring.
+            let realFid = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: realFid, captureNs: monotonicNowNs(),
+                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+            ))
+            controller.flushWorkerSync()
+            let realSelSem = DispatchSemaphore(value: 0)
+            controller.submitSelect(expectedFrameId: realFid, u: args.clickU, v: args.clickV) { _, _ in
+                realSelSem.signal()
+            }
+            realSelSem.wait()
+            guard let realStill = controller.getPinnedStillSync() else {
+                return fail("describe_phase C2 failed to pin real clicked still")
+            }
+
+            let memBeforeLoad = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+            var mlxActBefore: Int = 0
+            var mlxCacheBefore: Int = 0
+            barz_mirror_mlx_memory_bytes(&mlxActBefore, &mlxCacheBefore)
+
+            // 1. Cold load while 60 Hz display + 30 Hz DINOv3 run.
+            var openErrStr: String?
+            guard let loadMeas = measureWith60HzDisplay(label: "cold_load", work: {
+                openErrStr = controller.openDescribeModelSync(model: .qwen4Mlx4Bit, dir: qwenDir)
+            }) else {
+                return fail("describe_phase C2 cold_load measurement failed")
+            }
+            if let err = openErrStr {
+                return fail("describe_phase C2 Qwen4 open failed: \(err)")
+            }
+            defer { controller.closeDescribeModelSync() }
+            let memAfterLoad = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+            var mlxActLoad: Int = 0
+            var mlxCacheLoad: Int = 0
+            barz_mirror_mlx_memory_bytes(&mlxActLoad, &mlxCacheLoad)
+
+            // 2. First (cold) answer while 60 Hz display + 30 Hz DINOv3 run.
+            var coldOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
+            guard let coldMeas = measureWith60HzDisplay(label: "cold_answer", work: {
+                coldOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
+            }) else {
+                return fail("describe_phase C2 cold_answer measurement failed")
+            }
+            guard let cOut = coldOut, cOut.code == BARZ_MIRROR_DESCRIBE_OK, !cOut.answer.isEmpty else {
+                return fail("describe_phase C2 cold answer failed: \(String(describing: coldOut))")
+            }
+
+            // 3. Warm answer while 60 Hz display + 30 Hz DINOv3 run.
+            var warmOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
+            guard let warmMeas = measureWith60HzDisplay(label: "warm_answer", work: {
+                warmOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
+            }) else {
+                return fail("describe_phase C2 warm_answer measurement failed")
+            }
+            guard let wOut = warmOut, wOut.code == BARZ_MIRROR_DESCRIBE_OK, !wOut.answer.isEmpty else {
+                return fail("describe_phase C2 warm answer failed: \(String(describing: warmOut))")
+            }
+
+            // 4. If actual presentation gap exceeded 50 ms during warm answer, measure chunked
+            //    prefill (64 tokens/chunk) on the same still to check whether chunking reduces
+            //    GPU display stutter.
+            var chunkNote = "not_needed"
+            if warmMeas.presMax > 50.0 {
+                controller.setDescribePrefillChunkSync(64)
+                var chOut: (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)?
+                if let chMeas = measureWith60HzDisplay(label: "warm_chunk64", work: {
+                    chOut = controller.describePinnedStillSync(still: realStill, maxAnswerTokens: 48)
+                }), let co = chOut, co.code == BARZ_MIRROR_DESCRIBE_OK {
+                    chunkNote = String(
+                        format: "chunk64(vis=%.0f pre=%.0f dec=%.0f presP95=%.1f presMax=%.1fms)",
+                        co.result.vision_ms, co.result.prefill_ms, co.result.decode_ms, chMeas.presP95, chMeas.presMax
+                    )
+                }
+                controller.setDescribePrefillChunkSync(0)
+            }
+
+            // 5. Unload (explicit drop + barz_mlx::clear_cache()) and post-unload DINOv3 step +
+            //    display gap!
+            let memBeforeUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+            let tUnload0 = monotonicNowNs()
+            controller.closeDescribeModelSync()
+            let unloadMs = Double(monotonicNowNs() - tUnload0) / 1_000_000.0
+            let memRightAfterUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+            var mlxActAfterUnload: Int = 0
+            var mlxCacheAfterUnload: Int = 0
+            barz_mirror_mlx_memory_bytes(&mlxActAfterUnload, &mlxCacheAfterUnload)
+            usleep(100_000)
+            let memAfterPauseUnload = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+
+            // Measure first DINOv3 step immediately after `clear_cache()` plus 10 warm frames.
+            controller.resetStatsForSelfTest()
+            let tPost0 = monotonicNowNs()
+            let postFid0 = nextFid; nextFid &+= 1
+            controller.enqueueFrame(CapturedFrame(
+                frameId: postFid0, captureNs: tPost0,
+                pixelBuffer: loadedFrames[0].pb, srcWidth: loadedFrames[0].w, srcHeight: loadedFrames[0].h, mirrored: false
+            ))
+            controller.flushWorkerSync()
+            let firstPostUnloadStepMs = controller.modelMsStats.percentiles().median
+            for k in 0..<10 {
+                let pfid = nextFid; nextFid &+= 1
+                let item = loadedFrames[k % loadedFrames.count]
+                controller.enqueueFrame(CapturedFrame(
+                    frameId: pfid, captureNs: monotonicNowNs(),
+                    pixelBuffer: item.pb, srcWidth: item.w, srcHeight: item.h, mirrored: false
+                ))
+                controller.flushWorkerSync()
+                if let ov = controller.latestOverlaySlot.get() {
+                    let (ok, _) = renderer.renderOffscreen(
+                        cameraBuffer: item.pb, overlay: ov,
+                        viewMode: .overlay, blend: 0.55,
+                        outputWidth: 640, outputHeight: 360,
+                        readbackImage: false
+                    )
+                    if !ok { return fail("describe_phase C2 post-unload render failed") }
+                }
+                usleep(16_667)
+            }
+            renderer.waitForInFlightDraws()
+            let postPres = renderer.presentedGapStats()
+            let memAfterPostDino = Double(barz_mirror_memory_bytes()) / 1_048_576.0
+            if let err = verifyAndResetRenderStats("describe_post_unload") { return fail(err) }
+
+            liveDescribeNote = String(
+                format: "ok | load=%.2fs mem=%.0f->%.0fMiB(mlxAct=%.0f cache=%.0f) drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms | cold(vis=%.0f pre=%.0f dec=%.0f tot=%.0f drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms) | warm(vis=%.0f pre=%.0f dec=%.0f tot=%.0f drawP95=%.1f presP95=%.1f presMax=%.1fms ageP95=%.1fms) | %@ | unload=%.1fms mem=%.0f->%.0f->%.0f->%.0fMiB(mlxAct=%.0f cache=%.0f) postDino1=%.1fms postPresMax=%.1fms | ans=%@",
+                loadMeas.wallMs / 1000.0, memBeforeLoad, memAfterLoad,
+                Double(mlxActLoad) / 1_048_576.0, Double(mlxCacheLoad) / 1_048_576.0,
+                loadMeas.drawP95, loadMeas.presP95, loadMeas.presMax, loadMeas.ageP95,
+                cOut.result.vision_ms, cOut.result.prefill_ms, cOut.result.decode_ms, cOut.result.total_ms,
+                coldMeas.drawP95, coldMeas.presP95, coldMeas.presMax, coldMeas.ageP95,
+                wOut.result.vision_ms, wOut.result.prefill_ms, wOut.result.decode_ms, wOut.result.total_ms,
+                warmMeas.drawP95, warmMeas.presP95, warmMeas.presMax, warmMeas.ageP95,
+                chunkNote,
+                unloadMs, memBeforeUnload, memRightAfterUnload, memAfterPauseUnload, memAfterPostDino,
+                Double(mlxActAfterUnload) / 1_048_576.0, Double(mlxCacheAfterUnload) / 1_048_576.0,
+                firstPostUnloadStepMs, postPres.max,
+                wOut.answer
+            )
+            _ = (mlxActBefore, mlxCacheBefore)
+        }
+        print("describe_check: pin_N_vs_N2=ok stale_preserve=ok off_default=ok cancel_load_keeps_weights=ok control_no_cancel=ok warm_badge=ok undo_clears_still=ok deinit_worker=ok e2b_route=ok live=\(liveDescribeNote)")
     }
 
     // Reset back to default state for the sustained loop check (app opens looking like v1).

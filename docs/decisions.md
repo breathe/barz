@@ -1502,6 +1502,66 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   --images coffee.png,text.png --duration 3 --click 0.50,0.52`, and
   `BARZ_GPU_REQUIRED=1 BARZ_GEMMA4_MLX_QAT=E2B_DIR cargo nextest run -p barz-mirror
   image_free_e2b_controls_and_refusals_on_the_gpu --run-ignored all`.
+- **2026-12-25 — BarzMirror click-grounded "What's this?" uses Qwen4 4-bit on a separate worker
+  over the exact DINOv3-sized ring still (256 image tokens), with direct button + E2B routing.**
+  - **Ring RGB resolution check (frozen 24-click set, M5 Max, idle):**
+    Because `MirrorRenderer` reads the latest camera frame and overlay independently while
+    `MirrorEngine::select` matches `expected_frame_id` in the 4-frame feature ring (returning
+    the newest overlay), grabbing the latest camera `CVPixelBuffer` at click time can mark the
+    wrong frame. Storing an unmirrored RGB8 copy per `CachedGrid` ring entry (`~792 KB × 4 ≈
+    3.1 MiB` at DINOv3's pre-shrunk input size, e.g. `688×384` for 16:9; zero extra resize cost
+    per frame, evicted with the ring) and pinning it only on `SELECT_APPLIED` guarantees exact
+    frame identity without retaining `CVPixelBuffer`s. On the frozen 24-click benchmark
+    (`click_qa_cases.json`), `MirrorDescriber` (Qwen4 35B-A3B 4-bit) scored:
+    - full source resolution (`854×480`..`1152×480`), `280` image tokens: `21/24` strict, `3/6`
+      moved-marker pairs (matches frozen baseline; mean vision `71.9`, prefill `313.2`, decode
+      `43.5 ms`),
+    - DINOv3 input resolution (`~688×384`), `280` image tokens: `20/24` strict, `3/6` pairs
+      (upscales `688 → 704`),
+    - **DINOv3 input resolution (`~688×384`), `256` image tokens: `21/24` strict, `5/6` pairs**
+      (no upscaling; mean vision `69.4`, prefill `365.8`, decode `49.1 ms`).
+    `BarzMirror` therefore reuses DINOv3's input RGB in the 4-frame ring and encodes Qwen4 at
+    `256` image tokens. Stills stay unmirrored so printed text remains readable; directional
+    references (`left`/`right`) in answers follow the unmirrored source frame (opposite the
+    mirrored preview).
+  - **Lifecycle, concurrency, and actual Metal presentation gaps (`BarzMirror --selftest`, M5
+    Max, idle, `NO_BARZ_MIRROR`, 60 Hz offscreen Metal draws + 30 Hz DINOv3):**
+    Off by default (`DescribeModelKind::Off`, concrete enum ready for Gemma 4 12B in Commit D
+    without a general backend trait); UI states `Qwen4 (~22 GB)` before lazy-loading on
+    `describeWorker`. Cancelling a request (or clicking elsewhere) during first load discards
+    only that request and keeps loaded weights warm; ordinary control edits (`sendChatMessage`)
+    run on `chatWorker` without cancelling an in-flight describe; only Unload, switching to Off
+    or another model, or `stop()`/`deinit` drops every MLX array before calling
+    `barz_mlx::clear_cache()`. Measuring actual Metal GPU completion gaps (`MTLCommandBuffer.gpuEndTime`)
+    separately from CPU draw-start intervals while 60 Hz draws + 30 Hz DINOv3 ran continuously:
+    - **Cold load:** `1.59 s`, `phys_footprint` `1,142 → 21,973 MiB` (`mlxAct = 21,075`,
+      `mlxCache = 0`), CPU draw-start p95 `22.3 ms`, actual GPU completion gap p95 `22.4 ms` /
+      max `25.3 ms`, DINOv3 overlay age p95 `283.3 ms`.
+    - **Cold first answer (includes Metal shader JIT):** `2,972 ms` (`vision 1,000 + prefill
+      1,600 + decode 371 ms`), draw p95 `21.7 ms`, actual GPU completion gap p95 `22.0 ms` /
+      max `25.0 ms`, overlay age p95 `982.7 ms`.
+    - **Warm answer (`coffee.png`):** `740 ms` (`vision 61 + prefill 347 + decode 331 ms`),
+      draw p95 `19.5 ms`, actual GPU completion gap p95 `19.6 ms` / max `25.2 ms`, overlay age
+      p95 `66.0 ms`. Because actual GPU presentation gaps stayed `<= 25.2 ms` (Apple Silicon
+      Metal interleaves short ~0.2 ms render passes between MLX kernels), prefill chunking was
+      not needed (a `set_prefill_chunk` hook remains available if future models stutter).
+    - **Unload + post-`clear_cache()` recovery:** `79.3 ms`; `mlxAct` dropped immediately to
+      `51 MiB` (DINOv3 only), `mlxCache = 0 MiB`; `phys_footprint` dropped `23,827 → 11,586
+      (immediate) → 920 (+100 ms, after asynchronous Metal purgeable buffer reclamation) → 979
+      MiB` (after 10 DINOv3 steps). First DINOv3 step immediately after `clear_cache()` took
+      `14.3 ms` (vs `9.15 ms` steady-state p50).
+  - **Image-free E2B `describe_click` routing:** adding zero-argument exclusive `describe_click`
+    (forwarding the user's verbatim question bound to submit-time `click_id`, ending E2B's turn
+    immediately with a fixed closed tool result and zero Qwen4 text in E2B history) scored
+    `20/20` on the image-free control/routing/refusal/near-miss suite (`62–66 ms` per
+    `describe_click` route; `0` false triggers on `"what did I just change?"` and `"what
+    settings are active right now?"`) plus `3/3` on multi-turn follow-up (`describe_click` →
+    `cyan trails` → `undo`).
+  Measured at the commit adding this entry (`git log -S 'DINOv3-sized ring still' --
+  docs/decisions.md`) on the M5 Max Mac, idle (`BarzMirror` closed):
+  `BARZ_QWEN4_HF=QWEN4_DIR BARZ_CLICK_QA_DIR=PROBE_DIR cargo nextest run --release -p barz-mirror --lib check_24_click_resolution_on_the_gpu --run-ignored only --no-capture`,
+  `BarzMirror --selftest --weights DINOV3_DIR --qwen4-weights QWEN4_DIR --images coffee.png,text.png --duration 2 --click 0.50,0.50`, and
+  `BARZ_GEMMA4_MLX_QAT=E2B_DIR cargo nextest run --release -p barz-mirror --lib image_free_e2b_controls_and_refusals_on_the_gpu --run-ignored only --no-capture`.
 
 ## Correctness and references
 

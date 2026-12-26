@@ -375,6 +375,9 @@ pub enum ChatAction {
     SetProgram(VisualProgramPatch),
     Undo,
     Reset,
+    /// Explicit click-description handoff routed by E2B (`describe_click`), forwarding the
+    /// user's verbatim question to the separate click describer worker on the pinned still.
+    DescribeClick,
 }
 
 /// Optional flat patch applied to [`VisualProgram`].
@@ -530,6 +533,7 @@ pub struct ProgramUndoEntry<Q> {
     pub query: Option<Q>,
     pub selected_patch: Option<(usize, usize)>,
     pub selected_uv: Option<(f32, f32)>,
+    pub click_id: u64,
 }
 
 #[cfg(test)]
