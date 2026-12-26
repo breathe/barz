@@ -119,6 +119,7 @@ dependencies = [
  "barz-mlx",
  "barz-track",
  "libc",
+ "png",
  "serde_json",
 ]
 

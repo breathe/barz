@@ -5,6 +5,7 @@ struct LaunchArgs {
     var selftest = false
     var weightsDir: String?
     var chatWeightsDir: String?
+    var qwen4WeightsDir: String?
     var liftfeatModelPath: String?
     var imagePaths: [String] = []
     var durationSec: Double = 10.0
@@ -33,6 +34,8 @@ struct LaunchArgs {
                 if i + 1 < args.count { i += 1; out.weightsDir = args[i] }
             case "--chat-weights":
                 if i + 1 < args.count { i += 1; out.chatWeightsDir = args[i] }
+            case "--qwen4-weights":
+                if i + 1 < args.count { i += 1; out.qwen4WeightsDir = args[i] }
             case "--liftfeat":
                 if i + 1 < args.count { i += 1; out.liftfeatModelPath = args[i] }
             case "--images":
@@ -102,7 +105,8 @@ struct BarzMirrorApp: App {
             wrappedValue: MirrorController(
                 explicitWeightsArg: parsed.weightsDir,
                 explicitChatWeightsArg: parsed.chatWeightsDir,
-                explicitLiftFeatArg: parsed.liftfeatModelPath
+                explicitLiftFeatArg: parsed.liftfeatModelPath,
+                explicitQwen4WeightsArg: parsed.qwen4WeightsDir
             )
         )
     }

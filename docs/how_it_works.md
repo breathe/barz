@@ -817,19 +817,27 @@ threaded C interface (`include/barz_mirror.h`): aspect-preserving target patch s
 `32×32` / `512×512`), view-to-image coordinate mapping accounting for aspect fit/fill and
 horizontal mirroring (`barz_mirror_view_to_uv`), variance gating so the fixed 3-channel
 semantic colour basis locks on the first non-degenerate frame (`has_usable_basis_variance`),
-optional temporal EMA smoothing (`α = 0.4`, off by default, keyed on `(hp, wp)` so an exact-product 90° transpose also resets it, and cleared on toggle, basis reset, query change or shape change), optional feature-change mapping (`1 − cos` against the ring frame closest to ~100 ms back with a `0.10..0.45` smoothstep noise floor, suppressed on the first frame, grid/transpose changes, gaps >500 ms, and while macOS Reduce Motion is active), a monotonic `effect_generation` bumped on select, clear, effect toggles, undo/reset, and basis reset so renderer effects reset atomically without racing, a pure-Rust `VisualProgram` (`program.rs`: view mode, blend, smoothing, target kind, background dim, trails enabled/tint/half-life/intensity, particles enabled/tint/detail pull) serving as the single source of truth with validated patches (`VisualProgram::apply_patch`, auto-filling implied companion fields and rejecting invalid ranges/combinations), a monotonic `control_revision` returned on every commit, a bounded 10-entry undo stack restoring both prior settings and the exact prior DINOv3 query vector (coalescing consecutive hand slider edits to the same single scalar control within 1 s into one undo step, while discrete `EditOrigin::Chat` commands always create their own undo step and never coalesce with hand edits in either direction, and keeping `particles_enabled` armed across Clear Click / Esc so the next click resumes particles) (`barz_mirror_apply_program_patch`, `barz_mirror_undo_program`, `barz_mirror_reset_program`, `barz_mirror_get_program`, `barz_mirror_tint_rgb`, `barz_mirror_set_reduce_motion`), a pure-Rust `DetailFieldSmoother` (`detail.rs`: `3×3` Gaussian blur clamping outer border cells, capture-time-based motion-adaptive exponential smoothing `τ_still = 0.11 s → τ_move = 0.020 s` over normalized local change `0.08..0.35 × p95` resetting on gaps `> 0.25 s`, size/orientation changes, or explicit reset, outer-3-cell zero border taper, and aspect-ratio-isotropic pixel gradients converted back to bounded UV pull vectors), engine-side single-active-request chat coordination (`barz_mirror_chat_begin_request`, `barz_mirror_chat_cancel_request`, `barz_mirror_chat_commit_action`, checking both `active_chat_request_id` and `submit_revision` atomically before mutation), a pure-Rust image-free chat core (`chat.rs`, generic `MirrorChatCore<M: CausalLm>` with flat `ToolGrammar`-constrained `set_program`, `undo`, and `reset` tools, transactional `pending_turn` so cancelled/superseded/stale turns never enter retained history, and lock-free monotonic `BarzMirrorChatCancel`), and process memory sampling (`barz_mirror_memory_bytes`).
+optional temporal EMA smoothing (`α = 0.4`, off by default, keyed on `(hp, wp)` so an exact-product 90° transpose also resets it, and cleared on toggle, basis reset, query change or shape change), optional feature-change mapping (`1 − cos` against the ring frame closest to ~100 ms back with a `0.10..0.45` smoothstep noise floor, suppressed on the first frame, grid/transpose changes, gaps >500 ms, and while macOS Reduce Motion is active), a monotonic `effect_generation` bumped on select, clear, effect toggles, undo/reset, and basis reset so renderer effects reset atomically without racing, a pure-Rust `VisualProgram` (`program.rs`: view mode, blend, smoothing, target kind, background dim, trails enabled/tint/half-life/intensity, particles enabled/tint/detail pull) serving as the single source of truth with validated patches (`VisualProgram::apply_patch`, auto-filling implied companion fields and rejecting invalid ranges/combinations), a monotonic `control_revision` returned on every commit, a bounded 10-entry undo stack restoring both prior settings and the exact prior DINOv3 query vector (coalescing consecutive hand slider edits to the same single scalar control within 1 s into one undo step, while discrete `EditOrigin::Chat` commands always create their own undo step and never coalesce with hand edits in either direction, and keeping `particles_enabled` armed across Clear Click / Esc so the next click resumes particles) (`barz_mirror_apply_program_patch`, `barz_mirror_undo_program`, `barz_mirror_reset_program`, `barz_mirror_get_program`, `barz_mirror_tint_rgb`, `barz_mirror_set_reduce_motion`), a pure-Rust `DetailFieldSmoother` (`detail.rs`: `3×3` Gaussian blur clamping outer border cells, capture-time-based motion-adaptive exponential smoothing `τ_still = 0.11 s → τ_move = 0.020 s` over normalized local change `0.08..0.35 × p95` resetting on gaps `> 0.25 s`, size/orientation changes, or explicit reset, outer-3-cell zero border taper, and aspect-ratio-isotropic pixel gradients converted back to bounded UV pull vectors), engine-side single-active-request chat coordination (`barz_mirror_chat_begin_request`, `barz_mirror_chat_cancel_request`, `barz_mirror_chat_commit_action`, checking both `active_chat_request_id` and `submit_revision` atomically before mutation), a pure-Rust image-free chat core (`chat.rs`, generic `MirrorChatCore<M: CausalLm>` with flat `ToolGrammar`-constrained `set_program`, `undo`, `reset`, and zero-argument exclusive `describe_click` tools, transactional `pending_turn` so cancelled/superseded/stale turns never enter retained history, and lock-free monotonic `BarzMirrorChatCancel`), a pure-Rust click-description module (`describe.rs`: concrete `DescribeModelKind` enum without a general backend trait, `PinnedClickStill`, clamped unmirrored source-UV crosshair marker drawing, and question/context bounds fitting `2,048` positions), and process memory sampling (`barz_mirror_memory_bytes`, `barz_mirror_mlx_memory_bytes`).
 On macOS only (`cfg(target_os = "macos")`), `MirrorEngine` runs `barz_track::dinov3::mlx`
 in FP16 on the GPU, `LiftFeatDetailEngine` (`barz_mirror_detail_open` / `step` / `reset` /
 `close`) runs `barz_track::liftfeat::LiftFeat::pooled_heatmap` on LiteRT Metal GPU (FP32,
 skipping keypoint NMS and descriptor extraction and pooling `8×8` in place into source-image
-orientation `80×60` landscape or `60×80` portrait) on its own dedicated OS thread, and
+orientation `80×60` landscape or `60×80` portrait) on its own dedicated OS thread,
 `MirrorChat` (`barz_mirror_chat_open` / `run_turn` / `accept_turn` / `discard_turn` /
 `clear_history` / `close`) runs Gemma 4 E2B MLX 4-bit via `barz-gen`'s MLX feature on a
-third dedicated OS thread. `MirrorEngine` strips
+third dedicated OS thread, and `MirrorDescriber` (`barz_mirror_describe_open` / `describe_click` /
+`set_prefill_chunk` / `close`) runs Qwen4 35B-A3B 4-bit + `Qwen4MlxVision` (`256` image tokens,
+stateless `lm.truncate(0)` before and after every call, dropping every MLX array before calling
+`barz_mlx::clear_cache()` on close) on a fourth dedicated OS thread. `MirrorEngine` strips
 `config.prefix_tokens()` before indexing spatial patches, keeps
-a bounded 4-frame ring (~6 MiB GPU total) of L2-normalized `[N, hidden]` patch arrays so a
+a bounded 4-frame ring (~6 MiB GPU total) of L2-normalized `[N, hidden]` patch arrays paired
+with each entry's bounded unmirrored RGB8 input still (~792 KB each at DINOv3 input size,
+~3.1 MiB total, evicted with the ring) so a
 click on the displayed overlay selects from that exact frame's features even when the worker
-is 1–3 frames ahead and applies the new query immediately to the newest overlay, evaluates
+is 1–3 frames ahead, pins that exact clicked frame's RGB still (`expected_frame_id`, never
+the newest overlay's `frame_id`, untouched on stale refusals, and cleared on Clear Click,
+Reset, or click-changing Undo so `"What's this?"` never silently marks a newer frame) with a
+monotonic `click_id` readable via `barz_mirror_get_pinned_still`, and applies the new query immediately to the newest overlay, evaluates
 `[N, 3]` colours, optional `[N, 1]` click cosine similarity, and (only when trails are on
 with no active query and Reduce Motion off) `[N, 1]` feature change in one compact readback,
 computes any candidate overlay rebuild before mutating program, query, revision, or undo
@@ -900,7 +908,9 @@ with uploads or buffer recycling. It discovers local DINOv3 ViT-S/16 weights (`-
 `BARZ_DINOV3_VITS16`, saved folder or `~/Library/Application Support/BarzMirror/dinov3-vits16`),
 and optional local Gemma 4 E2B MLX 4-bit chat weights (`--chat-weights`,
 `BARZ_GEMMA4_MLX_QAT`, `BARZ_GEMMA4_MLX`, saved folder or
-`~/Library/Application Support/BarzMirror/gemma-4-e2b-it-mlx-4bit`). A collapsible right-hand
+`~/Library/Application Support/BarzMirror/gemma-4-e2b-it-mlx-4bit`), plus optional local
+Qwen4 35B-A3B HF weights (`--qwen4-weights`, `BARZ_QWEN4_HF`, saved folder or
+`~/Library/Application Support/BarzMirror/qwen4-35b-a3b`). A collapsible right-hand
 **Chat** side panel (collapsed by default, zero extra work or memory while closed) loads E2B
 lazily on its own `DedicatedWorkerThread` (`org.barz.mirror.chat`) on the first Send, sends
 image-free text plus the applied `VisualProgram` snapshot, enforces strictly one in-flight
@@ -911,7 +921,23 @@ atomic cancel watermark on `inferenceWorker` immediately before committing), dis
 commit, tags committed replies with the returned `applied_revision` (so a patch's own revision
 bump never hides its reply), and offers **New Chat** (unconditionally cancelling any queued or
 in-flight request and invalidating older callbacks) and **Unload** alongside the applied
-status line, Undo, and Reset. It shows an onboarding screen with Meta's DINOv3 License acknowledgement ("Built with DINO")
+status line, Undo, and Reset. Inside the same panel (and via a direct **"What's this?"**
+button on the toolbar whenever a click still is pinned), an opt-in click describer starts
+**Off** by default, states **`Qwen4 (~22 GB)`** upfront before anything loads, lazily loads
+Qwen4 4-bit on its own `DedicatedWorkerThread` (`org.barz.mirror.describe`) only on the first
+description request, draws the green crosshair onto the unmirrored pinned source still (so text
+on objects remains readable; directional words like `"left"`/`"right"` in the model's answer
+follow the unmirrored source frame, opposite the mirrored preview), prints Qwen4's exact
+verbatim answer labelled **`Qwen4 4-bit`**, lets ordinary control turns run without cancelling
+an in-flight load/description, keeps loaded weights resident if only a request is cancelled,
+and drops the weights and clears MLX's cache on explicit **Unload**, switching to **Off**, or
+window close (`stop()`/`deinit`). E2B's zero-argument `describe_click` tool routes typed visual
+questions about the active click directly to `describeWorker` with the user's verbatim text and
+submit-time `click_id` (refusing mixed turns and recording a fixed short tool result in E2B's
+history with zero orphan calls and no Qwen4 text). `MirrorRenderer` also tracks actual
+presentation / GPU completion gaps (`presentedGapMsStats` via `CAMetalDrawable` presented
+handlers on-screen and `MTLCommandBuffer.gpuEndTime` offscreen) separately from CPU draw-start
+intervals. It shows an onboarding screen with Meta's DINOv3 License acknowledgement ("Built with DINO")
 when missing, requests camera permission only after weights load, records nothing, and
 displays display Hz, model ms/img, overlay age, memory and "Built with DINO" in the HUD.
 Because this is a local demo linking Nix's `libmlxc.dylib`/`libmlx.dylib` (where `libmlx`
@@ -934,7 +960,14 @@ click, portrait `60×80` un-transposed pull direction and zero border pull, in-f
 discard across disable/re-enable, zero work when returned to `0%`, step-failure and
 invalid-model error halting with Retry recovery, paced 30 Hz app-level
 overlay age and DINO/LiftFeat timestamp skew, and DINOv3 + LiftFeat + live E2B running
-concurrently with bound detail draws), sustained memory, and optional rendered PNG
+concurrently with bound detail draws), click-describer checks (overlay `N` vs camera `N+1` vs
+latest `N+2` exact RGB pinning, stale refusal preserving prior still, Off default, cancel during
+first load keeping loaded weights while ordinary control edits do not cancel it, verbatim
+attributed answers, click-changing Undo clearing the pinned still, `deinit` from
+`describeWorker`, E2B `describe_click` verbatim routing and stale-click rejection, and when
+`--qwen4-weights` is passed: live cold load, cold/warm answer, actual Metal presentation gaps
+under 60 Hz offscreen draws + 30 Hz DINOv3, and Unload memory reclamation + post-`clear_cache()`
+DINOv3 recovery), sustained memory, and optional rendered PNG
 snapshots (`--snapshot`, `--trails-snapshot`, `--particles-snapshot`, `--detail-snapshot`, `--cutout-dir`).
 
 ### iOS

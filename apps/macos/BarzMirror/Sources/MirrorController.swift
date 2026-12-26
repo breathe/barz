@@ -89,6 +89,50 @@ func isValidWeightsDir(_ path: String) -> Bool {
         && fm.fileExists(atPath: (path as NSString).appendingPathComponent("model.safetensors"))
 }
 
+/// Validates that a local directory holds the Qwen4 35B-A3B HF files needed by `barz_mirror_describe_open`.
+func isValidQwen4WeightsDir(_ path: String) -> Bool {
+    let fm = FileManager.default
+    let hasConfig = fm.fileExists(atPath: (path as NSString).appendingPathComponent("config.json"))
+    let hasIndex = fm.fileExists(atPath: (path as NSString).appendingPathComponent("model.safetensors.index.json"))
+    let hasTok = fm.fileExists(atPath: (path as NSString).appendingPathComponent("tokenizer.json"))
+        || fm.fileExists(atPath: (path as NSString).appendingPathComponent("tokenizer-compat/tokenizer.json"))
+    return hasConfig && hasIndex && hasTok
+}
+
+/// Resolves the local Qwen4 35B-A3B HF weights directory in priority order:
+/// 1. `--qwen4-weights <dir>` CLI flag
+/// 2. `BARZ_QWEN4_HF` environment variable
+/// 3. User-selected path saved in UserDefaults
+/// 4. `~/Library/Application Support/BarzMirror/qwen4-35b-a3b`
+func resolveQwen4WeightsDir(explicitArg: String?) -> (found: String?, searched: [String]) {
+    var candidates: [String] = []
+    if let explicit = explicitArg, !explicit.isEmpty {
+        candidates.append((explicit as NSString).expandingTildeInPath)
+    }
+    if let env = ProcessInfo.processInfo.environment["BARZ_QWEN4_HF"], !env.isEmpty {
+        candidates.append((env as NSString).expandingTildeInPath)
+    }
+    if let saved = UserDefaults.standard.string(forKey: "barzMirrorQwen4WeightsDir"), !saved.isEmpty {
+        candidates.append((saved as NSString).expandingTildeInPath)
+    }
+    if let appSupport = FileManager.default.urls(
+        for: .applicationSupportDirectory, in: .userDomainMask
+    ).first {
+        candidates.append(
+            appSupport
+                .appendingPathComponent("BarzMirror", isDirectory: true)
+                .appendingPathComponent("qwen4-35b-a3b", isDirectory: true)
+                .path
+        )
+    }
+    for path in candidates {
+        if isValidQwen4WeightsDir(path) {
+            return (path, candidates)
+        }
+    }
+    return (nil, candidates)
+}
+
 /// Validates that a local directory holds the Gemma 4 E2B MLX files needed by `barz_mirror_chat_open`.
 func isValidChatWeightsDir(_ path: String) -> Bool {
     let fm = FileManager.default
@@ -237,6 +281,14 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     @Published var liftfeatModelPath: String?
     @Published var detailModelLoaded: Bool = false
     @Published var detailError: String?
+    @Published var describeModel: MirrorDescribeModel = .off
+    @Published var describeModelLoaded: Bool = false
+    @Published var describeLoadedModel: MirrorDescribeModel = .off
+    @Published var describeActivity: MirrorDescribeActivity = .idle
+    @Published var describeWeightsPath: String?
+    @Published var describeError: String?
+    @Published private(set) var hasPinnedClickStill: Bool = false
+    @Published private(set) var activeClickId: UInt64 = 0
 
     let displayedFrameSlot = LatestSlot<CapturedFrame>()
     let latestOverlaySlot = LatestSlot<OverlaySnapshot>()
@@ -258,6 +310,9 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     // Separate dedicated OS thread exclusively owning `chatHandle` (Gemma 4 E2B MLX 4-bit) so
     // chat model loading and generation never block DINOv3's `inferenceWorker` or 60 Hz display.
     private let chatWorker = DedicatedWorkerThread(name: "org.barz.mirror.chat")
+    // Separate dedicated OS thread exclusively owning `describeHandle` (Qwen4 4-bit MLX) so
+    // click description loads/runs independently of E2B control turns and DINOv3.
+    private let describeWorker = DedicatedWorkerThread(name: "org.barz.mirror.describe")
     private let captureQueue = DispatchQueue(label: "org.barz.mirror.capture", qos: .userInteractive)
     private var reduceMotionObserver: NSObjectProtocol?
 
@@ -282,6 +337,16 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private let handleBox = HandleBox()
     private let detailHandleBox = HandleBox()
     private let chatHandleBox = HandleBox()
+    private let describeHandleBox = HandleBox()
+    private let describeCancelBox = CancelBox()
+    private let describeStateLock = NSLock()
+    private var _describeEpoch: UInt64 = 1
+    private var lockedDescribeLoadedModel: MirrorDescribeModel = .off
+    private var nextDescribeSeq: UInt64 = 1           // main-thread-only
+    private var activeDescribeSeq: UInt64 = 0         // main-thread-only
+    private var activeDescribeClickId: UInt64 = 0     // main-thread-only
+    private let latestClickIdLock = NSLock()
+    private var _latestActiveClickId: UInt64 = 0
     private let detailStateLock = NSLock()
     private var _detailActive: Bool = false
     private var _detailEpoch: UInt64 = 1
@@ -308,6 +373,10 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     var chatTurnRunnerOverrideForSelfTest: (
         (BarzMirrorChatSnapshot, String) -> (code: Int32, result: BarzMirrorChatTurnResult, reply: String, filled: String, error: String)
     )?
+    var describeRunnerOverrideForSelfTest: (
+        (UInt64, MirrorDescribeModel, PinnedClickStillSnapshot, String) -> (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String)
+    )?
+    var onDescribeLoadForSelfTest: (() -> Void)?
     var onDeinitForSelfTest: (() -> Void)?
     var onBeforeDetailStepForSelfTest: (() -> Void)?
     private(set) var chatDiscardCountForSelfTest: Int = 0
@@ -328,21 +397,26 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     private let explicitWeightsArg: String?
     private let explicitChatWeightsArg: String?
     private let explicitLiftFeatArg: String?
+    private let explicitQwen4WeightsArg: String?
 
     init(
         explicitWeightsArg: String?,
         explicitChatWeightsArg: String? = nil,
-        explicitLiftFeatArg: String? = nil
+        explicitLiftFeatArg: String? = nil,
+        explicitQwen4WeightsArg: String? = nil
     ) {
         self.explicitWeightsArg = explicitWeightsArg
         self.explicitChatWeightsArg = explicitChatWeightsArg
         self.explicitLiftFeatArg = explicitLiftFeatArg
+        self.explicitQwen4WeightsArg = explicitQwen4WeightsArg
         let chatResolved = resolveChatWeightsDir(explicitArg: explicitChatWeightsArg)
         self.chatWeightsPath = chatResolved.found
         self.chatWeightsSearched = chatResolved.searched
         let lfResolved = resolveLiftFeatModelPath(explicitArg: explicitLiftFeatArg)
         self.liftfeatModelPath = lfResolved.found
         self._detailModelPath = lfResolved.found
+        let qwenResolved = resolveQwen4WeightsDir(explicitArg: explicitQwen4WeightsArg)
+        self.describeWeightsPath = qwenResolved.found
         self.renderer = MirrorRenderer(
             displayedFrameSlot: displayedFrameSlot,
             latestOverlaySlot: latestOverlaySlot,
@@ -383,6 +457,13 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         if let c = chatCancelBox.ptr {
             barz_mirror_chat_cancel_up_to(c, UInt64.max)
         }
+        if let dc = describeCancelBox.ptr {
+            barz_mirror_chat_cancel_up_to(dc, UInt64.max)
+        }
+        describeStateLock.lock()
+        _describeEpoch &+= 1
+        lockedDescribeLoadedModel = .off
+        describeStateLock.unlock()
         // Never call `sync` in `deinit`: if the last strong reference drops inside a worker
         // closure, `sync` would queue behind itself and deadlock. Enqueue async closes capturing
         // only the handle/cancel boxes and stop all workers (`stop()` drains queued items before
@@ -390,10 +471,12 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         let box = handleBox
         let dbox = detailHandleBox
         let cbox = chatHandleBox
+        let qbox = describeHandleBox
         let chatCancel = chatCancelBox
         let uiCancel = uiCancelBox
+        let descCancel = describeCancelBox
         inferenceWorker.async {
-            _ = (chatCancel, uiCancel)
+            _ = (chatCancel, uiCancel, descCancel)
             if let h = box.ptr {
                 barz_mirror_close(h)
                 box.ptr = nil
@@ -415,6 +498,14 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             }
         }
         chatWorker.stop()
+        describeWorker.async {
+            _ = descCancel
+            if let qh = qbox.ptr {
+                barz_mirror_describe_close(qh)
+                qbox.ptr = nil
+            }
+        }
+        describeWorker.stop()
         onDeinitForSelfTest?()
     }
 
@@ -464,17 +555,33 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession = nil
         mailbox.clear()
         deactivateDetailWorker(clearFailureLatch: true)
+        describeStateLock.lock()
+        _describeEpoch &+= 1
+        lockedDescribeLoadedModel = .off
+        describeStateLock.unlock()
+        latestClickIdLock.lock()
+        _latestActiveClickId = 0
+        latestClickIdLock.unlock()
         displayedFrameSlot.set(nil)
         let resetUi = {
             self.chatTranscriptEpoch &+= 1
             let seqMark = self.lastAllocatedUiSeq
             let reqMark = self.activeUiChatRequestId
             self.bumpChatCancelWatermarks(uiSeqMark: seqMark, reqIdMark: reqMark)
+            self.bumpDescribeCancelWatermark(self.lastAllocatedDescribeSeq)
             self.activeUiChatSeq = 0
             self.activeUiChatRequestId = 0
+            self.activeDescribeSeq = 0
+            self.activeDescribeClickId = 0
             self.chatActivity = .idle
             self.chatModelLoaded = false
             self.chatError = nil
+            self.describeActivity = .idle
+            self.describeModelLoaded = false
+            self.describeLoadedModel = .off
+            self.describeError = nil
+            self.hasPinnedClickStill = false
+            self.activeClickId = 0
             self.detailModelLoaded = false
             self.detailError = nil
         }
@@ -517,6 +624,17 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 self?.chatModelLoaded = false
             }
         }
+        let qbox = describeHandleBox
+        describeWorker.async { [weak self] in
+            if let qh = qbox.ptr {
+                barz_mirror_describe_close(qh)
+                qbox.ptr = nil
+            }
+            DispatchQueue.main.async {
+                self?.describeModelLoaded = false
+                self?.describeLoadedModel = .off
+            }
+        }
     }
 
     /// Synchronous stop helper used by `--selftest` to verify prompt shutdown during overload.
@@ -527,17 +645,33 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         captureSession = nil
         mailbox.clear()
         deactivateDetailWorker(clearFailureLatch: true)
+        describeStateLock.lock()
+        _describeEpoch &+= 1
+        lockedDescribeLoadedModel = .off
+        describeStateLock.unlock()
+        latestClickIdLock.lock()
+        _latestActiveClickId = 0
+        latestClickIdLock.unlock()
         displayedFrameSlot.set(nil)
         let resetUi = {
             self.chatTranscriptEpoch &+= 1
             let seqMark = self.lastAllocatedUiSeq
             let reqMark = self.activeUiChatRequestId
             self.bumpChatCancelWatermarks(uiSeqMark: seqMark, reqIdMark: reqMark)
+            self.bumpDescribeCancelWatermark(self.lastAllocatedDescribeSeq)
             self.activeUiChatSeq = 0
             self.activeUiChatRequestId = 0
+            self.activeDescribeSeq = 0
+            self.activeDescribeClickId = 0
             self.chatActivity = .idle
             self.chatModelLoaded = false
             self.chatError = nil
+            self.describeActivity = .idle
+            self.describeModelLoaded = false
+            self.describeLoadedModel = .off
+            self.describeError = nil
+            self.hasPinnedClickStill = false
+            self.activeClickId = 0
             self.detailModelLoaded = false
             self.detailError = nil
         }
@@ -571,6 +705,17 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             }
             DispatchQueue.main.async {
                 self?.chatModelLoaded = false
+            }
+        }
+        let qbox = describeHandleBox
+        describeWorker.sync { [weak self] in
+            if let qh = qbox.ptr {
+                barz_mirror_describe_close(qh)
+                qbox.ptr = nil
+            }
+            DispatchQueue.main.async {
+                self?.describeModelLoaded = false
+                self?.describeLoadedModel = .off
             }
         }
     }
@@ -1062,8 +1207,15 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     /// Halts repeated LiftFeat work after an open or step failure, invalidates any published
     /// detail field, bumps the epoch so in-flight draws stop using stale gradients, and surfaces
     /// the error message to the UI (recoverable via `retryDetailModel()` or `stop()`/`start()`).
-    private func recordDetailFailure(_ message: String, isStepFailure: Bool) {
+    /// Ignores failures belonging to an older `epoch` so a job that started before `stop()` or
+    /// `retryDetailModel()` cannot re-set the latch or error after they were cleared.
+    private func recordDetailFailure(_ message: String, epoch: UInt64, isStepFailure: Bool) {
         detailStateLock.lock()
+        guard epoch == _detailEpoch else {
+            _detailDiscardedCount &+= 1
+            detailStateLock.unlock()
+            return
+        }
         _detailModelFailed = true
         _detailActive = false
         if isStepFailure {
@@ -1077,9 +1229,14 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         renderer?.setActiveDetailEpoch(newEpoch)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            self.detailError = message
-            if !isStepFailure {
-                self.detailModelLoaded = false
+            self.detailStateLock.lock()
+            let stillCurrent = (self._detailEpoch == newEpoch && self._detailModelFailed)
+            self.detailStateLock.unlock()
+            if stillCurrent {
+                self.detailError = message
+                if !isStepFailure {
+                    self.detailModelLoaded = false
+                }
             }
         }
     }
@@ -1160,6 +1317,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 let msg = String(cString: errBuf)
                 recordDetailFailure(
                     msg.isEmpty ? "Failed to open LiftFeat detail model." : msg,
+                    epoch: item.epoch,
                     isStepFailure: false
                 )
                 return
@@ -1175,7 +1333,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
         if failNextDetailStepForSelfTest {
             failNextDetailStepForSelfTest = false
-            recordDetailFailure("injected LiftFeat detail step failure", isStepFailure: true)
+            recordDetailFailure("injected LiftFeat detail step failure", epoch: item.epoch, isStepFailure: true)
             return
         }
 
@@ -1201,6 +1359,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
             let msg = String(cString: errBuf)
             recordDetailFailure(
                 msg.isEmpty ? "LiftFeat detail step failed." : msg,
+                epoch: item.epoch,
                 isStepFailure: true
             )
             return
@@ -1307,11 +1466,51 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
 
     @discardableResult
     private func publishCurrentProgramFromWorker(_ handle: OpaquePointer, forceReplace: Bool = false) -> MirrorProgramSnapshot {
+        syncPinnedClickStateFromWorker(handle)
         var rawProg = BarzMirrorProgram()
         if barz_mirror_get_program(handle, &rawProg) {
             return publishAppliedProgram(rawProg, forceReplace: forceReplace)
         }
         return .defaults
+    }
+
+    /// Reads the active pinned still state on `inferenceWorker`, cancels any in-flight describe
+    /// request if the active click changed or was cleared (leaving loaded weights intact!), and
+    /// publishes `hasPinnedClickStill` + `activeClickId` to the UI.
+    private func syncPinnedClickStateFromWorker(_ handle: OpaquePointer) {
+        var rawStill = BarzMirrorPinnedStill()
+        let hasStill = barz_mirror_get_pinned_still(handle, &rawStill)
+        let newClickId: UInt64 = hasStill ? rawStill.click_id : 0
+        latestClickIdLock.lock()
+        let prevClickId = _latestActiveClickId
+        _latestActiveClickId = newClickId
+        latestClickIdLock.unlock()
+
+        let clickChanged = (newClickId != prevClickId)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.hasPinnedClickStill = hasStill
+            self.activeClickId = newClickId
+            if clickChanged && self.describeActivity.isBusy && self.activeDescribeClickId != newClickId {
+                self.cancelDescribeRequest(postStatus: false)
+            }
+        }
+    }
+
+    private func readLatestActiveClickId() -> UInt64 {
+        latestClickIdLock.lock()
+        defer { latestClickIdLock.unlock() }
+        return _latestActiveClickId
+    }
+
+    private var lastAllocatedDescribeSeq: UInt64 {
+        nextDescribeSeq > 1 ? nextDescribeSeq - 1 : 0
+    }
+
+    private func bumpDescribeCancelWatermark(_ seq: UInt64) {
+        if seq > 0, let dc = describeCancelBox.ptr {
+            barz_mirror_chat_cancel_up_to(dc, seq)
+        }
     }
 
     func handleClick(viewX: Double, viewY: Double, viewWidth: Double, viewHeight: Double) {
@@ -1406,6 +1605,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 handle, &patch, recordUndo, &rawProg, &rawOv, &hasOv, &errBuf, errBuf.count
             )
             if ok {
+                self.syncPinnedClickStateFromWorker(handle)
                 let snap = self.publishAppliedProgram(rawProg)
                 if hasOv {
                     self.overlayRevision &+= 1
@@ -1440,6 +1640,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 handle, &rawProg, &rawOv, &hasOv, &didUndo, &errBuf, errBuf.count
             )
             if ok {
+                self.syncPinnedClickStateFromWorker(handle)
                 let snap = self.publishAppliedProgram(rawProg)
                 if hasOv {
                     self.overlayRevision &+= 1
@@ -1473,6 +1674,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 handle, &rawProg, &rawOv, &hasOv, &errBuf, errBuf.count
             )
             if ok {
+                self.syncPinnedClickStateFromWorker(handle)
                 let snap = self.publishAppliedProgram(rawProg)
                 if hasOv {
                     self.overlayRevision &+= 1
@@ -1837,6 +2039,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                     )
 
                     if ok && commitStatus == BARZ_MIRROR_CHAT_COMMIT_APPLIED {
+                        self.syncPinnedClickStateFromWorker(mirrorHandle)
                         let appliedSnap = self.publishAppliedProgram(rawProg)
                         if hasOv {
                             self.overlayRevision &+= 1
@@ -1852,6 +2055,22 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                             if let ch = self.chatHandleBox.ptr {
                                 _ = barz_mirror_chat_accept_turn(ch, snap.request_id)
                             }
+                        }
+                        if actionCopy.kind == UInt32(BARZ_MIRROR_CHAT_ACTION_DESCRIBE_CLICK) {
+                            // Hand off verbatim user question directly to the describer worker
+                            // bound to `snap.active_click_id`, without E2B paraphrasing Qwen4.
+                            DispatchQueue.main.async {
+                                guard epoch == self.chatTranscriptEpoch else { return }
+                                if self.activeUiChatSeq == uiSeq {
+                                    self.chatActivity = .idle
+                                }
+                                self.describeCurrentClick(
+                                    question: text,
+                                    expectedClickId: snap.active_click_id,
+                                    appendUserBubble: false
+                                )
+                            }
+                            return
                         }
                         var detailParts: [String] = []
                         if !filledStr.isEmpty {
@@ -1940,16 +2159,22 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
     }
 
     /// Unconditionally cancels all outstanding chat work (including any queued `begin_request`),
-    /// invalidates every older UI callback via `chatTranscriptEpoch`, clears the transcript, and
-    /// clears E2B's retained conversation history ("New Chat").
+    /// invalidates every older UI callback via `chatTranscriptEpoch`, cancels any in-flight
+    /// describe request (while keeping loaded describer weights resident), clears the transcript,
+    /// and clears E2B's retained conversation history ("New Chat").
     func newChat() {
         chatTranscriptEpoch &+= 1
         bumpChatCancelWatermarks(uiSeqMark: lastAllocatedUiSeq, reqIdMark: activeUiChatRequestId)
+        bumpDescribeCancelWatermark(lastAllocatedDescribeSeq)
         activeUiChatSeq = 0
         activeUiChatRequestId = 0
+        activeDescribeSeq = 0
+        activeDescribeClickId = 0
         chatActivity = .idle
+        describeActivity = .idle
         chatMessages.removeAll()
         chatError = nil
+        describeError = nil
         inferenceWorker.async { [weak self] in
             guard let self = self else { return }
             if let h = self.handleBox.ptr {
@@ -1963,6 +2188,546 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
         chatWorker.async { [weak self] in
             guard let self = self, let ch = self.chatHandleBox.ptr else { return }
             barz_mirror_chat_clear_history(ch)
+        }
+    }
+
+    // MARK: - Click-Grounded Describer ("What's this?" on separate `describeWorker`)
+
+    func refreshDescribeWeightsPath() {
+        let resolved = resolveQwen4WeightsDir(explicitArg: explicitQwen4WeightsArg)
+        describeWeightsPath = resolved.found
+    }
+
+    func chooseQwen4WeightsFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Use Qwen4 Folder"
+        panel.message = "Select the local folder holding config.json, model.safetensors.index.json, and tokenizer.json (or tokenizer-compat/tokenizer.json) for Qwen4 35B-A3B."
+        if panel.runModal() == .OK, let url = panel.url {
+            let path = url.path
+            if isValidQwen4WeightsDir(path) {
+                UserDefaults.standard.set(path, forKey: "barzMirrorQwen4WeightsDir")
+                describeWeightsPath = path
+                describeError = nil
+                unloadDescribeModel()
+            } else {
+                describeError = "Selected folder is missing config.json, model.safetensors.index.json, or tokenizer.json."
+            }
+        }
+    }
+
+    /// Switches the concrete click-describer model (`Off` or `Qwen4 (~22 GB)`).
+    /// Unloads any currently loaded model before switching and never auto-loads on selection;
+    /// loading happens lazily only on the first "What's this?" request.
+    func setDescribeModel(_ next: MirrorDescribeModel) {
+        guard next != describeModel else { return }
+        describeModel = next
+        describeError = nil
+        if next == .off || (describeModelLoaded && describeLoadedModel != next) {
+            unloadDescribeModel()
+        } else if describeActivity.isBusy {
+            cancelDescribeRequest(postStatus: false)
+        }
+    }
+
+    /// Cancels only the active click-description request. Keeps any loaded describer weights
+    /// warm for the next click (even if cancelled while loading!).
+    func cancelDescribeRequest(postStatus: Bool = true) {
+        let activeSeq = activeDescribeSeq
+        let seqMark = lastAllocatedDescribeSeq
+        bumpDescribeCancelWatermark(seqMark)
+        if activeSeq > 0 && describeActivity.isBusy {
+            if postStatus {
+                switch describeActivity {
+                case .loadingModel(let id, let model), .describing(let id, let model), .cancelling(let id, let model):
+                    describeActivity = .cancelling(requestId: id, model: model)
+                case .idle:
+                    break
+                }
+            } else {
+                activeDescribeSeq = 0
+                activeDescribeClickId = 0
+                describeActivity = .idle
+            }
+        }
+    }
+
+    /// Explicitly drops the loaded describer weights and clears MLX's buffer cache on
+    /// `describeWorker`, bumping `_describeEpoch` so any late load or failure is discarded.
+    func unloadDescribeModel() {
+        describeStateLock.lock()
+        _describeEpoch &+= 1
+        lockedDescribeLoadedModel = .off
+        describeStateLock.unlock()
+        bumpDescribeCancelWatermark(lastAllocatedDescribeSeq)
+        activeDescribeSeq = 0
+        activeDescribeClickId = 0
+        describeActivity = .idle
+        describeError = nil
+        let qbox = describeHandleBox
+        describeWorker.async { [weak self] in
+            if let qh = qbox.ptr {
+                barz_mirror_describe_close(qh)
+                qbox.ptr = nil
+            }
+            DispatchQueue.main.async {
+                self?.describeModelLoaded = false
+                self?.describeLoadedModel = .off
+            }
+        }
+    }
+
+    /// Describes the active click using the pinned unmirrored RGB still captured on
+    /// `expected_frame_id` when the click was accepted.
+    ///
+    /// Never auto-loads when `describeModel == .off`; forwards `question` verbatim (or the
+    /// default "What's this?" prompt when nil/empty); cancels any prior in-flight describe
+    /// without discarding loaded weights; prints the model's verbatim answer labelled with
+    /// the model name (`Qwen4 4-bit`).
+    func describeCurrentClick(
+        question: String? = nil,
+        expectedClickId: UInt64? = nil,
+        appendUserBubble: Bool = true
+    ) {
+        let selectedModel = describeModel
+        let useOverride = (describeRunnerOverrideForSelfTest != nil)
+        let trimmedQ = (question ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayQ = trimmedQ.isEmpty ? "What's this?" : trimmedQ
+
+        guard selectedModel != .off else {
+            chatMessages.append(
+                MirrorChatEntry(
+                    role: .status,
+                    text: "What's this? is Off — choose Qwen4 (~22 GB) in the panel to describe clicked objects."
+                )
+            )
+            return
+        }
+        if !useOverride && (describeWeightsPath == nil || !(describeWeightsPath.map(isValidQwen4WeightsDir) ?? false)) {
+            refreshDescribeWeightsPath()
+        }
+        let weightsDir = describeWeightsPath ?? ""
+        if !useOverride && weightsDir.isEmpty {
+            let msg = "Choose a local Qwen4 35B-A3B folder first (~\(selectedModel.estimatedMemoryGB) GB)."
+            describeError = msg
+            chatMessages.append(MirrorChatEntry(role: .status, text: msg))
+            return
+        }
+
+        // Cancel any earlier in-flight describe request without unloading weights.
+        if activeDescribeSeq > 0 {
+            bumpDescribeCancelWatermark(lastAllocatedDescribeSeq)
+        }
+
+        let seq = nextDescribeSeq
+        nextDescribeSeq &+= 1
+        let transcriptEpoch = chatTranscriptEpoch
+        describeStateLock.lock()
+        let loadEpoch = _describeEpoch
+        let alreadyLoaded = (lockedDescribeLoadedModel == selectedModel)
+        describeStateLock.unlock()
+
+        describeError = nil
+        activeDescribeSeq = seq
+        activeDescribeClickId = expectedClickId ?? activeClickId
+        describeActivity = alreadyLoaded
+            ? .describing(requestId: seq, model: selectedModel)
+            : .loadingModel(requestId: seq, model: selectedModel)
+        if appendUserBubble {
+            chatMessages.append(MirrorChatEntry(role: .user, text: displayQ))
+        }
+
+        let finishCancelledOnMain: () -> Void = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
+                    self.describeActivity = .idle
+                    self.activeDescribeSeq = 0
+                    self.activeDescribeClickId = 0
+                    self.chatMessages.append(MirrorChatEntry(role: .status, text: "Description cancelled"))
+                }
+            }
+        }
+
+        // Step 1: Copy the exact pinned still on `inferenceWorker`, validating `expectedClickId`.
+        inferenceWorker.async { [weak self] in
+            guard let self = self,
+                  let descCancelPtr = self.describeCancelBox.ptr
+            else { return }
+            if barz_mirror_chat_cancel_is_cancelled(descCancelPtr, seq) {
+                finishCancelledOnMain()
+                return
+            }
+            guard let mirrorHandle = self.handleBox.ptr else {
+                DispatchQueue.main.async {
+                    if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
+                        self.describeError = "Mirror engine is not open."
+                        self.describeActivity = .idle
+                        self.activeDescribeSeq = 0
+                    }
+                }
+                return
+            }
+            var rawStill = BarzMirrorPinnedStill()
+            guard barz_mirror_get_pinned_still(mirrorHandle, &rawStill),
+                  let rgbPtr = rawStill.rgb,
+                  rawStill.rgb_len == rawStill.width * rawStill.height * 3
+            else {
+                DispatchQueue.main.async {
+                    if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
+                        self.describeActivity = .idle
+                        self.activeDescribeSeq = 0
+                        self.activeDescribeClickId = 0
+                        self.chatMessages.append(
+                            MirrorChatEntry(
+                                role: .status,
+                                text: "No pinned frame for this click — click the object again to describe it."
+                            )
+                        )
+                    }
+                }
+                return
+            }
+            if let expected = expectedClickId, expected != 0, rawStill.click_id != expected {
+                DispatchQueue.main.async {
+                    if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
+                        self.describeActivity = .idle
+                        self.activeDescribeSeq = 0
+                        self.activeDescribeClickId = 0
+                        self.chatMessages.append(
+                            MirrorChatEntry(
+                                role: .status,
+                                text: "Discarded: click changed before description started."
+                            )
+                        )
+                    }
+                }
+                return
+            }
+            let pinned = PinnedClickStillSnapshot(
+                clickId: rawStill.click_id,
+                frameId: rawStill.frame_id,
+                u: rawStill.u,
+                v: rawStill.v,
+                width: rawStill.width,
+                height: rawStill.height,
+                rgb: Array(UnsafeBufferPointer(start: rgbPtr, count: rawStill.rgb_len))
+            )
+            DispatchQueue.main.async {
+                if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
+                    self.activeDescribeClickId = pinned.clickId
+                }
+            }
+
+            // Step 2: Run lazy load + stateless description on `describeWorker`.
+            self.describeWorker.async { [weak self] in
+                guard let self = self,
+                      let descCancelPtr = self.describeCancelBox.ptr
+                else { return }
+                let isEpochCurrent: () -> Bool = {
+                    self.describeStateLock.lock()
+                    defer { self.describeStateLock.unlock() }
+                    return self._describeEpoch == loadEpoch
+                }
+                let isCancelled: () -> Bool = {
+                    barz_mirror_chat_cancel_is_cancelled(descCancelPtr, seq)
+                        || self.readLatestActiveClickId() != pinned.clickId
+                        || !isEpochCurrent()
+                }
+                if !isEpochCurrent() {
+                    return
+                }
+
+                let code: Int32
+                let res: BarzMirrorDescribeResult
+                let answerStr: String
+                let errStr: String
+
+                if let runner = self.describeRunnerOverrideForSelfTest {
+                    if !alreadyLoaded {
+                        self.onDescribeLoadForSelfTest?()
+                        self.describeStateLock.lock()
+                        let stillSameEpoch = (self._describeEpoch == loadEpoch)
+                        if stillSameEpoch {
+                            self.lockedDescribeLoadedModel = selectedModel
+                        }
+                        self.describeStateLock.unlock()
+                        guard stillSameEpoch else { return }
+                        DispatchQueue.main.async {
+                            self.describeModelLoaded = true
+                            self.describeLoadedModel = selectedModel
+                            if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq,
+                               case .loadingModel = self.describeActivity {
+                                self.describeActivity = .describing(requestId: seq, model: selectedModel)
+                            }
+                        }
+                        if isCancelled() {
+                            finishCancelledOnMain()
+                            return
+                        }
+                    } else if isCancelled() {
+                        finishCancelledOnMain()
+                        return
+                    }
+                    let out = runner(seq, selectedModel, pinned, trimmedQ)
+                    code = out.code
+                    res = out.result
+                    answerStr = out.answer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    errStr = out.error
+                } else {
+                    // Lazy-load model if not loaded yet (or if another model was loaded).
+                    if self.describeHandleBox.ptr == nil {
+                        if isCancelled() {
+                            finishCancelledOnMain()
+                            return
+                        }
+                        var openErr = [CChar](repeating: 0, count: 512)
+                        let opened: OpaquePointer? = weightsDir.withCString { cdir in
+                            barz_mirror_describe_open(selectedModel.rawValue, cdir, &openErr, openErr.count)
+                        }
+                        guard let qh = opened else {
+                            let msg = String(cString: openErr)
+                            let errText = msg.isEmpty ? "Failed to open \(selectedModel.displayName) weights." : msg
+                            // Ignore load failure if epoch moved (Unload / Off / stop).
+                            guard isEpochCurrent() else { return }
+                            DispatchQueue.main.async {
+                                if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
+                                    self.describeError = errText
+                                    self.describeActivity = .idle
+                                    self.activeDescribeSeq = 0
+                                    self.chatMessages.append(MirrorChatEntry(role: .status, text: "Error: \(errText)"))
+                                }
+                            }
+                            return
+                        }
+                        // If Unload / Off / model switch / stop happened during load, drop the
+                        // weights immediately and do NOT publish loaded = true.
+                        self.describeStateLock.lock()
+                        let stillSameEpoch = (self._describeEpoch == loadEpoch)
+                        if stillSameEpoch {
+                            self.lockedDescribeLoadedModel = selectedModel
+                        }
+                        self.describeStateLock.unlock()
+                        if !stillSameEpoch {
+                            barz_mirror_describe_close(qh)
+                            return
+                        }
+                        self.describeHandleBox.ptr = qh
+                        DispatchQueue.main.async {
+                            self.describeModelLoaded = true
+                            self.describeLoadedModel = selectedModel
+                            if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq,
+                               case .loadingModel = self.describeActivity {
+                                self.describeActivity = .describing(requestId: seq, model: selectedModel)
+                            }
+                        }
+                        // If ONLY the request was cancelled (e.g. Cancel pressed or new click)
+                        // while the first load finished, keep the loaded weights warm for the
+                        // next request and discard only this request!
+                        if isCancelled() {
+                            finishCancelledOnMain()
+                            return
+                        }
+                    } else if isCancelled() {
+                        finishCancelledOnMain()
+                        return
+                    }
+
+                    guard let qh = self.describeHandleBox.ptr else { return }
+                    var rawRes = BarzMirrorDescribeResult()
+                    var ansBuf = [CChar](repeating: 0, count: 4096)
+                    var errBuf = [CChar](repeating: 0, count: 512)
+                    code = pinned.rgb.withUnsafeBufferPointer { rgbPtr in
+                        guard let base = rgbPtr.baseAddress else {
+                            return Int32(BARZ_MIRROR_DESCRIBE_ERROR)
+                        }
+                        return trimmedQ.withCString { cq in
+                            barz_mirror_describe_click(
+                                qh,
+                                descCancelPtr,
+                                seq,
+                                base,
+                                pinned.width,
+                                pinned.height,
+                                pinned.u,
+                                pinned.v,
+                                trimmedQ.isEmpty ? nil : cq,
+                                0,
+                                &rawRes,
+                                &ansBuf,
+                                ansBuf.count,
+                                &errBuf,
+                                errBuf.count
+                            )
+                        }
+                    }
+                    res = rawRes
+                    answerStr = String(cString: ansBuf).trimmingCharacters(in: .whitespacesAndNewlines)
+                    errStr = String(cString: errBuf)
+                }
+
+                // Ignore late failure/result if Unload / Off / stop bumped `_describeEpoch`.
+                guard isEpochCurrent() else { return }
+                if code == BARZ_MIRROR_DESCRIBE_CANCELLED || isCancelled() {
+                    finishCancelledOnMain()
+                    return
+                }
+                if code != BARZ_MIRROR_DESCRIBE_OK {
+                    let errText = errStr.isEmpty ? "\(selectedModel.displayName) failed." : errStr
+                    DispatchQueue.main.async {
+                        if transcriptEpoch == self.chatTranscriptEpoch && self.activeDescribeSeq == seq {
+                            self.describeError = errText
+                            self.describeActivity = .idle
+                            self.activeDescribeSeq = 0
+                            self.chatMessages.append(MirrorChatEntry(role: .status, text: "Error: \(errText)"))
+                        }
+                    }
+                    return
+                }
+
+                let finalText: String
+                if answerStr.isEmpty {
+                    finalText = "(no description returned)"
+                } else if res.truncated {
+                    finalText = "\(answerStr) (answer truncated)"
+                } else {
+                    finalText = answerStr
+                }
+                let detailText = String(
+                    format: "%@  ·  %.0f ms (vis %.0f + pre %.0f + dec %.0f)",
+                    selectedModel.displayName,
+                    res.total_ms,
+                    res.vision_ms,
+                    res.prefill_ms,
+                    res.decode_ms
+                )
+                DispatchQueue.main.async {
+                    guard transcriptEpoch == self.chatTranscriptEpoch,
+                          self.activeDescribeSeq == seq,
+                          self.activeClickId == pinned.clickId,
+                          !barz_mirror_chat_cancel_is_cancelled(descCancelPtr, seq)
+                    else { return }
+                    self.describeActivity = .idle
+                    self.activeDescribeSeq = 0
+                    self.activeDescribeClickId = 0
+                    self.chatMessages.append(
+                        MirrorChatEntry(
+                            role: .assistant,
+                            text: finalText,
+                            detail: detailText,
+                            modelBadge: selectedModel.displayName
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Synchronous Describer Self-Test Helpers
+
+    func flushDescribeWorkerSync() {
+        describeWorker.flushSync()
+    }
+
+    func enqueueDescribeWorkerTask(_ block: @escaping () -> Void) {
+        describeWorker.async(block)
+    }
+
+    func getPinnedStillSync() -> PinnedClickStillSnapshot? {
+        inferenceWorker.sync {
+            guard let h = self.handleBox.ptr else { return nil }
+            var raw = BarzMirrorPinnedStill()
+            guard barz_mirror_get_pinned_still(h, &raw),
+                  let ptr = raw.rgb,
+                  raw.rgb_len == raw.width * raw.height * 3
+            else { return nil }
+            return PinnedClickStillSnapshot(
+                clickId: raw.click_id,
+                frameId: raw.frame_id,
+                u: raw.u,
+                v: raw.v,
+                width: raw.width,
+                height: raw.height,
+                rgb: Array(UnsafeBufferPointer(start: ptr, count: raw.rgb_len))
+            )
+        }
+    }
+
+    func openDescribeModelSync(model: MirrorDescribeModel, dir: String) -> String? {
+        describeWorker.sync {
+            if let old = self.describeHandleBox.ptr {
+                barz_mirror_describe_close(old)
+                self.describeHandleBox.ptr = nil
+            }
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let opened: OpaquePointer? = dir.withCString { cdir in
+                barz_mirror_describe_open(model.rawValue, cdir, &errBuf, errBuf.count)
+            }
+            guard let qh = opened else {
+                let msg = String(cString: errBuf)
+                return msg.isEmpty ? "Failed to open \(model.displayName)." : msg
+            }
+            self.describeHandleBox.ptr = qh
+            self.describeStateLock.lock()
+            self.lockedDescribeLoadedModel = model
+            self.describeStateLock.unlock()
+            return nil
+        }
+    }
+
+    func closeDescribeModelSync() {
+        describeWorker.sync {
+            if let qh = self.describeHandleBox.ptr {
+                barz_mirror_describe_close(qh)
+                self.describeHandleBox.ptr = nil
+            }
+            self.describeStateLock.lock()
+            self.lockedDescribeLoadedModel = .off
+            self.describeStateLock.unlock()
+        }
+    }
+
+    func isDescribeHandleLoadedSync() -> Bool {
+        describeWorker.sync { self.describeHandleBox.ptr != nil }
+    }
+
+    func setDescribePrefillChunkSync(_ chunkTokens: Int) {
+        describeWorker.sync {
+            if let qh = self.describeHandleBox.ptr {
+                barz_mirror_describe_set_prefill_chunk(qh, chunkTokens)
+            }
+        }
+    }
+
+    func describePinnedStillSync(
+        still: PinnedClickStillSnapshot,
+        question: String = "",
+        maxAnswerTokens: UInt32 = 64
+    ) -> (code: Int32, result: BarzMirrorDescribeResult, answer: String, error: String) {
+        let reqId = nextDescribeSeq
+        nextDescribeSeq &+= 1
+        return describeWorker.sync {
+            guard let qh = self.describeHandleBox.ptr, let cancelPtr = self.describeCancelBox.ptr else {
+                return (Int32(BARZ_MIRROR_DESCRIBE_ERROR), BarzMirrorDescribeResult(), "", "describer not loaded")
+            }
+            var res = BarzMirrorDescribeResult()
+            var ansBuf = [CChar](repeating: 0, count: 4096)
+            var errBuf = [CChar](repeating: 0, count: 512)
+            let code: Int32 = still.rgb.withUnsafeBufferPointer { rgbPtr in
+                guard let base = rgbPtr.baseAddress else {
+                    return Int32(BARZ_MIRROR_DESCRIBE_ERROR)
+                }
+                return question.withCString { cq in
+                    barz_mirror_describe_click(
+                        qh, cancelPtr, reqId, base, still.width, still.height, still.u, still.v,
+                        question.isEmpty ? nil : cq, maxAnswerTokens,
+                        &res, &ansBuf, ansBuf.count, &errBuf, errBuf.count
+                    )
+                }
+            }
+            return (code, res, String(cString: ansBuf), String(cString: errBuf))
         }
     }
 
@@ -2155,6 +2920,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 let msg = String(cString: errBuf)
                 return (nil, nil, msg.isEmpty ? "program patch rejected" : msg)
             }
+            self.syncPinnedClickStateFromWorker(handle)
             let snap = self.publishAppliedProgram(rawProg)
             var ovSnap: OverlaySnapshot? = nil
             if hasOv {
@@ -2187,6 +2953,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 let msg = String(cString: errBuf)
                 return (false, nil, nil, msg.isEmpty ? "undo failed" : msg)
             }
+            self.syncPinnedClickStateFromWorker(handle)
             let snap = self.publishAppliedProgram(rawProg)
             var ovSnap: OverlaySnapshot? = nil
             if hasOv {
@@ -2218,6 +2985,7 @@ final class MirrorController: NSObject, ObservableObject, AVCaptureVideoDataOutp
                 let msg = String(cString: errBuf)
                 return (nil, nil, msg.isEmpty ? "reset failed" : msg)
             }
+            self.syncPinnedClickStateFromWorker(handle)
             let snap = self.publishAppliedProgram(rawProg)
             var ovSnap: OverlaySnapshot? = nil
             if hasOv {
