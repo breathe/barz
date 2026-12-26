@@ -67,11 +67,11 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1798245669,
-        "narHash": "sha256-/JW2e77c0IfrwtBHj6nqeAMTpqtyBWo3nOtTHkw5sM8=",
+        "lastModified": 1798321228,
+        "narHash": "sha256-lMYUxs/bG8N2/IInDwfVrPbsXH5JlnM2ZY0EfAGOKJo=",
         "ref": "refs/heads/main",
-        "rev": "fb52588ac7a35575f1a046f9311277894d33b5a7",
-        "revCount": 655,
+        "rev": "0b688ad3c4b9f8cf6431e9f1585d61d695055d22",
+        "revCount": 665,
         "type": "git",
         "url": "ssh://git@github.com/breathe/provable"
       },
