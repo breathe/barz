@@ -631,6 +631,10 @@
           qwen4-35b-a3b-litertlm-google =
             pkgs.callPackage ./models/sources/qwen4-35b-a3b-litertlm-google.nix
               { };
+          da2-small = pkgs.callPackage ./models/sources/da2-small.nix { };
+          da2-reference = pkgs.callPackage ./nix/testdata/da2-reference.nix {
+            da2-small = self.packages.${system pkgs}.da2-small;
+          };
           # DINOv3 ViT-S/16 (gated on Hugging Face, Meta DINOv3 License): requireFile source
           # and float32 transformers reference, kept strictly in packages (never in
           # provable.builds, testEnv, devShells, or any gate target).

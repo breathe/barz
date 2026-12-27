@@ -163,6 +163,8 @@ one application is in barz's libraries.
 
 ## Local features and tracking
 
+On a Mac, a single RGB frame can be mapped to relative inverse depth, with larger values nearer.
+
 For keeping a box on a thing while the camera moves: the captured image is the reference,
 and each later frame is matched against it, by a local feature model run on the GPU and
 matching that is exactly the reference implementation's (every tie fixed). Matching keeps
