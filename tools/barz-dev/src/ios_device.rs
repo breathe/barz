@@ -237,7 +237,7 @@ pub(crate) fn device_tests(args: &[&str]) -> Result<()> {
         }
         cmd.args(["--", "--test-threads=1"]);
         let _ = cmd.status().ctx("run-on-device")?;
-        let raw = fs::read_to_string(&log_path).ctx(log_path.display())?;
+        let raw = String::from_utf8_lossy(&fs::read(&log_path).ctx(log_path.display())?).into_owned();
 
         let clean = raw.replace('\r', "");
         for l in clean.lines().filter(|l| is_interesting_test_line(l)) {
