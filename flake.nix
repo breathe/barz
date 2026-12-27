@@ -477,7 +477,8 @@
           ./Cargo.lock
           ./rustfmt.toml
           ./crates
-          ./apps
+          # Not the Mac applications: an edit to one builds nothing for iOS.
+          (nixpkgs.lib.fileset.difference ./apps ./apps/macos)
           ./scripts/ios
           ./nix/litert/build-ios.sh
         ];
