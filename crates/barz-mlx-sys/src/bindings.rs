@@ -415,6 +415,29 @@ unsafe extern "C" {
         allow_col_major: bool,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
+    pub fn mlx_conv1d(
+        res: *mut mlx_array,
+        input: mlx_array,
+        weight: mlx_array,
+        stride: ::core::ffi::c_int,
+        padding: ::core::ffi::c_int,
+        dilation: ::core::ffi::c_int,
+        groups: ::core::ffi::c_int,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_conv2d(
+        res: *mut mlx_array,
+        input: mlx_array,
+        weight: mlx_array,
+        stride_0: ::core::ffi::c_int,
+        stride_1: ::core::ffi::c_int,
+        padding_0: ::core::ffi::c_int,
+        padding_1: ::core::ffi::c_int,
+        dilation_0: ::core::ffi::c_int,
+        dilation_1: ::core::ffi::c_int,
+        groups: ::core::ffi::c_int,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_cumsum(
         res: *mut mlx_array,
         a: mlx_array,

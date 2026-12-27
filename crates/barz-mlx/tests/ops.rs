@@ -138,3 +138,210 @@ fn freed_memory_is_kept_only_up_to_the_limit() {
     assert!(barz_mlx::active_memory() >= 39 << 22);
     assert_eq!(barz_mlx::set_kept_limit(1 << 20), barz_mlx::KEPT);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn ref_conv1d(
+    x: &[f32],
+    w: &[f32],
+    batch: usize,
+    len: usize,
+    in_ch: usize,
+    out_ch: usize,
+    k: usize,
+    stride: usize,
+    pad: usize,
+    dilation: usize,
+    groups: usize,
+) -> (Vec<f32>, usize) {
+    let eff_k = (k - 1) * dilation + 1;
+    let out_len = (len + 2 * pad - eff_k) / stride + 1;
+    let in_per_g = in_ch / groups;
+    let out_per_g = out_ch / groups;
+    let mut out = vec![0.0f32; batch * out_len * out_ch];
+    for b in 0..batch {
+        for o in 0..out_len {
+            for oc in 0..out_ch {
+                let g = oc / out_per_g;
+                let mut acc = 0.0f64;
+                for ki in 0..k {
+                    let pos = (o * stride + ki * dilation) as isize - pad as isize;
+                    if pos < 0 || pos >= len as isize {
+                        continue;
+                    }
+                    let pos = pos as usize;
+                    for ic in 0..in_per_g {
+                        let xv = x[(b * len + pos) * in_ch + g * in_per_g + ic] as f64;
+                        let wv = w[(oc * k + ki) * in_per_g + ic] as f64;
+                        acc += xv * wv;
+                    }
+                }
+                out[(b * out_len + o) * out_ch + oc] = acc as f32;
+            }
+        }
+    }
+    (out, out_len)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_conv2d(
+    x: &[f32],
+    w: &[f32],
+    batch: usize,
+    h: usize,
+    wi: usize,
+    in_ch: usize,
+    out_ch: usize,
+    kh: usize,
+    kw: usize,
+    stride: [usize; 2],
+    pad: [usize; 2],
+    dilation: [usize; 2],
+    groups: usize,
+) -> (Vec<f32>, usize, usize) {
+    let eff_kh = (kh - 1) * dilation[0] + 1;
+    let eff_kw = (kw - 1) * dilation[1] + 1;
+    let oh = (h + 2 * pad[0] - eff_kh) / stride[0] + 1;
+    let ow = (wi + 2 * pad[1] - eff_kw) / stride[1] + 1;
+    let in_per_g = in_ch / groups;
+    let out_per_g = out_ch / groups;
+    let mut out = vec![0.0f32; batch * oh * ow * out_ch];
+    for b in 0..batch {
+        for oy in 0..oh {
+            for ox in 0..ow {
+                for oc in 0..out_ch {
+                    let g = oc / out_per_g;
+                    let mut acc = 0.0f64;
+                    for ky in 0..kh {
+                        let iy = (oy * stride[0] + ky * dilation[0]) as isize - pad[0] as isize;
+                        if iy < 0 || iy >= h as isize {
+                            continue;
+                        }
+                        let iy = iy as usize;
+                        for kx in 0..kw {
+                            let ix = (ox * stride[1] + kx * dilation[1]) as isize - pad[1] as isize;
+                            if ix < 0 || ix >= wi as isize {
+                                continue;
+                            }
+                            let ix = ix as usize;
+                            for ic in 0..in_per_g {
+                                let xv = x[((b * h + iy) * wi + ix) * in_ch + g * in_per_g + ic] as f64;
+                                let wv = w[((oc * kh + ky) * kw + kx) * in_per_g + ic] as f64;
+                                acc += xv * wv;
+                            }
+                        }
+                    }
+                    out[((b * oh + oy) * ow + ox) * out_ch + oc] = acc as f32;
+                }
+            }
+        }
+    }
+    (out, oh, ow)
+}
+
+fn deterministic(n: usize, seed: usize) -> Vec<f32> {
+    (0..n)
+        .map(|i| (((i * 37 + seed * 17) % 97) as f32 - 48.0) / 32.0)
+        .collect()
+}
+
+fn convolutions(device: Device) {
+    let s = Stream::new(device);
+
+    // 1-D strided + padded convolution.
+    let x1 = deterministic(2 * 9 * 3, 1);
+    let w1 = deterministic(4 * 3 * 3, 2);
+    let y1 = s
+        .conv1d(
+            &Array::from_f32(&x1, &[2, 9, 3]),
+            &Array::from_f32(&w1, &[4, 3, 3]),
+            2,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+    let (want1, out_len1) = ref_conv1d(&x1, &w1, 2, 9, 3, 4, 3, 2, 1, 1, 1);
+    assert_eq!(y1.shape(), [2, out_len1 as i32, 4]);
+    close(&s.to_f32(&y1).unwrap(), &want1, 1e-4);
+
+    // 1-D depthwise dilated convolution (groups == channels).
+    let x1d = deterministic(11 * 4, 3);
+    let w1d = deterministic(4 * 5, 4);
+    let y1d = s
+        .conv1d(
+            &Array::from_f32(&x1d, &[1, 11, 4]),
+            &Array::from_f32(&w1d, &[4, 5, 1]),
+            1,
+            0,
+            2,
+            4,
+        )
+        .unwrap();
+    let (want1d, out_len1d) = ref_conv1d(&x1d, &w1d, 1, 11, 4, 4, 5, 1, 0, 2, 4);
+    assert_eq!(y1d.shape(), [1, out_len1d as i32, 4]);
+    close(&s.to_f32(&y1d).unwrap(), &want1d, 1e-4);
+
+    // 2-D convolution with asymmetric stride, padding, and dilation.
+    let x2 = deterministic(2 * 6 * 7 * 3, 5);
+    let w2 = deterministic(5 * 3 * 2 * 3, 6);
+    let y2 = s
+        .conv2d(
+            &Array::from_f32(&x2, &[2, 6, 7, 3]),
+            &Array::from_f32(&w2, &[5, 3, 2, 3]),
+            [2, 1],
+            [1, 0],
+            [1, 2],
+            1,
+        )
+        .unwrap();
+    let (want2, oh2, ow2) = ref_conv2d(&x2, &w2, 2, 6, 7, 3, 5, 3, 2, [2, 1], [1, 0], [1, 2], 1);
+    assert_eq!(y2.shape(), [2, oh2 as i32, ow2 as i32, 5]);
+    close(&s.to_f32(&y2).unwrap(), &want2, 1e-4);
+
+    // 2-D grouped convolution with stride [2, 2], padding [1, 1], kernel 3x3.
+    let x2g = deterministic(5 * 6 * 4, 7);
+    let w2g = deterministic(6 * 3 * 3 * 2, 8);
+    let y2g = s
+        .conv2d(
+            &Array::from_f32(&x2g, &[1, 5, 6, 4]),
+            &Array::from_f32(&w2g, &[6, 3, 3, 2]),
+            [2, 2],
+            [1, 1],
+            [1, 1],
+            2,
+        )
+        .unwrap();
+    let (want2g, oh2g, ow2g) = ref_conv2d(&x2g, &w2g, 1, 5, 6, 4, 6, 3, 3, [2, 2], [1, 1], [1, 1], 2);
+    assert_eq!(y2g.shape(), [1, oh2g as i32, ow2g as i32, 6]);
+    close(&s.to_f32(&y2g).unwrap(), &want2g, 1e-4);
+
+    // Invalid channel/group shapes return an error rather than aborting.
+    let bad1 = s.conv1d(
+        &Array::from_f32(&x1, &[2, 9, 3]),
+        &Array::from_f32(&w1, &[4, 3, 3]),
+        1,
+        0,
+        1,
+        2,
+    );
+    assert!(bad1.is_err());
+    let bad2 = s.conv2d(
+        &Array::from_f32(&x2, &[2, 6, 7, 3]),
+        &Array::from_f32(&w2, &[5, 3, 2, 3]),
+        [1, 1],
+        [0, 0],
+        [1, 1],
+        2,
+    );
+    assert!(bad2.is_err());
+}
+
+#[test]
+fn convolutions_on_the_cpu() {
+    convolutions(Device::Cpu);
+}
+
+#[test]
+fn convolutions_on_the_gpu() {
+    convolutions(Device::Gpu);
+}

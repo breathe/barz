@@ -769,6 +769,49 @@ impl Stream {
         made(|result| unsafe { sys::mlx_fast_layer_norm(result, x.0, weight.0, bias.0, eps, self.0) })
     }
 
+    /// 1-D convolution in MLX's channels-last layout: `input` is `[batch, length, in_channels]`
+    /// and `weight` is `[out_channels, kernel, in_channels / groups]`.
+    pub fn conv1d(
+        &self,
+        input: &Array,
+        weight: &Array,
+        stride: i32,
+        padding: i32,
+        dilation: i32,
+        groups: i32,
+    ) -> Result<Array> {
+        made(|result| unsafe { sys::mlx_conv1d(result, input.0, weight.0, stride, padding, dilation, groups, self.0) })
+    }
+
+    /// 2-D convolution in MLX's channels-last layout: `input` is
+    /// `[batch, height, width, in_channels]` and `weight` is
+    /// `[out_channels, kernel_h, kernel_w, in_channels / groups]`.
+    pub fn conv2d(
+        &self,
+        input: &Array,
+        weight: &Array,
+        stride: [i32; 2],
+        padding: [i32; 2],
+        dilation: [i32; 2],
+        groups: i32,
+    ) -> Result<Array> {
+        made(|result| unsafe {
+            sys::mlx_conv2d(
+                result,
+                input.0,
+                weight.0,
+                stride[0],
+                stride[1],
+                padding[0],
+                padding[1],
+                dilation[0],
+                dilation[1],
+                groups,
+                self.0,
+            )
+        })
+    }
+
     /// Rotary position embedding of the last axis, of `dims`, the next to last being the
     /// positions, from `offset` on. The frequencies are `base`'s, or `freqs` given outright
     /// (each a period: an infinite one leaves its pair of dimensions unrotated).
