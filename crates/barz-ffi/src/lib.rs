@@ -24,7 +24,7 @@
 //! from a queue of its own, off its main thread (loading takes seconds).
 
 use barz_agent::assistant::{Assistant, Config};
-use barz_agent::{Ask, Image, Video};
+use barz_agent::{Ask, Audio, Image, Video};
 use barz_track::Rect;
 use barz_track::liftfeat::ImageTracker;
 use serde_json::{Value, json};
@@ -209,6 +209,30 @@ pub unsafe fn video(
         Some(seconds) => Video { frames, seconds },
         None => Video::at_default_rate(frames),
     })
+}
+
+/// A new audio clip from a call's mono `f32` buffer (`sample_count` samples at
+/// `sample_rate` Hz, copied before this returns; 16 kHz mono, 1 to 480,000 samples / 30 s,
+/// finite values only; no resampling).
+///
+/// # Safety
+/// `samples` is null or an aligned pointer to `sample_count` readable `f32`s.
+pub unsafe fn audio(samples: *const f32, sample_count: usize, sample_rate: u32) -> Result<Audio, String> {
+    if sample_count == 0 {
+        return Err("an audio clip with 0 samples".into());
+    }
+    if samples.is_null() {
+        return Err("an audio clip with no samples".into());
+    }
+    sample_count
+        .checked_mul(std::mem::size_of::<f32>())
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or("an audio clip too large to measure")?;
+    if !samples.is_aligned() {
+        return Err("an audio clip's samples are not aligned".into());
+    }
+    let slice = unsafe { std::slice::from_raw_parts(samples, sample_count) };
+    Audio::from_pcm_f32(slice, sample_rate)
 }
 
 /// Tells `message` as an `error` event on `barz` and gives false.
@@ -493,6 +517,39 @@ pub unsafe extern "C" fn barz_send_video(
             Err(message) => return send_failed(barz, message),
         };
         barz.assistant.send_video(text, video).is_ok()
+    })
+}
+
+/// The user's turn with an audio clip: `text`, and `sample_count` mono 32-bit float samples
+/// at `sample_rate` Hz (copied before this returns; 16 kHz mono, 1 to 480,000 samples / 30 s,
+/// finite values only; no resampling). Returns when the turn is over, its events told and
+/// its tools called on the way. False if it failed (an `error` event says why; a model
+/// without audio support refuses it and the conversation goes on). One audio clip per turn;
+/// mixed or multiple media in one turn require the Rust [`barz_agent::Agent`].
+///
+/// # Safety
+/// `barz` is a handle [`barz_open`] gave and [`barz_close`] has not taken. `text` is a
+/// NUL-terminated string. `samples` is an aligned pointer to `sample_count` readable `f32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn barz_send_audio(
+    barz: *mut Barz,
+    text_: *const c_char,
+    samples: *const f32,
+    sample_count: usize,
+    sample_rate: u32,
+) -> bool {
+    guarded(|| {
+        let Some(barz) = (unsafe { barz.as_mut() }) else {
+            return false;
+        };
+        let Some(text) = (unsafe { text(text_) }) else {
+            return send_failed(barz, "the turn's text is not UTF-8");
+        };
+        let clip = match unsafe { audio(samples, sample_count, sample_rate) } {
+            Ok(clip) => clip,
+            Err(message) => return send_failed(barz, message),
+        };
+        barz.assistant.send_audio(text, clip).is_ok()
     })
 }
 

@@ -56,6 +56,15 @@ bool barz_send(Barz *barz, const char *text, const uint8_t *rgb, size_t width, s
 bool barz_send_video(Barz *barz, const char *text, const uint8_t *rgb, size_t frames,
                      size_t width, size_t height, const double *seconds);
 
+// The user's turn with an audio clip: `text`, and `sample_count` mono 32-bit float samples
+// at `sample_rate` Hz laid out in `samples` (`sample_count` readable `float`s, copied
+// before this returns; 16 kHz mono, 1 to 480,000 samples / 30 s, finite values only; no
+// resampling). One audio clip per turn; mixed or multiple media in one turn require the
+// Rust Agent. False if the turn failed (an "error" event says why; a model without audio
+// support refuses it and the conversation goes on).
+bool barz_send_audio(Barz *barz, const char *text, const float *samples, size_t sample_count,
+                     uint32_t sample_rate);
+
 // Turns the model's thinking on or off, from its next turn. Thinking is slower, and what
 // lets the model take a request in steps.
 void barz_set_thinking(Barz *barz, bool on);
@@ -75,9 +84,9 @@ typedef void (*BarzToolFn)(void *context, BarzCall *call, const char *arguments,
 
 // Declares a tool the model may call. `declaration` is an OpenAI-style function as JSON:
 //   {"type": "function", "function": {"name": ..., "description": ..., "parameters": ...}}
-// `run` is called with `context` each time the model calls it, during barz_send or
-// barz_send_video. The model's calls are held to the declaration's schema. False
-// (barz_last_error) for a declaration that is not one.
+// `run` is called with `context` each time the model calls it, during barz_send,
+// barz_send_video, or barz_send_audio. The model's calls are held to the declaration's
+// schema. False (barz_last_error) for a declaration that is not one.
 bool barz_register_tool(Barz *barz, const char *declaration, BarzToolFn run, void *context);
 
 // Gives a call its result: `len` bytes of UTF-8, any JSON value, which goes back to the
@@ -86,14 +95,14 @@ bool barz_call_result(BarzCall *call, const char *json, size_t len);
 
 // Asks the model something on the side, apart from the conversation: answered in full, in
 // at most `max_tokens`, before this returns. With `with_image`, about the conversation's
-// newest photo (a turn that showed only a video adds no image, so a tool sees an older
-// photo, or none). The answer is `*len` bytes of UTF-8 (not NUL-terminated), valid until
-// the call next asks or its callback returns. Null if it failed (barz_last_error).
+// newest photo (a turn that showed only a video or audio clip adds no image, so a tool sees
+// an older photo, or none). The answer is `*len` bytes of UTF-8 (not NUL-terminated), valid
+// until the call next asks or its callback returns. Null if it failed (barz_last_error).
 const char *barz_call_ask(BarzCall *call, const char *question, bool with_image, size_t max_tokens, size_t *len);
 
 // Has the model find `what` in the conversation's newest photo (as barz_call_ask: a turn
-// that showed only a video adds no image), asked and read in the model's own form for
-// boxes. The answer, held as barz_call_ask's, is JSON:
+// that showed only a video or audio clip adds no image), asked and read in the model's own
+// form for boxes. The answer, held as barz_call_ask's, is JSON:
 //   {"question": ..., "answer": ..., "boxes": [{"label", "x0", "y0", "x1", "y1"}, ...]}
 // the boxes in fractions of the image. Null if it failed (barz_last_error).
 const char *barz_call_detect(BarzCall *call, const char *what, size_t *len);

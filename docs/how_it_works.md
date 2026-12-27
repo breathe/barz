@@ -816,15 +816,18 @@ nothing else: `barz_open` (a JSON configuration, a callback and its context), `b
 `barz_register_tool` and the calls of a `BarzCall`, `barz_send` (text, with or without a new
 photo as RGB bytes), `barz_send_video` (text with a contiguous RGB clip and optional
 per-frame times in seconds, emitting `turn_start` with `video` and a null `photo`),
+`barz_send_audio` (text with 16 kHz mono float32 samples up to 30 s / 480,000 samples,
+copied before return, emitting `turn_start` with `audio` and a null `photo`),
 `barz_set_thinking`, `barz_close`, the tracker's calls, and
 `barz_last_error` for the calls that tell no event. Each turn of `Assistant` and `barz.h`
-takes at most one photo or one video (mixed or multiple media in a single turn go through
-`Agent::send_with`), and `barz_call_ask` / `barz_call_detect` ask about the conversation's
-newest photo (a video-only turn adds no image). One thread at a time; each call returns
-when its work is done, having told its events and run its tools from the calling thread; no
-panic crosses it; pixel and timestamp sizes are checked against overflow and `isize::MAX`,
-a failed `barz_send` or `barz_send_video` always emits an `error` event when given a live
-handle, and a null callback drops the events.
+takes at most one photo, one video, or one audio clip (mixed or multiple media in a single
+turn go through `Agent::send_with`), and `barz_call_ask` / `barz_call_detect` ask about the
+conversation's newest photo (a video-only or audio-only turn adds no image). One thread at a
+time; each call returns when its work is done, having told its events and run its tools from
+the calling thread; no panic crosses it; pixel, sample, and timestamp sizes are checked
+against overflow and `isize::MAX`, a failed `barz_send`, `barz_send_video`, or
+`barz_send_audio` always emits an `error` event when given a live handle, and a null
+callback drops the events.
 
 ### The camera app
 

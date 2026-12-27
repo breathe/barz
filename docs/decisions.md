@@ -313,13 +313,14 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       - 8-bit MLX: `"The audio clip features a person speaking in a calm, clear voice, with a
         slight background hum."`
       - Cause of divergence: not a barz bug (float32 MLX matches `transformers` identically);
-        at generation step 5 after `"The audio clip features a"`, float32 itself is in a flat
-        near-tie with speech tokens already #2/#3 (`" high"` `p=0.0739`, `" person"` `0.0564`,
-        `" male"` `0.0559`), and 8-bit shifts them by ~`0.01` (`" person"` `0.0675`, `" man"`
-        `0.0669`, `" high"` `0.0658`).
-      - Plain reading: float32 heard a synthetic electronic sound and did not identify a
-        chord; 8-bit tipped a flat tie into invented speech. This is one synthetic clip, so it
-        is not evidence either way about real music; barz makes no claims about music
+        at generation step 5 after `"The audio clip features a"`, float32 itself already
+        leans toward speech (`" person"` `p=0.0564` + `" male"` `0.0559` = `0.112` against
+        `0.0739` for `" high"`), which greedy decoding hid, and 8-bit shifts those
+        probabilities by ~`0.01` (`" person"` `0.0675`, `" man"` `0.0669`, `" high"` `0.0658`).
+      - Plain reading: even at full precision the model leans toward speech on this sound,
+        and neither precision identified a chord. Because this is one synthetic clip, it is
+        not evidence either way about real music, and a wider non-speech test set is needed
+        to measure how often each model invents speech; barz makes no claims about music
         understanding.
     Measured at the commit adding this measurement (`git log -S 'Projection runs on CPU in IEEE float32' -- docs/decisions.md`)
     on the M5 Max Mac: `provable prove tests-gpu.barz-gen.gemma4_12b_audio

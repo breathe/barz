@@ -8,8 +8,8 @@
 
 use barz_ffi::{
     BarzCall, BarzFollowed, barz_call_ask, barz_call_detect, barz_call_result, barz_close, barz_last_error, barz_open,
-    barz_register_tool, barz_send, barz_send_video, barz_system, barz_tracker_close, barz_tracker_follow,
-    barz_tracker_open, barz_tracker_reference, barz_tracker_stop,
+    barz_register_tool, barz_send, barz_send_audio, barz_send_video, barz_system, barz_tracker_close,
+    barz_tracker_follow, barz_tracker_open, barz_tracker_reference, barz_tracker_stop,
 };
 use barz_testing::absent;
 use serde_json::{Value, json};
@@ -218,13 +218,34 @@ fn a_tool_of_the_applications(device: &str) {
     );
     assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
 
-    // A malformed photo or video emits an error event and returns false (barz.h).
+    // A malformed photo, video, or audio clip emits an error event and returns false (barz.h).
     let bad_rgb = [0u8; 3];
     let bad_text = CString::new("ignored").unwrap();
     assert!(!unsafe { barz_send(barz, bad_text.as_ptr(), bad_rgb.as_ptr(), 0, 0) });
     assert_eq!(told.named("error").len(), 1, "{:?}", told.named("error"));
     assert!(!unsafe { barz_send_video(barz, bad_text.as_ptr(), std::ptr::null(), 1, 32, 32, std::ptr::null()) });
     assert_eq!(told.named("error").len(), 2, "{:?}", told.named("error"));
+    let quiet = [0.0f32; 640];
+    assert!(!unsafe { barz_send_audio(barz, bad_text.as_ptr(), std::ptr::null(), 640, 16_000) });
+    assert_eq!(told.named("error").len(), 3, "{:?}", told.named("error"));
+    assert!(!unsafe { barz_send_audio(barz, bad_text.as_ptr(), quiet.as_ptr(), 0, 16_000) });
+    assert_eq!(told.named("error").len(), 4, "{:?}", told.named("error"));
+    assert!(!unsafe { barz_send_audio(barz, bad_text.as_ptr(), quiet.as_ptr(), quiet.len(), 44_100) });
+    assert_eq!(told.named("error").len(), 5, "{:?}", told.named("error"));
+
+    // Gemma 4 on LiteRT has no audio model yet: it refuses a valid clip with an error event.
+    let listen = CString::new("What is in this audio?").unwrap();
+    assert!(!unsafe { barz_send_audio(barz, listen.as_ptr(), quiet.as_ptr(), quiet.len(), 16_000) });
+    let audio_start = told.named("turn_start").pop().unwrap();
+    assert!(audio_start["photo"].is_null(), "{audio_start}");
+    assert_eq!(audio_start["audio"], json!({"samples": 640, "sample_rate": 16_000}));
+    let errors = told.named("error");
+    assert_eq!(errors.len(), 6, "{errors:?}");
+    assert!(
+        errors[5]["message"].as_str().unwrap().contains("no audio"),
+        "{}",
+        errors[5]
+    );
 
     // Gemma 4 takes no video: it refuses one with an error event, does not keep it in the
     // transcript, and the conversation goes on afterwards.
@@ -235,16 +256,16 @@ fn a_tool_of_the_applications(device: &str) {
     assert!(start["photo"].is_null(), "{start}");
     assert_eq!(start["video"], json!({"frames": 2, "width": 32, "height": 32}));
     let errors = told.named("error");
-    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert_eq!(errors.len(), 7, "{errors:?}");
     assert!(
-        errors[2]["message"].as_str().unwrap().contains("no video"),
+        errors[6]["message"].as_str().unwrap().contains("no video"),
         "{}",
-        errors[2]
+        errors[6]
     );
     let before = told.named("text").len();
     let follow_up = CString::new("What is 2 + 2? Answer with one digit.").unwrap();
     assert!(unsafe { barz_send(barz, follow_up.as_ptr(), std::ptr::null(), 0, 0) });
-    assert_eq!(told.named("error").len(), 3, "{:?}", told.named("error"));
+    assert_eq!(told.named("error").len(), 7, "{:?}", told.named("error"));
     let reply: String = told.named("text")[before..]
         .iter()
         .map(|e| e["delta"].as_str().unwrap().to_string())
@@ -683,4 +704,94 @@ fn a_tracker_follows_boxes_without_an_assistant() {
     unsafe { barz_tracker_stop(tracker) };
     assert!(!follow(&rgb, &mut out));
     unsafe { barz_tracker_close(tracker) };
+}
+
+/// Gemma 4 12B on MLX through the C interface (`barz_send_audio`): loads decoder, vision
+/// and audio, transcribes a 16 kHz mono clip, reuses the cached audio prefix on a follow-up
+/// turn, and refuses malformed audio without poisoning the conversation.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_audio_clip_on_gemma4_12b_mlx_on_the_gpu() {
+    if absent("BARZ_GEMMA4_12B_MLX_8BIT")
+        || absent("BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA")
+        || !barz_testing::gpu_present()
+    {
+        return;
+    }
+    let model = barz_testing::data_path("BARZ_GEMMA4_12B_MLX_8BIT");
+    let audio_dir = barz_testing::data_path("BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA");
+    let clip = barz_agent::Audio::from_wav_file(&audio_dir.join("clips/andrew_keen.wav")).unwrap();
+
+    let config = CString::new(
+        json!({
+            "model": model.to_str().unwrap(),
+            "max_positions": 2048,
+            "max_tokens": 96,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut told = Told::default();
+    let context = (&raw mut told).cast::<c_void>();
+    let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
+    assert!(!barz.is_null(), "{:?}", told.lines);
+
+    let loaded: Vec<String> = told
+        .named("loaded")
+        .iter()
+        .map(|e| e["model"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(loaded, ["decoder", "vision", "audio"]);
+
+    // Turn 1: send audio via C interface.
+    let q1 = CString::new("Who is speaking in this audio clip? Reply with their full name.").unwrap();
+    assert!(unsafe { barz_send_audio(barz, q1.as_ptr(), clip.samples.as_ptr(), clip.samples.len(), 16_000) });
+    let start = told.named("turn_start").pop().unwrap();
+    assert!(start["photo"].is_null(), "{start}");
+    assert_eq!(
+        start["audio"],
+        json!({"samples": clip.samples.len(), "sample_rate": 16_000})
+    );
+    let answer1: String = told
+        .named("text")
+        .iter()
+        .map(|e| e["delta"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        answer1.to_lowercase().contains("andrew"),
+        "expected speaker name Andrew, got {answer1:?}"
+    );
+    assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
+
+    // Invalid audio calls (wrong rate, non-finite, > 30 s) fail with error events and do
+    // not poison the conversation.
+    let bad_q = CString::new("ignored").unwrap();
+    let nan_buf = [0.0f32, f32::NAN];
+    let too_long = vec![0.0f32; 480_001];
+    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), clip.samples.as_ptr(), 640, 44_100) });
+    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), nan_buf.as_ptr(), nan_buf.len(), 16_000) });
+    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), too_long.as_ptr(), too_long.len(), 16_000) });
+    assert_eq!(told.named("error").len(), 3, "{:?}", told.named("error"));
+
+    // Turn 2: follow-up text turn reuses the cached audio prefix (`kept > 152`).
+    let before = told.named("text").len();
+    let q2 = CString::new("Which U.S. state did the speaker mention? Answer in one word.").unwrap();
+    assert!(unsafe { barz_send(barz, q2.as_ptr(), std::ptr::null(), 0, 0) });
+    let rounds = told.named("round");
+    let last_round = rounds.last().unwrap();
+    assert!(
+        last_round["kept"].as_u64().unwrap() > 152,
+        "follow-up must reuse cached audio prefix: {last_round}"
+    );
+    let answer2: String = told.named("text")[before..]
+        .iter()
+        .map(|e| e["delta"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        answer2.to_lowercase().contains("california"),
+        "expected California, got {answer2:?}"
+    );
+    assert_eq!(told.named("error").len(), 3, "{:?}", told.named("error"));
+
+    unsafe { barz_close(barz) };
 }

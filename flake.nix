@@ -317,6 +317,8 @@
               ]
               ++ mac [
                 "BARZ_GEMMA4_MLX_QAT"
+                "BARZ_GEMMA4_12B_MLX_8BIT"
+                "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
                 "BARZ_QWEN4_HF"
               ];
               "barz-gen.gemma4" = [ "BARZ_GEMMA4_TOKENIZER_TESTDATA" ];
