@@ -2109,6 +2109,17 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   (`git log -S 'immediately demotes' -- docs/decisions.md`) via `BarzCamera --selftest-events`
   (synthetic `first-frame whole`, `own -> whole -> none -> own`, mixed multi-box, and
   empty-label cases) and `provable run ios-build`.
+- **2026-12-27 — DINOv3 ViT-S+/16 runs in the same MLX encoder as S/16.** Its feed-forward
+  block is the one difference: the SiLU of a gate projection times the up projection, where
+  S/16 has a GELU. `use_gated_mlp` and `hidden_act` choose it together, and a configuration
+  that mixes them is refused. The gate tests it on made-up weights against a plain scalar
+  calculation, which tells the gate from the up projection.
+  Against transformers in float32 on one 640×352 frame, the patches' least cosine is
+  0.99999976 in float32 (`MLX_ENABLE_TF32=0`; largest difference 1.36e-5) and 0.99981236 in
+  FP16 (mean 0.99999529; largest 0.033). One frame, so an indication and no gate: S+ has
+  none of the reference data S/16 has.
+  Measured on the M5 Mac by the application that uses it, on a private frame, before this
+  was committed: barz has no command that reproduces it.
 
 ## Correctness and references
 

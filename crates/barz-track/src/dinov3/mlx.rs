@@ -67,6 +67,7 @@ struct Layer {
     ls1: Array,
     norm2_w: Array,
     norm2_b: Array,
+    gate: Option<Linear>,
     up: Linear,
     down: Linear,
     ls2: Array,
@@ -86,6 +87,9 @@ impl Layer {
         all.extend(self.k.arrays());
         all.extend(self.v.arrays());
         all.extend(self.o.arrays());
+        if let Some(gate) = &self.gate {
+            all.extend(gate.arrays());
+        }
         all.extend(self.up.arrays());
         all.extend(self.down.arrays());
         all
@@ -242,6 +246,10 @@ impl Dinov3Mlx {
                 ls1,
                 norm2_w,
                 norm2_b,
+                gate: config
+                    .use_gated_mlp
+                    .then(|| load_linear(tensors, &format!("{lp}.mlp.gate_proj"), h, m, true))
+                    .transpose()?,
                 up,
                 down,
                 ls2,
@@ -437,13 +445,18 @@ impl Dinov3Mlx {
             let residual = h.clone();
             let normed = s.layer_norm(&h, &layer.norm2_w, &layer.norm2_b, eps).map_err(runtime)?;
             let up = layer.up.run(s, &normed).map_err(runtime)?;
-            let act = self
-                .gelu
-                .call(&[&up])
-                .map_err(runtime)?
-                .into_iter()
-                .next()
-                .expect("gelu returns 1 array");
+            let act = if let Some(gate) = &layer.gate {
+                let g = gate.run(s, &normed).map_err(runtime)?;
+                let silu = s.multiply(&g, &s.sigmoid(&g).map_err(runtime)?).map_err(runtime)?;
+                s.multiply(&silu, &up).map_err(runtime)?
+            } else {
+                self.gelu
+                    .call(&[&up])
+                    .map_err(runtime)?
+                    .into_iter()
+                    .next()
+                    .expect("gelu returns 1 array")
+            };
             let down = layer.down.run(s, &act).map_err(runtime)?;
             let scaled = s.multiply(&down, &layer.ls2).map_err(runtime)?;
             h = s.add(&residual, &scaled).map_err(runtime)?;
@@ -568,6 +581,8 @@ mod tests {
         ls1: Vec<f32>,
         norm2_w: Vec<f32>,
         norm2_b: Vec<f32>,
+        /// The gate's weight and bias, where the model has one.
+        gate: Option<(Vec<f32>, Vec<f32>)>,
         up_w: Vec<f32>,
         up_b: Vec<f32>,
         down_w: Vec<f32>,
@@ -602,6 +617,7 @@ mod tests {
                     ls1: (0..h).map(|_| 0.8 + rng.next_f32(0.2)).collect(),
                     norm2_w: (0..h).map(|_| 1.0 + rng.next_f32(0.1)).collect(),
                     norm2_b: rng.vec(h, 0.05),
+                    gate: config.use_gated_mlp.then(|| (rng.vec(m * h, s), rng.vec(m, 0.05))),
                     up_w: rng.vec(m * h, s),
                     up_b: rng.vec(m, 0.05),
                     down_w: rng.vec(h * m, s),
@@ -624,6 +640,11 @@ mod tests {
         }
 
         fn to_mlx(&self, device: Device, dt: Dtype) -> Dinov3Mlx {
+            self.load(self.config.clone(), device, dt).unwrap()
+        }
+
+        /// These weights as a model of `config`, which may ask for others.
+        fn load(&self, config: Config, device: Device, dt: Dtype) -> Result<Dinov3Mlx> {
             let h = self.config.hidden_size as i32;
             let m = self.config.intermediate_size as i32;
             let p = self.config.patch_size as i32;
@@ -670,6 +691,10 @@ mod tests {
                 t.insert(format!("{lp}.layer_scale1.lambda1"), Array::from_f32(&l.ls1, &[h]));
                 t.insert(format!("{lp}.norm2.weight"), Array::from_f32(&l.norm2_w, &[h]));
                 t.insert(format!("{lp}.norm2.bias"), Array::from_f32(&l.norm2_b, &[h]));
+                if let Some((w, b)) = &l.gate {
+                    t.insert(format!("{lp}.mlp.gate_proj.weight"), Array::from_f32(w, &[m, h]));
+                    t.insert(format!("{lp}.mlp.gate_proj.bias"), Array::from_f32(b, &[m]));
+                }
                 t.insert(format!("{lp}.mlp.up_proj.weight"), Array::from_f32(&l.up_w, &[m, h]));
                 t.insert(format!("{lp}.mlp.up_proj.bias"), Array::from_f32(&l.up_b, &[m]));
                 t.insert(
@@ -681,11 +706,11 @@ mod tests {
             }
             t.insert("norm.weight".into(), Array::from_f32(&self.norm_w, &[h]));
             t.insert("norm.bias".into(), Array::from_f32(&self.norm_b, &[h]));
-            Dinov3Mlx::from_tensors(self.config.clone(), PreprocessConfig::default(), &mut t, device, dt).unwrap()
+            Dinov3Mlx::from_tensors(config, PreprocessConfig::default(), &mut t, device, dt)
         }
 
         /// Naive double-precision CPU reference forward pass (explicit Conv2d, LayerNorm,
-        /// 2D RoPE on patches only, bidirectional MHA, exact GELU via erfc/erf, LayerScale).
+        /// 2D RoPE on patches only, bidirectional MHA, exact GELU via erfc/erf or gated SiLU, LayerScale).
         fn forward_cpu(&self, nchw: &[f32], height: usize, width: usize) -> Vec<f32> {
             let h = self.config.hidden_size;
             let m = self.config.intermediate_size;
@@ -829,8 +854,15 @@ mod tests {
 
                 let n2 = ln(&x, &l.norm2_w, &l.norm2_b);
                 let mut up = linear(&n2, h, m, &l.up_w, Some(&l.up_b));
-                for u in &mut up {
-                    *u = 0.5 * *u * (1.0 + erf(*u * std::f64::consts::FRAC_1_SQRT_2));
+                if let Some((w, b)) = &l.gate {
+                    // SiLU of the gate times the up projection, which has no activation.
+                    for (u, g) in up.iter_mut().zip(linear(&n2, h, m, w, Some(b))) {
+                        *u *= g / (1.0 + (-g).exp());
+                    }
+                } else {
+                    for u in &mut up {
+                        *u = 0.5 * *u * (1.0 + erf(*u * std::f64::consts::FRAC_1_SQRT_2));
+                    }
                 }
                 let down = linear(&up, m, h, &l.down_w, Some(&l.down_b));
                 for t in 0..seq {
@@ -847,6 +879,59 @@ mod tests {
         }
     }
 
+    /// S+/16's feed-forward block, on weights whose gate and up projections differ, so that
+    /// one taken for the other fails.
+    #[test]
+    fn dinov3_mlx_gpu_gated_mlp_matches_naive_cpu() {
+        // SAFETY: single-threaded before MLX is initialized.
+        unsafe { std::env::set_var("MLX_ENABLE_TF32", "0") };
+        let cfg = Config {
+            hidden_size: 32,
+            intermediate_size: 48,
+            use_gated_mlp: true,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_register_tokens: 4,
+            patch_size: 16,
+            image_size: 32,
+            rope_theta: 100.0,
+            layer_norm_eps: 1e-5,
+        };
+        let mut synth = SyntheticWeights::make(cfg, 0xD1A0_3002);
+        let (h, w) = (32, 48);
+        let nchw = Rng(0x2345_6789).vec(3 * h * w, 1.0);
+        let feat = synth
+            .to_mlx(Device::Gpu, Dtype::Float32)
+            .forward_nchw(&nchw, h, w)
+            .unwrap();
+        let got = [feat.cls, feat.registers, feat.patches].concat();
+        let furthest = |cpu: &[f32]| {
+            assert_eq!(got.len(), cpu.len());
+            got.iter().zip(cpu).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+        };
+        let same = furthest(&synth.forward_cpu(&nchw, h, w));
+        assert!(same < 1e-4, "gated FP32 max_diff {same} >= 1e-4");
+
+        for layer in &mut synth.layers {
+            let (gate_w, gate_b) = layer.gate.as_mut().unwrap();
+            std::mem::swap(gate_w, &mut layer.up_w);
+            std::mem::swap(gate_b, &mut layer.up_b);
+        }
+        let swapped = furthest(&synth.forward_cpu(&nchw, h, w));
+        assert!(
+            swapped > 1e-2,
+            "the gate and up projections can be told apart: {swapped}"
+        );
+
+        // Weights with no gate are no gated model.
+        for layer in &mut synth.layers {
+            layer.gate = None;
+        }
+        let missing = synth.load(synth.config.clone(), Device::Gpu, Dtype::Float32);
+        let error = missing.expect_err("a missing gate is refused").to_string();
+        assert!(error.contains("mlp.gate_proj"), "{error}");
+    }
+
     #[test]
     fn dinov3_mlx_gpu_matches_naive_cpu_and_bounds_rope_cache() {
         // True float32 without TF32 (nextest runs each test in its own process).
@@ -855,6 +940,7 @@ mod tests {
         let cfg = Config {
             hidden_size: 32,
             intermediate_size: 64,
+            use_gated_mlp: false,
             num_hidden_layers: 2,
             num_attention_heads: 4,
             num_register_tokens: 4,

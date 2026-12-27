@@ -51,6 +51,7 @@ pub struct Rgb8<'a> {
 pub struct Config {
     pub hidden_size: usize,
     pub intermediate_size: usize,
+    pub use_gated_mlp: bool,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
     pub num_register_tokens: usize,
@@ -95,14 +96,12 @@ impl Config {
                 v.get("model_type")
             )));
         }
-        if str_field("hidden_act")? != "gelu" {
+        let use_gated_mlp = bool_field("use_gated_mlp", false)?;
+        let activation = str_field("hidden_act")?;
+        if activation != if use_gated_mlp { "silu" } else { "gelu" } {
             return Err(Error::Config(format!(
-                "unsupported hidden_act {:?} (only exact \"gelu\" is implemented)",
-                v.get("hidden_act")
+                "unsupported hidden_act {activation:?} with use_gated_mlp={use_gated_mlp}"
             )));
-        }
-        if bool_field("use_gated_mlp", false)? {
-            return Err(Error::Config("use_gated_mlp=true is not implemented".into()));
         }
         if usize_field("num_channels")? != 3 {
             return Err(Error::Config("only 3-channel RGB models are supported".into()));
@@ -149,6 +148,7 @@ impl Config {
         Ok(Config {
             hidden_size,
             intermediate_size,
+            use_gated_mlp,
             num_hidden_layers,
             num_attention_heads,
             num_register_tokens,
@@ -852,6 +852,9 @@ mod tests {
         let gated = vits16_config_json().replace("\"use_gated_mlp\": false", "\"use_gated_mlp\": true");
         assert!(Config::from_json(gated.as_bytes()).is_err());
 
+        let plus = gated.replace("gelu", "silu");
+        assert!(Config::from_json(plus.as_bytes()).unwrap().use_gated_mlp);
+        assert!(Config::from_json(vits16_config_json().replace("gelu", "silu").as_bytes()).is_err());
         let key_bias = vits16_config_json().replace("\"key_bias\": false", "\"key_bias\": true");
         assert!(Config::from_json(key_bias.as_bytes()).is_err());
 

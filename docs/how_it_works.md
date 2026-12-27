@@ -801,7 +801,9 @@ projection for stable cross-frame visualization. With the opt-in `mlx` feature o
 `barz_track::dinov3::mlx::Dinov3Mlx`, written from Hugging Face `transformers`'
 Apache-2.0 `DINOv3ViTModel`), the encoder runs in FP32 or FP16 over safetensors weights
 with a bounded `(height_patches, width_patches)` RoPE cache and a single-sync GPU
-projection path (`encode_projected_rgb`). Validated against Meta AI's DINOv3 ViT-S/16
+projection path (`encode_projected_rgb`). The configuration chooses the feed-forward block:
+S/16's GELU, or S+/16's gate, the SiLU of a projection of its own times the up projection.
+Features of one encoder are not comparable with another's. Validated against Meta AI's DINOv3 ViT-S/16
 pretrained on LVD-1689M (`facebook/dinov3-vits16-pretrain-lvd1689m`, licensed under the
 Meta DINOv3 License; gated weights pinned via `requireFile` in `packages.dinov3-vits16`
 with `LICENSE.md` linked beside them and kept out of the repository and default gate
