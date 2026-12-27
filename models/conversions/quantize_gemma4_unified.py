@@ -32,6 +32,7 @@ LM_PREFIX = "model.language_model."
 OUT_LM_PREFIX = "language_model.model."
 VISION_PREFIXES = ("model.vision_embedder.", "model.embed_vision.")
 AUDIO_PREFIX = "model.embed_audio."
+AUDIO_TENSOR = "model.embed_audio.embedding_projection.weight"
 QUANT_SUFFIXES = (
     "embed_tokens.weight",
     ".self_attn.q_proj.weight",
@@ -51,7 +52,12 @@ audio_count = 0
 
 for name in sorted(src):
     if name.startswith(AUDIO_PREFIX):
-        out[name] = src[name]
+        assert name == AUDIO_TENSOR, f"unexpected audio tensor name: {name}"
+        arr = src[name]
+        assert arr.shape == (3840, 640) and arr.dtype == mx.bfloat16, (
+            f"unexpected audio tensor {name}: shape={arr.shape}, dtype={arr.dtype}"
+        )
+        out[name] = arr
         audio_count += 1
         continue
     if name.startswith(VISION_PREFIXES):

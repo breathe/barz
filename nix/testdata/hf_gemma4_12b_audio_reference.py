@@ -14,9 +14,10 @@
 # - special_embeddings.f32: scaled token embeddings of [<|audio>, <audio|>] (2 x 3840);
 # - references/{name}.top: teacher-forced top-64 (u32 id, f32 logprob) per position, for:
 #     andrew_keen, jim_stolze, silence_zero, quiet_tone, straddle_1024, mixed_image_audio;
-# - index.json: metadata, processor/mask assertions, embedder output scale stats,
-#     teacher-forced reference metadata (>= 200 scored post-prompt answer positions), and
-#     float32 greedy transcriptions + WER on the two CC0 speech clips plus chord probe.
+# - index.json: deterministic metadata (no timings or host stats), processor/mask
+#     assertions, embedder output scale stats, teacher-forced reference metadata
+#     (>= 200 scored post-prompt answer positions), and float32 greedy transcriptions
+#     (with WER against the unverified clip transcripts) plus chord probe.
 import hashlib
 import json
 import math
@@ -314,7 +315,7 @@ for clip in clips:
     audio_pos_types = {mm_types[i] for i, tid in enumerate(ids) if tid == AUDIO_TOKEN}
     assert len(audio_pos_types) == 1, f"{name}: mixed audio mm_token_type_ids {audio_pos_types}"
     audio_mm_id = next(iter(audio_pos_types))
-    assert audio_mm_id not in (1, 2), f"{name}: audio got vision mm_token_type_id={audio_mm_id}"
+    assert audio_mm_id == 3, f"{name}: expected audio mm_token_type_id=3, got {audio_mm_id}"
     audio_mm_type_seen.add(audio_mm_id)
     non_audio_types = {mm_types[i] for i, tid in enumerate(ids) if tid != AUDIO_TOKEN}
     assert non_audio_types == {0}, f"{name}: unexpected non-audio mm_token_type_ids {non_audio_types}"
@@ -330,8 +331,7 @@ for clip in clips:
     row_rms = emb.pow(2).mean(dim=-1).sqrt()
     overall_rms = emb.pow(2).mean().sqrt().item()
     max_abs = emb.abs().max().item()
-    if name != "silence_zero":
-        all_nonzero_row_rms.extend(row_rms.tolist())
+    all_nonzero_row_rms.extend(v for v in row_rms.tolist() if v > 0.0)
 
     emb_path = save(f"embeddings/{name}.f32", emb.numpy(), "<f4")
     processed.append(
@@ -381,39 +381,43 @@ greedy_specs = [
     (
         "andrew_keen",
         "Transcribe the speech in this audio clip verbatim. Reply with only the transcript.",
-        clips_by_name["andrew_keen"]["ground_truth"],
+        clips_by_name["andrew_keen"]["unverified_transcript"],
+        clips_by_name["andrew_keen"]["transcript_source"],
     ),
     (
         "jim_stolze",
         "Transcribe the speech in this audio clip verbatim. Reply with only the transcript.",
-        clips_by_name["jim_stolze"]["ground_truth"],
+        clips_by_name["jim_stolze"]["unverified_transcript"],
+        clips_by_name["jim_stolze"]["transcript_source"],
     ),
     (
         "chord_c_major",
         "Describe what you hear in this audio clip in one short sentence.",
         None,
+        None,
     ),
 ]
 greedy_results = []
-for clip_name, prompt_text, ground_truth in greedy_specs:
+for clip_name, prompt_text, unverified_transcript, transcript_source in greedy_specs:
     msgs = [{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": prompt_text}]}]
     t = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
     inp = processor(text=[t], audio=[waveforms[clip_name]], return_tensors="pt")
     gen_ids, decoded, dt = greedy_generate(inp, max_new_tokens=96)
-    wer = word_error_rate(ground_truth, decoded) if ground_truth is not None else None
+    wer = word_error_rate(unverified_transcript, decoded) if unverified_transcript is not None else None
     rec = {
         "clip": clip_name,
         "prompt": prompt_text,
         "prompt_ids": inp["input_ids"][0].tolist(),
         "generated_ids": gen_ids,
         "decoded": decoded,
-        "ground_truth": ground_truth,
-        "wer": round(wer, 6) if wer is not None else None,
-        "seconds": round(dt, 2),
+        "unverified_transcript": unverified_transcript,
+        "transcript_source": transcript_source,
+        "wer_against_unverified_transcript": round(wer, 6) if wer is not None else None,
     }
     greedy_results.append(rec)
     print(
-        f"greedy {clip_name} ({dt:.1f} s, {len(gen_ids)} tok, wer={rec['wer']}): {decoded!r}",
+        f"greedy {clip_name} ({dt:.1f} s, {len(gen_ids)} tok, "
+        f"wer_unverified={rec['wer_against_unverified_transcript']}): {decoded!r}",
         flush=True,
     )
 
@@ -610,7 +614,6 @@ json.dump(
         "greedy": greedy_results,
         "references": references,
         "special_embeddings": {"tokens": [BOA, EOA], "file": special_file},
-        "build_stats": {"wall_s": round(wall_s, 1), "peak_rss_mib": round(peak_rss_mib, 1)},
     },
     open(f"{out}/index.json", "w", encoding="utf-8"),
     indent=1,

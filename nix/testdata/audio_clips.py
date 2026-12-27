@@ -5,7 +5,8 @@
 # - Synthesises boundary, silence, quiet-RMSNorm, 30-second max-length, and triad-chord
 #   WAVs in both 16-bit PCM and 32-bit IEEE float formats.
 # - Writes `clips.json` recording each clip's metadata, licence, source URL, and
-#   human-verified transcript where applicable.
+#   an unverified transcript (transcribed by an agent listening to the audio; not
+#   human-verified) where applicable.
 import json
 import math
 import os
@@ -162,7 +163,8 @@ def main():
             url="https://upload.wikimedia.org/wikipedia/commons/4/4d/Andrew_Keen_-_voice_-_en.flac",
             licence_url="https://commons.wikimedia.org/wiki/File:Andrew_Keen_-_voice_-_en.flac",
             source_sha256="2357bb6188dd10ee6f59ee3e8f6c0b4dc6d72dcc9a606017eb6cdbe0f19f15f5",
-            ground_truth="My name is Andrew Keen. I am an entrepreneur and writer based in Santa Rosa in California.",
+            unverified_transcript="My name is Andrew Keen. I am an entrepreneur and writer based in Santa Rosa in California.",
+            transcript_source="agent-transcribed from direct audio listening; not human-verified",
         ),
         entry(
             "jim_stolze",
@@ -174,7 +176,8 @@ def main():
             url="https://upload.wikimedia.org/wikipedia/commons/e/e4/Jim_Stolze_-_voice_-_en.flac",
             licence_url="https://commons.wikimedia.org/wiki/File:Jim_Stolze_-_voice_-_en.flac",
             source_sha256="c91b0bc339332b6f37a50cb6b2508dd7cb9ca52d5c55709f21e1aeb83ce361ef",
-            ground_truth="My name is Jim Stolze. I'm the organizer of TEDxAmsterdam. I was born on November 30th in 1973, and I've been organizing TEDx events since 2009.",
+            unverified_transcript="My name is Jim Stolze. I'm the organizer of TEDxAmsterdam. I was born on November 30th in 1973, and I've been organizing TEDx events since 2009.",
+            transcript_source="agent-transcribed from direct audio listening; not human-verified",
         ),
         entry(
             "silence_zero",
