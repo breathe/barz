@@ -88,8 +88,8 @@ thinking).
 `mlx-lm` converts a source in a build with no network
 (`models/conversions/gemma-4-e2b-it-mlx.nix`), the matrices rounded to 4 bits in groups of a
 given size (MLX's affine quantization: each group a scale and a bias), the rest as published.
-It leaves out the vision models and their settings, which `with_vision.py` puts back as the
-source has them, in 16-bit floats; the audio models stay out.
+It leaves out the vision and audio models and their settings, which `with_vision.py` puts back
+as the source has them, in 16-bit floats. Nothing in barz reads the audio ones yet.
 
 Weights trained to be rounded are not rounded again. Google's quantization-aware trained
 Gemma 4 (`models/sources/gemma-4-e2b-it-qat.nix`, its 16-bit floats) holds at most 16 values
