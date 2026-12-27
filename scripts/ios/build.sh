@@ -46,7 +46,7 @@ pinned() {
 flake() { echo "$root#$1"; }
 
 litert() {
-  local sdk=$1 source accelerator xcode dir key
+  local sdk=$1 source accelerator xcode recipe cmake_bin ninja_bin dir key
   source=$(pinned litert-source "$(flake litert.iosSource)")
   case "$sdk" in
   iphoneos) accelerator=$(pinned accelerator-iphoneos "$(flake litert.sources.iosAccelerators.iphoneos)") ;;
@@ -54,9 +54,17 @@ litert() {
   *) echo "SDK: iphoneos or iphonesimulator" >&2; exit 2 ;;
   esac
   dir="$kept/litert-$sdk"
-  # Built from this source and accelerator by this Xcode and SDK, or built again.
+  # Built from this source, accelerator, recipe, build tools, and Xcode/SDK, or built again.
   xcode="$(x /usr/bin/xcodebuild -version | tr '\n' ' ')$(x /usr/bin/xcrun --sdk "$sdk" --show-sdk-build-version)"
-  key="$source $accelerator $xcode"
+  recipe=$(/usr/bin/shasum -a 256 "$root/nix/litert/build-ios.sh" | cut -d' ' -f1)
+  if [ -n "${BARZ_IOS_PINNED:-}" ]; then
+    cmake_bin="$(/usr/bin/readlink "$BARZ_IOS_PINNED/cmake")/bin/cmake"
+    ninja_bin="$(/usr/bin/readlink "$BARZ_IOS_PINNED/ninja")/bin/ninja"
+  else
+    cmake_bin=$(command -v cmake)
+    ninja_bin=$(command -v ninja)
+  fi
+  key="$source $accelerator $xcode $recipe $cmake_bin $ninja_bin"
   if [ "$(cat "$dir/pinned" 2>/dev/null)" != "$key" ] || [ ! -f "$dir/lib/libLiteRt.dylib" ]; then
     echo "building LiteRT for $sdk (about ten minutes); the log is $dir.log" >&2
     rm -rf "$dir"
