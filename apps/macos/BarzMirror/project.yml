@@ -1,9 +1,9 @@
 # Barz Mirror: minimal native macOS front-camera DINOv3 ViT-S/16 visual mirror.
-# Generated via XcodeGen by scripts/macos/mirror.sh; nothing generated or gated is committed.
+# Generated via XcodeGen by `nix run .#barz-dev -- mirror`; nothing generated or gated is committed.
 #
 # Local MLX runtime note: this local demo links libbarz_mirror.a and Nix's libmlxc/libmlx
 # (whose install names point into the local Nix store, where libmlx locates mlx.metallib
-# beside libmlx.dylib). scripts/macos/mirror.sh writes Vendor/mlx.xcconfig with those paths.
+# beside libmlx.dylib). `nix run .#barz-dev -- mirror build` writes Vendor/mlx.xcconfig with those paths.
 name: BarzMirror
 options:
   deploymentTarget:

@@ -1,7 +1,7 @@
 //! Raw declarations of the MLX C API (mlx-c) functions barz calls, and the types they name.
 //! macOS only: elsewhere the crate is empty.
 //!
-//! Generated, not written: `barz-dev regen mlx` runs bindgen over the headers of the
+//! Generated, not written: `nix run .#barz-dev -- regen mlx` runs bindgen over the headers of the
 //! flake's MLX for exactly the functions in `scripts/functions.txt`, and the output is
 //! committed, so an MLX update shows up as a reviewed diff.
 //!

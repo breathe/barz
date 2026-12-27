@@ -1,4 +1,4 @@
-# Made by scripts/macos/mirror.sh.
+# Made by `nix run .#barz-dev -- mirror`.
 Vendor/
 Generated/
 

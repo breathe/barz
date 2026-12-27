@@ -897,7 +897,7 @@ of the 4-frame ring. Non-macOS targets build `barz-mirror` without MLX so iOS, A
 Linux workspace checks stay MLX-free.
 
 **The app** (`apps/macos/BarzMirror`, SwiftUI + AVFoundation + Metal, generated via pinned
-XcodeGen and built/run by `scripts/macos/mirror.sh`): prefers the Mac's built-in front
+XcodeGen and built/run by `nix run .#barz-dev -- mirror`): prefers the Mac's built-in front
 camera (falling back to an external camera, and only last to Continuity Camera / default),
 captures `32BGRA` frames (`hd1280x720`, `alwaysDiscardsLateVideoFrames = true`), converts
 each `CMSampleBuffer`'s presentation timestamp onto `CMClockGetHostTimeClock()` for true
@@ -1020,8 +1020,8 @@ when missing, requests camera permission only after weights load, records nothin
 displays display Hz, model ms/img, overlay age, memory and "Built with DINO" in the HUD.
 Because this is a local demo linking Nix's `libmlxc.dylib`/`libmlx.dylib` (where `libmlx`
 locates `mlx.metallib` beside it) and `libLiteRt.dylib` (where `barz-litert` locates
-`libLiteRtMetalAccelerator.dylib` beside it), `scripts/macos/mirror.sh build` writes
-`Vendor/mlx.xcconfig` with both local Nix store paths. `scripts/macos/mirror.sh selftest` runs
+`libLiteRtMetalAccelerator.dylib` beside it), `nix run .#barz-dev -- mirror build` writes
+`Vendor/mlx.xcconfig` with both local Nix store paths. `nix run .#barz-dev -- mirror selftest` runs
 a camera-free, person-free end-to-end check driving the production `MirrorController` and
 `MirrorRenderer` over image files, verifying the 4-frame feature ring, coalesced overload
 scheduling with alternating grids, prompt click and stop under overload, trail noise/exposure
@@ -1089,7 +1089,7 @@ build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a c
 - **Running**: `scripts/ios/run-on-device.sh` wraps a test binary as the test app, signs it
   with the team in `~/.barz/team` and the App ID `org.barz.tests`'s own profile and kernel
   entitlements (increased memory limit, extended virtual addressing;
-  `barz-dev ios provision` registers them), installs it and launches it;
+  `nix run .#barz-dev -- ios provision` registers them), installs it and launches it;
   `device-tests.sh` does that for every test binary of the workspace on the phone named in
   `~/.barz/device`, one test at a time.
 
