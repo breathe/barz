@@ -149,6 +149,7 @@ must come from the same source as the runtime.
 
 With the `mlx` feature on macOS, `barz_track::da2::Da2` fits upright RGB8 into 640 by
 480, rounding each side down to a whole number of 14-pixel patches (at least one).
+Loading rejects metric heads and checks the names and dimensions of all required tensors.
 It uses the same antialiased resampling and normalization as DINOv3. DINOv2 interpolates
 learned positions on the patch grid. Blocks 3, 6, 9 and 12 feed a four-scale decoder
 that fuses coarse features into finer ones. The encoder can run in half precision. The

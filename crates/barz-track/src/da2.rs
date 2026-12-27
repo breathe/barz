@@ -82,11 +82,81 @@ fn transposed(key: &str) -> bool {
     )
 }
 
+fn require_relative(config: &serde_json::Value) -> Result<()> {
+    if config
+        .get("depth_estimation_type")
+        .is_some_and(|kind| kind != "relative")
+    {
+        return Err(Error("expected relative inverse depth".into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn refuses_metric_before_loading_weights() {
+    use serde_json::json;
+    assert!(require_relative(&json!({})).is_ok());
+    assert!(require_relative(&json!({"depth_estimation_type":"relative"})).is_ok());
+    for kind in [json!("metric"), json!("other"), json!(null)] {
+        assert!(require_relative(&json!({"depth_estimation_type":kind})).is_err());
+    }
+}
+
+// Check the source layout before lazy weight conversion or the first frame.
+fn validate_weights(weights: &BTreeMap<String, Array>) -> Result<()> {
+    let check = |key: &str, shape: &[i32]| {
+        let w = weights.get(key).ok_or_else(|| Error(format!("missing {key}")))?;
+        if w.shape() != shape {
+            return Err(Error(format!("{key}: expected {shape:?}, got {:?}", w.shape())));
+        }
+        Ok(())
+    };
+    let pair = |name: &str, shape: &[i32]| {
+        check(&format!("{name}.weight"), shape)?;
+        check(&format!("{name}.bias"), &shape[..1])
+    };
+    check("backbone.embeddings.cls_token", &[1, 1, 384])?;
+    check("backbone.embeddings.position_embeddings", &[1, 1370, 384])?;
+    pair("backbone.embeddings.patch_embeddings.projection", &[384, 3, 14, 14])?;
+    pair("backbone.layernorm", &[384])?;
+    for i in 0..12 {
+        let k = format!("backbone.encoder.layer.{i}");
+        for n in 1..=2 {
+            pair(&format!("{k}.norm{n}"), &[384])?;
+            check(&format!("{k}.layer_scale{n}.lambda1"), &[384])?;
+        }
+        for q in ["attention.query", "attention.key", "attention.value", "output.dense"] {
+            pair(&format!("{k}.attention.{q}"), &[384, 384])?;
+        }
+        pair(&format!("{k}.mlp.fc1"), &[1536, 384])?;
+        pair(&format!("{k}.mlp.fc2"), &[384, 1536])?;
+    }
+    for (i, (channels, kernel)) in [(48, 4), (96, 2), (192, 0), (384, 3)].into_iter().enumerate() {
+        let k = format!("neck.reassemble_stage.layers.{i}");
+        pair(&format!("{k}.projection"), &[channels, 384, 1, 1])?;
+        if kernel > 0 {
+            pair(&format!("{k}.resize"), &[channels, channels, kernel, kernel])?;
+        }
+        check(&format!("neck.convs.{i}.weight"), &[64, channels, 3, 3])?;
+        let k = format!("neck.fusion_stage.layers.{i}");
+        pair(&format!("{k}.projection"), &[64, 64, 1, 1])?;
+        for layer in (if i == 0 { 2 } else { 1 })..=2 {
+            for conv in 1..=2 {
+                pair(&format!("{k}.residual_layer{layer}.convolution{conv}"), &[64, 64, 3, 3])?;
+            }
+        }
+    }
+    pair("head.conv1", &[32, 64, 3, 3])?;
+    pair("head.conv2", &[32, 32, 3, 3])?;
+    pair("head.conv3", &[1, 32, 1, 1])
+}
+
 impl Da2 {
     /// Precision applies to the DINOv2 encoder. Keep the depth decoder in float32.
     pub fn load(dir: &Path, device: Device, dt: Dtype) -> Result<Self> {
         let bytes = std::fs::read(dir.join("config.json")).map_err(|e| Error(e.to_string()))?;
         let c: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| Error(e.to_string()))?;
+        require_relative(&c)?;
         let b = &c["backbone_config"];
         if c["model_type"] != "depth_anything"
             || b["model_type"] != "dinov2"
@@ -107,6 +177,7 @@ impl Da2 {
         }
         let s = Stream::new(device);
         let mut weights = s.load_safetensors(&dir.join("model.safetensors"))?;
+        validate_weights(&weights)?;
         for (name, w) in &mut weights {
             if name.starts_with("backbone.") {
                 *w = s.astype(w, dt)?;

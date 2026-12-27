@@ -47,13 +47,20 @@ def reference(name, rgb, h, w):
         hooks.append(model.backbone.embeddings.register_forward_hook(lambda m, a, y: dump("positions", y)))
         for i, layer in enumerate(model.neck.fusion_stage.layers):
             hooks.append(layer.register_forward_hook(lambda m, a, y, i=i: dump(f"fusion{i}", y.permute(0,2,3,1))))
-    dump("depth", model(pixel_values=x).predicted_depth)
+    depth = model(pixel_values=x).predicted_depth
+    dump("depth", depth)
     for hook in hooks:
         hook.remove()
     if name == "large":
+        def full_frame(grid):
+            return torch.nn.functional.interpolate(
+                grid[:, None], rgb.shape[:2], mode="bilinear", align_corners=True
+            )
+
+        dump("predict", full_frame(depth))
         official = processor(images=Image.fromarray(rgb), return_tensors="pt").pixel_values
         print("Official grid", official.shape, flush=True)
-        dump("official", model(pixel_values=official).predicted_depth)
+        dump("official", full_frame(model(pixel_values=official).predicted_depth))
 
 
 reference("disk", ramps(518,392),392,518)

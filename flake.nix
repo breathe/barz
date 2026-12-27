@@ -542,6 +542,8 @@
       iosTestData =
         pkgs:
         builtins.removeAttrs (lightTestEnv pkgs // testEnv pkgs) [
+          "BARZ_DA2_SMALL"
+          "BARZ_DA2_REFERENCE"
           "BARZ_TRANSFORMERS_PYTHON"
           "BARZ_GEMMA4_HF"
           "BARZ_GEMMA4_MLX"
@@ -930,6 +932,7 @@
         # compress, and xz spent most of an hour on Gemma 4's before uploading a byte. Each
         # one's closure is model files only (LiftFeat's, the model and its test tensors).
         uncompressed = [
+          "da2-small"
           "gemma-4-e2b-it-hf"
           "gemma-4-e2b-it-litertlm"
           "gemma-4-e2b-it-litertlm-google"
@@ -968,6 +971,7 @@
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           inherit (self.packages.${system pkgs})
             rust-ios
+            da2-small
             mlx
             gemma-4-e2b-it-mlx-4bit
             gemma-4-e2b-it-qat-mlx-4bit

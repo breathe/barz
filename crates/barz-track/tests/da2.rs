@@ -79,6 +79,8 @@ fn parity(device: Device, half: bool) {
             let normalized = barz_track::dinov3::preprocess(frame, h, w, &Default::default()).unwrap();
             compare("antialiased input", &normalized, &input, false);
             let map = m.predict(frame).unwrap();
+            // Same normalized limits as the grid, including RGB input and final resize.
+            compare("predict/depth", &map.inverse_depth, &floats(&dir.join("predict")), half);
             assert_eq!(
                 (map.width, map.height, map.inverse_depth.len()),
                 (1920, 1080, 1920 * 1080)
