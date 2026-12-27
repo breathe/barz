@@ -438,6 +438,21 @@ unsafe extern "C" {
         groups: ::core::ffi::c_int,
         s: mlx_stream,
     ) -> ::core::ffi::c_int;
+    pub fn mlx_conv_transpose2d(
+        res: *mut mlx_array,
+        input: mlx_array,
+        weight: mlx_array,
+        stride_0: ::core::ffi::c_int,
+        stride_1: ::core::ffi::c_int,
+        padding_0: ::core::ffi::c_int,
+        padding_1: ::core::ffi::c_int,
+        dilation_0: ::core::ffi::c_int,
+        dilation_1: ::core::ffi::c_int,
+        output_padding_0: ::core::ffi::c_int,
+        output_padding_1: ::core::ffi::c_int,
+        groups: ::core::ffi::c_int,
+        s: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_cumsum(
         res: *mut mlx_array,
         a: mlx_array,

@@ -144,6 +144,8 @@ must come from the same source as the runtime.
   names a computation; evaluating an array runs it), and its own handler ends the process
   on a failure: barz's keeps the message for the call that failed. Runs of small
   operations can be compiled into one kernel (`barz_mlx::Function`).
+  Both 2D convolution and transposed convolution take channels last. The latter scatters
+  each input into an output neighborhood with weights in output-channel, row, column, input-channel order.
 
 ### Built once, kept, shared
 

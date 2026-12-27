@@ -345,3 +345,41 @@ fn convolutions_on_the_cpu() {
 fn convolutions_on_the_gpu() {
     convolutions(Device::Gpu);
 }
+
+fn transpose_convolution(device: Device) {
+    let s = Stream::new(device);
+    for (kernel, stride, pad) in [(2usize, [2usize, 2], [0, 0]), (4, [4, 4], [0, 0]), (3, [1, 2], [1, 0])] {
+        let [h, w] = [2 * stride[0] + kernel - 2 * pad[0], 3 * stride[1] + kernel - 2 * pad[1]];
+        let input = deterministic(3 * 4 * 2, 9);
+        let weights = deterministic(3 * kernel * kernel * 2, 10);
+        let mut expected = vec![0.; h * w * 3];
+        // Scatter each input into a kernel-sized output neighborhood.
+        for (pixel, src) in input.as_chunks::<2>().0.iter().enumerate() {
+            for (k, tap) in weights.as_chunks::<2>().0.iter().enumerate() {
+                let y = (pixel / 4 * stride[0] + k / kernel % kernel).wrapping_sub(pad[0]);
+                let x = (pixel % 4 * stride[1] + k % kernel).wrapping_sub(pad[1]);
+                if y < h && x < w {
+                    expected[(y * w + x) * 3 + k / (kernel * kernel)] += src[0] * tap[0] + src[1] * tap[1];
+                }
+            }
+        }
+        let got = s
+            .conv_transpose2d(
+                &Array::from_f32(&input, &[1, 3, 4, 2]),
+                &Array::from_f32(&weights, &[3, kernel as i32, kernel as i32, 2]),
+                stride.map(|n| n as i32),
+                pad.map(|n| n as i32),
+            )
+            .unwrap();
+        assert_eq!(got.shape(), [1, h as i32, w as i32, 3]);
+        close(&s.to_f32(&got).unwrap(), &expected, 1e-4);
+    }
+}
+#[test]
+fn transpose_convolution_on_the_cpu() {
+    transpose_convolution(Device::Cpu)
+}
+#[test]
+fn transpose_convolution_on_the_gpu() {
+    transpose_convolution(Device::Gpu)
+}

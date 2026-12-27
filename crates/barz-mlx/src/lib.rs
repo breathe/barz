@@ -812,6 +812,22 @@ impl Stream {
         })
     }
 
+    /// NHWC input and OHWI weights (PyTorch IOHW permuted by [1, 2, 3, 0]).
+    /// Unit dilation, no output padding, one group.
+    pub fn conv_transpose2d(
+        &self,
+        input: &Array,
+        weight: &Array,
+        stride: [i32; 2],
+        padding: [i32; 2],
+    ) -> Result<Array> {
+        made(|result| unsafe {
+            sys::mlx_conv_transpose2d(
+                result, input.0, weight.0, stride[0], stride[1], padding[0], padding[1], 1, 1, 0, 0, 1, self.0,
+            )
+        })
+    }
+
     /// Rotary position embedding of the last axis, of `dims`, the next to last being the
     /// positions, from `offset` on. The frequencies are `base`'s, or `freqs` given outright
     /// (each a period: an infinite one leaves its pair of dimensions unrotated).

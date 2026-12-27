@@ -32,6 +32,7 @@ mlx_concatenate_axis
 mlx_contiguous
 mlx_conv1d
 mlx_conv2d
+mlx_conv_transpose2d
 mlx_cumsum
 mlx_default_cpu_stream_new
 mlx_default_gpu_stream_new
