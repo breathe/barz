@@ -116,8 +116,8 @@ fn load_audio(path: &Path) -> Result<Audio, String> {
     Audio::from_wav_file(path).map_err(|e| {
         if e.contains("Hz") || e.contains("channels") || e.contains("WAV format") || e.contains("not a RIFF/WAVE") {
             format!(
-                "{e}\nconvert to 16 kHz mono WAV with:\n  afconvert -f WAVE -d LEI16@16000 -c 1 {} out.wav",
-                path.display()
+                "{e}\nconvert to 16 kHz mono WAV with:\n  afconvert -f WAVE -d LEI16@16000 -c 1 '{}' out.wav",
+                path.display().to_string().replace('\'', r"'\''")
             )
         } else {
             e
