@@ -109,6 +109,9 @@ fn cpu_parity() {
 
 #[test]
 fn gpu_fp32() {
+    if !barz_testing::gpu_present() {
+        return;
+    }
     // Only this nextest process should change MLX precision.
     if std::env::var("MLX_ENABLE_TF32").as_deref() != Ok("0") {
         assert!(
@@ -125,5 +128,8 @@ fn gpu_fp32() {
 }
 #[test]
 fn gpu_fp16() {
+    if !barz_testing::gpu_present() {
+        return;
+    }
     parity(Device::Gpu, true)
 }

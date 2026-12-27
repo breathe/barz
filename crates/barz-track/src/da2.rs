@@ -179,9 +179,12 @@ impl Da2 {
         let mut weights = s.load_safetensors(&dir.join("model.safetensors"))?;
         validate_weights(&weights)?;
         for (name, w) in &mut weights {
-            if name.starts_with("backbone.") {
-                *w = s.astype(w, dt)?;
-            }
+            let precision = if name.starts_with("backbone.") {
+                dt
+            } else {
+                dtype::MLX_FLOAT32
+            };
+            *w = s.astype(w, precision)?;
             if w.shape().len() == 4 {
                 let axes = if transposed(name) { [1, 2, 3, 0] } else { [0, 2, 3, 1] };
                 *w = s.transpose(w, &axes)?;
