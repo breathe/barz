@@ -2912,6 +2912,23 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   what else runs, on either machine.
   Measured at `202a027` on max-framework: 12 tokens after a prefill of 300 at each
   `torch.set_num_threads`, transformers' eager attention.
+- **2026-12-26 — Developer scripts consolidated into standalone `tools/barz-dev`; gate and
+  Nix-internal shell scripts stay shell.** Nine of the 13 tracked `.sh` scripts (609 lines:
+  `flatc.sh`, `barz-litert-sys/scripts/bindgen.sh`, `barz-mlx-sys/scripts/bindgen.sh`,
+  `scripts/ios/provision.sh`, `scripts/ios/xcode-version.sh`, `scripts/macos/mirror.sh`,
+  `scripts/ios/app.sh`, `scripts/ios/device-tests.sh`, `scripts/ios/run-on-device.sh`;
+  unused `app.sh launch`, `app.sh records`, and `run-on-device.sh --each-test` dropped)
+  were replaced by a standalone std-only crate (`tools/barz-dev`, 1,403 lines including unit
+  tests, kept outside the Cargo workspace via its own `[workspace]` so tool edits do not
+  invalidate `cargoSrc` or `iosSrc`, and checked for rustfmt, clippy, and unit tests in
+  `packages.barz-dev` / `provable.checks.barz-dev`). The remaining five shell files stay
+  shell (527 lines total: `scripts/ios/build.sh` 208, `scripts/ios/sim-tests.sh` 217,
+  `nix/litert/build-ios.sh` 44, `nix/mlx/xcrun.sh` 48, `scripts/ios/xcode-clang` 10):
+  porting took roughly 1.8–2.3 lines of Rust per line of shell, `build.sh` and
+  `sim-tests.sh` already work and guard every landing (routing them through the shared
+  `barz-dev` binary would re-key `ios-build` and `ios-sim-tests` on unrelated `mirror` or
+  `regen` edits via the command store path), and `nix/mlx/xcrun.sh` stays until the next
+  MLX bump to avoid changing `provable.builds.mlx`.
 
 ## Generation and sampling
 

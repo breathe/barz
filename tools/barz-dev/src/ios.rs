@@ -91,30 +91,41 @@ pub(crate) fn devicectl(args: &[&str]) -> Result<Command> {
     Ok(cmd)
 }
 
-pub(crate) fn devicectl_copy_data(device: &str, bundle_id: &str, pairs: &[(String, String)]) -> Result<()> {
+pub(crate) fn devicectl_copy_data(
+    device: &str,
+    bundle_id: &str,
+    pairs: &[(String, String)],
+    skip_if_present: bool,
+    kept_hint: Option<&str>,
+) -> Result<()> {
     for (src, dest) in pairs {
-        let mut check = devicectl(&[
-            "device",
-            "info",
-            "files",
-            "--device",
-            device,
-            "--domain-type",
-            "appDataContainer",
-            "--domain-identifier",
-            bundle_id,
-            "--subdirectory",
-            dest,
-        ])?;
-        if check
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .ctx("devicectl info")?
-            .success()
-        {
-            println!("kept {dest} (already on the device)");
-            continue;
+        if skip_if_present {
+            let mut check = devicectl(&[
+                "device",
+                "info",
+                "files",
+                "--device",
+                device,
+                "--domain-type",
+                "appDataContainer",
+                "--domain-identifier",
+                bundle_id,
+                "--subdirectory",
+                dest,
+            ])?;
+            if check
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .ctx("devicectl info")?
+                .success()
+            {
+                match kept_hint {
+                    Some(hint) => println!("kept {dest} ({hint})"),
+                    None => println!("kept {dest} (already on the device)"),
+                }
+                continue;
+            }
         }
         run_ok(
             devicectl(&[
@@ -189,7 +200,7 @@ fn app_install(dev: &str) -> Result<()> {
 }
 
 fn app_data(dev: &str, raw: &[&str]) -> Result<()> {
-    let pairs = if raw.is_empty() {
+    if raw.is_empty() {
         let root = repo_root()?;
         let gemma = nix_build(
             &root,
@@ -199,7 +210,7 @@ fn app_data(dev: &str, raw: &[&str]) -> Result<()> {
             &root,
             &format!("{}#packages.aarch64-darwin.liftfeat-litert", root.display()),
         )?;
-        vec![
+        let pairs = vec![
             (
                 gemma.join("model.litertlm").to_string_lossy().into(),
                 "Documents/model.litertlm".into(),
@@ -208,11 +219,18 @@ fn app_data(dev: &str, raw: &[&str]) -> Result<()> {
                 liftfeat.join("liftfeat_480x640.tflite").to_string_lossy().into(),
                 "Documents/liftfeat_480x640.tflite".into(),
             ),
-        ]
+        ];
+        devicectl_copy_data(
+            dev,
+            CAMERA_BUNDLE,
+            &pairs,
+            true,
+            Some("already on the device; contents not compared — pass SRC=DEST to replace"),
+        )
     } else {
-        parse_pairs(raw)?
-    };
-    devicectl_copy_data(dev, CAMERA_BUNDLE, &pairs)
+        let pairs = parse_pairs(raw)?;
+        devicectl_copy_data(dev, CAMERA_BUNDLE, &pairs, false, None)
+    }
 }
 
 fn app_selftest(dev: &str, image: &str, frames: Option<&str>) -> Result<()> {

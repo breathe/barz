@@ -122,6 +122,40 @@ fn log_shows_locked(log: &str) -> bool {
     low.contains("device is locked") || low.contains("device was locked") || low.contains("could not be unlocked")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct TestRow {
+    pkg: String,
+    name: String,
+    kind: String,
+    exe: String,
+}
+
+fn parse_tests_txt(content: &str) -> Result<Vec<TestRow>> {
+    let mut rows = Vec::new();
+    for (idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(4, ' ');
+        let (Some(pkg), Some(name), Some(kind), Some(rest)) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(err(format!("malformed tests.txt line {}: {line:?}", idx + 1)));
+        };
+        let exe = rest.trim_start();
+        if pkg.is_empty() || name.is_empty() || kind.is_empty() || exe.is_empty() {
+            return Err(err(format!("malformed tests.txt line {}: {line:?}", idx + 1)));
+        }
+        rows.push(TestRow {
+            pkg: pkg.to_owned(),
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+            exe: exe.to_owned(),
+        });
+    }
+    Ok(rows)
+}
+
 pub(crate) fn device_tests(args: &[&str]) -> Result<()> {
     let opts = parse_device_tests(args)?;
     let root = repo_root()?;
@@ -164,33 +198,34 @@ pub(crate) fn device_tests(args: &[&str]) -> Result<()> {
 
     let tests_txt = fs::read_to_string(out_dir.join("tests.txt"))
         .map_err(|_| err("no test binaries: run scripts/ios/build.sh tests"))?;
+    let rows = parse_tests_txt(&tests_txt)?;
     let lib = home_dir()?.join(".cache/barz/ios/litert-iphoneos/lib");
     let log_dir = out_dir.join("device-tests");
     let _ = fs::remove_dir_all(&log_dir);
     fs::create_dir_all(&log_dir).ctx(log_dir.display())?;
 
     let (mut binaries, mut passed, mut failed, mut first) = (0usize, 0usize, Vec::new(), true);
-    for line in tests_txt.lines().filter(|l| !l.trim().is_empty()) {
-        let mut cols = line.split_whitespace();
-        let (Some(pkg), Some(name), Some(kind), Some(exe)) = (cols.next(), cols.next(), cols.next(), cols.next())
-        else {
-            continue;
-        };
-        let label = if kind == "test" {
-            format!("{pkg}.{name}")
+    for row in &rows {
+        let label = if row.kind == "test" {
+            format!("{}.{}", row.pkg, row.name)
         } else {
-            pkg.to_owned()
+            row.pkg.clone()
         };
-        if !opts.only.is_empty() && !opts.only.iter().any(|w| w == &label || w == pkg) {
+        if !opts.only.is_empty() && !opts.only.iter().any(|w| w == &label || w == &row.pkg) {
             continue;
         }
         println!("== {label}");
+        let log_path = log_dir.join(format!("{label}.log"));
+        let log_file = fs::File::create(&log_path).ctx(log_path.display())?;
+        let log_err = log_file.try_clone().ctx(log_path.display())?;
         let exe_self = env::current_exe().ctx("current_exe")?;
         let mut cmd = Command::new(exe_self);
         cmd.args(["ios", "run-on-device", &device])
             .arg(&lib)
-            .arg(exe)
-            .stdin(Stdio::null());
+            .arg(&row.exe)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err));
         if first {
             for (src, dst) in &opts.data {
                 cmd.args(["--data", &format!("{src}={dst}")]);
@@ -201,11 +236,8 @@ pub(crate) fn device_tests(args: &[&str]) -> Result<()> {
             cmd.args(["--env", &format!("{k}={v}")]);
         }
         cmd.args(["--", "--test-threads=1"]);
-        let output = cmd.output().ctx("run-on-device")?;
-        let mut raw = String::from_utf8_lossy(&output.stdout).into_owned();
-        raw.push_str(&String::from_utf8_lossy(&output.stderr));
-        let log_path = log_dir.join(format!("{label}.log"));
-        fs::write(&log_path, &raw).ctx(log_path.display())?;
+        let _ = cmd.status().ctx("run-on-device")?;
+        let raw = fs::read_to_string(&log_path).ctx(log_path.display())?;
 
         let clean = raw.replace('\r', "");
         for l in clean.lines().filter(|l| is_interesting_test_line(l)) {
@@ -482,7 +514,7 @@ pub(crate) fn run_on_device(args: &[&str]) -> Result<()> {
             .stdout(Stdio::null()),
     )?;
     println!("installed {TESTS_BUNDLE} on {}", opts.device);
-    devicectl_copy_data(&opts.device, TESTS_BUNDLE, &opts.data)?;
+    devicectl_copy_data(&opts.device, TESTS_BUNDLE, &opts.data, true, None)?;
 
     let mut launch = devicectl(&[
         "device",
@@ -532,6 +564,16 @@ mod tests {
         assert!(
             ok.build && ok.only == ["barz-gen"] && ok.env == [("BARZ_X".into(), "~/Documents/data/abc-data".into())]
         );
+    }
+
+    #[test]
+    fn tests_txt_preserves_spaces_and_rejects_malformed_row() {
+        let ok =
+            parse_tests_txt("barz-gen smoke test /path/with spaces/smoke-abc\n\nbarz-track lib lib /p/lib\n").unwrap();
+        assert_eq!(ok.len(), 2);
+        assert_eq!(ok[0].exe, "/path/with spaces/smoke-abc");
+        assert!(parse_tests_txt("barz-gen smoke test /ok\nbad-row-only-two fields\n").is_err());
+        assert!(parse_tests_txt("barz-gen smoke test   \n").is_err());
     }
 
     #[test]
