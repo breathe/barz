@@ -525,6 +525,67 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   shown of its own past calls. On the M5's CPU the grammar changes no speed (39 tokens of a
   call in 3.9 s with it and without).
   Measured at `5fa3576` on the M5 Mac (CPU); command unknown.
+- **2026-12-26 — Forced runs of tokens stay on single-token decode; not fed through prefill.**
+  Question: whether batching consecutive `Allowed::Only([t])` forced tokens (following an
+  unconsumed predecessor `p` in `Session::generate_with_checkpoint`) through `prefill`
+  instead of single-token `decode_choosing` is worth the extra `Session` machinery. Pre-set
+  marks before measuring: save at least `25 ms/call` **and** `15%` of tool-round generation
+  time on at least one Mac target (`>= 100 ms/call` on iPhone only if Mac LiteRT cleared),
+  with within-backend KL `<= 0.01` and greedy agreement on next unconstrained token,
+  continuation, and next-turn cache reuse.
+
+  A CPU-only census (`crates/barz-agent/examples/forced_run_census.rs`) replayed observed
+  `cache[*].written` token IDs from local `history_bench` transcripts through the production
+  character-level `ToolGrammar` and `Bounded` constraints (`bad = 0`, zero prompt-first runs
+  anywhere; unlike the older token-level grammar above, character-level matching leaves only
+  special tokens and single delimiters forced):
+  - **Gemma 4 E2B** (`replay/gemma.jsonl`, 192 calls across 336 turns / 512 rounds,
+    `site_report` + `book_visit`, avg `16.67` decodes/call): post-predecessor runs
+    `{L=1: 416, L=2: 192}`, zero `L >= 3` (`<|"|>` ×416; `<tool_call|>`+`<|tool_response>`
+    ×192; `sum_all = 4.167`, `sum_ge2 = 2.000` tok/call; free-string-only `BarzCamera`
+    `track_objects` has just `1×(L=1) + 1×(L=2)`).
+  - **Qwen4** (`ctx/plain-8192`, `think-8192`, `leak-plain-8192`, `leak-think-8192`: 241,
+    239, 380, 410 calls; plus 822 LiteRT calls): `{L=1: ~2.25/call, L=2: 3.00/call, L=3:
+    1.00/call}`, zero `L >= 4` (`"\n"` / `">"` for `L=1`, `">"+"\n"` for `L=2`,
+    `">"+"\n"+"</tool_call>"` for `L=3`; `sum_all = 11.23–11.27`, `sum_ge2 = 9.000`
+    tok/call; `Bounded` `</think>` fired only 3–8 times across 479–889 rounds, all `L=1`;
+    free-string-only `BarzCamera` `track_objects` drops to `3×(L=1) + 1×(L=2) + 1×(L=3)`).
+
+  Two facts settle the census without GPU runs:
+  1. **MLX already skips the output head lazily on every forced token.**
+     `models::mlx::chosen` returns a constant scalar for `Allowed::Only([only])` without
+     referencing `logits`, and `decode_choosing` evaluates only the cache arrays and `next`.
+     `L = 1` singletons therefore have nothing left to save on MLX (`sum_all` overstates MLX
+     headroom; only `L >= 2` runs remain).
+  2. **Break-even on Qwen4 MLX leaves essentially no room.** Across the `9.000` eligible
+     `L >= 2` tokens per call (`3 × P2 + 1 × P3`, 4 prefills/call), saving `>= 15%` of
+     tool-round decodes leaves at most `(9.000 - 0.15 × decodes/call) / 4` decode-equivalents
+     per prefill: **`0.955×`** on `plain-8192` (`34.54` decodes/call — faster than a single
+     `lm_head`-skipped decode), **`0.504×`** on `think-8192` (`46.57`), **`0.580×`** on
+     `leak-think-8192` (`44.53`), and **`1.146×`** on `leak-plain-8192` (`29.43`) — before
+     sparse MoE expert fan-out (top-8 of 256 experts per token) and before fidelity (earlier
+     recorded Qwen4 split-prefill KL is `0.12–0.25` against the `0.01` mark).
+
+  Estimates from decode rates recorded in earlier entries above (estimates, not hard bounds):
+  - **Gemma 4 E2B MLX 4-bit** (~212 tok/s on M5): `9.4 ms/call` (`12.0%`) at 0-ms prefill
+    for `L >= 2`, `4.7 ms` (`6.0%`) at 1×-pass; even `sum_all` (`19.7 ms`) misses `25 ms`.
+  - **Gemma 4 E2B LiteRT GPU** (~170 tok/s M5, ~32 tok/s iPhone 16 Pro): `24.5 ms` `sum_all`
+    / `11.8 ms` `L >= 2` on Mac (`< 25 ms`), `62.5 ms` `L >= 2` on iPhone (`< 100 ms`), and
+    `BundleLm::prefill` pads short slices to `prefill_128` (128 rows).
+  - **Qwen4 LiteRT GPU** (~80 tok/s M5): no short unpadded prefill (`2026-12-18` above: barz
+    does not run padded Qwen4 prefills).
+  - **Qwen4 MLX** (~68 tok/s 4-bit g32, ~58 tok/s 8-bit g64 on M5): `132 / 155 ms` (`19–31%`)
+    at 0-ms prefill for `L >= 2`, `73.5 / 86.2 ms` (`11–17%`) at 1×-pass.
+
+  **Verdict:** stopped after the census, no `Session` change. Gemma 4 (MLX and LiteRT, Mac
+  and iPhone) and Qwen4 LiteRT are ruled out by the estimates and prefill padding. Qwen4 on
+  MLX was **not measured on the GPU**: stopping there is a judgement from the census, MLX's
+  existing lazy output-head skip, the break-even arithmetic, and earlier split-prefill
+  fidelity numbers, not a direct negative GPU result. Reopen only if future schemas create
+  much longer forced runs or canonical prefill scheduling makes split prefills exact.
+  Measured at the commit adding this entry (`git log -S 'Forced runs of tokens stay on single-token decode' -- docs/decisions.md`) on the M5 Max Mac:
+  `cargo run --release -p barz-agent --example forced_run_census -- MODEL_OR_BUNDLE TRANSCRIPT.jsonl [...]`
+  (regenerate transcripts locally with `cargo run --release -p barz-agent --example history_bench -- MODEL TRANSCRIPT 0..8 4096 drop-65,note` for Gemma 4, `0..8 8192 drop-65,note` and `BARZ_THINKING=256` / `BARZ_LEAK_TESTS=1` for Qwen4).
 
 ## The agent, history and thinking
 
@@ -2955,8 +3016,6 @@ is dropped. None is a gap in status.md until then.
 - **Speculative decoding.** Google's bundles carry a drafter (`tf_lite_mtp_drafter`) and a
   `verify` signature, and its README reports up to about twice the GPU decode rate.
   Measure.
-- **Forced runs of tokens fed through prefill**, not one decode each (the grammar forces
-  whole stretches of a tool call). Measure, with the grammar's cost.
 - **Qwen4's bounded thought: does it run on as the answer?** Gemma 4's did, and is given
   last words; Qwen4's is closed with `</think>` alone. Measure.
 - **Qwen4's short remainders faster.** What does not fill a batched prefill runs one
