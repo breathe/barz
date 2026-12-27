@@ -3050,15 +3050,17 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 ## Relative depth
 
 - **2026-12-27 — Depth Anything V2 Small on MLX.** The pinned Small checkpoint is
-  Apache-2.0. Other sizes have separate terms. Keep depth relative and independent of
+  Apache-2.0. Other sizes have separate terms. We excluded research-only Depth Pro.
+  Keep depth relative and independent of
   prior frames so a caller controls calibration, smoothing and camera changes.
   With float16 throughout, the disk missed the mean absolute error limit of 0.003 times
-  the reference range (0.00409 on a range of 1.226). Keeping the decoder in float32
+  the reference maximum minus minimum (0.00409 absolute error on a range of 1.2259,
+  or 0.334% against a limit of 0.3%). Keeping the decoder in float32
   brought it to 0.00347 without moving that limit. Against CPU PyTorch the mixed model's
   99.9th percentile absolute error was 0.01236 on the disk. The largest error was
   0.01521 at (159, 122). On coffee those were 0.00941 and 0.04109 at (245, 316)
   on a range of 7.087. These are grid coordinates before resizing to the source.
-  Measured at `c9982a4` on M5 Max: `provable run tests.barz-track.da2`.
+  Measured at `c9982a4` on M5 Max: `provable run tests-gpu.barz-track.da2`.
   The all-half observation was exploratory, before that commit.
 - **2026-12-27 — Prefer the mixed model for live frames.** One 40-frame sample of
   640×360 RGB through synchronous readback, after four warmups, gave p50/p95 11.83/23.39 ms
@@ -3072,6 +3074,39 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   model=$(nix build --no-link --print-out-paths .#da2-small)
   refs=$(nix build --no-link --print-out-paths .#da2-reference)
   cargo run --release -p barz-track --features mlx --example da2_bench -- "$model" "$refs" mixed
+  ```
+
+- **2026-12-27 — Check the final map and quantify the live resize.** The live
+  630×350 grid and the official processor on the tiled 1920×1080 coffee image gave
+  correlation 0.979749 and raw mean absolute difference 4.63% of the official range
+  after resizing both to the input frame. Both runs used the PyTorch reference.
+  This measures disagreement between profiles. There is no ground truth or flicker
+  measurement here. Keep the live grid bounded and compare the complete MLX prediction,
+  including both resizes, to PyTorch at that same grid.
+
+  Mixed GPU errors against float32 PyTorch, before output resize, in raw model units.
+  The location is the zero-based column and row of the largest absolute error.
+
+  | Fixture | p99.9 | Maximum | Location |
+  | --- | ---: | ---: | --- |
+  | Wide | 0.00897 | 0.01399 | 226, 247 |
+  | Disk | 0.01236 | 0.01521 | 159, 122 |
+  | Coffee | 0.00941 | 0.04109 | 245, 316 |
+  | Rocket | 0.01128 | 0.02779 | 59, 386 |
+  | Tiled coffee | 0.01048 | 0.03330 | 52, 29 |
+
+  Under the GPU lock, warm p50/p95 in milliseconds for 40 frames including
+  preprocessing and readback were 12.16/23.69 mixed and 15.54/25.91 float32 at
+  640×360, 23.69/28.11 mixed and 26.63/35.39 float32 at 1920×1080.
+  Measured at `ca3c920` on M5 Max: `provable run tests-gpu.barz-track.da2`
+  and the following commands in the development shell.
+
+  ```sh
+  model=$(nix build --no-link --print-out-paths .#da2-small)
+  refs=$(nix build --no-link --print-out-paths .#da2-reference)
+  for dt in mixed float32; do
+    /usr/bin/lockf -k ~/.local/state/barz/mac-gpu.lock cargo run --release -p barz-track --features mlx --example da2_bench -- "$model" "$refs" "$dt"
+  done
   ```
 
 ## Open questions
