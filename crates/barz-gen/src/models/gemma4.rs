@@ -22,6 +22,7 @@
 //!   left without its result (which ends `<|tool_response>`, for the result to follow), and
 //!   tool results that end the conversation with no content after them.
 
+pub mod audio;
 pub mod detection;
 pub mod grammar;
 pub mod image;
@@ -64,6 +65,13 @@ pub const BEGIN_IMAGE: TokenId = 255_999;
 pub const IMAGE: TokenId = 258_880;
 /// `<image|>`: where an image's soft tokens end.
 pub const END_IMAGE: TokenId = 258_882;
+/// `<|audio>`: where an audio clip's soft tokens begin.
+pub const BEGIN_AUDIO: TokenId = 256_000;
+/// `<|audio|>`: what [`render`] writes for an audio part, and the token each soft token
+/// stands for.
+pub const AUDIO: TokenId = 258_881;
+/// `<audio|>`: where an audio clip's soft tokens end (`eoa_token_index` in `config.json`).
+pub const END_AUDIO: TokenId = 258_883;
 
 /// Gemma 4's control and media token pieces, shared by both Hugging Face and SentencePiece
 /// tokenizers when encoding plain spans ([`Tokenizer::encode_with_plain_spans`]).
@@ -94,31 +102,58 @@ pub const CONTROL_PIECES: &[&str] = &[
     "<|video|>",
 ];
 
-/// A rendered and tokenized prompt with each `<|image|>` (one per image part, as [`render`]
-/// writes them) expanded as transformers' `Gemma4Processor` does: `<|image>`, the image's soft
-/// tokens, `<image|>`, with nothing around them. `images` gives each image's soft-token
-/// embeddings, in order.
-pub fn expand_images(tokens: &[TokenId], images: &[Vec<Arc<[f32]>>]) -> Result<Vec<Input>, Error> {
-    let placeholders = tokens.iter().filter(|&&t| t == IMAGE).count();
-    if placeholders != images.len() {
+/// A rendered and tokenized prompt with each `<|image|>` and `<|audio|>` placeholder
+/// expanded as transformers' `Gemma4Processor` / `Gemma4UnifiedProcessor` does:
+/// - `<|image|>` → `<|image>`, the image's [`Input::Embedding`] soft tokens, `<image|>`
+/// - `<|audio|>` → `<|audio>`, the audio clip's [`Input::CausalEmbedding`] soft tokens, `<audio|>`
+pub fn expand_media(
+    tokens: &[TokenId],
+    images: &[Vec<Arc<[f32]>>],
+    audios: &[Vec<Arc<[f32]>>],
+) -> Result<Vec<Input>, Error> {
+    let image_placeholders = tokens.iter().filter(|&&t| t == IMAGE).count();
+    if image_placeholders != images.len() {
         return Err(Error(format!(
-            "{placeholders} image parts in the prompt, {} images given",
+            "{image_placeholders} image parts in the prompt, {} images given",
             images.len()
         )));
     }
+    let audio_placeholders = tokens.iter().filter(|&&t| t == AUDIO).count();
+    if audio_placeholders != audios.len() {
+        return Err(Error(format!(
+            "{audio_placeholders} audio parts in the prompt, {} audio clips given",
+            audios.len()
+        )));
+    }
     let mut images = images.iter();
-    let mut out = Vec::with_capacity(tokens.len() + images.len() * 2);
+    let mut audios = audios.iter();
+    let mut out = Vec::with_capacity(tokens.len() + (images.len() + audios.len()) * 2);
     for &t in tokens {
-        if t != IMAGE {
+        if t == IMAGE {
+            let image = images.next().expect("counted");
+            out.push(Input::Token(BEGIN_IMAGE));
+            out.extend(image.iter().map(|e| Input::Embedding(e.clone(), None)));
+            out.push(Input::Token(END_IMAGE));
+        } else if t == AUDIO {
+            let audio = audios.next().expect("counted");
+            out.push(Input::Token(BEGIN_AUDIO));
+            out.extend(audio.iter().map(|e| Input::CausalEmbedding(e.clone())));
+            out.push(Input::Token(END_AUDIO));
+        } else {
             out.push(Input::Token(t));
-            continue;
         }
-        let image = images.next().expect("counted");
-        out.push(Input::Token(BEGIN_IMAGE));
-        out.extend(image.iter().map(|e| Input::Embedding(e.clone(), None)));
-        out.push(Input::Token(END_IMAGE));
     }
     Ok(out)
+}
+
+/// Expands `<|image|>` placeholders when no audio parts are present ([`expand_media`]).
+pub fn expand_images(tokens: &[TokenId], images: &[Vec<Arc<[f32]>>]) -> Result<Vec<Input>, Error> {
+    expand_media(tokens, images, &[])
+}
+
+/// Expands `<|audio|>` placeholders when no image parts are present ([`expand_media`]).
+pub fn expand_audio(tokens: &[TokenId], audios: &[Vec<Arc<[f32]>>]) -> Result<Vec<Input>, Error> {
+    expand_media(tokens, &[], audios)
 }
 
 /// A rendered Gemma 4 prompt together with the byte ranges in [`text`](Self::text) that came

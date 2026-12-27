@@ -497,7 +497,7 @@ impl Cache {
                     self.next = self.next.max(self.image + row.max(column) + 1);
                     [self.image, self.image + row, self.image + column]
                 }
-                _ => {
+                Input::Token(_) | Input::Embedding(_, None) | Input::CausalEmbedding(_) => {
                     self.next += 1;
                     [self.next - 1; 3]
                 }
@@ -1420,9 +1420,12 @@ impl Qwen4Mlx {
         let mut rows = vec![0.0; inputs.len() * width];
         let mut given = vec![0; inputs.len()];
         for ((input, row), given) in inputs.iter().zip(rows.chunks_exact_mut(width)).zip(&mut given) {
-            if let Input::Embedding(embedding, _) = input {
-                row.copy_from_slice(embedding);
-                *given = 1;
+            match input {
+                Input::Token(_) | Input::CausalEmbedding(_) => {}
+                Input::Embedding(embedding, _) => {
+                    row.copy_from_slice(embedding);
+                    *given = 1;
+                }
             }
         }
         let rows = s.astype(&Array::from_f32(&rows, &[count, self.hidden]), a.float)?;
@@ -1506,21 +1509,31 @@ impl Qwen4Mlx {
             });
         }
         for input in inputs {
-            if let Input::Embedding(embedding, _) = input
-                && embedding.len() != self.hidden as usize
-            {
-                return Err(invalid(format!(
-                    "an embedding of {} numbers; the model's are {}",
-                    embedding.len(),
-                    self.hidden
-                )));
-            }
-            match standing(input) {
-                None => return Err(invalid("Qwen4 takes an embedding with its place in its image")),
-                Some(token) if token as usize >= self.vocabulary => {
-                    return Err(invalid(format!("token {token} is past the vocabulary")));
+            match input {
+                Input::Token(token) => {
+                    if *token as usize >= self.vocabulary {
+                        return Err(invalid(format!("token {token} is past the vocabulary")));
+                    }
                 }
-                Some(_) => {}
+                Input::Embedding(embedding, place) => {
+                    if embedding.len() != self.hidden as usize {
+                        return Err(invalid(format!(
+                            "an embedding of {} numbers; the model's are {}",
+                            embedding.len(),
+                            self.hidden
+                        )));
+                    }
+                    match place {
+                        None => return Err(invalid("Qwen4 takes an embedding with its place in its image")),
+                        Some(p) if p.token as usize >= self.vocabulary => {
+                            return Err(invalid(format!("token {} is past the vocabulary", p.token)));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                Input::CausalEmbedding(_) => {
+                    return Err(invalid("Qwen4 does not take causal audio embeddings"));
+                }
             }
         }
         Ok(())
@@ -1714,5 +1727,6 @@ fn standing(input: &Input) -> Option<TokenId> {
     match input {
         Input::Token(token) => Some(*token),
         Input::Embedding(_, place) => place.map(|p| p.token),
+        Input::CausalEmbedding(_) => None,
     }
 }

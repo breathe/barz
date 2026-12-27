@@ -380,8 +380,12 @@ mod tests {
             if let Some(&(s, _)) = self.spans.iter().find(|&&(s, e)| s < keep && keep < e) {
                 return s;
             }
+            let is_vision = |input: &Input| match input {
+                Input::Embedding(..) => true,
+                Input::Token(_) | Input::CausalEmbedding(_) => false,
+            };
             if keep < wanted.len()
-                && wanted[keep].token().is_none()
+                && is_vision(&wanted[keep])
                 && let Some(&(s, _)) = self.spans.iter().find(|&&(_, e)| e == keep)
             {
                 return s;
@@ -398,15 +402,19 @@ mod tests {
             if inputs.is_empty() {
                 return Ok(());
             }
+            let is_vision = |input: &Input| match input {
+                Input::Embedding(..) => true,
+                Input::Token(_) | Input::CausalEmbedding(_) => false,
+            };
             let start = self.seen.len();
-            if inputs[0].token().is_none() && self.spans.last().is_some_and(|&(_, e)| e == start) {
+            if is_vision(&inputs[0]) && self.spans.last().is_some_and(|&(_, e)| e == start) {
                 return Err(Error::Invalid("split embedding span across calls".into()));
             }
             let mut i = 0;
             while i < inputs.len() {
-                if inputs[i].token().is_none() {
+                if is_vision(&inputs[i]) {
                     let s = i;
-                    while i < inputs.len() && inputs[i].token().is_none() {
+                    while i < inputs.len() && is_vision(&inputs[i]) {
                         i += 1;
                     }
                     self.spans.push((start + s, start + i));
@@ -418,8 +426,9 @@ mod tests {
             Ok(())
         }
         fn decode_input(&mut self, input: &Input) -> Result<&[f32]> {
-            if input.token().is_none() {
-                return Err(Error::Invalid("cannot decode embedding".into()));
+            match input {
+                Input::Embedding(..) => return Err(Error::Invalid("cannot decode vision embedding".into())),
+                Input::Token(_) | Input::CausalEmbedding(_) => {}
             }
             self.seen.push(input.clone());
             Ok(&self.logits)
@@ -550,5 +559,36 @@ mod tests {
         assert_eq!(s.last_plan().unwrap().keep, 3);
         assert_eq!(s.last_plan().unwrap().rewind, 0);
         assert_eq!(s.lm().spans, vec![(3, 5)]);
+    }
+
+    #[test]
+    fn session_reuses_causal_audio_prefix_while_keeping_image_atomic() {
+        let mut s = Session::new(AtomicVisionLm::new()).unwrap();
+        let aud = |v: f32| Input::CausalEmbedding(Arc::from([v, v + 1.0]));
+        let (bos, boi, eoi, boa, eoa) = (2u32, 10u32, 11u32, 12u32, 13u32);
+
+        let a = vec![
+            Input::Token(bos),
+            Input::Token(boi),
+            emb(1.0),
+            emb(2.0),
+            Input::Token(eoi),
+            Input::Token(boa),
+            aud(10.0),
+            aud(11.0),
+            aud(12.0),
+            Input::Token(eoa),
+            Input::Token(5),
+        ];
+        s.feed(&a).unwrap();
+        assert_eq!(s.lm().spans, vec![(2, 4)], "only image forms a vision span");
+
+        // Changing only the last audio row reuses the image AND the first two causal audio rows.
+        let mut b = a.clone();
+        b[8] = aud(99.0);
+        s.feed(&b).unwrap();
+        assert_eq!(s.last_plan().unwrap().keep, 8);
+        assert_eq!(s.last_plan().unwrap().rewind, 3);
+        assert_eq!(s.lm().spans, vec![(2, 4)]);
     }
 }

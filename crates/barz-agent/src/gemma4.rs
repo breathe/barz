@@ -1,12 +1,13 @@
 //! Gemma 4 as an agent's [`Format`]: its chat format, its images (preprocessed and encoded
 //! by its vision models on whichever runtime, once per image), its tool grammar, and reading its turns.
 
-use crate::encoded::Encoded;
-use crate::{Error, Format, Image, LabelledBox, Media, Response};
+use crate::encoded::{Encoded, EncodedAudio};
+use crate::{Audio, Error, Format, Image, LabelledBox, Media, Response};
 use barz_gen::causal_lm::Input;
 use barz_gen::chat::{Conversation, Tool};
 use barz_gen::constraint::{Bounded, Constraint, Unconstrained};
 use barz_gen::grammar::TokenTexts;
+use barz_gen::models::gemma4::audio::{self, AudioEncoder};
 use barz_gen::models::gemma4::image::{self, Vision};
 use barz_gen::models::gemma4::{self, ToolGrammar, detection};
 use barz_gen::tokenizer::{TokenId, Tokenizer};
@@ -20,10 +21,13 @@ const STOP: [TokenId; 3] = [1, 106, 50];
 pub struct Gemma4 {
     tokenizer: Tokenizer,
     vision: Option<Box<dyn Vision>>,
+    audio: Option<Box<dyn AudioEncoder>>,
     /// The soft-token budget images are encoded at.
     budget: usize,
     /// Images encoded, each once for as long as its pixels are shared.
     encoded: Encoded<Vec<Arc<[f32]>>>,
+    /// Audio clips encoded, each once for as long as its samples are shared.
+    encoded_audio: EncodedAudio<Vec<Arc<[f32]>>>,
     tool_call: Option<TokenId>,
     /// The tokenizer's texts for the tool grammar, made at the first turn that needs one
     /// and kept: the grammar is built anew each round, its index is not.
@@ -50,8 +54,10 @@ impl std::fmt::Debug for Gemma4 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Gemma4")
             .field("vision", &self.vision.is_some())
+            .field("audio", &self.audio.is_some())
             .field("budget", &self.budget)
             .field("images_encoded", &self.encoded.len())
+            .field("audio_encoded", &self.encoded_audio.len())
             .finish()
     }
 }
@@ -64,14 +70,22 @@ impl Gemma4 {
         Gemma4 {
             tokenizer,
             vision,
+            audio: None,
             budget,
             encoded: Encoded::new(),
+            encoded_audio: EncodedAudio::new(),
             tool_call,
             texts: OnceLock::new(),
             open_thought: false,
             thinking_tokens: None,
             render_options: gemma4::RenderOptions::default(),
         }
+    }
+
+    /// Gives Gemma 4 an audio encoder so it accepts [`Media::Audio`] inputs.
+    pub fn audio(mut self, audio: Box<dyn AudioEncoder>) -> Self {
+        self.audio = Some(audio);
+        self
     }
 
     /// Sets per-model template rendering options read from the loaded model's files
@@ -135,17 +149,40 @@ impl Gemma4 {
         self.encoded.insert(std::slice::from_ref(image), rows.clone());
         Ok(rows)
     }
+
+    fn encode_audio(&mut self, clip: &Audio) -> Result<Vec<Arc<[f32]>>, Error> {
+        if let Some(rows) = self.encoded_audio.get(clip) {
+            return Ok(rows);
+        }
+        let encoder = self
+            .audio
+            .as_mut()
+            .ok_or_else(|| Error::Format("an audio clip, but no audio model was given".into()))?;
+        if clip.sample_rate != audio::SAMPLE_RATE {
+            return Err(Error::Format(format!(
+                "audio sample rate is {} Hz; expected {} Hz",
+                clip.sample_rate,
+                audio::SAMPLE_RATE
+            )));
+        }
+        let frames = audio::frame(&clip.samples).map_err(|e| Error::Format(e.to_string()))?;
+        let rows = encoder.embed(&frames).map_err(|e| Error::Format(e.to_string()))?;
+        self.encoded_audio.insert(clip, rows.clone());
+        Ok(rows)
+    }
 }
 
 impl Format for Gemma4 {
     fn prompt(&mut self, conversation: &Conversation, media: &[Media]) -> Result<Vec<Input>, Error> {
-        let images = media
-            .iter()
-            .map(|m| match m {
-                Media::Image(image) => Ok(image),
-                Media::Video(_) => Err(Error::Format("Gemma 4 takes no video".into())),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut images = Vec::new();
+        let mut audios = Vec::new();
+        for m in media {
+            match m {
+                Media::Image(image) => images.push(image),
+                Media::Audio(audio) => audios.push(audio),
+                Media::Video(_) => return Err(Error::Format("Gemma 4 takes no video".into())),
+            }
+        }
         let rendered = gemma4::render_with_spans_options(
             &Conversation {
                 add_generation_prompt: true,
@@ -155,14 +192,18 @@ impl Format for Gemma4 {
         )
         .map_err(|e| Error::Format(e.to_string()))?;
         self.open_thought = rendered.text.ends_with(THOUGHT);
-        let rows = images
+        let image_rows = images
             .into_iter()
             .map(|i| self.encode(i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let audio_rows = audios
+            .into_iter()
+            .map(|a| self.encode_audio(a))
             .collect::<Result<Vec<_>, _>>()?;
         let tokens =
             self.tokenizer
                 .encode_with_plain_spans(&rendered.text, &rendered.plain_spans, gemma4::CONTROL_PIECES);
-        gemma4::expand_images(&tokens, &rows).map_err(|e| Error::Format(e.to_string()))
+        gemma4::expand_media(&tokens, &image_rows, &audio_rows).map_err(|e| Error::Format(e.to_string()))
     }
 
     fn stop(&self) -> &[TokenId] {

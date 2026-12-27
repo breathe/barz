@@ -12,7 +12,7 @@
 use crate::gemma4::Gemma4;
 use crate::qwen4::Qwen4;
 use crate::record::{Events, Recorder, SCHEMA};
-use crate::{Agent, AgentOptions, Format, Image, Media, Video};
+use crate::{Agent, AgentOptions, Audio, Format, Image, Media, Video};
 use barz_gen::bundle::VisionOptions;
 use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::CausalLm;
@@ -351,6 +351,8 @@ impl Assistant {
     /// are there, or Qwen4 with its own, likewise.
     #[cfg(all(feature = "mlx", target_os = "macos"))]
     fn on_mlx(config: &Config, events: &Events, tokenizer: Tokenizer, family: Family) -> Result<Loaded, String> {
+        use barz_gen::models::gemma4::audio::AudioEncoder;
+        use barz_gen::models::gemma4::mlx::audio::{self as gemma4_audio, Gemma4MlxAudio};
         use barz_gen::models::gemma4::mlx::vision::{self, Gemma4MlxVision};
         use barz_gen::models::gemma4::mlx::{self as gemma4, Gemma4Mlx};
         use barz_gen::models::qwen4::mlx::vision::{self as qwen4_vision, Qwen4MlxVision};
@@ -379,11 +381,21 @@ impl Assistant {
                     })?;
                     vision = Some(takes(config, loaded)?);
                 }
+                let mut audio: Option<Box<dyn AudioEncoder>> = None;
+                if gemma4_audio::present(&config.model).map_err(at)? {
+                    let loaded = events.loading("audio", device(false), || {
+                        Gemma4MlxAudio::load(&config.model).map_err(at)
+                    })?;
+                    audio = Some(Box::new(loaded));
+                }
                 let render_options = barz_gen::models::gemma4::RenderOptions::from_dir(&config.model)
                     .map_err(|e| format!("{}: {e}", config.model.display()))?;
-                let format = Gemma4::new(tokenizer, vision, config.image_tokens)
+                let mut format = Gemma4::new(tokenizer, vision, config.image_tokens)
                     .render_options(render_options)
                     .thinking_tokens(config.thinking_tokens);
+                if let Some(audio) = audio {
+                    format = format.audio(audio);
+                }
                 Ok((Box::new(lm), Box::new(format)))
             }
             Family::Qwen4 => {
@@ -547,6 +559,30 @@ impl Assistant {
         match self
             .agent
             .send_with(text, &[Media::Video(video)], |event| events.agent(start, event))
+        {
+            Ok(_) => Ok(()),
+            Err(e) => self.events.fail(format!("turn {turn}: {e}")),
+        }
+    }
+
+    /// The user's turn: `text`, and an `audio` clip (16 kHz mono up to 30 s; mixed or multiple
+    /// media in one turn go through [`Agent::send_with`]). A model without audio support refuses it.
+    pub fn send_audio(&mut self, text: &str, audio: Audio) -> Result<(), String> {
+        let turn = self.events.next_turn();
+        self.events.emit(
+            "turn_start",
+            json!({
+                "turn": turn,
+                "text": text,
+                "photo": Value::Null,
+                "audio": {"samples": audio.samples.len(), "sample_rate": audio.sample_rate},
+            }),
+        );
+        let start = Instant::now();
+        let events = self.events.clone();
+        match self
+            .agent
+            .send_with(text, &[Media::Audio(audio)], |event| events.agent(start, event))
         {
             Ok(_) => Ok(()),
             Err(e) => self.events.fail(format!("turn {turn}: {e}")),

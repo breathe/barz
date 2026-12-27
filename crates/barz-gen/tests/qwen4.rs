@@ -437,6 +437,7 @@ fn a_prompts_images_and_videos_stand_where_their_parts_were() {
                 let place = place.unwrap();
                 places.push((t.id_to_piece(place.token).unwrap(), place.row, place.column));
             }
+            Input::CausalEmbedding(_) => panic!("Qwen4 prompt must not produce causal audio embeddings"),
         }
     }
     assert_eq!(rows, [1.0, 2.0, 3.0, 4.0, 5.0]);
@@ -466,7 +467,7 @@ fn a_prompts_images_and_videos_stand_where_their_parts_were() {
         .iter()
         .filter_map(|i| match i {
             Input::Token(token) => Some(*token),
-            Input::Embedding(..) => None,
+            Input::Embedding(..) | Input::CausalEmbedding(_) => None,
         })
         .collect();
     assert_eq!(tokens, t.encode(&texts.concat()));
@@ -697,7 +698,7 @@ fn qwen4_plain_spans_block_all_control_and_media_tokens_preserve_json_merge_and_
         .iter()
         .filter_map(|i| match i {
             Input::Token(id) => Some(*id),
-            Input::Embedding(..) => None,
+            Input::Embedding(..) | Input::CausalEmbedding(_) => None,
         })
         .collect();
     let image_pad_id = t.piece_to_id(qwen4::IMAGE_PAD).unwrap();

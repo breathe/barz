@@ -333,11 +333,48 @@ impl Video {
     }
 }
 
+/// A 16 kHz mono audio clip of finite `f32` samples (up to 30 s, 480,000 samples).
+#[derive(Debug, Clone)]
+pub struct Audio {
+    pub samples: Arc<[f32]>,
+    pub sample_rate: u32,
+}
+
+impl Audio {
+    /// From 16 kHz mono `f32` samples (1..=480,000 finite samples; no resampling).
+    pub fn from_pcm_f32(samples: &[f32], sample_rate: u32) -> Result<Self, String> {
+        if sample_rate != barz_gen::models::gemma4::audio::SAMPLE_RATE {
+            return Err(format!(
+                "audio sample rate is {sample_rate} Hz; expected {} Hz (no resampling)",
+                barz_gen::models::gemma4::audio::SAMPLE_RATE
+            ));
+        }
+        barz_gen::models::gemma4::audio::frame(samples).map_err(|e| e.to_string())?;
+        Ok(Audio {
+            samples: Arc::from(samples),
+            sample_rate,
+        })
+    }
+
+    /// From a 16 kHz mono WAV buffer (16-bit PCM or 32-bit IEEE float, up to 30 s).
+    pub fn from_wav(bytes: &[u8]) -> Result<Self, String> {
+        let samples = barz_gen::models::gemma4::audio::read_wav(bytes).map_err(|e| e.to_string())?;
+        Self::from_pcm_f32(&samples, barz_gen::models::gemma4::audio::SAMPLE_RATE)
+    }
+
+    /// From a 16 kHz mono WAV file on disk.
+    pub fn from_wav_file(path: &std::path::Path) -> Result<Self, String> {
+        let samples = barz_gen::models::gemma4::audio::read_wav_file(path).map_err(|e| e.to_string())?;
+        Self::from_pcm_f32(&samples, barz_gen::models::gemma4::audio::SAMPLE_RATE)
+    }
+}
+
 /// What a message shows the model beside its text.
 #[derive(Debug, Clone)]
 pub enum Media {
     Image(Image),
     Video(Video),
+    Audio(Audio),
 }
 
 impl Media {
@@ -345,10 +382,11 @@ impl Media {
         match self {
             Media::Image(_) => Part::Image,
             Media::Video(_) => Part::Video,
+            Media::Audio(_) => Part::Audio,
         }
     }
 
-    /// Whether it is `other`, sharing its pixels, and not one that looks like it.
+    /// Whether it is `other`, sharing its underlying buffer, and not one that looks like it.
     fn is(&self, other: &Media) -> bool {
         let same =
             |a: &Image, b: &Image| (a.width, a.height) == (b.width, b.height) && Arc::ptr_eq(&a.pixels, &b.pixels);
@@ -359,6 +397,7 @@ impl Media {
                     && a.frames.len() == b.frames.len()
                     && a.frames.iter().zip(&b.frames).all(|(a, b)| same(a, b))
             }
+            (Media::Audio(a), Media::Audio(b)) => a.sample_rate == b.sample_rate && Arc::ptr_eq(&a.samples, &b.samples),
             _ => false,
         }
     }
@@ -412,7 +451,7 @@ impl<M: CausalLm, F: Format> Ask for Aside<'_, M, F> {
     fn last_image(&self) -> Option<Image> {
         self.window.iter().flat_map(|e| &e.media).rev().find_map(|m| match m {
             Media::Image(image) => Some(image.clone()),
-            Media::Video(_) => None,
+            Media::Video(_) | Media::Audio(_) => None,
         })
     }
 }

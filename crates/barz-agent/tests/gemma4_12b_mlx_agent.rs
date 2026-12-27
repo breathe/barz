@@ -4,9 +4,10 @@
 #![cfg(all(feature = "mlx", target_os = "macos"))]
 
 use barz_agent::gemma4::Gemma4;
-use barz_agent::{Agent, AgentOptions, Error as AgentError, Image, Media, Video};
+use barz_agent::{Agent, AgentOptions, Audio, Error as AgentError, Image, Media, Video};
 use barz_gen::causal_lm::Input;
 use barz_gen::models::gemma4::RenderOptions;
+use barz_gen::models::gemma4::mlx::audio::Gemma4MlxAudio;
 use barz_gen::models::gemma4::mlx::vision::Gemma4MlxVision;
 use barz_gen::models::gemma4::mlx::{Device, Gemma4Mlx, Options, Weights};
 use barz_gen::tokenizer::Tokenizer;
@@ -180,5 +181,105 @@ fn gemma4_12b_mlx_agent_runs_tool_grammar_with_images_and_reuses_image_prefix_on
     assert!(
         matches!(err, AgentError::Format(ref msg) if msg.contains("no video")),
         "expected video refusal, got {err:?}"
+    );
+}
+
+#[test]
+fn gemma4_12b_mlx_agent_takes_audio_and_mixed_image_audio_and_reuses_prefix_on_the_gpu() {
+    if absent("BARZ_GEMMA4_12B_MLX_8BIT")
+        || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA")
+        || absent("BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA")
+        || !barz_testing::gpu_present()
+    {
+        return;
+    }
+    let dir = barz_testing::data_path("BARZ_GEMMA4_12B_MLX_8BIT");
+    let images_dir = barz_testing::data_path("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA");
+    let audio_dir = barz_testing::data_path("BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA");
+    let photo = load_image(&images_dir.join("images/coffee.png"));
+    let clip = Audio::from_wav_file(&audio_dir.join("clips/andrew_keen.wav")).unwrap();
+    let tokenizer = Tokenizer::from_hf_json(&std::fs::read(dir.join("tokenizer.json")).unwrap()).unwrap();
+
+    let lm = Gemma4Mlx::load(
+        &dir,
+        Options {
+            device: Device::Gpu,
+            weights: Weights::Stored,
+            max_positions: 2048,
+        },
+    )
+    .unwrap();
+    let render_options = RenderOptions::from_dir(&dir).unwrap();
+    let vision = Gemma4MlxVision::load(&dir, Device::Gpu, Weights::Stored).unwrap();
+    let audio = Gemma4MlxAudio::load(&dir).unwrap();
+    let format = Gemma4::new(tokenizer, Some(Box::new(vision)), 70)
+        .audio(Box::new(audio))
+        .render_options(render_options);
+    let mut agent = Agent::new(
+        lm,
+        format,
+        AgentOptions {
+            max_tokens: 96,
+            ..AgentOptions::default()
+        },
+    )
+    .unwrap();
+
+    // Turn 1: mixed image + audio in one user turn.
+    let reply1 = agent
+        .send_with(
+            "In one sentence, name the drink in the image and the speaker's name in the audio.",
+            &[Media::Image(photo), Media::Audio(clip)],
+            |_| {},
+        )
+        .unwrap();
+    eprintln!("12B audio+image turn 1: {:?}", reply1.text);
+    let lower1 = reply1.text.to_lowercase();
+    assert!(
+        lower1.contains("coffee") || lower1.contains("espresso") || lower1.contains("cup"),
+        "expected drink from image, got {:?}",
+        reply1.text
+    );
+    assert!(
+        lower1.contains("andrew"),
+        "expected speaker name Andrew from audio, got {:?}",
+        reply1.text
+    );
+
+    let last_img = agent
+        .session()
+        .inputs()
+        .iter()
+        .rposition(|i| matches!(i, Input::Embedding(..)))
+        .expect("vision embeddings in session");
+    let last_aud = agent
+        .session()
+        .inputs()
+        .iter()
+        .rposition(|i| matches!(i, Input::CausalEmbedding(..)))
+        .expect("causal audio embeddings in session");
+    assert!(last_aud > last_img);
+
+    // Turn 2: follow-up question reuses both the cached image and audio prefixes.
+    let reply2 = agent
+        .send(
+            "Which U.S. state did the speaker mention? Answer in one word.",
+            &[],
+            |_| {},
+        )
+        .unwrap();
+    let plan2 = agent.session().last_plan().expect("plan after turn 2");
+    eprintln!(
+        "12B audio+image turn 2: {:?}, plan={plan2:?}, last_aud={last_aud}",
+        reply2.text
+    );
+    assert!(
+        plan2.keep > last_aud,
+        "follow-up turn must keep past audio end ({last_aud}): {plan2:?}"
+    );
+    assert!(
+        reply2.text.to_lowercase().contains("california"),
+        "expected California from audio, got {:?}",
+        reply2.text
     );
 }

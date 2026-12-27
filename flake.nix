@@ -297,6 +297,7 @@
               "barz-agent.gemma4_12b_mlx_agent" = mac [
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
+                "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
               ];
               "barz-agent.qwen4_mlx_agent" = mac [
                 "BARZ_QWEN4_HF"
@@ -358,6 +359,10 @@
               "barz-gen.gemma4_12b_vision" = mac [
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_12B_VISION_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.gemma4_12b_audio" = mac [
+                "BARZ_GEMMA4_12B_MLX_8BIT"
+                "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
               ];
               "barz-gen.gemma4_reference" = [
                 "BARZ_GEMMA4_BUNDLE"

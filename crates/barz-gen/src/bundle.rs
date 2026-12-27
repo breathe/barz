@@ -440,6 +440,9 @@ impl Step {
                 match input {
                     Input::Token(t) => embedder.run(&[], *t as i32, row)?,
                     Input::Embedding(e, _) => row.copy_from_slice(e),
+                    Input::CausalEmbedding(_) => {
+                        return Err(invalid("LiteRT bundles do not yet take causal audio embeddings"));
+                    }
                 }
             }
         }
@@ -457,6 +460,9 @@ impl Step {
                         per_layer_embedder.run(&so_far, NO_TOKEN, row)?
                     }
                     Input::Embedding(..) => row.copy_from_slice(pad_per_layer),
+                    Input::CausalEmbedding(_) => {
+                        return Err(invalid("LiteRT bundles do not yet take causal audio embeddings"));
+                    }
                 }
                 so_far.push(input.token().map_or(NO_TOKEN, |t| t as i32));
             }
@@ -806,6 +812,7 @@ impl BundleLm {
                         self.logits.len()
                     )));
                 }
+                Input::Token(_) => {}
                 Input::Embedding(e, _) if e.len() != self.embedder.width => {
                     return Err(invalid(format!(
                         "an embedding of {} values; this model's are {}",
@@ -813,7 +820,10 @@ impl BundleLm {
                         self.embedder.width
                     )));
                 }
-                _ => {}
+                Input::Embedding(..) => {}
+                Input::CausalEmbedding(_) => {
+                    return Err(invalid("LiteRT bundles do not yet take causal audio embeddings"));
+                }
             }
         }
         Ok(())

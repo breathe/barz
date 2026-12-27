@@ -824,7 +824,9 @@ mod tests {
             .iter()
             .map(|i| match i {
                 Input::Token(t) => *t,
-                Input::Embedding(..) => panic!("literal marks must not expand embeddings"),
+                Input::Embedding(..) | Input::CausalEmbedding(..) => {
+                    panic!("literal marks must not expand embeddings")
+                }
             })
             .collect();
         for forbidden in [2, 3, 4, 5] {

@@ -262,11 +262,13 @@ pub(crate) fn check(window: &[Entry], before: &[Entry], transcript: &[Message]) 
             Content::Parts(parts) => parts,
             _ => &[],
         };
-        let shows = parts.iter().filter(|p| matches!(p, Part::Image | Part::Video));
+        let shows = parts
+            .iter()
+            .filter(|p| matches!(p, Part::Image | Part::Video | Part::Audio));
         shows.eq(entry.media.iter().map(Media::part).collect::<Vec<_>>().iter())
     };
     if !window.iter().all(matches) {
-        return refuse("a message's images and videos are not those its parts name, in their order");
+        return refuse("a message's media are not those its parts name, in their order");
     }
     let mut open = HashSet::new();
     for entry in window {

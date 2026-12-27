@@ -197,6 +197,7 @@ impl Format for Qwen4 {
             match shown {
                 Media::Image(image) => rows.push(self.encode(image)?),
                 Media::Video(video) => videos.push(self.encode_video(video)?),
+                Media::Audio(_) => return Err(Error::Format("Qwen4 takes no audio".into())),
             }
         }
         let inputs = qwen4::prompt_with_images(&conversation, &self.tokenizer, &rows, &videos)

@@ -29,14 +29,16 @@ use crate::tokenizer::TokenId;
 use std::fmt;
 use std::sync::Arc;
 
-/// One position's input: a token, or an embedding of the model's width given directly (an
-/// image's soft token, say), with its place in the image for a model that asks for it.
-/// Embeddings compare by value, so a session's cache planning sees the same image as the
-/// same rows.
+/// One position's input: a token, a vision soft-token embedding (which attends
+/// bidirectionally inside its image span on models with `use_bidirectional_attention ==
+/// "vision"`, with its optional 2D place in the image for Qwen4), or a causal soft-token
+/// embedding (such as Gemma 4 audio, which attends strictly causally). Embeddings compare by
+/// value, so a session's cache planning sees the same media as the same rows.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
     Token(TokenId),
     Embedding(Arc<[f32]>, Option<Place>),
+    CausalEmbedding(Arc<[f32]>),
 }
 
 /// Where an embedding is in the image it is of: its row and column among the image's
@@ -59,7 +61,7 @@ impl Input {
     pub fn token(&self) -> Option<TokenId> {
         match self {
             Input::Token(t) => Some(*t),
-            Input::Embedding(..) => None,
+            Input::Embedding(..) | Input::CausalEmbedding(..) => None,
         }
     }
 }

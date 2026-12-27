@@ -262,10 +262,61 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     bidirectional while audio uses a separate causal embedding input so mixed image+audio
     prompts and prefix reuse keep each modality's exact attention semantics.
   - **Conversion and reference:** `models/conversions/quantize_gemma4_unified.py` now keeps
-    `model.embed_audio.embedding_projection.weight` unquantized in BF16 alongside the 10
-    vision tensors. No claims are made about music understanding until measured; the
-    reference includes two CC0 1.0 Wikimedia Commons speech clips plus one synthesised
-    C-major triad probe.
+    `model.embed_audio.embedding_projection.weight` (`[3840, 640]`, BF16, 4.69 MiB)
+    unquantized alongside the 10 vision tensors. The float32 `transformers 5.27.1` reference
+    (`nix/testdata/gemma4-12b-audio-reference.nix`, 272 strictly post-prompt positions across
+    6 cases including a 1,024 sliding-window straddle and a mixed image+audio prompt) uses
+    two CC0 1.0 Wikimedia Commons speech clips (`andrew_keen`, `jim_stolze`), deterministic
+    silence/quiet/boundary/30 s clips, and one synthesised C-major triad probe.
+  - **Projection runs on CPU in IEEE float32:** Running the single `[N, 640] x [640, 3840]`
+    projection on MLX's GPU with default `MLX_ENABLE_TF32` rounded inputs to 10-bit TF32
+    (`4.266e-3` relative error on `andrew_keen` row 0 against the `1e-4` tolerance). Running
+    it on `Device::Cpu` in IEEE float32 takes `2.65 ms` for 6 s (`andrew_keen`) and
+    `10.78 ms` for 30 s (`max_480000`) and hits worst relative error `8.924e-6` (`max_err /
+    ref_row_rms`, reference non-zero row RMS range `0.0649..3.118`, median `1.278`), worst
+    cosine `1.00000000` across all 923 non-zero rows, and exact `0.0` on all 354 zero-RMS
+    rows (`silence_zero` and the silent middle of `max_480000`), independent of
+    `MLX_ENABLE_TF32`.
+  - **Measured 12B MLX audio fidelity (272 post-prompt positions; perplexity ratio measures
+    agreement with the float32 reference on authored continuations, not model quality):**
+    - **Float32 MLX (`MLX_ENABLE_TF32=0`, 41.1 s):** top-1 **`1.0000`** (272/272), mean KL
+      **`0.000000`**, max KL **`0.000002`**, ppl ratio `1.0000`.
+    - **8-bit MLX (gate, 19.3 s):** top-1 **`0.9963`** (271/272), mean KL **`0.00254`**,
+      max KL `0.14153`, ppl ratio `0.9861` (`andrew_keen` 1.0000/0.00457, `jim_stolze`
+      1.0000/0.00150, `silence_zero` 1.0000/0.00069, `quiet_tone` 1.0000/0.00197,
+      `straddle_1024` 0.9859/0.00400, `mixed_image_audio` 1.0000/0.00134).
+    - **Causal & prefix invariants (8-bit):** on `mixed_image_audio`, mutating the last audio
+      row inside the same prefill call gave `backward KL = 0.00000000` at an earlier audio
+      position and `forward KL = 0.00363` at `<audio|>`, splitting inside audio gave
+      `KL(whole || split) = 0.000397`, and truncating inside the image span was refused.
+      Two-turn same clip reused past `<audio|>` (`keep = 158 > 157`, `KL = 0.000183`); a
+      different clip of the same length reused 0 audio rows (`keep = 5`, `KL = 0.000000`); a
+      late partial-frame edit (`A -> B`) reused all 151 earlier causal frames (`keep = 156`,
+      `KL = 0.000224`). End-to-end `barz-agent` mixed image+audio (`coffee.png` +
+      `andrew_keen.wav`) answered both modalities and reused past both prefixes on turn 2
+      (`keep = 245 > last_aud = 218`, 3.4 s).
+    - **Greedy speech transcriptions (8-bit MLX vs float32 `transformers`):**
+      - `andrew_keen`: WER vs float32 **`0.0000`** (identical: `"My name is Andrew Keen, I'm
+        an entrepreneur and writer based in Santa Rosa, California."`; WER `0.1765` against
+        the unverified agent transcript).
+      - `jim_stolze`: WER vs float32 **`0.0400`** (`"Starcing"` vs `"Starczy"`; both
+        `"My name is Jim Starc..., and the organizer of TEDxAmsterdam. I was born on November
+        30th, 1973, and I've been organizing TEDx events since 2009."`; WER `0.1154` against
+        the unverified agent transcript).
+    - **Synthesised C-major triad probe (`chord_c_major`, 2 s C4+E4+G4, verbatim):**
+      - float32 `transformers`: `"The audio clip features a high-pitched, rhythmic, and
+        slightly distorted electronic sound, similar to a synthesizer or a digital beep."`
+      - 8-bit MLX: `"The audio clip features a person speaking in a calm, clear voice, with a
+        slight background hum."`
+      - Plain reading: float32 heard a synthetic electronic sound and did not identify a
+        chord; 8-bit hallucinated speech over the pure sine triad. This is one synthetic
+        clip, so it is not evidence either way about real music; barz makes no claims about
+        music understanding.
+    Measured at the commit adding this measurement (`git log -S 'Projection runs on CPU in IEEE float32' -- docs/decisions.md`)
+    on the M5 Max Mac: `provable prove tests-gpu.barz-gen.gemma4_12b_audio
+    tests-gpu.barz-agent.gemma4_12b_mlx_agent` and `BARZ_GPU_REQUIRED=1 BARZ_DATA_REQUIRED=1
+    MLX_ENABLE_TF32=0 BARZ_GEMMA4_12B_HF=... BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA=...
+    cargo nextest run -p barz-gen --test gemma4_12b_audio --run-ignored only --no-capture`.
 
 ## Qwen4
 

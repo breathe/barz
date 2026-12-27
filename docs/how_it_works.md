@@ -103,9 +103,10 @@ Gemma 4 12B (`models/sources/gemma-4-12b-it.nix`, `gemma4_unified`, 22.3 GiB BF1
 quantized in a pure offline build by `models/conversions/quantize_gemma4_unified.py`
 (`models/conversions/gemma-4-12b-it-mlx.nix`, `packages.gemma-4-12b-it-mlx-8bit`) over
 nixpkgs' CPU MLX: all 329 2D text decoder matrices are affine-quantized to 8 bits in groups
-of 64 under `language_model.model.*`, norms and `layer_scalar` stay bfloat16, the 10 vision
-embedder and projection tensors (`model.vision_embedder.*`, `model.embed_vision.*`) stay
-bfloat16 under their published names, and audio weights are omitted.
+of 64 under `language_model.model.*`, norms and `layer_scalar` stay bfloat16, and the 10
+vision embedder/projection tensors (`model.vision_embedder.*`, `model.embed_vision.*`) plus
+the 1 audio projection tensor (`model.embed_audio.embedding_projection.weight`, `[3840, 640]`,
+4.69 MiB) stay bfloat16 under their published names.
 
 ### LiteRT, built from source
 
@@ -237,7 +238,11 @@ the model layer cannot know that a first partial embedding call was intended to 
 the second half that is refused. Generic `Session` stays free of family token IDs and calls
 `CausalLm::safe_prefix` before the `keep == 1` replay rule and before any cache mutation so
 prefix reuse never cuts inside a bidirectional image span (while preserving `keep == s` and
-complete-image reuse `keep >= e` on text-only edits). Audio and video stay refused on Gemma 4.
+complete-image reuse `keep >= e` on text-only edits). Audio embeddings use the separate
+`Input::CausalEmbedding` variant, which `Gemma4Mlx` keeps out of `image_spans` and vision
+split guards so audio stays strictly causal (even alongside an image in the same prompt) and
+prefix reuse works across turns and up to the first changed audio frame. Video stays refused
+on Gemma 4; LiteRT bundles and Qwen4 explicitly refuse `Input::CausalEmbedding`.
 
 ### The assistant, opened
 
@@ -371,8 +376,31 @@ one a runtime: `litert::vision::Gemma4Vision` runs the
 bundle's encoder at any exported budget (70, 140, 280 soft tokens), on the CPU or the GPU in
 fp32, then the adapter and the end-of-image embedding; `mlx::vision::Gemma4MlxVision` runs
 only the image's own patches, which is the same computation with no padding to mask, at any
-of the family's budgets. `gemma4::expand_images` writes the
-image's rows into the prompt. `barz_agent::gemma4::Gemma4` encodes each image once.
+of the family's budgets. `gemma4::expand_images` and `gemma4::expand_media` write the
+image and audio rows into the prompt. `barz_agent::gemma4::Gemma4` encodes each image and
+audio clip once.
+
+### Gemma 4's audio (12B on MLX)
+
+Gemma 4 12B (`gemma4_unified`) is encoder-free for audio (`models::gemma4::audio` and
+`models::gemma4::mlx::audio`):
+
+- **Input and WAV reading**: the library takes 16 kHz mono finite `f32` samples
+  (`1..=480,000`, up to 30.0 s). `audio::read_wav` / `audio::read_wav_file` accept 16-bit
+  signed PCM (divided by `32768.0`) and 32-bit IEEE float WAVs, refusing other sample rates,
+  channel counts, formats, and non-finite samples with an error naming what was found (no
+  resampling).
+- **Framing**: `audio::frame` splits the waveform into 640-sample (40 ms) chunks,
+  right-zero-padded to a multiple of 640 (`ceil(N / 640)` tokens, `1..=750`).
+- **Projection**: `Gemma4MlxAudio` loads `model.embed_audio.embedding_projection.weight`
+  (`[3840, 640]`, BF16) widened to IEEE float32 on the CPU (avoiding MLX's default GPU
+  10-bit TF32 matmul rounding) and applies `RMSNorm(eps=1e-6, with_scale=False) -> Linear`
+  before `Gemma4Mlx` casts each `Input::CausalEmbedding` row to the decoder's working type.
+- **Prompt and mask**: `<|audio|>` expands to `<|audio>` (`256000`), one
+  `Input::CausalEmbedding` per 40 ms frame, and `<audio|>` (`258883`, `eoa_token_index`).
+  Audio positions attend strictly causally (excluded from 12B's bidirectional vision blocks).
+  `Assistant::on_mlx` loads `Gemma4MlxAudio` when `audio::present` reports a unified audio
+  model, and `Assistant::send_audio` / `Agent::send_with` accept `Media::Audio(Audio)`.
 
 ### Qwen4's images
 

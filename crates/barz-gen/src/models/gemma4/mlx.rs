@@ -27,6 +27,7 @@
 //! and a token's are written into it in place. What is past the position is room, so the
 //! cache is cut back to any position ([`CausalLm::truncate`]) by moving the position.
 
+pub mod audio;
 pub mod vision;
 
 use crate::causal_lm::{CausalLm, Choice, Error, Input, Result, Saved};
@@ -332,15 +333,25 @@ fn build_vision_masks(
     Ok((full_mask, sliding_mask))
 }
 
-/// Collects maximal contiguous runs of `Input::Embedding` in `inputs` as absolute `[start, end)`
-/// spans starting at `offset`.
-fn embedding_spans(inputs: &[Input], offset: usize) -> Vec<(usize, usize)> {
+/// Whether `input` is a vision soft-token embedding (which attends bidirectionally inside its
+/// image span on models with `use_bidirectional_attention == "vision"`).
+fn is_vision_embedding(input: &Input) -> bool {
+    match input {
+        Input::Embedding(..) => true,
+        Input::Token(_) | Input::CausalEmbedding(_) => false,
+    }
+}
+
+/// Collects maximal contiguous runs of vision `Input::Embedding` in `inputs` as absolute
+/// `[start, end)` spans starting at `offset`. Causal audio embeddings (`Input::CausalEmbedding`)
+/// are deliberately excluded and attend strictly causally.
+fn vision_spans(inputs: &[Input], offset: usize) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut i = 0;
     while i < inputs.len() {
-        if inputs[i].token().is_none() {
+        if is_vision_embedding(&inputs[i]) {
             let s = i;
-            while i < inputs.len() && inputs[i].token().is_none() {
+            while i < inputs.len() && is_vision_embedding(&inputs[i]) {
                 i += 1;
             }
             spans.push((offset + s, offset + i));
@@ -659,35 +670,41 @@ impl Gemma4Mlx {
         }
         let mut given = None;
         let mut new_spans = Vec::new();
-        if inputs.iter().any(|i| i.token().is_none()) {
+        if inputs.iter().any(|i| match i {
+            Input::Token(_) => false,
+            Input::Embedding(..) | Input::CausalEmbedding(_) => true,
+        }) {
             if self.bidirectional_vision {
-                if inputs[0].token().is_none() && self.image_spans.last().is_some_and(|&(_, e)| e == start) {
+                if is_vision_embedding(&inputs[0]) && self.image_spans.last().is_some_and(|&(_, e)| e == start) {
                     return Err(invalid(
                         "cannot split a bidirectional vision image across separate calls: \
                          the cache already ends on an image embedding",
                     ));
                 }
-                if logits && inputs.last().is_some_and(|i| i.token().is_none()) {
+                if logits && inputs.last().is_some_and(is_vision_embedding) {
                     return Err(invalid(
                         "cannot compute next-token logits ending inside a bidirectional vision \
                          image embedding span",
                     ));
                 }
-                new_spans = embedding_spans(inputs, start);
+                new_spans = vision_spans(inputs, start);
             }
             let width = self.hidden as usize;
             let mut rows = vec![0.0; inputs.len() * width];
             let mut there = vec![0; inputs.len()];
             for ((input, row), there) in inputs.iter().zip(rows.chunks_exact_mut(width)).zip(&mut there) {
-                if let Input::Embedding(embedding, _) = input {
-                    if embedding.len() != width {
-                        return Err(invalid(format!(
-                            "an embedding of {} numbers; the model's are {width}",
-                            embedding.len()
-                        )));
+                match input {
+                    Input::Token(_) => {}
+                    Input::Embedding(embedding, _) | Input::CausalEmbedding(embedding) => {
+                        if embedding.len() != width {
+                            return Err(invalid(format!(
+                                "an embedding of {} numbers; the model's are {width}",
+                                embedding.len()
+                            )));
+                        }
+                        row.copy_from_slice(embedding);
+                        *there = 1;
                     }
-                    row.copy_from_slice(embedding);
-                    *there = 1;
                 }
             }
             given = Some((
@@ -957,13 +974,14 @@ impl CausalLm for Gemma4Mlx {
             return keep;
         }
         // Shorten `keep` to `s` if it falls strictly inside a committed image span `s..e`,
-        // or if it lands right at `e` while `wanted[keep]` is still an embedding (longer image
-        // sharing all leading rows with the cached image).
+        // or if it lands right at `e` while `wanted[keep]` is still a vision embedding (longer
+        // image sharing all leading rows with the cached image). Causal audio embeddings are
+        // not in `image_spans` and are freely split or prefix-reused.
         if let Some(&(s, _)) = self.image_spans.iter().find(|&&(s, e)| s < keep && keep < e) {
             return s;
         }
         if keep < wanted.len()
-            && wanted[keep].token().is_none()
+            && is_vision_embedding(&wanted[keep])
             && let Some(&(s, _)) = self.image_spans.iter().find(|&&(_, e)| e == keep)
         {
             return s;
@@ -1068,6 +1086,7 @@ impl CausalLm for Gemma4Mlx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn scalar_oracle(
         start: usize,
@@ -1187,5 +1206,24 @@ mod tests {
         assert!(!at(&sliding_got, q_text, q_text - 1024));
         assert!(at(&sliding_got, q_text, q_text - 1023));
         assert!(at(&full_got, q_text, start));
+    }
+
+    #[test]
+    fn vision_spans_ignores_causal_audio_embeddings_adjacent_to_image() {
+        let vis = Input::Embedding(Arc::from([1.0f32]), None);
+        let aud = Input::CausalEmbedding(Arc::from([2.0f32]));
+        let mixed = vec![
+            Input::Token(2),
+            vis.clone(),
+            vis.clone(),
+            aud.clone(),
+            aud.clone(),
+            Input::Token(5),
+            aud,
+            vis,
+        ];
+        // Only vision `Input::Embedding` runs form spans; causal audio rows never merge with
+        // an adjacent image or start a bidirectional span of their own.
+        assert_eq!(vision_spans(&mixed, 10), vec![(11, 13), (17, 18)]);
     }
 }

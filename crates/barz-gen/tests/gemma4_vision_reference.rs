@@ -572,6 +572,7 @@ fn image_prompts_match_the_processor() {
             .map(|i| match i {
                 Input::Token(t) => *t,
                 Input::Embedding(..) => IMAGE,
+                Input::CausalEmbedding(_) => panic!("{case}: image prompt must not produce causal audio embeddings"),
             })
             .collect();
         assert_eq!(ids, p.ids, "{case}: the expanded prompt's ids");

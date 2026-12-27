@@ -1,6 +1,6 @@
 //! What a model's vision models made of images, kept for as long as the images are.
 
-use crate::Image;
+use crate::{Audio, Image};
 use std::sync::{Arc, Weak};
 
 /// One image's cache identity: its pixels (held weakly) and its dimensions, so a reshaped
@@ -54,6 +54,45 @@ impl<R: Clone> Encoded<R> {
             })
             .collect();
         self.0.push((keys, rows));
+    }
+}
+
+/// One audio clip's cache identity: its samples (held weakly) and sample rate.
+#[derive(Debug)]
+struct AudioKey {
+    samples: Weak<[f32]>,
+    sample_rate: u32,
+}
+
+/// Rows made of an audio clip, cached for as long as its sample allocation stays alive.
+#[derive(Debug)]
+pub(crate) struct EncodedAudio<R>(Vec<(AudioKey, R)>);
+
+impl<R: Clone> EncodedAudio<R> {
+    pub(crate) fn new() -> Self {
+        EncodedAudio(Vec::new())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn get(&mut self, audio: &Audio) -> Option<R> {
+        self.0.retain(|(k, _)| k.samples.strong_count() > 0);
+        let same = |(k, _): &&(AudioKey, R)| {
+            k.sample_rate == audio.sample_rate && std::ptr::addr_eq(k.samples.as_ptr(), Arc::as_ptr(&audio.samples))
+        };
+        self.0.iter().find(same).map(|(_, rows)| rows.clone())
+    }
+
+    pub(crate) fn insert(&mut self, audio: &Audio, rows: R) {
+        self.0.push((
+            AudioKey {
+                samples: Arc::downgrade(&audio.samples),
+                sample_rate: audio.sample_rate,
+            },
+            rows,
+        ));
     }
 }
 
