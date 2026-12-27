@@ -1103,7 +1103,7 @@ build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a c
   `-framework OpenGL`. It is built once for each source the flake pins and kept under
   `~/.cache/barz/ios`.
 - **The Metal accelerators**: Google's iOS prebuilts of the same commit, pinned by hash.
-- **Rust**: fenix's stable toolchain with iOS's standard libraries (`packages.rust-ios`),
+- **Rust**: provable's toolchain with iOS's standard libraries (`packages.rust-ios`),
   linked by `scripts/ios/xcode-clang`.
 - **XCFrameworks** (`build.sh xcframeworks`), each for a device and the simulator: `Barz`
   (`barz-ffi`'s static library with `barz.h`), `BarzCameraCore` (the camera's, which holds
@@ -1138,7 +1138,7 @@ All of it is Nix's, unlike iOS.
   (API 28) by the NDK's compiler through its CMake toolchain file.
 - **The accelerator**: Google's prebuilt OpenCL and OpenGL one of the same commit
   (`libLiteRtClGlAccelerator.so`), pinned by hash, beside libLiteRt.
-- **Rust**: fenix's stable toolchain with Android's standard library
+- **Rust**: provable's toolchain with Android's standard library
   (`packages.rust-android`), linked by the NDK's compiler (`devShells.android`).
 
 ## How correctness is established

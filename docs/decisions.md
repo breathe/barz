@@ -3020,6 +3020,12 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `barz-dev` binary would re-key `ios-build` and `ios-sim-tests` on unrelated `mirror` or
   `regen` edits via the command store path), and `nix/mlx/xcrun.sh` stays until the next
   MLX bump to avoid changing `provable.builds.mlx`.
+- **2026-12-27 — One Rust for everything, the version provable gives every project**
+  (`provable.lib.rust`), with iOS's and Android's standard libraries added to it. It replaces
+  three: nixpkgs' for the checks and `barz-dev`, and two of fenix's for iOS and Android, a
+  version apart, so what clippy and the tests passed was not what the phone's build used. A
+  new Rust arrives with a take of provable and runs every Rust check again. If one breaks
+  barz, the flake says so in `provable.differs.rust`, with the reason, and stays at its own.
 
 ## Generation and sampling
 

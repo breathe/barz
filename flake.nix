@@ -6,9 +6,6 @@
     # The repository is private, so it is fetched over SSH with the key each machine has.
     provable.url = "git+ssh://git@github.com/breathe/provable";
     provable.inputs.nixpkgs.follows = "nixpkgs";
-    # nixpkgs' rustc ships std for the host only; fenix adds iOS's, for barz built for iOS.
-    fenix.url = "github:nix-community/fenix";
-    fenix.inputs.nixpkgs.follows = "nixpkgs";
   };
 
   outputs =
@@ -16,7 +13,6 @@
       self,
       nixpkgs,
       provable,
-      fenix,
     }:
     let
       systems = [
@@ -27,6 +23,9 @@
       forSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
       system = pkgs: pkgs.stdenv.hostPlatform.system;
 
+      # cargo, rustc, clippy and rustfmt at the version provable gives every project, with the
+      # standard libraries of the `targets` barz is compiled for beside the machine's own.
+      rust = pkgs: targets: provable.lib.rust { inherit self pkgs targets; };
       litert = pkgs: pkgs.callPackage ./nix/litert { };
       # The Android NDK, where Google publishes one. It is under the Android SDK's licence,
       # which nixpkgs asks each user to accept before it builds anything of the SDK: accepted
@@ -57,16 +56,7 @@
             ndk = androidNdk pkgs;
             api = androidApi;
           };
-          # A stable toolchain from fenix, pinned by the lock, as iOS's is.
-          rust-android =
-            let
-              toolchain = fenix.packages.${system pkgs};
-            in
-            toolchain.combine [
-              toolchain.stable.cargo
-              toolchain.stable.rustc
-              toolchain.targets.aarch64-linux-android.stable.rust-std
-            ];
+          rust-android = rust pkgs [ "aarch64-linux-android" ];
         };
       # The oldest Android barz is built for: 9 (API 28). Google's accelerator is built for
       # 7 (API 24), so it is no older than this allows.
@@ -430,8 +420,9 @@
           env = pkgs.lib.getAttrs names (lightTestEnv pkgs // testEnv pkgs);
         }) reads;
 
-      # What the checks run with: the toolchain, and no test data (testVariables). provable is
-      # not in it, so a new provable does not make every check run again.
+      # What the checks run with: the toolchain, and no test data (testVariables). The provable
+      # command is not in it, so a new provable makes every check run again only when it brings
+      # a new Rust.
       toolchain =
         pkgs:
         pkgs.mkShell (
@@ -443,10 +434,7 @@
             # to read those gives none, and the tests then fail and do not skip.
             BARZ_DATA_REQUIRED = "1";
             packages = [
-              pkgs.cargo
-              pkgs.rustc
-              pkgs.rustfmt
-              pkgs.clippy
+              (rust pkgs [ ])
               pkgs.cargo-nextest
               # For LiteRT built for iOS with Xcode's compiler (nix/litert/build-ios.sh).
               pkgs.cmake
@@ -519,12 +507,7 @@
         pkgs:
         pkgs.runCommandCC "barz-dev"
           {
-            nativeBuildInputs = [
-              pkgs.cargo
-              pkgs.rustc
-              pkgs.rustfmt
-              pkgs.clippy
-            ];
+            nativeBuildInputs = [ (rust pkgs [ ]) ];
           }
           ''
             cp -R ${barzDevSrc}/. work
@@ -603,17 +586,11 @@
             gemma-4-12b-it-hf = self.packages.${system pkgs}.gemma-4-12b-it-hf;
           };
           # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
-          # (scripts/ios). A stable toolchain from fenix, pinned by the lock.
-          rust-ios =
-            let
-              toolchain = fenix.packages.${system pkgs};
-            in
-            toolchain.combine [
-              toolchain.stable.cargo
-              toolchain.stable.rustc
-              toolchain.targets.aarch64-apple-ios.stable.rust-std
-              toolchain.targets.aarch64-apple-ios-sim.stable.rust-std
-            ];
+          # (scripts/ios).
+          rust-ios = rust pkgs [
+            "aarch64-apple-ios"
+            "aarch64-apple-ios-sim"
+          ];
         }
         // {
           # The flatc LiteRT is built with, which also generates barz's FlatBuffers readers.
