@@ -3047,6 +3047,33 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   them all.
   Measured at `7d33d0f` on the M5 Mac: `cargo run --release -p barz-gen --example gemma4_mlx_bench -- $(nix build --no-link --print-out-paths .#gemma-4-e2b-it-mlx-4bit) stored` (its sampled rows).
 
+## Relative depth
+
+- **2026-12-27 — Depth Anything V2 Small on MLX.** The pinned Small checkpoint is
+  Apache-2.0. Other sizes have separate terms. Keep depth relative and independent of
+  prior frames so a caller controls calibration, smoothing and camera changes.
+  With float16 throughout, the disk missed the mean absolute error limit of 0.003 times
+  the reference range (0.00409 on a range of 1.226). Keeping the decoder in float32
+  brought it to 0.00347 without moving that limit. Against CPU PyTorch the mixed model's
+  99.9th percentile absolute error was 0.01236 on the disk. The largest error was
+  0.01521 at (159, 122). On coffee those were 0.00941 and 0.04109 at (245, 316)
+  on a range of 7.087. These are grid coordinates before resizing to the source.
+  Measured at `c9982a4` on M5 Max: `provable run tests.barz-track.da2`.
+  The all-half observation was exploratory, before that commit.
+- **2026-12-27 — Prefer the mixed model for live frames.** One 40-frame sample of
+  640×360 RGB through synchronous readback, after four warmups, gave p50/p95 11.83/23.39 ms
+  and 523 MiB peak MLX allocation for mixed, 18.30/27.88 ms and 682 MiB for ordinary
+  float32. First predictions took 276 and 632 ms. Identical pixels gave identical maps.
+  This leaves sensor noise and real camera flicker unmeasured. The 1080p stress image
+  tiles a CC0 photograph. Measured with the model at `c9982a4` on M5 Max, with the
+  accompanying benchmark, once for each of `mixed` and `float32`:
+
+  ```sh
+  model=$(nix build --no-link --print-out-paths .#da2-small)
+  refs=$(nix build --no-link --print-out-paths .#da2-reference)
+  cargo run --release -p barz-track --features mlx --example da2_bench -- "$model" "$refs" mixed
+  ```
+
 ## Open questions
 
 Undecided; each becomes a design change (and a status entry while unbuilt) once decided, or
