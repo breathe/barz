@@ -3071,6 +3071,5 @@ is dropped. None is a gap in status.md until then.
 - **`barz diff`, and stages inside the decoder** (a conversion with intermediate outputs).
   Lockstep and the stages barz already sees cover most of it. Reconsider.
 - **Async tools.** Synchronous closures may be enough on a device. Reconsider.
-- **Audio** (Google's bundle carries an encoder). Not a goal; decide if the app wants it.
 - **Dropped: the renderer reporting each message's token span.** Planning by comparing
   inputs works without it.

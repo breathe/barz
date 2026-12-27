@@ -15,7 +15,7 @@ measurements behind them and what was tried and dropped are [decisions.md](decis
   (conversation, tools, retrieval) on top of it.
 - Backends behind one trait: LiteRT and MLX, maybe ONNX, plus Hugging Face transformers as
   the reference.
-- Models: Gemma 4 with text and images, and Qwen4, with images and video.
+- Models: Gemma 4 with text, images and audio, and Qwen4, with images and video.
 - Everything built with Nix, and checked, built and gated by
   [provable](https://github.com/breathe/provable), model conversion included.
 
@@ -59,7 +59,8 @@ Ownership needs no lifetimes: one value can own a whole chain of runtime objects
 **Generation** drives a `CausalLm`: a causal language model on a runtime, with one
 sequence's KV cache, which can be appended to, cut back where the model allows it (or saved
 and put back whole where it does not), and asked for the next token's logits or to choose
-the next token itself. Inputs are tokens or embedding rows (images, video).
+the next token itself. Inputs are tokens or embedding rows (images, video, audio); audio
+embeddings attend causally while bidirectional-vision models keep image spans atomic.
 
 **A `Session`** keeps a `CausalLm`'s cache in step with the inputs it should hold: given the
 whole sequence wanted, it keeps the shared prefix, rewinds or reruns the rest, and runs what
@@ -79,7 +80,7 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
   A bundle's weights are mapped, never copied, and only what runs is mapped.
 - **MLX runs a family's architecture written in Rust** over MLX's operations, from the
   weights published or converted, on a Mac's GPU. MLX stays beside LiteRT, and runs every
-  family LiteRT does: Gemma 4 with its images, and Qwen4.
+  family LiteRT does: Gemma 4 with its images and audio, and Qwen4.
 - **Each runtime is built from pinned source**, its bindings generated and committed, with
   what only the machine has (Xcode's Metal compiler, the iOS SDK) used only by the version
   the recipe names.
@@ -88,8 +89,8 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
 
 ## Conversation, tools and media
 
-- **The transcript is the source of truth**: messages of parts (text, image or video, tool
-  call, tool result), serializable, independent of any backend. A renderer per family turns
+- **The transcript is the source of truth**: messages of parts (text, image, video or audio,
+  tool call, tool result), serializable, independent of any backend. A renderer per family turns
   a window of it into inputs, deterministically; chat templates are rendered in Rust,
   string-exact against the model's own. Untrusted message content (user text, retrieved
   passages, tool results, and text-rendered assistant history) is tokenized as plain text
@@ -115,8 +116,9 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
   question, and the conversation's cache is kept for it.
 - **Thinking**, where a family has it, is on or off and may be bounded; a bounded thought is
   followed by an answer. It streams apart from the answer.
-- **Media**: images for every family that has vision models, video for Qwen4; what the
-  agent takes, the assistant's configuration and the C interface take too.
+- **Media**: images for every family that has vision models, video for Qwen4, and audio
+  files (16 kHz mono, up to 30 s; no microphone or streaming) for Gemma 4; what the agent
+  takes, the assistant's configuration and the C interface take too.
 - **Everything an assistant does is an event**, one JSON line each, with a versioned shape;
   the caller draws from them and the session's record holds exactly what it was told.
 

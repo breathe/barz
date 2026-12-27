@@ -24,6 +24,7 @@ measurements behind an item are in decisions.md; how the code works today is
 ## Models and backends
 
 - **Qwen4 on MLX runs from the published weights alone.**
+- **Gemma 4 audio**: not yet implemented (12B MLX first, then E2B MLX, then LiteRT).
 
 ## Applications and the C interface
 
