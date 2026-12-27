@@ -3057,26 +3057,10 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   With float16 throughout, the disk missed the mean absolute error limit of 0.003 times
   the reference maximum minus minimum (0.00409 absolute error on a range of 1.2259,
   or 0.334% against a limit of 0.3%). Keeping the decoder in float32
-  brought it to 0.00347 (0.283% of the range, 94% of the limit). A change of GPU or
-  MLX could exhaust that margin. Against CPU PyTorch the mixed model's
-  99.9th percentile absolute error was 0.01236 on the disk. The largest error was
-  0.01521 at (159, 122). On coffee those were 0.00941 and 0.04109 at (245, 316)
-  on a range of 7.087. These are grid coordinates before resizing to the source.
-  Measured at `c9982a4` on M5 Max: `provable run tests-gpu.barz-track.da2`.
-  The all-half observation was exploratory, before that commit.
-- **2026-12-27 — Prefer the mixed model for live frames.** One 40-frame sample of
-  640×360 RGB through synchronous readback, after four warmups, gave p50/p95 11.83/23.39 ms
-  and 523 MiB peak MLX allocation for mixed, 18.30/27.88 ms and 682 MiB for ordinary
-  float32. First predictions took 276 and 632 ms. Identical pixels gave identical maps.
-  This leaves sensor noise and real camera flicker unmeasured. The 1080p stress image
-  tiles a CC0 photograph. Measured with the model at `c9982a4` on M5 Max, with the
-  accompanying benchmark, once for each of `mixed` and `float32`:
-
-  ```sh
-  model=$(nix build --no-link --print-out-paths .#da2-small)
-  refs=$(nix build --no-link --print-out-paths .#da2-reference)
-  cargo run --release -p barz-track --features mlx --example da2_bench -- "$model" "$refs" mixed
-  ```
+  brought it to 0.00347 (0.283% of the range, 94% of the limit). A GPU, MLX or
+  macOS change could exhaust that margin. Investigate a failure before
+  changing the implementation and keep the threshold fixed. The all-half run was
+  exploratory. Measured at `c9982a4` on M5 Max: `provable run tests-gpu.barz-track.da2`.
 
 - **2026-12-27 — Check the final map and quantify the live resize.** The live
   630×350 grid and the official processor on the tiled 1920×1080 coffee image gave
@@ -3097,24 +3081,13 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   | Rocket | 0.01128 | 0.02779 | 59, 386 |
   | Tiled coffee | 0.01048 | 0.03330 | 52, 29 |
 
-  Under the GPU lock, warm p50/p95 in milliseconds for 40 frames including
-  preprocessing and readback were 12.16/23.69 mixed and 15.54/25.91 float32 at
-  640×360, 23.69/28.11 mixed and 26.63/35.39 float32 at 1920×1080.
   Measured at `ca3c920` on M5 Max: `provable run tests-gpu.barz-track.da2`
-  and the following commands in the development shell.
-
-  ```sh
-  model=$(nix build --no-link --print-out-paths .#da2-small)
-  refs=$(nix build --no-link --print-out-paths .#da2-reference)
-  for dt in mixed float32; do
-    /usr/bin/lockf -k ~/.local/state/barz/mac-gpu.lock cargo run --release -p barz-track --features mlx --example da2_bench -- "$model" "$refs" "$dt"
-  done
-  ```
+  for grid errors and the benchmark below for the profile comparison.
 
 - **2026-12-27 — Allow for variation in depth latency.** Three alternating pairs of
   mixed and float32 runs, each with four warmups and 40 timed predictions, gave the
-  following ranges in milliseconds. The GPU lock was held for each invocation. A
-  visualization app remained open throughout. The lock does not exclude other apps
+  following ranges in milliseconds. The GPU lock was held for each invocation. A visualization app
+  remained open throughout. Its GPU use was not measured. The lock does not exclude other apps
   and these measurements do not identify the cause of the slowest frames.
 
   | Input | Encoder | Median range | p95 range |
@@ -3124,8 +3097,20 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   | 1920×1080 | float16 | 18.13–25.98 | 27.23–32.37 |
   | 1920×1080 | float32 | 21.86–25.86 | 29.43–33.94 |
 
-  Measured at `1215fa0` on M5 Max: run the preceding benchmark loop three times
-  with the same model and reference paths.
+  Prefer the float16 encoder and float32 decoder for live frames. This reduced
+  peak MLX allocation from 682 to 523–525 MiB at 640×360 and from 704 to 548 MiB at
+  1920×1080. Repeating identical pixels gave identical depth. Times include RGB
+  preprocessing and synchronous readback. Measured at `1215fa0` on M5 Max:
+
+  ```sh
+  model=$(nix build --no-link --print-out-paths .#da2-small)
+  refs=$(nix build --no-link --print-out-paths .#da2-reference)
+  for run in 1 2 3; do
+    for dt in mixed float32; do
+      /usr/bin/lockf -k ~/.local/state/barz/mac-gpu.lock cargo run --release -p barz-track --features mlx --example da2_bench -- "$model" "$refs" "$dt"
+    done
+  done
+  ```
 
 ## Open questions
 
