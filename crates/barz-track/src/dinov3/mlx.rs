@@ -137,7 +137,7 @@ fn runtime(e: barz_mlx::Error) -> Error {
     Error::Runtime(e.to_string())
 }
 
-fn compile_exact_gelu(device: Device) -> Result<Function> {
+pub(crate) fn compile_exact_gelu(device: Device) -> Result<Function> {
     // Exact GELU: 0.5 * x * (1 + erf(x / sqrt(2))), matching PyTorch nn.GELU().
     Function::compile(device, move |inputs| {
         let s = Stream::new(device);

@@ -147,6 +147,15 @@ must come from the same source as the runtime.
   Both 2D convolution and transposed convolution take channels last. The latter scatters
   each input into an output neighborhood with weights in output-channel, row, column, input-channel order.
 
+With the `mlx` feature on macOS, `barz_track::da2::Da2` fits upright RGB8 into 640 by
+480, rounding each side down to a whole number of 14-pixel patches (at least one).
+It uses the same antialiased resampling and normalization as DINOv3. DINOv2 interpolates
+learned positions on the patch grid. Blocks 3, 6, 9 and 12 feed a four-scale decoder
+that fuses coarse features into finer ones. The encoder can run in half precision. The
+decoder and final aligned-corner resize use float32. The result is one inverse depth per
+input pixel, without temporal state or calibration. `forward_grid` accepts normalized
+planar RGB and can expose the intermediate arrays to the reference test.
+
 ### Built once, kept, shared
 
 `provable.builds` lists LiteRT, MLX, the model sources, the conversions and the platforms'

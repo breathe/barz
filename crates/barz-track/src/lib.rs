@@ -18,6 +18,9 @@
 //! boxes on every machine; the reference it is checked against is
 //! `models/converters/liftfeat/track.py`.
 
+#[cfg(all(feature = "mlx", target_os = "macos"))]
+pub mod da2;
+pub use dinov3::Rgb8;
 pub mod dinov3;
 #[cfg(feature = "litert")]
 pub mod liftfeat;
