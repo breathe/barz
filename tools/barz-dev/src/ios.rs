@@ -91,6 +91,20 @@ pub(crate) fn devicectl(args: &[&str]) -> Result<Command> {
     Ok(cmd)
 }
 
+pub(crate) fn should_skip_if_present(src: &str, allow_skip: bool) -> bool {
+    allow_skip && src.starts_with("/nix/store/")
+}
+
+pub(crate) fn check_unique_dests(pairs: &[(String, String)]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for (_, dest) in pairs {
+        if !seen.insert(dest.as_str()) {
+            return Err(usage(format!("duplicate --data destination {dest:?}")));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn devicectl_copy_data(
     device: &str,
     bundle_id: &str,
@@ -98,8 +112,9 @@ pub(crate) fn devicectl_copy_data(
     skip_if_present: bool,
     kept_hint: Option<&str>,
 ) -> Result<()> {
+    check_unique_dests(pairs)?;
     for (src, dest) in pairs {
-        if skip_if_present {
+        if should_skip_if_present(src, skip_if_present) {
             let mut check = devicectl(&[
                 "device",
                 "info",
@@ -335,5 +350,19 @@ mod tests {
     fn parse_pairs_rejects_missing_equals() {
         assert_eq!(parse_pairs(&["a=b"]).unwrap(), vec![("a".into(), "b".into())]);
         assert_eq!(parse_pairs(&["nope"]).unwrap_err().0, 2);
+    }
+
+    #[test]
+    fn skip_only_for_nix_store_sources_and_rejects_duplicate_dests() {
+        assert!(should_skip_if_present("/nix/store/abc-data/file", true));
+        assert!(!should_skip_if_present("/nix/store/abc-data/file", false));
+        assert!(!should_skip_if_present("/tmp/file", true));
+        assert!(check_unique_dests(&[("a".into(), "d1".into()), ("b".into(), "d2".into())]).is_ok());
+        assert_eq!(
+            check_unique_dests(&[("a".into(), "d1".into()), ("b".into(), "d1".into())])
+                .unwrap_err()
+                .0,
+            2
+        );
     }
 }

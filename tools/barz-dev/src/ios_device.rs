@@ -1,4 +1,4 @@
-use crate::ios::{devicectl, devicectl_copy_data, parse_pairs};
+use crate::ios::{check_unique_dests, devicectl, devicectl_copy_data, parse_pairs};
 use crate::{capture, clean_cmd, err, home_dir, read_team, repo_root, run_ok, usage, Ctx, Result, TempDir};
 use std::env;
 use std::fs;
@@ -57,6 +57,7 @@ fn parse_device_tests(args: &[&str]) -> Result<DeviceTestsOpts> {
             }
         }
     }
+    check_unique_dests(&opts.data)?;
     Ok(opts)
 }
 
@@ -316,6 +317,7 @@ fn parse_run_on_device(args: &[&str]) -> Result<RunOnDeviceOpts> {
             _ => return Err(usage(RUN_ON_DEVICE_USAGE)),
         }
     }
+    check_unique_dests(&opts.data)?;
     Ok(opts)
 }
 
@@ -560,6 +562,12 @@ mod tests {
     fn device_tests_rejects_unknown_flags() {
         assert_eq!(parse_device_tests(&["--help"]).unwrap_err().0, 2);
         assert_eq!(parse_device_tests(&["--data", "K"]).unwrap_err().0, 2);
+        assert_eq!(
+            parse_device_tests(&["--data", "A", "/dir1/same.txt", "--data", "B", "/dir2/same.txt"])
+                .unwrap_err()
+                .0,
+            2
+        );
         let ok = parse_device_tests(&["--build", "--data", "BARZ_X", "/nix/store/abc-data", "barz-gen"]).unwrap();
         assert!(
             ok.build && ok.only == ["barz-gen"] && ok.env == [("BARZ_X".into(), "~/Documents/data/abc-data".into())]
@@ -585,6 +593,20 @@ mod tests {
             2
         );
         assert_eq!(parse_run_on_device(&["dev", "lib", "bin", "--help"]).unwrap_err().0, 2);
+        assert_eq!(
+            parse_run_on_device(&[
+                "dev",
+                "lib",
+                "bin",
+                "--data",
+                "/a=Documents/x",
+                "--data",
+                "/b=Documents/x"
+            ])
+            .unwrap_err()
+            .0,
+            2
+        );
         let ok = parse_run_on_device(&["dev", "lib", "bin", "--env", "A=1", "--", "--test-threads=1"]).unwrap();
         assert_eq!(ok.pass_args, ["--test-threads=1"]);
         assert_eq!(env_json(&[]), None);
