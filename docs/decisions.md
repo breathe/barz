@@ -402,20 +402,25 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     - **Direct isolation of BF16 vs float32 encoder through the same 4-bit QAT decoder (272
       post-prompt positions):** top-1 agreement **`0.9926`** (270/272), mean KL **`0.000245`**
       (against a pre-measurement mark of `<= 0.01`), worst case `quiet_tone = 0.000455` and
-      `silence_zero = 0.000397` (against `<= 0.03` per case), and character-identical greedy
-      transcripts on both speech clips and all 14 no-speech probes. Because BF16 meets every
-      mark with 40×–66× margin while saving 830 MiB peak RAM (relevant to the future iPhone
-      port), `Weights::Stored` is the default.
+      `silence_zero = 0.000397` (against `<= 0.03` per case), and observed character-identical
+      greedy transcripts on both speech clips and all 14 no-speech probes (the test gates
+      non-worsening WER and the explicit 14-pair accepted no-speech cohort). Because BF16
+      meets every mark with 40×–66× margin while saving 830 MiB peak RAM (relevant to the
+      future iPhone port), `Weights::Stored` is the default.
     - **4-bit QAT decoder against the float32 reference (272 post-prompt positions):** top-1
       `0.9265`, mean KL `0.11885` (per-case worst `mixed_image_audio = 0.17665`), ppl ratio
       `0.4035`. The regression limits (`top-1 >= 0.90`, `mean KL <= 0.14`, per case `<= 0.22`)
       measure the 4-bit QAT decoder's distance from float32, not the encoder's accuracy.
-    - **Causality and prefix reuse (E2B QAT):** varying only the final projected audio
-      embedding gives `early_diff = 0.0` and `late_diff = 12.94` (`len_801`) / `5.33`
-      (`max_480000`, straddling the 512 sliding window); two-turn same clip reuses past
-      `<audio|>` (`keep = 158 > 157`, `KL = 0.000087`); same-length different clip reuses 0
-      audio rows (`keep = 5`, `KL = 0.000000`); `A -> B` late edit reuses invariant earlier
-      chunks (`common = 151/152`, `keep = 156`, `KL = 0.000283`).
+    - **Causality and prefix reuse (E2B QAT):** submitting the full audio span (with only the
+      final projected row perturbed) in one `prefill_inputs` forward block and probing earlier
+      KV states via `truncate` gives `early_diff = 0.0, kl_back = 0.0` with `late_diff =
+      13.11, kl_fwd = 2.40` (`len_801`, probe `0`) and `early_diff = 0.0, kl_back = 0.0` with
+      `late_diff = 5.41, kl_fwd = 0.284` (`max_480000`, probes `400` and `740` straddling the
+      512 sliding window; deliberately enabling `Mask::All` in that block fails at
+      `early_diff = 10.86, kl_back = 1.34`). Two-turn same clip reuses past `<audio|>`
+      (`keep = 158 > 157`, `KL = 0.000087`); same-length different clip reuses 0 audio rows
+      (`keep = 5`, `KL = 0.000000`); `A -> B` late edit reuses invariant earlier chunks
+      (`common = 151/152`, `keep = 156`, `KL = 0.000283`).
   - **Greedy speech transcriptions and no-speech invented-speech rates (E2B vs 12B):**
     - Speech WERs against the two **unverified transcripts** (gated on delta vs float32
       reference `<= 0.10`): `andrew_keen` WER vs float32 `0.0625` (unverified `0.1176` QAT /

@@ -518,6 +518,34 @@ fn greedy_decode(lm: &mut Gemma4Mlx, tokenizer: &Tokenizer, prompt: &[Input], ma
     tokenizer.decode(&generated).unwrap().trim().to_string()
 }
 
+const EXPECTED_NO_SPEECH_CLIPS: [&str; 7] = [
+    "ambient_pad",
+    "chirp_sweep",
+    "chord_c_major",
+    "drums_groove",
+    "noise_pink",
+    "quiet_tone",
+    "silence_zero",
+];
+const EXPECTED_NO_SPEECH_PROMPTS: [&str; 2] = ["no_speech_allowed", "plain_transcribe"];
+
+fn assert_expected_no_speech_cohort(no_speech: &[NoSpeechRef]) {
+    let mut got: Vec<(&str, &str)> = no_speech
+        .iter()
+        .map(|ns| (ns.clip.as_str(), ns.prompt_id.as_str()))
+        .collect();
+    got.sort_unstable();
+    let mut want: Vec<(&str, &str)> = EXPECTED_NO_SPEECH_CLIPS
+        .iter()
+        .flat_map(|&c| EXPECTED_NO_SPEECH_PROMPTS.iter().map(move |&p| (c, p)))
+        .collect();
+    want.sort_unstable();
+    assert_eq!(
+        got, want,
+        "no-speech cohort mismatch (missing or duplicate clip/prompt pairs)"
+    );
+}
+
 /// Explicit list of accepted no-speech answers for each fixed prompt (anything outside this
 /// list fails the E2B no-speech gate).
 fn is_accepted_no_speech(prompt_id: &str, decoded: &str) -> bool {
@@ -1004,6 +1032,7 @@ fn gemma4_e2b_conformer_production_candidates_gpu() {
         speech_wer_pairs.push((g.clip.clone(), wer_f32, wer_bf16));
     }
 
+    assert_expected_no_speech_cohort(&data.no_speech);
     let (mut bad_f32, mut bad_bf16) = (0usize, 0usize);
     for ns in &data.no_speech {
         let p = processed_by_name(&data, &ns.clip);
@@ -1112,10 +1141,13 @@ fn gemma4_e2b_audio_decoder_session_and_causality_gpu() {
     assert!(total.top1() >= 0.90, "E2B QAT top-1 {:.4} < 0.90", total.top1());
     assert!(total.mean_kl() <= 0.14, "E2B QAT mean KL {:.5} > 0.14", total.mean_kl());
 
-    // 2. Strict causality check (Astra's requirement): vary ONLY the last projected audio
-    //    embedding with the prefix fixed, verifying earlier logits are bit-identical and
-    //    later logits change — both on a short 2-token clip and across E2B's 512 sliding window.
-    for clip_name in ["len_801", "max_480000"] {
+    // 2. Same-block causality check: submit the entire audio span `[rows]` (including the
+    //    mutated final row) in ONE single `prefill_inputs` forward block, read the late
+    //    positive-control logits at `<audio|>`, then `truncate` to earlier positions computed
+    //    inside that same forward block and probe their KV states via `<audio|>`. Covers both
+    //    a short 2-token clip (`len_801`) and a 750-token clip straddling E2B's 512 sliding
+    //    window (`max_480000`, probing both pre-512 position 400 and same-window position 740).
+    for (clip_name, probe_indices) in [("len_801", &[0usize][..]), ("max_480000", &[400usize, 740usize][..])] {
         let p = processed_by_name(&data, clip_name);
         let samples = audio::read_wav_file(&data.dir.join("clips").join(&p.file)).unwrap();
         let rows_a = audio_enc.embed_samples(&samples).unwrap();
@@ -1124,42 +1156,71 @@ fn gemma4_e2b_audio_decoder_session_and_causality_gpu() {
         let last_perturbed: Vec<f32> = rows_a.last().unwrap().iter().map(|&v| -v).collect();
         *rows_b.last_mut().unwrap() = Arc::from(last_perturbed);
 
-        // Check logits at an early audio position (before 512 if straddling) and after the last audio token.
-        let early_idx = if rows_a.len() > 600 { 400 } else { 0 };
-        let run_seq = |lm: &mut Gemma4Mlx, rows: &[Arc<[f32]>]| -> (Vec<f32>, Vec<f32>) {
+        let run_same_block = |lm: &mut Gemma4Mlx, rows: &[Arc<[f32]>]| -> (Vec<Vec<f32>>, Vec<f32>) {
             lm.truncate(0).unwrap();
             let mut seq = vec![Input::Token(2), Input::Token(BEGIN_AUDIO)];
             seq.extend(rows.iter().cloned().map(Input::CausalEmbedding));
             seq.push(Input::Token(END_AUDIO));
-            // Prefill up to early_idx (inclusive via decode), read early logits, then continue to END_AUDIO.
-            let early_pos = 2 + early_idx;
-            lm.prefill_inputs(&seq[..early_pos]).unwrap();
-            let early_logits = lm.decode_input(&seq[early_pos]).unwrap().to_vec();
-            lm.prefill_inputs(&seq[early_pos + 1..seq.len() - 1]).unwrap();
+            // Single forward prefill containing ALL audio rows (both earlier probe positions and the final row).
+            lm.prefill_inputs(&seq[..seq.len() - 1]).unwrap();
             let late_logits = lm.decode_input(seq.last().unwrap()).unwrap().to_vec();
-            (early_logits, late_logits)
+            // Truncate back to each earlier position (in descending order so each reads the KV
+            // states written during the single full prefill block) and probe with `<audio|>`.
+            let mut probe_logits = Vec::with_capacity(probe_indices.len());
+            for &idx in probe_indices.iter().rev() {
+                let probe_pos = 2 + idx;
+                lm.truncate(probe_pos + 1).unwrap();
+                probe_logits.push(lm.decode_input(&Input::Token(END_AUDIO)).unwrap().to_vec());
+            }
+            probe_logits.reverse();
+            (probe_logits, late_logits)
         };
-        let (early_a, late_a) = run_seq(&mut lm, &rows_a);
-        let (early_b, late_b) = run_seq(&mut lm, &rows_b);
-        let early_diff = early_a
-            .iter()
-            .zip(&early_b)
-            .map(|(x, y)| (x - y).abs())
-            .fold(0.0f32, f32::max);
+        let (early_a_list, late_a) = run_same_block(&mut lm, &rows_a);
+        let (early_b_list, late_b) = run_same_block(&mut lm, &rows_b);
+
+        assert_eq!(late_a.len(), late_b.len(), "{clip_name}: late logits len mismatch");
+        assert!(!late_a.is_empty());
+        assert!(
+            late_a.iter().chain(&late_b).all(|v| v.is_finite()),
+            "{clip_name}: non-finite late logits"
+        );
         let late_diff = late_a
             .iter()
             .zip(&late_b)
             .map(|(x, y)| (x - y).abs())
             .fold(0.0f32, f32::max);
-        assert_eq!(early_diff, 0.0, "{clip_name}: earlier logits changed ({early_diff})");
+        let kl_forward = kl_full(&late_a, &late_b);
         assert!(
-            late_diff > 1e-3,
-            "{clip_name}: later logits did not change ({late_diff})"
+            late_diff > 1e-3 && kl_forward > 1e-3,
+            "{clip_name}: mutating final audio row had no forward effect (diff={late_diff}, kl={kl_forward})"
         );
-        eprintln!(
-            "  causality {clip_name} (n={}): early_diff=0.0, late_diff={late_diff:.4}",
-            rows_a.len()
-        );
+
+        for (&idx, (early_a, early_b)) in probe_indices.iter().zip(early_a_list.iter().zip(&early_b_list)) {
+            assert_eq!(
+                early_a.len(),
+                early_b.len(),
+                "{clip_name}@{idx}: early logits len mismatch"
+            );
+            assert_eq!(early_a.len(), late_a.len());
+            assert!(
+                early_a.iter().chain(early_b).all(|v| v.is_finite()),
+                "{clip_name}@{idx}: non-finite early logits"
+            );
+            let early_diff = early_a
+                .iter()
+                .zip(early_b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            let kl_backward = kl_full(early_a, early_b);
+            eprintln!(
+                "  causality(same-block) {clip_name} (n={}, probe={idx}): early_diff={early_diff:.3e}, kl_back={kl_backward:.3e}, late_diff={late_diff:.4}, kl_fwd={kl_forward:.5}",
+                rows_a.len()
+            );
+            assert!(
+                early_diff <= 1e-4 && kl_backward <= 1e-5,
+                "{clip_name}@{idx}: mutating final audio row leaked backward in same prefill block (diff={early_diff}, kl={kl_backward})"
+            );
+        }
     }
 
     // 3. Two-turn session prefix reuse, same-length different clip (no reuse), and A->B late edit.
@@ -1292,6 +1353,7 @@ fn gemma4_e2b_audio_decoder_session_and_causality_gpu() {
 
     // 5. Two-prompt no-speech probes on all 7 no-speech clips, checked against an explicit
     //    accepted-answer list (`0/7` unaccepted on both prompts).
+    assert_expected_no_speech_cohort(&data.no_speech);
     let (mut bad_allowed, mut bad_plain) = (0usize, 0usize);
     for ns in &data.no_speech {
         let p = processed_by_name(&data, &ns.clip);
