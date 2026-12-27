@@ -1,6 +1,6 @@
 // The screen itself, driven as a person would: a photo taken with the shutter, requests
 // typed on the keyboard, and a picture of the screen kept at each step, for someone to look
-// at (scripts/ios/app.sh screens). It asserts that each turn completes with no failure
+// at (`nix run .#barz-dev -- ios app screens`). It asserts that each turn completes with no failure
 // status or `.problem` chat line, that `Following:` never reports `found`, and — when
 // `BARZ_PHOTO` names multiple images — that following starts, every frame `1..N` steps via
 // `Next frame`, the button disables at `N of N`, and accessible `box.followed` pills match

@@ -15,9 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str = "\
 usage: nix run .#barz-dev -- <command> ...
-  regen flatc|litert|mlx          regenerate FlatBuffers / bindgen Rust bindings
-  ios provision|xcode-version     iOS test provisioning and host Xcode version check
-  mirror build|run|selftest       build, launch, or self-test BarzMirror.app";
+  regen flatc|litert|mlx               regenerate FlatBuffers / bindgen Rust bindings
+  ios provision|xcode-version|app      iOS provisioning, Xcode check, and BarzCamera app
+  mirror build|run|selftest            build, launch, or self-test BarzMirror.app";
 
 pub(crate) type Result<T> = std::result::Result<T, (u8, String)>;
 
@@ -195,6 +195,11 @@ mod tests {
             vec!["regen", "flatc", "extra"],
             vec!["mirror", "build", "--help"],
             vec!["mirror", "build", "--unknown"],
+            vec!["ios", "app", "build", "--help"],
+            vec!["ios", "app", "install", "--help"],
+            vec!["ios", "app", "launch", "dev"],
+            vec!["ios", "app", "records", "dev", "out"],
+            vec!["ios", "app", "selftest", "dev"],
         ] {
             let owned: Vec<String> = bad.into_iter().map(str::to_owned).collect();
             let err = dispatch(&owned).unwrap_err();

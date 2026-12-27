@@ -825,7 +825,7 @@ holds barz's C interface too. `examples/requests.rs` runs a list of requests thr
 prints what each did.
 
 **The app** (`apps/ios/BarzCamera`, SwiftUI made into an Xcode project by XcodeGen, built,
-installed and run by `scripts/ios/app.sh`): `Assistant.swift` wraps the calls, `Model.swift`
+installed and run by `nix run .#barz-dev -- ios app`): `Assistant.swift` wraps the calls, `Model.swift`
 turns events into what the screen shows, `Camera.swift` gives upright 480 by 640 frames, and
 the photo is one of them, so what is followed is what was photographed. While following,
 `ContentView.swift` draws `By::Own` boxes as solid green outlines with solid green label pills
@@ -833,7 +833,9 @@ and immediately demotes `By::Whole` scene-only projections to faded dashed yello
 labelled `<label> · estimated` on a dark pill; `EventLog.swift` and the status bar count
 `By::Own` as matched and `By::Whole` separately as estimated (never as found/matched). Its
 App ID is its own, `org.barz.camera`, with the two kernel capabilities; the models are copied
-once into its Documents folder, where each session's record is kept too. `scripts/ios/sim-tests.sh`
+once into its Documents folder, where each session's record is kept too (copy them off a device
+with `xcrun devicectl device copy from --device DEVICE --domain-type appDataContainer
+--domain-identifier org.barz.camera --source Documents/events --destination DIR`). `scripts/ios/sim-tests.sh`
 (the `ios-sim-tests` gate check) refreshes the XCFrameworks from the commit's source, builds
 the simulator slice, and runs `BarzCamera --selftest-events` in a unique CoreSimulator `--set`
 under `BARZ_IOS_OUT/sim-sets` (deleted once cleanup verifies zero remaining devices, or
@@ -841,12 +843,12 @@ retained with a warning for reconciliation if `create` was interrupted/timed out
 listing is uncertain), checking `AppModel`, `EventLog`, label parts, offscreen suppression,
 and clamped label placement with no models or phone.
 (`xcode-version.txt` pins Xcode and the SDKs, not the installed simulator runtime: the script
-picks the newest available iOS Simulator runtime on the host.) `app.sh selftest` runs a
+picks the newest available iOS Simulator runtime on the host.) `barz-dev ios app selftest` runs a
 session on an image file through the same Swift class, without camera or screen, checks the
 static timing/memory loop followed by an in-memory 5-frame derived sequence (shifted image
 tracked as `own` within 0.03, masked target not `own`, blank frame rejected, synthetic
 unrelated texture not `own`, and original image recovered as `own`), and prints every event:
-how the app is checked from a terminal. `app.sh screens` checks the screen
+how the app is checked from a terminal. `barz-dev ios app screens` checks the screen
 itself: a UI test (`UITests/ScreenTests.swift`) takes a photo with the shutter, types and
 sends each request given, verifies zero error banners or `.problem` chat lines, and keeps
 a picture of the screen at each step for someone to look at. When `BARZ_PHOTO` names multiple

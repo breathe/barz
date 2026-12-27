@@ -1,4 +1,4 @@
-# Made by scripts/ios/app.sh.
+# Made by `nix run .#barz-dev -- ios app`.
 Vendor/
 Generated/
 

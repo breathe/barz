@@ -1,6 +1,6 @@
 # barz's camera app for iOS: take a photo, ask Gemma 4 about it, have it draw boxes on what
 # it finds and follow them in live video. XcodeGen makes the Xcode project from this file
-# (scripts/ios/app.sh); nothing generated is committed.
+# (`nix run .#barz-dev -- ios app`); nothing generated is committed.
 #
 # Vendor/ is filled before the project is generated (scripts/ios/build.sh app) with the
 # XCFrameworks the app is made of: the camera's own library (apps/camera/core, which holds
@@ -51,8 +51,8 @@ targets:
       # Opened by LiteRT by name, beside libLiteRt, when a model is put on the GPU.
       - framework: Vendor/LiteRtMetalAccelerator.xcframework
         embed: true
-  # The screen driven on a phone, with a picture kept at each step (scripts/ios/app.sh
-  # screens). Its runner is a second app on the phone, org.barz.camera.screens.xctrunner.
+  # The screen driven on a phone, with a picture kept at each step (`nix run .#barz-dev -- ios app
+  # screens`). Its runner is a second app on the phone, org.barz.camera.screens.xctrunner.
   BarzCameraScreens:
     type: bundle.ui-testing
     platform: iOS

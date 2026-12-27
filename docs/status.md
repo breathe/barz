@@ -31,8 +31,8 @@ measurements behind an item are in decisions.md; how the code works today is
   (Swift wraps only the camera's calls; one for tools written in Swift has no user yet).
 - **The camera app**: the photo is one of the video frames, not sharper; a thing that itself
   moves is not followed; the live camera is still checked only by hand (isolated simulator
-  presentation checks run in `ios-sim-tests`, and saved-picture `app.sh selftest` and
-  camera-free `app.sh screens` exist, though `app.sh screens` is started by hand and the
+  presentation checks run in `ios-sim-tests`, and saved-picture `barz-dev ios app selftest`
+  and camera-free `barz-dev ios app screens` exist, though `screens` is started by hand and the
   keyboard does not show while a UI test types).
 
 ## Platforms

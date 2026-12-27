@@ -247,7 +247,7 @@ final class AppModel {
             return
         }
         guard FileManager.default.fileExists(atPath: Files.bundle.path) else {
-            phase = .failed("Copy model.litertlm into this app's Documents folder (Finder, or scripts/ios/app.sh).")
+            phase = .failed("Copy model.litertlm into this app's Documents folder (Finder, or barz-dev ios app data).")
             working = false
             return
         }

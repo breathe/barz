@@ -3,7 +3,7 @@
 // wrote it and shown on the screen as it comes. It ends with "selftest: ok" or
 // "selftest: FAILED" and why.
 //
-// What it asks of the session is what scripts/ios/app.sh selftest expects of coffee.png:
+// What it asks of the session is what `nix run .#barz-dev -- ios app selftest` expects of coffee.png:
 // an answer in pieces, a box from draw_box, following begun by track, and the box found
 // again in the image itself as a later frame.
 import Foundation
