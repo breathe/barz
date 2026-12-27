@@ -1,4 +1,4 @@
-use crate::ios::{check_unique_dests, devicectl, devicectl_copy_data, parse_pairs};
+use crate::ios::{check_unique_dests, devicectl, devicectl_copy_data, parse_pairs, CopySkip};
 use crate::{capture, clean_cmd, err, home_dir, read_team, repo_root, run_ok, usage, Ctx, Result, TempDir};
 use std::env;
 use std::fs;
@@ -516,7 +516,7 @@ pub(crate) fn run_on_device(args: &[&str]) -> Result<()> {
             .stdout(Stdio::null()),
     )?;
     println!("installed {TESTS_BUNDLE} on {}", opts.device);
-    devicectl_copy_data(&opts.device, TESTS_BUNDLE, &opts.data, true, None)?;
+    devicectl_copy_data(&opts.device, TESTS_BUNDLE, &opts.data, CopySkip::StoreRoot)?;
 
     let mut launch = devicectl(&[
         "device",

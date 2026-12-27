@@ -91,8 +91,21 @@ pub(crate) fn devicectl(args: &[&str]) -> Result<Command> {
     Ok(cmd)
 }
 
-pub(crate) fn should_skip_if_present(src: &str, allow_skip: bool) -> bool {
-    allow_skip && src.starts_with("/nix/store/")
+#[derive(Clone, Copy)]
+pub(crate) enum CopySkip {
+    Never,
+    /// Skip only when `src` is a direct `/nix/store/<root>` copied to `Documents/data/<root>`,
+    /// so destination identity includes the Nix store hash.
+    StoreRoot,
+    /// Skip if destination exists (used only for `ios app data` default models with an explicit hint).
+    FixedWithHint(&'static str),
+}
+
+pub(crate) fn should_skip_store_root(src: &str, dest: &str) -> bool {
+    let Some(root) = src.strip_prefix("/nix/store/") else {
+        return false;
+    };
+    !root.is_empty() && !root.contains('/') && dest == format!("Documents/data/{root}")
 }
 
 pub(crate) fn check_unique_dests(pairs: &[(String, String)]) -> Result<()> {
@@ -109,12 +122,16 @@ pub(crate) fn devicectl_copy_data(
     device: &str,
     bundle_id: &str,
     pairs: &[(String, String)],
-    skip_if_present: bool,
-    kept_hint: Option<&str>,
+    skip: CopySkip,
 ) -> Result<()> {
     check_unique_dests(pairs)?;
     for (src, dest) in pairs {
-        if should_skip_if_present(src, skip_if_present) {
+        let (try_skip, hint) = match skip {
+            CopySkip::Never => (false, None),
+            CopySkip::StoreRoot => (should_skip_store_root(src, dest), None),
+            CopySkip::FixedWithHint(h) => (true, Some(h)),
+        };
+        if try_skip {
             let mut check = devicectl(&[
                 "device",
                 "info",
@@ -135,8 +152,8 @@ pub(crate) fn devicectl_copy_data(
                 .ctx("devicectl info")?
                 .success()
             {
-                match kept_hint {
-                    Some(hint) => println!("kept {dest} ({hint})"),
+                match hint {
+                    Some(h) => println!("kept {dest} ({h})"),
                     None => println!("kept {dest} (already on the device)"),
                 }
                 continue;
@@ -239,12 +256,11 @@ fn app_data(dev: &str, raw: &[&str]) -> Result<()> {
             dev,
             CAMERA_BUNDLE,
             &pairs,
-            true,
-            Some("already on the device; contents not compared — pass SRC=DEST to replace"),
+            CopySkip::FixedWithHint("already on the device; contents not compared — pass SRC=DEST to replace"),
         )
     } else {
         let pairs = parse_pairs(raw)?;
-        devicectl_copy_data(dev, CAMERA_BUNDLE, &pairs, false, None)
+        devicectl_copy_data(dev, CAMERA_BUNDLE, &pairs, CopySkip::Never)
     }
 }
 
@@ -353,10 +369,21 @@ mod tests {
     }
 
     #[test]
-    fn skip_only_for_nix_store_sources_and_rejects_duplicate_dests() {
-        assert!(should_skip_if_present("/nix/store/abc-data/file", true));
-        assert!(!should_skip_if_present("/nix/store/abc-data/file", false));
-        assert!(!should_skip_if_present("/tmp/file", true));
+    fn skip_only_for_direct_store_root_and_rejects_duplicate_dests() {
+        assert!(should_skip_store_root("/nix/store/abc-data", "Documents/data/abc-data"));
+        assert!(!should_skip_store_root(
+            "/nix/store/aaa-data/file",
+            "Documents/data/file"
+        ));
+        assert!(!should_skip_store_root(
+            "/nix/store/bbb-data/file",
+            "Documents/data/file"
+        ));
+        assert!(!should_skip_store_root(
+            "/nix/store/abc-data",
+            "Documents/model.litertlm"
+        ));
+        assert!(!should_skip_store_root("/tmp/file", "Documents/data/file"));
         assert!(check_unique_dests(&[("a".into(), "d1".into()), ("b".into(), "d2".into())]).is_ok());
         assert_eq!(
             check_unique_dests(&[("a".into(), "d1".into()), ("b".into(), "d1".into())])
