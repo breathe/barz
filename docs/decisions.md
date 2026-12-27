@@ -443,6 +443,24 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     `provable run tests.barz-gen.gemma4_e2b_audio`, `provable run tests-gpu.barz-gen.gemma4_e2b_audio`,
     `BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA=... BARZ_GEMMA4_12B_MLX_8BIT=... cargo nextest run --release -p barz-gen --test gemma4_e2b_audio --run-ignored only -E 'test(gemma4_12b_no_speech_probe_gpu)' --no-capture`,
     and `python3 nix/testdata/check_gemma4_e2b_audio_f64.py <gemma-4-e2b-it> <gemma4-e2b-audio-reference>`.
+- **2026-12-27 — Lazy loading for Gemma 4 MLX audio encoders (both E2B and 12B); vision stays eager.**
+  Loading E2B's 585.9 MiB BF16 Conformer eagerly at `barz_open` made every text-only or
+  photo-only E2B session pay +566.8 MiB max RSS / +588.1 MiB peak memory footprint, while the
+  Conformer itself loads in ~31 ms. `Assistant::on_mlx` now keeps eager validation at open
+  (`audio::device_for` still refuses unknown `audio_config.model_type` and leaves models
+  without audio weights with no audio encoder), and loads `Gemma4MlxAudio` lazily on the first
+  valid audio clip uniformly for both E2B and 12B (`loading`/`loaded` for `"audio"` fire once
+  between `turn_start` and `prompt`; malformed clips are rejected before loading; a failed load
+  rolls back that turn only so later text turns succeed and a later audio clip retries). Vision
+  stays eager so `barz_open` continues to check `config.image_tokens` against `vision.budgets()`.
+  - Text-only E2B QAT memory (`/usr/bin/time -l ./target/release/barz --model <gemma-4-e2b-it-qat-mlx-4bit> "Say hello in one word."`):
+    - Before E2B audio (`e6b2b39`): `3,418.5 MiB` max RSS (`3,584,540,672 B`), `3,557.4 MiB` peak footprint (`3,730,181,408 B`).
+    - Eager E2B audio (`a059e8c`): `3,985.3 MiB` max RSS (`4,178,870,272 B`, `+566.8 MiB`), `4,145.5 MiB` peak footprint (`4,346,826,424 B`, `+588.1 MiB`).
+    - Lazy audio (this commit): `3,418.1 MiB` max RSS (`3,584,131,072 B`), `3,568.1 MiB` peak footprint (`3,741,469,984 B`).
+  Measured at the commit adding this entry (`git log -S 'Lazy loading for Gemma 4 MLX audio encoders' -- docs/decisions.md`)
+  on the M5 Max Mac: `/usr/bin/time -l ./target/release/barz --model <gemma-4-e2b-it-qat-mlx-4bit> "Say hello in one word."`,
+  `cargo nextest run -p barz-agent --lib -E 'test(lazy_audio)'`, and
+  `provable run tests-gpu.barz-ffi.c`.
 
 ## Qwen4
 

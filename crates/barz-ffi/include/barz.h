@@ -30,8 +30,10 @@ typedef struct Barz Barz;
 // NUL-terminated), one JSON object, valid only for the call.
 typedef void (*BarzEventFn)(void *context, const char *json, size_t len);
 
-// Opens an assistant as `config` (a JSON object) says, loading its models. Null if it
-// could not be opened, the reason told as an "error" event first.
+// Opens an assistant as `config` (a JSON object) says, loading its decoder and vision
+// models (optional encoders such as audio are validated here and loaded on first use,
+// telling their "loading" and "loaded" events during that turn). Null if it could not be
+// opened, the reason told as an "error" event first.
 Barz *barz_open(const char *config, BarzEventFn on_event, void *context);
 
 // Sets the system prompt: what the model is told before the conversation.

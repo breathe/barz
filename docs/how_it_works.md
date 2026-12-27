@@ -265,7 +265,9 @@ LiteRT-LM bundle, for LiteRT; a folder is a model as Hugging Face holds it (`con
 `tokenizer.json`, Qwen4's under `tokenizer-compat`, and its safetensors, published or
 converted by `mlx-lm`), for MLX, on a Mac's GPU. Above that the two are one: the agent holds its model as a `Box<dyn CausalLm>`.
 Its family is the one whose marks the model's tokenizer has (`Family::of`): Gemma 4 or
-Qwen4, with its vision models if they are there. The
+Qwen4, with its vision models loaded eagerly if they are there (so `image_tokens` is checked
+at open) and optional audio encoders validated at open (`audio::device_for`, refusing unknown
+`audio_config.model_type`) and loaded lazily on the first valid audio clip. The
 `session` event says the family and the runtime, and nothing in the configuration does.
 What a family or a runtime lacks is refused in words, a setting that only LiteRT has
 (`threads`, `gpu_cache`, `xnnpack_weight_cache`, a `device` of `cpu`) given with a folder
@@ -426,10 +428,13 @@ types with an error):
 - **Prompt and mask**: `<|audio|>` expands to `<|audio>` (`256000`), one
   `Input::CausalEmbedding` per audio token, and `<audio|>` (`258883`, `eoa_token_index`).
   Audio positions attend strictly causally (excluded from 12B's bidirectional vision blocks;
-  `<pad>` for E2B's per-layer embeddings). `Assistant::on_mlx` loads `Gemma4MlxAudio` when
-  `audio::device_for` reports a supported audio model (`cpu` for 12B, `gpu` for E2B), and
-  `Assistant::send_audio` / `Agent::send_with` / `barz_send_audio` / `barz-cli --audio`
-  accept `Media::Audio(Audio)` on both 12B and E2B.
+  `<pad>` for E2B's per-layer embeddings). `Assistant::on_mlx` validates `audio::device_for`
+  eagerly at open (`cpu` for 12B, `gpu` for E2B, refusing unknown `audio_config.model_type`
+  and leaving models without audio weights with no audio encoder) and loads `Gemma4MlxAudio`
+  lazily on the first valid audio clip (uniformly for both models, emitting `loading`/`loaded`
+  once between `turn_start` and `prompt`, and rolling back and retrying on a later clip if
+  loading fails). `Assistant::send_audio` / `Agent::send_with` / `barz_send_audio` /
+  `barz-cli --audio` accept `Media::Audio(Audio)` on both 12B and E2B.
 
 ### Qwen4's images
 

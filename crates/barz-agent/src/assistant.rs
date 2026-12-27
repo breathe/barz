@@ -284,6 +284,79 @@ fn device(gpu: bool) -> &'static str {
 /// What an assistant's agent is made of, loaded.
 type Loaded = (Box<dyn CausalLm>, Box<dyn Format>);
 
+/// Loads a Gemma 4 [`AudioEncoder`](barz_gen::models::gemma4::audio::AudioEncoder) on the first
+/// valid audio clip, telling `events` (`loading` / `loaded`) once it succeeds. A failed load
+/// leaves the slot empty so a later clip retries, while `Agent::send_with` rolls back the
+/// failed turn so later text or audio turns continue cleanly.
+#[cfg(any(test, all(feature = "mlx", target_os = "macos")))]
+struct LazyAudio {
+    events: Events,
+    device: &'static str,
+    load: Box<dyn FnMut() -> Result<Box<dyn barz_gen::models::gemma4::audio::AudioEncoder>, String>>,
+    loaded: Option<Box<dyn barz_gen::models::gemma4::audio::AudioEncoder>>,
+}
+
+#[cfg(any(test, all(feature = "mlx", target_os = "macos")))]
+impl LazyAudio {
+    fn new(
+        events: Events,
+        device: &'static str,
+        load: impl FnMut() -> Result<Box<dyn barz_gen::models::gemma4::audio::AudioEncoder>, String> + 'static,
+    ) -> Self {
+        Self {
+            events,
+            device,
+            load: Box::new(load),
+            loaded: None,
+        }
+    }
+
+    fn get_or_load(&mut self) -> barz_gen::causal_lm::Result<&mut dyn barz_gen::models::gemma4::audio::AudioEncoder> {
+        if self.loaded.is_none() {
+            let load = &mut self.load;
+            let encoder = self
+                .events
+                .loading("audio", self.device, load)
+                .map_err(|e| barz_gen::causal_lm::Error::Runtime(e.into()))?;
+            self.loaded = Some(encoder);
+        }
+        Ok(self.loaded.as_deref_mut().expect("just loaded"))
+    }
+}
+
+#[cfg(any(test, all(feature = "mlx", target_os = "macos")))]
+impl barz_gen::models::gemma4::audio::AudioEncoder for LazyAudio {
+    fn embed(
+        &mut self,
+        frames: &barz_gen::models::gemma4::audio::Frames,
+    ) -> barz_gen::causal_lm::Result<Vec<std::sync::Arc<[f32]>>> {
+        self.get_or_load()?.embed(frames)
+    }
+
+    fn embed_samples(&mut self, samples: &[f32]) -> barz_gen::causal_lm::Result<Vec<std::sync::Arc<[f32]>>> {
+        use barz_gen::models::gemma4::audio::{MAX_SAMPLES, SAMPLE_RATE};
+        // Reject malformed clips before loading weights or emitting a `loading` event.
+        if samples.is_empty() {
+            return Err(barz_gen::causal_lm::Error::Invalid(
+                "Gemma 4 audio: audio clip is empty (0 samples)".into(),
+            ));
+        }
+        if samples.len() > MAX_SAMPLES {
+            return Err(barz_gen::causal_lm::Error::Invalid(format!(
+                "Gemma 4 audio: audio clip has {} samples ({:.2} s), exceeding the 30 s limit of {MAX_SAMPLES} samples",
+                samples.len(),
+                samples.len() as f64 / SAMPLE_RATE as f64,
+            )));
+        }
+        if let Some((idx, &val)) = samples.iter().enumerate().find(|&(_, &v)| !v.is_finite()) {
+            return Err(barz_gen::causal_lm::Error::Invalid(format!(
+                "Gemma 4 audio: audio sample at index {idx} is not finite ({val})"
+            )));
+        }
+        self.get_or_load()?.embed_samples(samples)
+    }
+}
+
 /// The assistant: one conversation, told as events.
 #[derive(Debug)]
 pub struct Assistant {
@@ -383,10 +456,14 @@ impl Assistant {
                 }
                 let mut audio: Option<Box<dyn AudioEncoder>> = None;
                 if let Some(audio_dev) = gemma4_audio::device_for(&config.model).map_err(at)? {
-                    let loaded = events.loading("audio", device(audio_dev == gemma4::Device::Gpu), || {
-                        Gemma4MlxAudio::load(&config.model).map_err(at)
-                    })?;
-                    audio = Some(Box::new(loaded));
+                    let dir = config.model.clone();
+                    let events = events.clone();
+                    let dev = device(audio_dev == gemma4::Device::Gpu);
+                    audio = Some(Box::new(LazyAudio::new(events, dev, move || {
+                        Gemma4MlxAudio::load(&dir)
+                            .map(|loaded| Box::new(loaded) as Box<dyn AudioEncoder>)
+                            .map_err(|e| format!("{}: {e}", dir.display()))
+                    })));
                 }
                 let render_options = barz_gen::models::gemma4::RenderOptions::from_dir(&config.model)
                     .map_err(|e| format!("{}: {e}", config.model.display()))?;
@@ -639,5 +716,292 @@ mod tests {
             let error = Config::from_json(bad).unwrap_err();
             assert!(error.contains(why), "{bad}: {error}");
         }
+    }
+
+    #[test]
+    fn lazy_audio_loads_on_first_valid_clip_and_recovers_from_load_failure() {
+        use barz_gen::causal_lm::Input;
+        use barz_gen::models::gemma4::audio::{AudioEncoder, Frames};
+        use barz_gen::models::gemma4::{AUDIO, BEGIN_AUDIO, END_AUDIO};
+        use barz_gen::tokenizer::TokenId;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::sync::Arc;
+
+        // Synthetic Gemma 4 tokenizer with the audio control pieces matching real token IDs.
+        let mut vocab = serde_json::Map::new();
+        for i in 0..110usize {
+            let name = match i {
+                0 => "<pad>".into(),
+                1 => "<eos>".into(),
+                2 => "<bos>".into(),
+                3 => "<unk>".into(),
+                49 => "<|tool_call>".into(),
+                50 => "<|tool_response>".into(),
+                52 => "<|\"|>".into(),
+                105 => "<|turn>".into(),
+                106 => "<turn|>".into(),
+                _ => format!("<unused{i}>"),
+            };
+            vocab.insert(name, (i as u64).into());
+        }
+        let mut next = 110u64;
+        for ch in ["\u{2581}", "\n", "<", "|", ">", ".", "!", "?"] {
+            vocab.insert(ch.into(), next.into());
+            next += 1;
+        }
+        for b in b'a'..=b'z' {
+            vocab.insert((b as char).to_string(), next.into());
+            next += 1;
+        }
+        for b in b'A'..=b'Z' {
+            vocab.insert((b as char).to_string(), next.into());
+            next += 1;
+        }
+        for b in b'0'..=b'9' {
+            vocab.insert((b as char).to_string(), next.into());
+            next += 1;
+        }
+        for byte in 0..=255u8 {
+            vocab.insert(format!("<0x{byte:02X}>"), next.into());
+            next += 1;
+        }
+        // Fill contiguous filler IDs up to END_AUDIO (258883) so `expand_media` finds real IDs.
+        for id in next..=(END_AUDIO as u64) {
+            let piece = match id as TokenId {
+                BEGIN_AUDIO => "<|audio>".into(),
+                AUDIO => "<|audio|>".into(),
+                END_AUDIO => "<audio|>".into(),
+                _ => format!("<u{id}>"),
+            };
+            vocab.insert(piece, id.into());
+        }
+        let tok_json = json!({
+            "model": {"type": "BPE", "unk_token": "<unk>", "byte_fallback": true, "vocab": vocab, "merges": []},
+            "added_tokens": [
+                {"id": 0, "content": "<pad>", "special": true},
+                {"id": 1, "content": "<eos>", "special": true},
+                {"id": 2, "content": "<bos>", "special": true},
+                {"id": 3, "content": "<unk>", "special": true},
+                {"id": 49, "content": "<|tool_call>", "special": true},
+                {"id": 50, "content": "<|tool_response>", "special": true},
+                {"id": 52, "content": "<|\"|>", "special": true},
+                {"id": 105, "content": "<|turn>", "special": true},
+                {"id": 106, "content": "<turn|>", "special": true},
+                {"id": BEGIN_AUDIO, "content": "<|audio>", "special": true},
+                {"id": AUDIO, "content": "<|audio|>", "special": true},
+                {"id": END_AUDIO, "content": "<audio|>", "special": true}
+            ],
+            "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u{2581}"},
+            "pre_tokenizer": {"type": "Split", "pattern": {"String": " "}, "behavior": "MergedWithPrevious", "invert": false},
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "Replace", "pattern": {"String": "\u{2581}"}, "content": " "},
+                {"type": "ByteFallback"},
+                {"type": "Fuse"}
+            ]}
+        });
+        let tokenizer = Tokenizer::from_hf_json(tok_json.to_string().as_bytes()).unwrap();
+        let turn_end = tokenizer.piece_to_id("<turn|>").unwrap();
+
+        #[derive(Debug)]
+        struct FakeLm {
+            vocab: usize,
+            cache: Vec<Input>,
+            replies: Vec<Vec<TokenId>>,
+            turn: usize,
+            step: usize,
+            after_prefill: bool,
+            logits: Vec<f32>,
+        }
+        impl FakeLm {
+            fn new(vocab: usize, replies: Vec<Vec<TokenId>>) -> Self {
+                Self {
+                    vocab,
+                    cache: Vec::new(),
+                    replies,
+                    turn: 0,
+                    step: 0,
+                    after_prefill: false,
+                    logits: vec![0.0; vocab],
+                }
+            }
+        }
+        impl CausalLm for FakeLm {
+            fn max_positions(&self) -> usize {
+                4096
+            }
+            fn vocab_size(&self) -> usize {
+                self.vocab
+            }
+            fn position(&self) -> usize {
+                self.cache.len()
+            }
+            fn truncate(&mut self, position: usize) -> barz_gen::causal_lm::Result<()> {
+                self.cache.truncate(position);
+                Ok(())
+            }
+            fn prefill(&mut self, tokens: &[TokenId]) -> barz_gen::causal_lm::Result<()> {
+                self.cache.extend(tokens.iter().copied().map(Input::Token));
+                self.after_prefill = true;
+                Ok(())
+            }
+            fn prefill_inputs(&mut self, inputs: &[Input]) -> barz_gen::causal_lm::Result<()> {
+                self.cache.extend_from_slice(inputs);
+                self.after_prefill = true;
+                Ok(())
+            }
+            fn decode(&mut self, token: TokenId) -> barz_gen::causal_lm::Result<&[f32]> {
+                self.decode_input(&Input::Token(token))
+            }
+            fn decode_input(&mut self, input: &Input) -> barz_gen::causal_lm::Result<&[f32]> {
+                self.cache.push(input.clone());
+                if self.after_prefill {
+                    self.after_prefill = false;
+                    self.turn += 1;
+                    self.step = 0;
+                }
+                self.logits.fill(0.0);
+                if let Some(&next) = self.replies[self.turn - 1].get(self.step) {
+                    self.logits[next as usize] = 1.0;
+                }
+                self.step += 1;
+                Ok(&self.logits)
+            }
+        }
+
+        struct FakeEncoder;
+        impl AudioEncoder for FakeEncoder {
+            fn embed(&mut self, _frames: &Frames) -> barz_gen::causal_lm::Result<Vec<Arc<[f32]>>> {
+                Ok(vec![Arc::from([0.25f32; 4])])
+            }
+            fn embed_samples(&mut self, _samples: &[f32]) -> barz_gen::causal_lm::Result<Vec<Arc<[f32]>>> {
+                Ok(vec![Arc::from([0.25f32; 4])])
+            }
+        }
+
+        let reply = |s: &str| {
+            let mut ids = tokenizer.encode(s);
+            ids.push(turn_end);
+            ids
+        };
+        let lm = FakeLm::new(
+            tokenizer.vocab_size(),
+            vec![reply("one"), reply("two"), reply("three"), reply("four")],
+        );
+        let told: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = told.clone();
+        let recorder = Recorder::new(
+            move |line| sink.borrow_mut().push(serde_json::from_str(line).unwrap()),
+            None,
+        )
+        .unwrap();
+        let events = Events::new(recorder);
+
+        // Loader closure fails once (simulating a missing/misshapen tensor), then succeeds.
+        let load_attempts = Rc::new(Cell::new(0usize));
+        let attempts_in_closure = load_attempts.clone();
+        let lazy = LazyAudio::new(events.clone(), "gpu", move || {
+            let n = attempts_in_closure.get() + 1;
+            attempts_in_closure.set(n);
+            if n == 1 {
+                Err("missing audio tensor".into())
+            } else {
+                Ok(Box::new(FakeEncoder) as Box<dyn AudioEncoder>)
+            }
+        });
+        let format = Gemma4::new(tokenizer, None, 70).audio(Box::new(lazy));
+        let agent = Agent::new(
+            Box::new(lm) as Box<dyn CausalLm>,
+            Box::new(format) as Box<dyn Format>,
+            AgentOptions::default(),
+        )
+        .unwrap();
+        let mut assistant = Assistant { events, agent };
+
+        let events_named =
+            |name: &str| -> Vec<Value> { told.borrow().iter().filter(|e| e["event"] == name).cloned().collect() };
+
+        // 1. Text turn before any audio does not load the audio encoder.
+        assistant.send("hello", None).unwrap();
+        assert_eq!(load_attempts.get(), 0);
+        assert!(events_named("loading").is_empty());
+        assert_eq!(assistant.agent().transcript().len(), 2);
+
+        // 2. Malformed audio clips fail before attempting any weight load.
+        let bad_rate = Audio {
+            samples: Arc::from([0.0f32; 160]),
+            sample_rate: 44_100,
+        };
+        assert!(assistant.send_audio("bad rate", bad_rate).is_err());
+        let bad_nan = Audio {
+            samples: Arc::from([0.0f32, f32::NAN]),
+            sample_rate: 16_000,
+        };
+        assert!(assistant.send_audio("bad nan", bad_nan).is_err());
+        assert_eq!(load_attempts.get(), 0);
+        assert!(events_named("loading").is_empty());
+        assert_eq!(assistant.agent().transcript().len(), 2);
+
+        // 3. First valid audio clip triggers load, which fails: error of that turn only,
+        //    history unchanged, no `loaded` event.
+        let clip1 = Audio {
+            samples: Arc::from([0.1f32; 320]),
+            sample_rate: 16_000,
+        };
+        let err = assistant.send_audio("first clip", clip1.clone()).unwrap_err();
+        assert!(err.contains("missing audio tensor"), "{err}");
+        assert_eq!(load_attempts.get(), 1);
+        assert_eq!(events_named("loading").len(), 1);
+        assert!(events_named("loaded").is_empty());
+        assert_eq!(
+            assistant.agent().transcript().len(),
+            2,
+            "failed audio load must roll back the turn from history"
+        );
+
+        // 4. Text turn after failed audio load still works and does not retry audio load.
+        assistant.send("text after failure", None).unwrap();
+        assert_eq!(load_attempts.get(), 1);
+        assert_eq!(assistant.agent().transcript().len(), 4);
+        assert!(
+            assistant
+                .agent()
+                .transcript()
+                .iter()
+                .all(|m| !format!("{m:?}").contains("first clip")),
+            "failed audio turn leaked into history: {:?}",
+            assistant.agent().transcript()
+        );
+
+        // 5. Next audio clip retries the load, succeeds, and emits `loading` + `loaded` once
+        //    between `turn_start` and `prompt`.
+        let before_retry = told.borrow().len();
+        assistant.send_audio("retry clip", clip1).unwrap();
+        assert_eq!(load_attempts.get(), 2);
+        let retry_events: Vec<Value> = told.borrow()[before_retry..].to_vec();
+        let pos = |name: &str| {
+            retry_events
+                .iter()
+                .position(|e| e["event"] == name)
+                .unwrap_or_else(|| panic!("missing {name} in {retry_events:?}"))
+        };
+        assert!(pos("turn_start") < pos("loading"));
+        assert!(pos("loading") < pos("loaded"));
+        assert!(pos("loaded") < pos("prompt"));
+        assert_eq!(events_named("loaded").len(), 1);
+        assert_eq!(events_named("loaded")[0]["model"], "audio");
+        assert_eq!(events_named("loaded")[0]["device"], "gpu");
+        assert_eq!(assistant.agent().transcript().len(), 6);
+
+        // 6. Second audio clip reuses the already-loaded encoder (no extra load or events).
+        let clip2 = Audio {
+            samples: Arc::from([0.2f32; 320]),
+            sample_rate: 16_000,
+        };
+        assistant.send_audio("second clip", clip2).unwrap();
+        assert_eq!(load_attempts.get(), 2);
+        assert_eq!(events_named("loading").len(), 2);
+        assert_eq!(events_named("loaded").len(), 1);
+        assert_eq!(assistant.agent().transcript().len(), 8);
     }
 }

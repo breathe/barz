@@ -325,12 +325,7 @@ fn the_weather_and_a_photo(config: &Value, family: &str, runtime: &str) {
         .iter()
         .map(|e| e["model"].as_str().unwrap().to_string())
         .collect();
-    let want_loaded: &[&str] = if (family, runtime) == ("gemma4", "mlx") {
-        &["decoder", "vision", "audio"]
-    } else {
-        &["decoder", "vision"]
-    };
-    assert_eq!(loaded, want_loaded);
+    assert_eq!(loaded, ["decoder", "vision"]);
 
     let system = CString::new("You are terse. Use the tool for any weather question.").unwrap();
     assert!(unsafe { barz_system(barz, system.as_ptr()) });
@@ -372,6 +367,16 @@ fn the_weather_and_a_photo(config: &Value, family: &str, runtime: &str) {
     let lower = answer.to_lowercase();
     assert!(lower.contains("cup") || lower.contains("coffee"), "{answer:?}");
     assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
+    let loaded_after: Vec<String> = told
+        .named("loaded")
+        .iter()
+        .map(|e| e["model"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        loaded_after,
+        ["decoder", "vision"],
+        "text/photo session must not load optional audio encoder"
+    );
     unsafe { barz_close(barz) };
 }
 
@@ -711,21 +716,19 @@ fn a_tracker_follows_boxes_without_an_assistant() {
     unsafe { barz_tracker_close(tracker) };
 }
 
-/// Gemma 4 12B on MLX through the C interface (`barz_send_audio`): loads decoder, vision
-/// and audio, transcribes a 16 kHz mono clip, reuses the cached audio prefix on a follow-up
-/// turn, and refuses malformed audio without poisoning the conversation.
+/// Shared Gemma 4 MLX C audio check: only decoder and vision load at `barz_open`; malformed
+/// clips before the first valid clip do not trigger an audio load; turn 1 emits `loading` and
+/// `loaded` for `"audio"` once between `turn_start` and `prompt`; a text follow-up reuses the
+/// cached audio prefix; and a second audio clip emits no further audio load events.
 #[cfg(target_os = "macos")]
-#[test]
-fn an_audio_clip_on_gemma4_12b_mlx_on_the_gpu() {
-    if absent("BARZ_GEMMA4_12B_MLX_8BIT")
-        || absent("BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA")
-        || !barz_testing::gpu_present()
-    {
+fn an_audio_clip_on_gemma4_mlx(model_var: &str, expected_audio_device: &str) {
+    if absent(model_var) || absent("BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA") || !barz_testing::gpu_present() {
         return;
     }
-    let model = barz_testing::data_path("BARZ_GEMMA4_12B_MLX_8BIT");
+    let model = barz_testing::data_path(model_var);
     let audio_dir = barz_testing::data_path("BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA");
-    let clip = barz_agent::Audio::from_wav_file(&audio_dir.join("clips/andrew_keen.wav")).unwrap();
+    let clip1 = barz_agent::Audio::from_wav_file(&audio_dir.join("clips/andrew_keen.wav")).unwrap();
+    let clip2 = barz_agent::Audio::from_wav_file(&audio_dir.join("clips/jim_stolze.wav")).unwrap();
 
     let config = CString::new(
         json!({
@@ -741,21 +744,61 @@ fn an_audio_clip_on_gemma4_12b_mlx_on_the_gpu() {
     let barz = unsafe { barz_open(config.as_ptr(), Some(on_event), context) };
     assert!(!barz.is_null(), "{:?}", told.lines);
 
+    // At open: only decoder and vision load; audio stays lazy.
     let loaded: Vec<String> = told
         .named("loaded")
         .iter()
         .map(|e| e["model"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(loaded, ["decoder", "vision", "audio"]);
+    assert_eq!(loaded, ["decoder", "vision"]);
 
-    // Turn 1: send audio via C interface.
+    // Invalid audio calls before the first valid clip fail with error events, do not load
+    // the audio encoder, and do not poison the conversation.
+    let bad_q = CString::new("ignored").unwrap();
+    let nan_buf = [0.0f32, f32::NAN];
+    let too_long = vec![0.0f32; 480_001];
+    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), clip1.samples.as_ptr(), 640, 44_100) });
+    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), nan_buf.as_ptr(), nan_buf.len(), 16_000) });
+    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), too_long.as_ptr(), too_long.len(), 16_000) });
+    assert_eq!(told.named("error").len(), 3, "{:?}", told.named("error"));
+    let audio_events = |told: &Told, event: &str| -> Vec<Value> {
+        told.named(event)
+            .into_iter()
+            .filter(|e| e["model"] == "audio")
+            .collect()
+    };
+    assert!(audio_events(&told, "loading").is_empty());
+    assert!(audio_events(&told, "loaded").is_empty());
+
+    // Turn 1: first valid audio clip triggers lazy load once between `turn_start` and `prompt`.
+    let before_turn1 = told.lines.len();
     let q1 = CString::new("Who is speaking in this audio clip? Reply with their full name.").unwrap();
-    assert!(unsafe { barz_send_audio(barz, q1.as_ptr(), clip.samples.as_ptr(), clip.samples.len(), 16_000) });
+    assert!(unsafe { barz_send_audio(barz, q1.as_ptr(), clip1.samples.as_ptr(), clip1.samples.len(), 16_000) });
+    let turn1_events: Vec<Value> = told.lines[before_turn1..]
+        .iter()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    let pos = |name: &str| {
+        turn1_events
+            .iter()
+            .position(|e| e["event"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in turn 1 events"))
+    };
+    assert!(pos("turn_start") < pos("loading"));
+    assert!(pos("loading") < pos("loaded"));
+    assert!(pos("loaded") < pos("prompt"));
+    let audio_loading = audio_events(&told, "loading");
+    let audio_loaded = audio_events(&told, "loaded");
+    assert_eq!(audio_loading.len(), 1, "{audio_loading:?}");
+    assert_eq!(audio_loaded.len(), 1, "{audio_loaded:?}");
+    assert_eq!(audio_loading[0]["device"], expected_audio_device);
+    assert_eq!(audio_loaded[0]["device"], expected_audio_device);
+
     let start = told.named("turn_start").pop().unwrap();
     assert!(start["photo"].is_null(), "{start}");
     assert_eq!(
         start["audio"],
-        json!({"samples": clip.samples.len(), "sample_rate": 16_000})
+        json!({"samples": clip1.samples.len(), "sample_rate": 16_000})
     );
     let answer1: String = told
         .named("text")
@@ -766,16 +809,6 @@ fn an_audio_clip_on_gemma4_12b_mlx_on_the_gpu() {
         answer1.to_lowercase().contains("andrew"),
         "expected speaker name Andrew, got {answer1:?}"
     );
-    assert!(told.named("error").is_empty(), "{:?}", told.named("error"));
-
-    // Invalid audio calls (wrong rate, non-finite, > 30 s) fail with error events and do
-    // not poison the conversation.
-    let bad_q = CString::new("ignored").unwrap();
-    let nan_buf = [0.0f32, f32::NAN];
-    let too_long = vec![0.0f32; 480_001];
-    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), clip.samples.as_ptr(), 640, 44_100) });
-    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), nan_buf.as_ptr(), nan_buf.len(), 16_000) });
-    assert!(!unsafe { barz_send_audio(barz, bad_q.as_ptr(), too_long.as_ptr(), too_long.len(), 16_000) });
     assert_eq!(told.named("error").len(), 3, "{:?}", told.named("error"));
 
     // Turn 2: follow-up text turn reuses the cached audio prefix (`kept > 152`).
@@ -796,7 +829,38 @@ fn an_audio_clip_on_gemma4_12b_mlx_on_the_gpu() {
         answer2.to_lowercase().contains("california"),
         "expected California, got {answer2:?}"
     );
+    assert_eq!(audio_events(&told, "loading").len(), 1);
+    assert_eq!(audio_events(&told, "loaded").len(), 1);
+
+    // Turn 3: second audio clip emits no additional audio `loading`/`loaded` events.
+    let before3 = told.named("text").len();
+    let q3 = CString::new("What city is the TEDx event in this new audio clip in? Answer in one word.").unwrap();
+    assert!(unsafe { barz_send_audio(barz, q3.as_ptr(), clip2.samples.as_ptr(), clip2.samples.len(), 16_000) });
+    let answer3: String = told.named("text")[before3..]
+        .iter()
+        .map(|e| e["delta"].as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        answer3.to_lowercase().contains("amsterdam"),
+        "expected city Amsterdam, got {answer3:?}"
+    );
+    assert_eq!(audio_events(&told, "loading").len(), 1);
+    assert_eq!(audio_events(&told, "loaded").len(), 1);
     assert_eq!(told.named("error").len(), 3, "{:?}", told.named("error"));
 
     unsafe { barz_close(barz) };
+}
+
+/// Gemma 4 12B on MLX through the C interface (`barz_send_audio`): lazy CPU audio load.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_audio_clip_on_gemma4_12b_mlx_on_the_gpu() {
+    an_audio_clip_on_gemma4_mlx("BARZ_GEMMA4_12B_MLX_8BIT", "cpu");
+}
+
+/// Gemma 4 E2B QAT on MLX through the C interface (`barz_send_audio`): lazy GPU Conformer load.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_audio_clip_on_gemma4_e2b_mlx_on_the_gpu() {
+    an_audio_clip_on_gemma4_mlx("BARZ_GEMMA4_MLX_QAT", "gpu");
 }

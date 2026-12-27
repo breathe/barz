@@ -13,7 +13,9 @@
 //!
 //! - `session`: the events' schema, barz's version, the model's name, its family and the
 //!   runtime it runs on, and how it was opened;
-//! - `loading`, `loaded`: each model, its device and the milliseconds it took;
+//! - `loading`, `loaded`: each model, its device and the milliseconds it took (base models
+//!   at open; lazy modality encoders such as audio on the first turn that sends one, between
+//!   `turn_start` and `prompt`);
 //! - `turn_start`: the user's text, and whether a new photo (`photo`: `{"width", "height"}`
 //!   or null) or video (`video`: `{"frames", "width", "height"}`, with `photo` null) came
 //!   with it;
