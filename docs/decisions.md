@@ -3129,7 +3129,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 
   Existing integrations retain their own terms and notices. DINOv3 ViT-S/16
   uses Meta’s gated licence and is available only through packages, never
-  through `provable.builds`. LiftFeat’s pinned README states Apache-2.0 but
+  through `provable.builds`. barz also runs the ViT-S+/16 architecture, under the
+  same licence, but packages none of its weights. LiftFeat’s pinned README states Apache-2.0 but
   that revision has no LICENSE file. Neither sets a precedent. Another size
   such as DINOv3 ViT-B/16 counts as a new checkpoint.
 
