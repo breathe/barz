@@ -27,7 +27,7 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Applications and the C interface
 
-- **No Kotlin or Python over the C interface**, and no Swift wrapper of `barz.h` itself
+- **No Kotlin over the C interface**, and no Swift wrapper of `barz.h` itself
   (Swift wraps only the camera's calls; one for tools written in Swift has no user yet).
 - **The camera app**: the photo is one of the video frames, not sharper; a thing that itself
   moves is not followed; the live camera is still checked only by hand (isolated simulator

@@ -12,6 +12,23 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 - **2026-12-16 — barz is Rust over LiteRT, built with Nix and gated by provable, with a
   private binary cache.** One core for every platform; builds and conversions reproducible
   and checked.
+- **2026-12-26 — Python is only for reference computations.** No Python in anything barz
+  ships or runs, in its own tools, or in bindings over `barz.h` (design.md drops Python
+  bindings, leaving Swift and Kotlin). No new Python is added outside reference computations.
+  Where the 28 tracked `.py` files stand:
+  - **References and test data (stay):** `nix/testdata/*.py` (16 files),
+    `crates/barz-gen/src/transformers/worker.py`, and PyTorch reference probes
+    `models/converters/liftfeat/{check_normals,track}.py`.
+  - **Model conversion (exception for now):** `models/converters/litert-torch/tiny/convert.py`,
+    `models/converters/liftfeat/convert.py`, and `models/conversions/{qat_exact,quantize_gemma4_unified,fix_uuid,with_vision}.py`.
+    Google's LiteRT exporter is a Python package; `fix_uuid.py` (21 lines, deterministic
+    UUIDv5 header patch) and `with_vision.py` (39 lines, safetensors/JSON merge) do not need
+    Google's exporter and are candidates to move to Rust.
+  - **Third-party build tooling (exception, sandboxed in Nix):**
+    `nix/litert/webgpu/bazel_sources.py` (alongside LiteRT's and Dawn's own build scripts).
+  - **Dataset preparation (open):** `scripts/track/{prepare_camera_eval,prepare_davis}.py`
+    (371 lines) are neither reference computations nor third-party build scripts; move to
+    Rust or delete when camera tracking work next needs that data.
 
 ## LiteRT and bundles
 

@@ -130,7 +130,7 @@ one application is in barz's libraries.
   tools of its own.
 - **The C interface** (`barz.h`) is the boundary and nothing else: one thread at a time, no
   panic crosses it, and every call returns when its work is done. Bindings over it hold no
-  logic: Swift, Kotlin and Python wrap it.
+  logic: Swift and Kotlin wrap it.
 - **The tracker** is an object of its own, needing no assistant: a reference image, and
   where boxes drawn on it are in later frames.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
