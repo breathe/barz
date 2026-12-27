@@ -25,7 +25,7 @@ barz-track      boxes followed between images by a local feature model's matches
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
 apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
-barz-cli        development harness
+barz-cli        command-line runner (`--model`, `--audio`, `--photo`, `QUESTION...`)
 barz-testing    test helpers (dev only): GPU proof, memory, test data paths
 ```
 

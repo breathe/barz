@@ -49,6 +49,8 @@ name = "barz-cli"
 version = "0.0.1"
 dependencies = [
  "barz-agent",
+ "png",
+ "serde_json",
 ]
 
 [[package]]
