@@ -2,7 +2,9 @@
 //! (`models::gemma4::audio::{mel_spectrogram, mel_token_count}`) against transformers 5.27.1's
 //! `Gemma4AudioFeatureExtractor` across every clip and every frame in
 //! `nix/testdata/gemma4-e2b-audio-reference.nix` (including real speech and all 2,999 frames
-//! of the 480,000-sample 30 s clip).
+//! of the 480,000-sample 30 s clip). macOS only, where the flake computes that reference; the
+//! front end's own tests run everywhere.
+#![cfg(target_os = "macos")]
 
 use barz_gen::models::gemma4::audio::{self, MEL_BINS};
 use barz_testing::absent;
