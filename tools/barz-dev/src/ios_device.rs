@@ -1,12 +1,15 @@
-use crate::ios::devicectl;
-use crate::{err, home_dir, repo_root, run_ok, usage, Ctx, Result};
+use crate::ios::{devicectl, devicectl_copy_data, parse_pairs};
+use crate::{capture, clean_cmd, err, home_dir, read_team, repo_root, run_ok, usage, Ctx, Result, TempDir};
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const DEVICE_TESTS_USAGE: &str =
     "usage: nix run .#barz-dev -- ios device-tests [--pinned DIR] [--build] [--data VAR PATH]... [PACKAGE[.NAME]]...";
+const RUN_ON_DEVICE_USAGE: &str = "usage: nix run .#barz-dev -- ios run-on-device DEVICE LITERT_LIB TEST_BINARY [--data SRC=DEST]... [--env K=V]... [-- ARGS...]";
+const TESTS_BUNDLE: &str = "org.barz.tests";
 
 #[derive(Debug)]
 struct DeviceTestsOpts {
@@ -182,8 +185,12 @@ pub(crate) fn device_tests(args: &[&str]) -> Result<()> {
             continue;
         }
         println!("== {label}");
-        let mut cmd = Command::new(root.join("scripts/ios/run-on-device.sh"));
-        cmd.arg(&device).arg(&lib).arg(exe).stdin(Stdio::null());
+        let exe_self = env::current_exe().ctx("current_exe")?;
+        let mut cmd = Command::new(exe_self);
+        cmd.args(["ios", "run-on-device", &device])
+            .arg(&lib)
+            .arg(exe)
+            .stdin(Stdio::null());
         if first {
             for (src, dst) in &opts.data {
                 cmd.args(["--data", &format!("{src}={dst}")]);
@@ -237,6 +244,262 @@ pub(crate) fn device_tests(args: &[&str]) -> Result<()> {
     failed.is_empty().then_some(()).ok_or_else(|| err(summary))
 }
 
+#[derive(Debug)]
+struct RunOnDeviceOpts {
+    device: String,
+    lib: PathBuf,
+    binary: PathBuf,
+    data: Vec<(String, String)>,
+    env_vars: Vec<(String, String)>,
+    pass_args: Vec<String>,
+}
+
+fn parse_run_on_device(args: &[&str]) -> Result<RunOnDeviceOpts> {
+    if args.len() < 3 || args[0].starts_with('-') || args[1].starts_with('-') || args[2].starts_with('-') {
+        return Err(usage(RUN_ON_DEVICE_USAGE));
+    }
+    let mut opts = RunOnDeviceOpts {
+        device: args[0].to_owned(),
+        lib: PathBuf::from(args[1]),
+        binary: PathBuf::from(args[2]),
+        data: vec![],
+        env_vars: vec![],
+        pass_args: vec![],
+    };
+    let mut i = 3;
+    while i < args.len() {
+        match args[i] {
+            "--data" if i + 1 < args.len() => {
+                opts.data.extend(parse_pairs(&[args[i + 1]])?);
+                i += 2;
+            }
+            "--env" if i + 1 < args.len() => {
+                opts.env_vars.extend(parse_pairs(&[args[i + 1]])?);
+                i += 2;
+            }
+            "--" => {
+                opts.pass_args.extend(args[i + 1..].iter().map(|s| (*s).to_owned()));
+                break;
+            }
+            _ => return Err(usage(RUN_ON_DEVICE_USAGE)),
+        }
+    }
+    Ok(opts)
+}
+
+fn env_json(vars: &[(String, String)]) -> Option<String> {
+    if vars.is_empty() {
+        return None;
+    }
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let body: Vec<String> = vars
+        .iter()
+        .map(|(k, v)| format!("\"{}\":\"{}\"", esc(k), esc(v)))
+        .collect();
+    Some(format!("{{{}}}", body.join(",")))
+}
+
+fn pipe_bytes(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    let mut child = clean_cmd(program)?
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ctx(program)?;
+    child.stdin.take().expect("piped").write_all(input).ctx(program)?;
+    let out = child.wait_with_output().ctx(program)?;
+    out.status
+        .success()
+        .then_some(out.stdout)
+        .ok_or_else(|| err(format!("{program} exited with {}", out.status)))
+}
+
+fn find_profile_and_identity(team: &str, work: &Path) -> Result<(PathBuf, String, String)> {
+    let prof_dir = home_dir()?.join("Library/Developer/Xcode/UserData/Provisioning Profiles");
+    let mut profiles: Vec<PathBuf> = fs::read_dir(&prof_dir)
+        .ctx(prof_dir.display())?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "mobileprovision"))
+        .collect();
+    profiles.sort();
+    let plist = work.join("profile.plist");
+    let mut chosen = None;
+    'want: for want in [format!("{team}.{TESTS_BUNDLE}"), format!("{team}.*")] {
+        for p in &profiles {
+            let Ok(out) = clean_cmd("/usr/bin/security")?
+                .args(["cms", "-D", "-i"])
+                .arg(p)
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            fs::write(&plist, &out.stdout).ctx("write profile.plist")?;
+            let id = capture(
+                clean_cmd("/usr/bin/plutil")?
+                    .args(["-extract", "Entitlements.application-identifier", "raw", "-o", "-"])
+                    .arg(&plist),
+            );
+            if id.is_ok_and(|s| s == want) {
+                chosen = Some(p.clone());
+                break 'want;
+            }
+        }
+    }
+    let profile = chosen.ok_or_else(|| err(format!("no development profile for {TESTS_BUNDLE} in team {team}")))?;
+    let mut kernel = String::new();
+    for key in [
+        "com.apple.developer.kernel.extended-virtual-addressing",
+        "com.apple.developer.kernel.increased-memory-limit",
+    ] {
+        let out = clean_cmd("/usr/libexec/PlistBuddy")?
+            .args(["-c", &format!("Print :Entitlements:{key}")])
+            .arg(&plist)
+            .output()
+            .ctx("PlistBuddy")?;
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true" {
+            kernel.push_str(&format!("  <key>{key}</key><true/>\n"));
+        }
+    }
+    let name = capture(
+        clean_cmd("/usr/bin/plutil")?
+            .args(["-extract", "Name", "raw", "-o", "-"])
+            .arg(&plist),
+    )?;
+    println!("profile: {name}");
+    let identities = capture(clean_cmd("/usr/bin/security")?.args(["find-identity", "-v", "-p", "codesigning"]))?;
+    for i in 0..10 {
+        let out = clean_cmd("/usr/bin/plutil")?
+            .args(["-extract", &format!("DeveloperCertificates.{i}"), "raw", "-o", "-"])
+            .arg(&plist)
+            .output()
+            .ctx("plutil cert")?;
+        if !out.status.success() {
+            break;
+        }
+        let der = pipe_bytes("/usr/bin/base64", &["-d"], &out.stdout)?;
+        let sha_out = pipe_bytes("/usr/bin/shasum", &["-a", "1"], &der)?;
+        let hash = String::from_utf8_lossy(&sha_out)
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if !hash.is_empty() && identities.contains(&hash) {
+            return Ok((profile, kernel, hash));
+        }
+    }
+    Err(err("no signing identity in this keychain matches the profile"))
+}
+
+pub(crate) fn run_on_device(args: &[&str]) -> Result<()> {
+    let opts = parse_run_on_device(args)?;
+    let (team, work) = (read_team()?, TempDir::new("barz-run-on-device")?);
+    let (profile, kernel, identity) = find_profile_and_identity(&team, &work.0)?;
+
+    let app = work.0.join("BarzTests.app");
+    let fw = app.join("Frameworks");
+    fs::create_dir_all(&fw).ctx(fw.display())?;
+    let bin = app.join("BarzTests");
+    fs::copy(&opts.binary, &bin).ctx("copy test binary")?;
+    for lib_name in ["libLiteRt.dylib", "libLiteRtMetalAccelerator.dylib"] {
+        fs::copy(opts.lib.join(lib_name), fw.join(lib_name)).ctx(lib_name)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [
+            &bin,
+            &fw.join("libLiteRt.dylib"),
+            &fw.join("libLiteRtMetalAccelerator.dylib"),
+        ] {
+            let mode = fs::metadata(p).ctx(p.display())?.permissions().mode() | 0o200;
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).ctx(p.display())?;
+        }
+    }
+    let _ = clean_cmd("/usr/bin/xcrun")?
+        .args(["install_name_tool", "-add_rpath", "@executable_path/Frameworks"])
+        .arg(&bin)
+        .stderr(Stdio::null())
+        .status();
+    fs::copy(&profile, app.join("embedded.mobileprovision")).ctx("embedded.mobileprovision")?;
+    let info_plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n  \
+         <key>CFBundleIdentifier</key><string>{TESTS_BUNDLE}</string>\n  \
+         <key>CFBundleExecutable</key><string>BarzTests</string>\n  \
+         <key>CFBundleName</key><string>BarzTests</string>\n  \
+         <key>CFBundlePackageType</key><string>APPL</string>\n  \
+         <key>CFBundleShortVersionString</key><string>0.0.1</string>\n  \
+         <key>CFBundleVersion</key><string>1</string>\n  \
+         <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>\n  \
+         <key>MinimumOSVersion</key><string>16.0</string>\n  \
+         <key>UIDeviceFamily</key><array><integer>1</integer></array>\n  \
+         <key>UIFileSharingEnabled</key><true/>\n  \
+         <key>UILaunchScreen</key><dict/>\n  \
+         <key>UIApplicationSceneManifest</key><dict>\n    \
+         <key>UIApplicationSupportsMultipleScenes</key><false/>\n    \
+         <key>UISceneConfigurations</key><dict>\n      \
+         <key>UIWindowSceneSessionRoleApplication</key><array><dict>\n        \
+         <key>UISceneConfigurationName</key><string>Default</string>\n        \
+         <key>UISceneDelegateClassName</key><string>BarzTestScene</string>\n      \
+         </dict></array>\n    \
+         </dict>\n  \
+         </dict>\n\
+         </dict></plist>\n"
+    );
+    fs::write(app.join("Info.plist"), info_plist).ctx("Info.plist")?;
+    let ent_path = work.0.join("entitlements.plist");
+    let ent = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n  \
+         <key>application-identifier</key><string>{team}.{TESTS_BUNDLE}</string>\n  \
+         <key>com.apple.developer.team-identifier</key><string>{team}</string>\n  \
+         <key>get-task-allow</key><true/>\n\
+         {kernel}</dict></plist>\n"
+    );
+    fs::write(&ent_path, ent).ctx("entitlements.plist")?;
+
+    for f in fs::read_dir(&fw).ctx(fw.display())? {
+        run_ok(
+            clean_cmd("/usr/bin/codesign")?
+                .args(["-f", "-s", &identity])
+                .arg(f.ctx("fw")?.path()),
+        )?;
+    }
+    run_ok(
+        clean_cmd("/usr/bin/codesign")?
+            .args(["-f", "-s", &identity, "--entitlements"])
+            .arg(&ent_path)
+            .arg(&app),
+    )?;
+    run_ok(
+        devicectl(&["device", "install", "app", "--device", &opts.device])?
+            .arg(&app)
+            .stdout(Stdio::null()),
+    )?;
+    println!("installed {TESTS_BUNDLE} on {}", opts.device);
+    devicectl_copy_data(&opts.device, TESTS_BUNDLE, &opts.data)?;
+
+    let mut launch = devicectl(&[
+        "device",
+        "process",
+        "launch",
+        "--device",
+        &opts.device,
+        "--console",
+        "--terminate-existing",
+    ])?;
+    if let Some(json) = env_json(&opts.env_vars) {
+        launch.args(["--environment-variables", &json]);
+    }
+    launch.arg(TESTS_BUNDLE).args(&opts.pass_args);
+    run_ok(&mut launch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +531,24 @@ mod tests {
         let ok = parse_device_tests(&["--build", "--data", "BARZ_X", "/nix/store/abc-data", "barz-gen"]).unwrap();
         assert!(
             ok.build && ok.only == ["barz-gen"] && ok.env == [("BARZ_X".into(), "~/Documents/data/abc-data".into())]
+        );
+    }
+
+    #[test]
+    fn run_on_device_rejects_dropped_each_test_and_escapes_env_json() {
+        assert_eq!(
+            parse_run_on_device(&["dev", "lib", "bin", "--each-test"])
+                .unwrap_err()
+                .0,
+            2
+        );
+        assert_eq!(parse_run_on_device(&["dev", "lib", "bin", "--help"]).unwrap_err().0, 2);
+        let ok = parse_run_on_device(&["dev", "lib", "bin", "--env", "A=1", "--", "--test-threads=1"]).unwrap();
+        assert_eq!(ok.pass_args, ["--test-threads=1"]);
+        assert_eq!(env_json(&[]), None);
+        assert_eq!(
+            env_json(&[("K".into(), "a\"b\\c".into())]).unwrap(),
+            r#"{"K":"a\"b\\c"}"#
         );
     }
 }

@@ -11,7 +11,8 @@ usage: nix run .#barz-dev -- ios <command> ...
   provision                                register org.barz.tests and profile for ~/.barz/team
   xcode-version                            write host Xcode and iOS SDK versions to $GENERATED
   app build|install|data|selftest|screens  build, install, copy data, or test BarzCamera
-  device-tests [OPTS] [PACKAGE[.NAME]]...  run workspace iOS test binaries on attached phone";
+  device-tests [OPTS] [PACKAGE[.NAME]]...  run workspace iOS test binaries on attached phone
+  run-on-device DEV LIB BIN [OPTS] [-- A]  wrap, sign, install, and launch one iOS test binary";
 
 const APP_USAGE: &str = "\
 usage: nix run .#barz-dev -- ios app <command> ...
@@ -29,6 +30,7 @@ pub(crate) fn run(args: &[&str]) -> Result<()> {
         ["xcode-version"] => xcode_version(),
         ["app", rest @ ..] => app(rest),
         ["device-tests", rest @ ..] => crate::ios_device::device_tests(rest),
+        ["run-on-device", rest @ ..] => crate::ios_device::run_on_device(rest),
         _ => Err(usage(IOS_USAGE)),
     }
 }
@@ -137,7 +139,7 @@ pub(crate) fn devicectl_copy_data(device: &str, bundle_id: &str, pairs: &[(Strin
     Ok(())
 }
 
-fn parse_pairs(raw: &[&str]) -> Result<Vec<(String, String)>> {
+pub(crate) fn parse_pairs(raw: &[&str]) -> Result<Vec<(String, String)>> {
     raw.iter()
         .map(|s| {
             s.split_once('=')

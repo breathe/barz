@@ -1088,7 +1088,7 @@ build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a c
 - **Test data**: test-data variables accept `~/`, the app's container on a device
   (`barz_testing::data_path`). `barz-dev ios device-tests` copies each folder to the phone
   once, under its store path's name, so a changed one is a new copy and never a stale one.
-- **Running**: `scripts/ios/run-on-device.sh` wraps a test binary as the test app, signs it
+- **Running**: `barz-dev ios run-on-device` wraps a test binary as the test app, signs it
   with the team in `~/.barz/team` and the App ID `org.barz.tests`'s own profile and kernel
   entitlements (increased memory limit, extended virtual addressing;
   `nix run .#barz-dev -- ios provision` registers them), installs it and launches it;
