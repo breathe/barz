@@ -1,4 +1,4 @@
-# The MLX C functions barz calls; scripts/bindgen.sh generates exactly these.
+# The MLX C functions barz calls; `barz-dev regen mlx` generates exactly these.
 mlx_abs
 mlx_add
 mlx_arange

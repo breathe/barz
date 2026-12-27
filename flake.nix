@@ -493,6 +493,40 @@
           accelerator-iphonesimulator = (litert pkgs).sources.iosAccelerators.iphonesimulator;
           inherit (pkgs) xcodegen cmake ninja;
         };
+      # Standalone std-only host developer tool (`tools/barz-dev`), kept out of the Cargo
+      # workspace so tool edits do not invalidate `cargoSrc` or `iosSrc`. Builds solely from
+      # its own source plus `rustfmt.toml`, verifying rustfmt, clippy, and unit tests.
+      barzDevSrc = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [
+          ./rustfmt.toml
+          ./tools/barz-dev
+        ];
+      };
+      barzDev =
+        pkgs:
+        pkgs.runCommandCC "barz-dev"
+          {
+            nativeBuildInputs = [
+              pkgs.cargo
+              pkgs.rustc
+              pkgs.rustfmt
+              pkgs.clippy
+            ];
+          }
+          ''
+            cp -R ${barzDevSrc}/. work
+            chmod -R u+w work
+            export HOME="$PWD/.home"
+            mkdir -p "$HOME"
+            cd work/tools/barz-dev
+            rustfmt --config-path ../../rustfmt.toml --check src/*.rs
+            cargo clippy --offline --all-targets -- -D warnings
+            cargo test --offline
+            cargo build --offline --release
+            mkdir -p "$out/bin"
+            cp target/release/barz-dev "$out/bin/barz-dev"
+          '';
       # The test data a phone can use: all of it but transformers, the original weights and
       # the model too large for one.
       iosTestData =
@@ -517,6 +551,7 @@
         pkgs:
         {
           litert = litert pkgs;
+          barz-dev = barzDev pkgs;
         }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           mlx = mlx pkgs;
@@ -653,6 +688,16 @@
           # command buffer of the other's as too slow (a GPU timeout, loading Gemma 4 in
           # float32 on MLX).
           tests-gpu = checks.tests-gpu // { exclusive = [ "gpu" ]; };
+          # Host developer tool (`tools/barz-dev`): its Nix derivation checks rustfmt, clippy
+          # and unit tests before installing the binary.
+          barz-dev = provable.lib.check {
+            command = [
+              "${barzDev pkgs}/bin/barz-dev"
+              "--version"
+            ];
+            inputs = barzDevSrc;
+            timeout = 300;
+          };
         }
         # barz for Android (arm64), built: the libraries an app links and every test binary,
         # with the NDK and LiteRT for Android, all of them Nix's. A commit that breaks the
@@ -922,6 +967,7 @@
             "tests"
             "tests-gpu"
             "android-build"
+            "barz-dev"
           ];
         in
         {

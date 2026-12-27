@@ -1,4 +1,4 @@
-# The LiteRT C functions barz calls; scripts/bindgen.sh generates exactly these.
+# The LiteRT C functions barz calls; `barz-dev regen litert` generates exactly these.
 # Started from the set the upstream runtime declared in its litert_api.h.
 LiteRtAddOpaqueOptions
 LiteRtClearTensorBufferEvent

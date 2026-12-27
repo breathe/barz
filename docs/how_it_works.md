@@ -1089,7 +1089,7 @@ build for iOS. `scripts/ios/build.sh` puts the two together, and its work is a c
 - **Running**: `scripts/ios/run-on-device.sh` wraps a test binary as the test app, signs it
   with the team in `~/.barz/team` and the App ID `org.barz.tests`'s own profile and kernel
   entitlements (increased memory limit, extended virtual addressing;
-  `scripts/ios/provision.sh` registers them), installs it and launches it;
+  `barz-dev ios provision` registers them), installs it and launches it;
   `device-tests.sh` does that for every test binary of the workspace on the phone named in
   `~/.barz/device`, one test at a time.
 

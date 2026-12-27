@@ -12,7 +12,7 @@
 # kept. --env sets the test's environment (a leading ~/ is the container: see
 # barz_testing::data_path). --each-test launches the app once for each test the binary
 # lists (ARGS filtering them), not once for all: see below. The team id is read from
-# ~/.barz/team; the profile is the App ID's own (provision.sh), else the team's wildcard one.
+# ~/.barz/team; the profile is the App ID's own (`barz-dev ios provision`), else the team's wildcard one.
 #
 # Written for the bash macOS ships (3.2), which a check runs it with: an empty array is
 # expanded only behind a test that it is set.
@@ -37,7 +37,7 @@ bundle_id=org.barz.tests
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
-# The App ID's own development profile (scripts/ios/provision.sh), which carries the
+# The App ID's own development profile (`barz-dev ios provision`), which carries the
 # kernel entitlements a model this size needs; else the team's wildcard one. Then the
 # certificate it names that this keychain can sign with.
 profile= kernel=

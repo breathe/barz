@@ -1,6 +1,6 @@
 //! Raw declarations of the LiteRT C API functions barz calls, and the types they name.
 //!
-//! Generated, not written: `scripts/bindgen.sh` runs bindgen over the headers of the
+//! Generated, not written: `barz-dev regen litert` runs bindgen over the headers of the
 //! flake's LiteRT for exactly the functions in `scripts/functions.txt`, and the output is
 //! committed, so a LiteRT update shows up as a reviewed diff. Bindgen's layout tests check
 //! the structs (`LiteRtLayout` has C bitfields) against the compiler's own layout.
