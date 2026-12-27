@@ -1,9 +1,10 @@
 # Gemma 4 E2B as MLX holds a quantized model, its text model converted by `mlx-lm` in a build
 # with no network: the matrices of `source`'s weights rounded to `bits` bits in groups of
 # `groupSize`, each group with a scale and a bias (MLX's affine quantization), the rest as
-# published; the vision models, which `mlx-lm` leaves out, put back as published
-# (`with_vision.py`); no audio models. What barz on MLX reads as it is (crates/barz-gen, models::gemma4::mlx), where the published floats would be read whole
-# and rounded at every load.
+# published; the vision and audio towers and their projections, which `mlx-lm` leaves out,
+# put back as published (`with_vision.py`, unquantized bfloat16: 585.9 MiB for the 752 audio
+# tensors). What barz on MLX reads as it is (crates/barz-gen, models::gemma4::mlx), where
+# the published floats would be read whole and rounded at every load.
 #
 # `source` is Google's published model (`mlx-lm`'s default groups of 64), or its
 # quantization-aware trained one, trained for groups of 32.

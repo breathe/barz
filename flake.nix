@@ -238,6 +238,11 @@
           # greedy transcriptions over CC0 speech clips.
           BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA =
             self.packages.${system pkgs}.gemma4-12b-audio-reference;
+          # Gemma 4 E2B audio mel features, per-layer Conformer intermediates, causal-audio
+          # decoder distributions (including 512 straddle and mixed image+audio), greedy
+          # transcriptions, and two-prompt no-speech probes.
+          BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA =
+            self.packages.${system pkgs}.gemma4-e2b-audio-reference;
           # Qwen4-35B-A3B as Alibaba publishes it (114 GB), read by barz on MLX, and
           # transformers' distributions on it in float32 over the reference texts, with the
           # residual streams after each layer for the first text's first tokens.
@@ -355,6 +360,9 @@
               "barz-gen.gemma4_12b_audio" = mac [
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
+              ];
+              "barz-gen.gemma4_e2b_mel_reference" = mac [
+                "BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA"
               ];
               "barz-gen.gemma4_reference" = [
                 "BARZ_GEMMA4_BUNDLE"
@@ -585,6 +593,16 @@
           gemma4-12b-audio-reference = pkgs.callPackage ./nix/testdata/gemma4-12b-audio-reference.nix {
             qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
             gemma-4-12b-it-hf = self.packages.${system pkgs}.gemma-4-12b-it-hf;
+          };
+          # Gemma 4 E2B audio test clips (12B clips + E2B boundaries + 4 no-speech clips)
+          # and float32 transformers 5.27.1 audio reference.
+          gemma4-e2b-audio-clips = pkgs.callPackage ./nix/testdata/gemma4-e2b-audio-clips.nix {
+            inherit (self.packages.${system pkgs}) gemma4-12b-audio-clips;
+          };
+          gemma4-e2b-audio-reference = pkgs.callPackage ./nix/testdata/gemma4-e2b-audio-reference.nix {
+            qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
+            gemma-4-e2b-it-hf = self.packages.${system pkgs}.gemma-4-e2b-it-hf;
+            inherit (self.packages.${system pkgs}) gemma4-e2b-audio-clips;
           };
           # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
           # (scripts/ios).

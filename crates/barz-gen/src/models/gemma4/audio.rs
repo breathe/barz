@@ -3,8 +3,10 @@
 //! log-mel spectrogram extraction for Gemma 4 E2B (`Gemma4AudioFeatureExtractor`).
 //!
 //! 12B framing is checked bit-exact against `Gemma4UnifiedAudioFeatureExtractor`
-//! (`nix/testdata/gemma4-12b-audio-reference.nix`). E2B log-mel features match
-//! `Gemma4AudioFeatureExtractor` (`transformers 5.27.1`).
+//! (`nix/testdata/gemma4-12b-audio-reference.nix`). E2B log-mel features are checked
+//! every frame against `Gemma4AudioFeatureExtractor` (`transformers 5.27.1`,
+//! `nix/testdata/gemma4-e2b-audio-reference.nix`) to `max_abs <= 1e-5` with exact masks
+//! (`provable run tests.barz-gen.gemma4_e2b_mel_reference`).
 
 use std::f64::consts::PI;
 use std::fmt;
