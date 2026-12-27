@@ -2,6 +2,7 @@
 //! Pure `std` with zero external crates so Nix builds and checks it directly in ~1 s.
 
 mod ios;
+mod ios_device;
 mod mirror;
 mod regen;
 
@@ -15,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str = "\
 usage: nix run .#barz-dev -- <command> ...
-  regen flatc|litert|mlx               regenerate FlatBuffers / bindgen Rust bindings
-  ios provision|xcode-version|app      iOS provisioning, Xcode check, and BarzCamera app
-  mirror build|run|selftest            build, launch, or self-test BarzMirror.app";
+  regen flatc|litert|mlx                       regenerate FlatBuffers / bindgen Rust bindings
+  ios provision|xcode-version|app|device-tests iOS tools and tests
+  mirror build|run|selftest                    build, launch, or self-test BarzMirror.app";
 
 pub(crate) type Result<T> = std::result::Result<T, (u8, String)>;
 
@@ -69,9 +70,11 @@ fn dispatch(args: &[String]) -> Result<()> {
 
 pub(crate) fn repo_root() -> Result<PathBuf> {
     let mut dir = env::current_dir().ctx("current_dir")?;
-    while !(dir.join("flake.nix").is_file() && dir.join("Cargo.toml").is_file()) {
+    while !(dir.join("Cargo.toml").is_file() && dir.join("crates").is_dir()) {
         if !dir.pop() {
-            return Err(err("run barz-dev inside a barz checkout (flake.nix not found)"));
+            return Err(err(
+                "run barz-dev inside a barz checkout (Cargo.toml + crates/ not found)",
+            ));
         }
     }
     Ok(dir)

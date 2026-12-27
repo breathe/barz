@@ -854,8 +854,9 @@
           ios-tests = provable.lib.check {
             host = true;
             command = [
-              "/bin/bash"
-              "scripts/ios/device-tests.sh"
+              "${barzDev pkgs}/bin/barz-dev"
+              "ios"
+              "device-tests"
               "--pinned"
               (iosPinned pkgs)
               "--build"

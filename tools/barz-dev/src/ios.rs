@@ -8,9 +8,10 @@ use std::process::{Command, Stdio};
 
 const IOS_USAGE: &str = "\
 usage: nix run .#barz-dev -- ios <command> ...
-  provision                              register org.barz.tests and profile for ~/.barz/team
-  xcode-version                          write host Xcode and iOS SDK versions to $GENERATED
-  app build|install|data|selftest|screens  build, install, copy data, or test BarzCamera";
+  provision                                register org.barz.tests and profile for ~/.barz/team
+  xcode-version                            write host Xcode and iOS SDK versions to $GENERATED
+  app build|install|data|selftest|screens  build, install, copy data, or test BarzCamera
+  device-tests [OPTS] [PACKAGE[.NAME]]...  run workspace iOS test binaries on attached phone";
 
 const APP_USAGE: &str = "\
 usage: nix run .#barz-dev -- ios app <command> ...
@@ -27,6 +28,7 @@ pub(crate) fn run(args: &[&str]) -> Result<()> {
         ["provision"] => provision(),
         ["xcode-version"] => xcode_version(),
         ["app", rest @ ..] => app(rest),
+        ["device-tests", rest @ ..] => crate::ios_device::device_tests(rest),
         _ => Err(usage(IOS_USAGE)),
     }
 }
