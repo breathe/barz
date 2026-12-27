@@ -3051,12 +3051,14 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 
 - **2026-12-27 — Depth Anything V2 Small on MLX.** The pinned Small checkpoint is
   Apache-2.0. Other sizes have separate terms. We excluded research-only Depth Pro.
-  Keep depth relative and independent of
-  prior frames so a caller controls calibration, smoothing and camera changes.
+  MLX shares the Mac runtime and encoder operations already used for DINOv3. The
+  upstream PyTorch implementation provides an independent numerical reference.
+  Keep depth relative and independent of prior frames so a caller controls calibration, smoothing and camera changes.
   With float16 throughout, the disk missed the mean absolute error limit of 0.003 times
   the reference maximum minus minimum (0.00409 absolute error on a range of 1.2259,
   or 0.334% against a limit of 0.3%). Keeping the decoder in float32
-  brought it to 0.00347 without moving that limit. Against CPU PyTorch the mixed model's
+  brought it to 0.00347 (0.283% of the range, 94% of the limit). A change of GPU or
+  MLX could exhaust that margin. Against CPU PyTorch the mixed model's
   99.9th percentile absolute error was 0.01236 on the disk. The largest error was
   0.01521 at (159, 122). On coffee those were 0.00941 and 0.04109 at (245, 316)
   on a range of 7.087. These are grid coordinates before resizing to the source.
@@ -3108,6 +3110,22 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     /usr/bin/lockf -k ~/.local/state/barz/mac-gpu.lock cargo run --release -p barz-track --features mlx --example da2_bench -- "$model" "$refs" "$dt"
   done
   ```
+
+- **2026-12-27 — Allow for variation in depth latency.** Three alternating pairs of
+  mixed and float32 runs, each with four warmups and 40 timed predictions, gave the
+  following ranges in milliseconds. The GPU lock was held for each invocation. A
+  visualization app remained open throughout. The lock does not exclude other apps
+  and these measurements do not identify the cause of the slowest frames.
+
+  | Input | Encoder | Median range | p95 range |
+  | --- | --- | --- | --- |
+  | 640×360 | float16 | 10.29–15.48 | 21.45–24.75 |
+  | 640×360 | float32 | 12.44–18.35 | 23.04–27.82 |
+  | 1920×1080 | float16 | 18.13–25.98 | 27.23–32.37 |
+  | 1920×1080 | float32 | 21.86–25.86 | 29.43–33.94 |
+
+  Measured at `1215fa0` on M5 Max: run the preceding benchmark loop three times
+  with the same model and reference paths.
 
 ## Open questions
 

@@ -14,7 +14,7 @@ fn main() {
         _ => panic!("use mixed or float32"),
     };
     let pixels = std::fs::read(fixtures.join("large/rgb")).unwrap();
-    // A 640×360 crop of the tiled public photograph matches the live worker packet.
+    // Take the upper left 640×360 crop of the tiled public photograph.
     let crop: Vec<_> = pixels
         .as_chunks::<5760>()
         .0
