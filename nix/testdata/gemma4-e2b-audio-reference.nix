@@ -8,8 +8,8 @@
 # - mel/: Gemma4AudioFeatureExtractor float32 spectrograms + masks for all 18 clips >= 161
 #   samples (including real speech and all 2,999 frames of max_480000);
 # - layers/: float32 intermediates after subsample_conv_projection, each Conformer layer
-#   0..11, and output_proj on 4 representative clips (andrew_keen, len_321, silence_zero,
-#   quiet_tone);
+#   0..11, and output_proj on 6 representative clips (andrew_keen, len_321, silence_zero,
+#   quiet_tone, chord_c_major, max_480000);
 # - embeddings/: final embed_audio outputs (num_tokens x 1536 float32) for all 18 clips;
 # - references/: teacher-forced top-64 next-token distributions (>= 200 post-prompt
 #   positions total, including 512 sliding-window straddle and mixed image+audio);

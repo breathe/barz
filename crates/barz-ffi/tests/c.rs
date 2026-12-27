@@ -325,7 +325,12 @@ fn the_weather_and_a_photo(config: &Value, family: &str, runtime: &str) {
         .iter()
         .map(|e| e["model"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(loaded, ["decoder", "vision"]);
+    let want_loaded: &[&str] = if (family, runtime) == ("gemma4", "mlx") {
+        &["decoder", "vision", "audio"]
+    } else {
+        &["decoder", "vision"]
+    };
+    assert_eq!(loaded, want_loaded);
 
     let system = CString::new("You are terse. Use the tool for any weather question.").unwrap();
     assert!(unsafe { barz_system(barz, system.as_ptr()) });

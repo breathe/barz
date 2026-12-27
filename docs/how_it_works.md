@@ -392,27 +392,44 @@ of the family's budgets. `gemma4::expand_images` and `gemma4::expand_media` writ
 image and audio rows into the prompt. `barz_agent::gemma4::Gemma4` encodes each image and
 audio clip once.
 
-### Gemma 4's audio (12B on MLX)
+### Gemma 4's audio (12B and E2B on MLX)
 
-Gemma 4 12B (`gemma4_unified`) is encoder-free for audio (`models::gemma4::audio` and
-`models::gemma4::mlx::audio`):
+Gemma 4 audio (`models::gemma4::audio` and `models::gemma4::mlx::audio`) shares one input
+contract and dispatches the encoder strictly on `audio_config.model_type` (refusing unknown
+types with an error):
 
 - **Input and WAV reading**: the library takes 16 kHz mono finite `f32` samples
   (`1..=480,000`, up to 30.0 s). `audio::read_wav` / `audio::read_wav_file` accept 16-bit
   signed PCM (divided by `32768.0`) and 32-bit IEEE float WAVs, refusing other sample rates,
   channel counts, formats, and non-finite samples with an error naming what was found (no
   resampling).
-- **Framing**: `audio::frame` splits the waveform into 640-sample (40 ms) chunks,
-  right-zero-padded to a multiple of 640 (`ceil(N / 640)` tokens, `1..=750`).
-- **Projection**: `Gemma4MlxAudio` loads `model.embed_audio.embedding_projection.weight`
+- **12B (`gemma4_unified_audio`, encoder-free)**: `audio::frame` splits the waveform into
+  640-sample (40 ms) chunks, right-zero-padded to a multiple of 640 (`ceil(N / 640)` tokens,
+  `1..=750`). `Gemma4MlxAudio` loads `model.embed_audio.embedding_projection.weight`
   (`[3840, 640]`, BF16) widened to IEEE float32 on the CPU (avoiding MLX's default GPU
   10-bit TF32 matmul rounding) and applies `RMSNorm(eps=1e-6, with_scale=False) -> Linear`
   before `Gemma4Mlx` casts each `Input::CausalEmbedding` row to the decoder's working type.
+  Because 12B hallucinates text on non-speech clips under a plain `"Transcribe this audio."`
+  prompt (`decisions.md`), callers of 12B should use a prompt that explicitly permits saying
+  there is no speech.
+- **E2B (`gemma4_audio`, USM Conformer)**: `audio::mel_spectrogram` computes the 128-bin
+  HTK log-mel spectrogram (20 ms Hann window, 10 ms hop, 512-point radix-2 FFT, `floor =
+  1e-3`, matching `Gemma4AudioFeatureExtractor`) and `audio::mel_token_count` computes the
+  exact post-subsampling token count (`0` for `< 161` samples, `ceil(((N - 161) / 160 + 1) /
+  4)` for `161..=480,000`, up to 750 tokens). `Gemma4MlxAudio` runs two stride-2 2-D
+  subsampling convolutions (`128, 32` channels, no-bias `LayerNorm`, `ReLU`, linear
+  projection), 12 chunked-causal USM Conformer layers (`chunk = 12`, strict left window
+  `(q - k) < 12`, `right = 0`, sinusoidal relative positions, clipped linears, causal
+  depthwise 1-D conv `k = 5`), `output_proj`, tail stripping, and `embed_audio`. Conformer
+  convs and linears default to stored `BF16`; attention scores/softmax/per-dim scale, norms,
+  and `embed_audio` run in float32.
 - **Prompt and mask**: `<|audio|>` expands to `<|audio>` (`256000`), one
-  `Input::CausalEmbedding` per 40 ms frame, and `<audio|>` (`258883`, `eoa_token_index`).
-  Audio positions attend strictly causally (excluded from 12B's bidirectional vision blocks).
-  `Assistant::on_mlx` loads `Gemma4MlxAudio` when `audio::present` reports a unified audio
-  model, and `Assistant::send_audio` / `Agent::send_with` accept `Media::Audio(Audio)`.
+  `Input::CausalEmbedding` per audio token, and `<audio|>` (`258883`, `eoa_token_index`).
+  Audio positions attend strictly causally (excluded from 12B's bidirectional vision blocks;
+  `<pad>` for E2B's per-layer embeddings). `Assistant::on_mlx` loads `Gemma4MlxAudio` when
+  `audio::device_for` reports a supported audio model (`cpu` for 12B, `gpu` for E2B), and
+  `Assistant::send_audio` / `Agent::send_with` / `barz_send_audio` / `barz-cli --audio`
+  accept `Media::Audio(Audio)` on both 12B and E2B.
 
 ### Qwen4's images
 

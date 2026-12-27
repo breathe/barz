@@ -382,8 +382,8 @@ impl Assistant {
                     vision = Some(takes(config, loaded)?);
                 }
                 let mut audio: Option<Box<dyn AudioEncoder>> = None;
-                if gemma4_audio::present(&config.model).map_err(at)? {
-                    let loaded = events.loading("audio", device(false), || {
+                if let Some(audio_dev) = gemma4_audio::device_for(&config.model).map_err(at)? {
+                    let loaded = events.loading("audio", device(audio_dev == gemma4::Device::Gpu), || {
                         Gemma4MlxAudio::load(&config.model).map_err(at)
                     })?;
                     audio = Some(Box::new(loaded));

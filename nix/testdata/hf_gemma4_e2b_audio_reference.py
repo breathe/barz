@@ -30,8 +30,9 @@ EOA = 258883
 EOS_TOKENS = {1, 106}  # <eos>, <turn|>
 
 # Clips for which full per-layer Conformer intermediates (sscp, layer_00..11, output_proj)
-# are saved so any numerical divergence has an exact layer address.
-LAYER_DUMP_CLIPS = ("andrew_keen", "len_321", "silence_zero", "quiet_tone")
+# are saved so isolated per-stage verification covers speech, boundary, silence, and all
+# three pure-sine conditioning clips.
+LAYER_DUMP_CLIPS = ("andrew_keen", "len_321", "silence_zero", "quiet_tone", "chord_c_major", "max_480000")
 
 # Two fixed prompts for measuring invented-speech rates across all 7 no-speech clips.
 NO_SPEECH_PROMPTS = [

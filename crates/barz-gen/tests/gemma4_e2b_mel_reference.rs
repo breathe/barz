@@ -76,9 +76,11 @@ fn gemma4_e2b_mel_matches_transformers_every_frame() {
             .map(|&b| f32::from_le_bytes(b))
             .collect();
 
+        assert_eq!(got.features.len(), want_mel.len(), "{name}: mel len mismatch");
         let mut clip_worst = 0.0f32;
         for (idx, (&g, &w)) in got.features.iter().zip(&want_mel).enumerate() {
             assert!(g.is_finite(), "{name}: non-finite mel at {idx}");
+            assert!(w.is_finite(), "{name}: non-finite reference mel at {idx}");
             clip_worst = clip_worst.max((g - w).abs());
         }
         assert!(

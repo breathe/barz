@@ -165,8 +165,9 @@ impl Gemma4 {
                 audio::SAMPLE_RATE
             )));
         }
-        let frames = audio::frame(&clip.samples).map_err(|e| Error::Format(e.to_string()))?;
-        let rows = encoder.embed(&frames).map_err(|e| Error::Format(e.to_string()))?;
+        let rows = encoder
+            .embed_samples(&clip.samples)
+            .map_err(|e| Error::Format(e.to_string()))?;
         self.encoded_audio.insert(clip, rows.clone());
         Ok(rows)
     }

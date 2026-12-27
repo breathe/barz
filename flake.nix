@@ -366,6 +366,12 @@
               "barz-gen.gemma4_e2b_mel_reference" = mac [
                 "BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA"
               ];
+              "barz-gen.gemma4_e2b_audio" = mac [
+                "BARZ_GEMMA4_HF"
+                "BARZ_GEMMA4_MLX"
+                "BARZ_GEMMA4_MLX_QAT"
+                "BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA"
+              ];
               "barz-gen.gemma4_reference" = [
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_REFERENCE_TESTDATA"

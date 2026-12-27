@@ -327,6 +327,117 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     tests-gpu.barz-agent.gemma4_12b_mlx_agent` and `BARZ_GPU_REQUIRED=1 BARZ_DATA_REQUIRED=1
     MLX_ENABLE_TF32=0 BARZ_GEMMA4_12B_HF=... BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA=...
     cargo nextest run -p barz-gen --test gemma4_12b_audio --run-ignored only --no-capture`.
+- **2026-12-27 — Gemma 4 E2B audio on MLX: log-mel + 12-layer USM Conformer in BF16.**
+  - **Weights kept in BF16:** `models/conversions/with_vision.py` keeps all 752 audio tensors
+    (`307,184,384` parameters, `585.91 MiB`) unquantized in BF16 alongside `audio_config` in
+    both `gemma-4-e2b-it-mlx-4bit` and `gemma-4-e2b-it-qat-mlx-4bit`. Every one of the 1,755
+    pre-existing text and vision tensors is byte-identical to the prior conversion in both
+    models. `mlx::audio::present` and `Gemma4MlxAudio::load` dispatch on
+    `audio_config.model_type` (`"gemma4_unified_audio"` vs `"gemma4_audio"`) and return an
+    error for any unknown type rather than silently reporting no audio.
+  - **Reference and clips:** `nix/testdata/gemma4-e2b-audio-reference.nix` (rebuilt via
+    `nix build --no-link .#gemma4-e2b-audio-reference`) runs `transformers 5.27.1` in float32
+    on CPU over the 10 clips from `gemma4-12b-audio-clips.nix` (including the two CC0 1.0
+    Wikimedia Commons speech clips) plus 6 E2B mel/SSCP boundary lengths (`160..801`) and 4
+    deterministic synthesised no-speech clips (`e2b_audio_clips.py`, fixed portable LCG seeds
+    `0xE2B0_0001` and `0xE2B0_0002`: `noise_pink`, `drums_groove`, `ambient_pad`,
+    `chirp_sweep`), saving mel spectrograms for all 18 clips (`>= 161` samples), per-stage
+    Conformer intermediates for 6 clips (`andrew_keen`, `len_321`, `silence_zero`,
+    `quiet_tone`, `chord_c_major`, `max_480000`), and 272 post-prompt teacher-forced
+    positions across 6 decoder cases (including `straddle_512` and `mixed_image_audio`).
+  - **Mel front end:** pure Rust (`audio::mel_spectrogram`, `audio::mel_token_count`)
+    matches `Gemma4AudioFeatureExtractor` across all 18 clips / 6,499 frames (including real
+    speech and all 2,999 frames of `max_480000`) with global `max_abs = 4.768e-7 <= 1.0e-5`,
+    exact masks, and exact token counts across all 14 processor boundaries (`1..=480,000`).
+  - **Float32 Conformer parity (`CPU` and `GPU` with `MLX_ENABLE_TF32=0`) and why four
+    pure-sine clips have wider late-layer limits:** `transformers`'
+    `sliding_window_mask_function((12, 0))` uses strict `(q - k) < 12` (covered by the
+    weight-free unit test `conformer_mask_uses_strict_left_window_at_chunk_boundary`).
+    - **Isolated per-stage gate (main gate, 90 stages across the 6 layer-dump clips, each
+      stage fed the reference's own input):** CPU worst is `silence_zero:sscp = 1.617e-5`;
+      GPU (`TF32=0`) worst is `andrew_keen:sscp = 2.009e-5` (so `sscp` allows `3e-5` for GPU
+      conv2d reduction order, while all 12 Conformer layers, `output_proj`, and `embed_audio`
+      stay at `<= 2e-5` on both CPU and GPU; every row cosine is `1.0000000`).
+    - **End-to-end 14 non-sine clips:** all stages stay `<= 1e-4` on both CPU (worst
+      `ambient_pad = 7.426e-5`) and GPU `TF32=0` (worst `ambient_pad = 6.813e-5`,
+      `andrew_keen = 1.059e-5`, `jim_stolze = 3.888e-5`).
+    - **Pure-sine conditioning (4 clips only):** `nix/testdata/check_gemma4_e2b_audio_f64.py`
+      runs the identical Conformer math in pure `torch.float64` (without `modeling_gemma4.py`'s
+      hardcoded `.float()` downcasts in `Gemma4RMSNorm` and `Gemma4AudioAttention`). Both
+      float32 runs (PyTorch and barz) are uncertain at `1e-4..9e-4` on pure periodic sine
+      waveforms; barz is closer to float64 than PyTorch on `quiet_tone` and `chord_c_major`,
+      but further on `max_480000` (`5.019e-4` vs `1.819e-4`):
+
+      | Clip / stage | Row | PyTorch f32 vs f64 | barz CPU f32 vs f64 | barz CPU vs PT f32 | barz GPU (`TF32=0`) vs PT f32 |
+      | --- | ---: | ---: | ---: | ---: | ---: |
+      | `andrew_keen` `embed_audio` | 49 | `1.271e-5` | `2.693e-5` | `1.422e-5` | `1.059e-5` |
+      | `silence_zero` `embed_audio` | 19 | `1.067e-5` | `3.178e-5` | `4.104e-5` | `2.325e-5` |
+      | `quiet_tone` `layer_10` | 14 | `4.374e-5` | — | `4.299e-5` | `2.245e-5` |
+      | `quiet_tone` `layer_11` | 14 | `7.742e-4` | `3.345e-4` | `4.397e-4` | `1.745e-4` |
+      | `quiet_tone` `embed_audio` | 14 | `9.219e-4` | `4.083e-4` | `5.136e-4` | `2.066e-4` |
+      | `chord_c_major` `layer_10` | 45 | `9.807e-5` | — | `1.229e-4` | `1.449e-4` |
+      | `chord_c_major` `embed_audio` | 45 | `4.565e-4` | `6.816e-5` | `3.884e-4` | `6.045e-4` |
+      | `max_480000` `layer_10` | 288 | `7.358e-5` | — | `8.610e-5` | `6.962e-5` |
+      | `max_480000` `embed_audio` | 377 | `1.819e-4` | `5.019e-4` | `3.200e-4` | `7.172e-4` |
+      | `chirp_sweep` `embed_audio` | 64 | `1.226e-4` | — | `5.541e-5` | `1.265e-4` |
+
+      Perturbing PyTorch's own `layer_10` output on `quiet_tone` (tested on `quiet_tone` only)
+      by `N(0, 3e-4)` (the scale of `layer_10`'s float32 `max_abs` diff `3.275e-4`) reproduces
+      `5.220e-4` `rel_rms` on row 14 through PyTorch's own `layer_11`. Accordingly, layers
+      `0..=9` stay at `1e-4` for every clip, the 14 non-sine clips stay at `1e-4` everywhere,
+      `quiet_tone`/`chord_c_major`/`max_480000` allow `2e-4` at `layer_10` (twice PyTorch's
+      `9.807e-5` float32 uncertainty there) and `1e-3` from `layer_11` onward, and
+      `chirp_sweep` allows `3e-4` (`cos >= 0.999999` everywhere).
+    - **Float32 encoder + float32 decoder (`BARZ_GEMMA4_HF`, `MLX_ENABLE_TF32=0`, 272
+      post-prompt positions):** top-1 **`1.0000`** (272/272), mean KL **`0.0000004`**, max KL
+      `0.0000126`, ppl ratio `1.00000` (gate: `top-1 >= 0.999`, `mean KL <= 1e-4`).
+  - **Production default: `Weights::Stored` (BF16 Conformer, float32 attention/norms/`embed_audio`):**
+    - Measured under default MLX (never setting `MLX_ENABLE_TF32=0` in library code; timings
+      are upper bounds because a live visualization app was drawing on the GPU):
+      - `bf16_stored`: load `31.2 ms`, 30 s (`max_480000`) `32.5 ms`, peak `1,040.5 MiB`,
+        speech cosine `0.99968` (`andrew_keen`) / `0.99752` (`jim_stolze`), 18-clip worst
+        cosine `0.79198` (`silence_zero`).
+      - `f32_default_tf32`: load `37.2 ms`, 30 s `37.9 ms`, peak `1,870.3 MiB` (+830 MiB),
+        speech cosine `0.99998` / `0.99998`, 18-clip worst cosine `0.99948` (`quiet_tone`).
+    - **Direct isolation of BF16 vs float32 encoder through the same 4-bit QAT decoder (272
+      post-prompt positions):** top-1 agreement **`0.9926`** (270/272), mean KL **`0.000245`**
+      (against a pre-measurement mark of `<= 0.01`), worst case `quiet_tone = 0.000455` and
+      `silence_zero = 0.000397` (against `<= 0.03` per case), and character-identical greedy
+      transcripts on both speech clips and all 14 no-speech probes. Because BF16 meets every
+      mark with 40×–66× margin while saving 830 MiB peak RAM (relevant to the future iPhone
+      port), `Weights::Stored` is the default.
+    - **4-bit QAT decoder against the float32 reference (272 post-prompt positions):** top-1
+      `0.9265`, mean KL `0.11885` (per-case worst `mixed_image_audio = 0.17665`), ppl ratio
+      `0.4035`. The regression limits (`top-1 >= 0.90`, `mean KL <= 0.14`, per case `<= 0.22`)
+      measure the 4-bit QAT decoder's distance from float32, not the encoder's accuracy.
+    - **Causality and prefix reuse (E2B QAT):** varying only the final projected audio
+      embedding gives `early_diff = 0.0` and `late_diff = 12.94` (`len_801`) / `5.33`
+      (`max_480000`, straddling the 512 sliding window); two-turn same clip reuses past
+      `<audio|>` (`keep = 158 > 157`, `KL = 0.000087`); same-length different clip reuses 0
+      audio rows (`keep = 5`, `KL = 0.000000`); `A -> B` late edit reuses invariant earlier
+      chunks (`common = 151/152`, `keep = 156`, `KL = 0.000283`).
+  - **Greedy speech transcriptions and no-speech invented-speech rates (E2B vs 12B):**
+    - Speech WERs against the two **unverified transcripts** (gated on delta vs float32
+      reference `<= 0.10`): `andrew_keen` WER vs float32 `0.0625` (unverified `0.1176` QAT /
+      `0.1765` f32; identical between BF16 and float32 encoders, so the 1-word delta is from
+      the 4-bit QAT decoder), `jim_stolze` WER vs float32 `0.0000` (unverified `0.1538`).
+    - Across the 7 non-speech clips (`silence_zero`, `quiet_tone`, `chord_c_major`,
+      `noise_pink`, `drums_groove`, `ambient_pad`, `chirp_sweep`) × 2 fixed prompts:
+      - **E2B float32 (`transformers`):** `0/7` invented speech on `no_speech_allowed` (7/7
+        `"No speech."`) and `0/7` on `plain_transcribe` (5/7 refusal, 2/7 `""`).
+      - **E2B QAT MLX (BF16 and float32 encoders, gated by an explicit accepted-answer list):**
+        `0/7` on `no_speech_allowed` (7/7 `"No speech."`) and `0/7` on `plain_transcribe` (7/7
+        `"I'm sorry, I cannot transcribe the audio."`).
+      - **12B 8-bit MLX (same 7 clips and prompts):** with the plain `"Transcribe this audio."`
+        prompt, **invented text on `7/7` clips**; with the prompt allowing `"No speech."`,
+        invented no speech (`0/7` invented transcripts, `5/7` exact `"No speech."`), but
+        **`2/7` answers (`silence_zero`, `quiet_tone`) were off topic** (explaining or
+        translating the prompt's phrase `"No speech."`).
+    Measured at the commit adding this entry (`git log -S 'Gemma 4 E2B audio on MLX: log-mel' -- docs/decisions.md`)
+    on the M5 Max Mac: `provable run tests.barz-gen.gemma4_e2b_mel_reference`,
+    `provable run tests.barz-gen.gemma4_e2b_audio`, `provable run tests-gpu.barz-gen.gemma4_e2b_audio`,
+    `BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA=... BARZ_GEMMA4_12B_MLX_8BIT=... cargo nextest run --release -p barz-gen --test gemma4_e2b_audio --run-ignored only -E 'test(gemma4_12b_no_speech_probe_gpu)' --no-capture`,
+    and `python3 nix/testdata/check_gemma4_e2b_audio_f64.py <gemma-4-e2b-it> <gemma4-e2b-audio-reference>`.
 
 ## Qwen4
 

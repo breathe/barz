@@ -445,9 +445,17 @@ pub fn read_wav_file(path: &Path) -> Result<Vec<f32>, Error> {
     read_wav(&bytes).map_err(|e| Error(format!("{}: {}", path.display(), e.0)))
 }
 
-/// Turns framed Gemma 4 audio into causal soft-token embeddings of the decoder's width.
+/// Turns Gemma 4 audio into causal soft-token embeddings of the decoder's width.
 pub trait AudioEncoder {
+    /// Embeds 640-sample framed audio (12B unified).
     fn embed(&mut self, frames: &Frames) -> crate::causal_lm::Result<Vec<Arc<[f32]>>>;
+
+    /// Embeds raw 16 kHz mono `f32` samples directly using this encoder's native front end
+    /// (640-sample framing on 12B unified, log-mel + Conformer on E2B).
+    fn embed_samples(&mut self, samples: &[f32]) -> crate::causal_lm::Result<Vec<Arc<[f32]>>> {
+        let frames = frame(samples).map_err(|e| crate::causal_lm::Error::Invalid(e.to_string()))?;
+        self.embed(&frames)
+    }
 }
 
 #[cfg(test)]
