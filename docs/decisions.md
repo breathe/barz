@@ -3112,6 +3112,27 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   done
   ```
 
+## Model and fixture provenance
+
+- **2026-12-27 — Check each new reference before adopting it.** Two sizes in a
+  family can have different terms, as with Depth Anything V2. Choose permissively
+  licensed code and checkpoints before development. Use the upstream reference
+  to generate comparison data for independently written inference.
+  Record the source, immutable revision or content hash, licence, credits and
+  redistribution conditions beside the existing pin or fixture generator.
+  For derived data identify the inputs and transformation, including which model
+  produced predictions. For synthetic fixtures keep the generator and seed when
+  applicable. Keep material with unresolved provenance or permissions out of
+  the repository, builds, caches and measurements used to justify decisions.
+  A user may request a local trial on their own files. Keep those files and
+  results out of Git and label the trial as local and exploratory.
+
+  Existing integrations retain their own terms and notices. DINOv3 ViT-S/16
+  uses Meta’s gated licence and is available only through packages, never
+  through `provable.builds`. LiftFeat’s pinned README states Apache-2.0 but
+  that revision has no LICENSE file. Neither sets a precedent. Another size
+  such as DINOv3 ViT-B/16 counts as a new checkpoint.
+
 ## Open questions
 
 Undecided; each becomes a design change (and a status entry while unbuilt) once decided, or

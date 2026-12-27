@@ -48,6 +48,10 @@
   in each checkout: `git config core.hooksPath .githooks`.
 - On macOS, Claude Code's sandbox blocks Metal: the GPU tests (`*gpu*`) crash inside it
   with SIGSEGV. Run `provable prove` outside the sandbox when those must run.
+- Before adding a model or evaluation fixture, follow the
+  [provenance decision](docs/decisions.md#model-and-fixture-provenance).
+  Check the exact checkpoint and reference code separately. Keep provenance
+  beside the pin or generator so reviewers can verify the inputs.
 - ML models are never compressed in the binary cache: weights (safetensors, `.litertlm`
   bundles, `.tflite` with weights) barely compress, and xz, Nix's default, spends tens of
   minutes on each push and again on each fetch. Every model `provable.builds` pushes is

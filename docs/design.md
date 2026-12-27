@@ -28,6 +28,11 @@ frameworks. barz stays the smallest layer that runs the models it supports well.
   bundle's cache type and length, stop tokens, sampler defaults and the context come from
   the model's files. What barz does not implement it refuses at load, in words, rather than
   guess.
+- **Know where the evidence came from.** New checkpoints, including new sizes of
+  existing families, use
+  permissively licensed weights and reference implementations. Implement inference
+  independently and check it against the reference. Pin each source and record the
+  terms for the exact weights, code and evaluation inputs separately.
 - **Reproduce the reference, do not approximate it.** Where a family's behaviour is
   specified by another implementation (transformers' image processing, a chat template, a
   tokenizer), barz reproduces it exactly and checks it against that implementation.
