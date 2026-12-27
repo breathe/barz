@@ -631,7 +631,7 @@ fn gemma4_12b_audio_8bit_on_the_gpu_matches_reference_and_causal_prefix_invarian
         },
     )
     .unwrap();
-    let (post_all, _) = run_decoder_suite(&data, &mut audio_enc, &mut vision, &mut lm);
+    let (post_all, per_case) = run_decoder_suite(&data, &mut audio_enc, &mut vision, &mut lm);
     eprintln!(
         "8-bit audio post-prompt ({} pos): top-1 {:.4}, mean KL {:.5}, max KL {:.5}, ppl_ratio {:.4}",
         post_all.positions,
@@ -641,15 +641,22 @@ fn gemma4_12b_audio_8bit_on_the_gpu_matches_reference_and_causal_prefix_invarian
         post_all.ppl_ratio()
     );
     assert!(
-        post_all.top1() >= 0.90,
-        "post-prompt top-1 {:.4} < 0.90",
+        post_all.top1() >= 0.97,
+        "post-prompt top-1 {:.4} < 0.97",
         post_all.top1()
     );
     assert!(
-        post_all.mean_kl() <= 0.08,
-        "post-prompt mean KL {:.5} > 0.08",
+        post_all.mean_kl() <= 0.01,
+        "post-prompt mean KL {:.5} > 0.01",
         post_all.mean_kl()
     );
+    for (name, m) in &per_case {
+        assert!(
+            m.mean_kl() <= 0.02,
+            "case {name}: post-prompt mean KL {:.5} > 0.02",
+            m.mean_kl()
+        );
+    }
     assert!(
         (0.95..=1.05).contains(&post_all.ppl_ratio()),
         "post-prompt ppl_ratio {:.4} outside [0.95, 1.05]",
@@ -932,4 +939,131 @@ fn gemma4_12b_audio_float32_on_the_gpu_matches_reference() {
         "float32 mean KL {:.6} > 1e-4",
         post_all.mean_kl()
     );
+
+    // Greedy transcription and chord probe on our own float32 MLX path: expected identical
+    // to transformers' float32 greedy output.
+    let mut f32_chord_ids: Vec<u32> = Vec::new();
+    let mut f32_chord_steps: Vec<Vec<(u32, f64)>> = Vec::new();
+    for g in &data.greedy {
+        let clip = clip_by_name(&data, &g.clip);
+        let rows = embed_clip(&mut audio_enc, clip);
+        let mut prompt_inputs = Vec::with_capacity(g.prompt_ids.len());
+        let mut row_idx = 0usize;
+        for &tid in &g.prompt_ids {
+            if tid == AUDIO {
+                prompt_inputs.push(Input::CausalEmbedding(rows[row_idx].clone()));
+                row_idx += 1;
+            } else {
+                prompt_inputs.push(Input::Token(tid));
+            }
+        }
+        assert_eq!(row_idx, rows.len());
+        lm.truncate(0).unwrap();
+        lm.prefill_inputs(&prompt_inputs[..prompt_inputs.len() - 1]).unwrap();
+        let mut cur_input = prompt_inputs[prompt_inputs.len() - 1].clone();
+        let mut out_ids = Vec::new();
+        for _ in 0..96 {
+            let logits = lm.decode_input(&cur_input).unwrap();
+            let top3 = top_k_probs(logits, 3);
+            let next_id = top3[0].0;
+            if g.clip == "chord_c_major" {
+                f32_chord_steps.push(top3);
+            }
+            out_ids.push(next_id);
+            if STOP.contains(&next_id) {
+                break;
+            }
+            cur_input = Input::Token(next_id);
+        }
+        let content_ids: Vec<u32> = out_ids.iter().copied().filter(|t| !STOP.contains(t)).collect();
+        let decoded = tokenizer.decode(&content_ids).unwrap().trim().to_string();
+        eprintln!(
+            "float32 MLX greedy {:>13}: exact_match_hf={}\n  hf : {:?}\n  mlx: {:?}",
+            g.clip,
+            decoded == g.decoded,
+            g.decoded,
+            decoded
+        );
+        assert_eq!(
+            decoded, g.decoded,
+            "float32 MLX greedy output on {} differed from transformers float32",
+            g.clip
+        );
+        if g.clip == "chord_c_major" {
+            f32_chord_ids = out_ids;
+        }
+    }
+
+    // If BARZ_GEMMA4_12B_MLX_8BIT is also present, compare 8-bit MLX step-by-step on
+    // `chord_c_major` and report top-3 token probabilities at the first divergence.
+    if let Ok(q8_dir) = std::env::var(MODEL_8BIT) {
+        drop(lm);
+        let q8_dir = PathBuf::from(q8_dir);
+        let mut q8_lm = Gemma4Mlx::load(
+            &q8_dir,
+            Options {
+                device: Device::Gpu,
+                weights: Weights::Stored,
+                max_positions: 2048,
+            },
+        )
+        .unwrap();
+        let g = data.greedy.iter().find(|g| g.clip == "chord_c_major").unwrap();
+        let clip = clip_by_name(&data, "chord_c_major");
+        let rows = embed_clip(&mut audio_enc, clip);
+        let mut prompt_inputs = Vec::with_capacity(g.prompt_ids.len());
+        let mut row_idx = 0usize;
+        for &tid in &g.prompt_ids {
+            if tid == AUDIO {
+                prompt_inputs.push(Input::CausalEmbedding(rows[row_idx].clone()));
+                row_idx += 1;
+            } else {
+                prompt_inputs.push(Input::Token(tid));
+            }
+        }
+        q8_lm.prefill_inputs(&prompt_inputs[..prompt_inputs.len() - 1]).unwrap();
+        let mut cur_input = prompt_inputs[prompt_inputs.len() - 1].clone();
+        for (step, (&f32_tok, f32_top3)) in f32_chord_ids.iter().zip(&f32_chord_steps).enumerate() {
+            let logits = q8_lm.decode_input(&cur_input).unwrap();
+            let q8_top3 = top_k_probs(logits, 3);
+            let q8_tok = q8_top3[0].0;
+            if q8_tok != f32_tok {
+                let fmt = |v: &[(u32, f64)]| -> String {
+                    v.iter()
+                        .map(|&(id, p)| {
+                            let piece = tokenizer.decode(&[id]).unwrap_or_else(|_| format!("#{id}"));
+                            format!("{piece:?} ({id}, p={p:.4})")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let prefix = tokenizer.decode(&f32_chord_ids[..step]).unwrap_or_default();
+                eprintln!(
+                    "chord_c_major first divergence at gen step {step} after prefix {prefix:?}:\n  f32 top-3: {}\n  q8  top-3: {}",
+                    fmt(f32_top3),
+                    fmt(&q8_top3)
+                );
+                break;
+            }
+            cur_input = Input::Token(q8_tok);
+        }
+    }
+}
+
+fn top_k_probs(logits: &[f32], k: usize) -> Vec<(u32, f64)> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    let lse = max + logits.iter().map(|&x| (x as f64 - max).exp()).sum::<f64>().ln();
+    let mut best: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+    for (id, &val) in logits.iter().enumerate() {
+        if best.len() < k || val > best.last().unwrap().1 {
+            best.push((id as u32, val));
+            best.sort_by(|a, b| b.1.total_cmp(&a.1));
+            if best.len() > k {
+                best.pop();
+            }
+        }
+    }
+    best.into_iter()
+        .map(|(id, val)| (id, (val as f64 - lse).exp()))
+        .collect()
 }

@@ -284,7 +284,10 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     - **8-bit MLX (gate, 19.3 s):** top-1 **`0.9963`** (271/272), mean KL **`0.00254`**,
       max KL `0.14153`, ppl ratio `0.9861` (`andrew_keen` 1.0000/0.00457, `jim_stolze`
       1.0000/0.00150, `silence_zero` 1.0000/0.00069, `quiet_tone` 1.0000/0.00197,
-      `straddle_1024` 0.9859/0.00400, `mixed_image_audio` 1.0000/0.00134).
+      `straddle_1024` 0.9859/0.00400, `mixed_image_audio` 1.0000/0.00134). Gate assertions
+      were tightened after this measurement from the preregistered `top-1 >= 0.90, mean KL <=
+      0.08` to `top-1 >= 0.97, mean KL <= 0.01` (and `mean KL <= 0.02` per case) so a
+      large regression cannot pass undetected.
     - **Causal & prefix invariants (8-bit):** on `mixed_image_audio`, mutating the last audio
       row inside the same prefill call gave `backward KL = 0.00000000` at an earlier audio
       position and `forward KL = 0.00363` at `<audio|>`, splitting inside audio gave
@@ -304,14 +307,20 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
         30th, 1973, and I've been organizing TEDx events since 2009."`; WER `0.1154` against
         the unverified agent transcript).
     - **Synthesised C-major triad probe (`chord_c_major`, 2 s C4+E4+G4, verbatim):**
-      - float32 `transformers`: `"The audio clip features a high-pitched, rhythmic, and
-        slightly distorted electronic sound, similar to a synthesizer or a digital beep."`
+      - float32 `transformers` and float32 MLX (`MLX_ENABLE_TF32=0`, exact match on all three
+        greedy clips): `"The audio clip features a high-pitched, rhythmic, and slightly
+        distorted electronic sound, similar to a synthesizer or a digital beep."`
       - 8-bit MLX: `"The audio clip features a person speaking in a calm, clear voice, with a
         slight background hum."`
+      - Cause of divergence: not a barz bug (float32 MLX matches `transformers` identically);
+        at generation step 5 after `"The audio clip features a"`, float32 itself is in a flat
+        near-tie with speech tokens already #2/#3 (`" high"` `p=0.0739`, `" person"` `0.0564`,
+        `" male"` `0.0559`), and 8-bit shifts them by ~`0.01` (`" person"` `0.0675`, `" man"`
+        `0.0669`, `" high"` `0.0658`).
       - Plain reading: float32 heard a synthetic electronic sound and did not identify a
-        chord; 8-bit hallucinated speech over the pure sine triad. This is one synthetic
-        clip, so it is not evidence either way about real music; barz makes no claims about
-        music understanding.
+        chord; 8-bit tipped a flat tie into invented speech. This is one synthetic clip, so it
+        is not evidence either way about real music; barz makes no claims about music
+        understanding.
     Measured at the commit adding this measurement (`git log -S 'Projection runs on CPU in IEEE float32' -- docs/decisions.md`)
     on the M5 Max Mac: `provable prove tests-gpu.barz-gen.gemma4_12b_audio
     tests-gpu.barz-agent.gemma4_12b_mlx_agent` and `BARZ_GPU_REQUIRED=1 BARZ_DATA_REQUIRED=1
