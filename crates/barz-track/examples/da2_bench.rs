@@ -1,4 +1,4 @@
-//! Measure the complete synchronous DA2 path on the public reference's 630×350 frame.
+//! Measure the complete synchronous DA2 path at two source resolutions with a 630×350 grid.
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 fn main() {
     use barz_mlx::{Device, dtype, peak_memory, reset_peak_memory};
@@ -22,38 +22,77 @@ fn main() {
         .take(360)
         .flat_map(|row| row[..640 * 3].iter().copied())
         .collect();
-    let rgb = Rgb8 {
+    let full = Rgb8 {
+        width: 1920,
+        height: 1080,
+        pixels: &pixels,
+    };
+    let small = Rgb8 {
         width: 640,
         height: 360,
         pixels: &crop,
     };
-    reset_peak_memory();
-    let start = Instant::now();
-    let m = Da2::load(&model, Device::Gpu, dt).unwrap();
-    let load = start.elapsed().as_secs_f64() * 1000.;
-    let start = Instant::now();
-    let first = m.predict(rgb).unwrap();
-    let cold = start.elapsed().as_secs_f64() * 1000.;
-    let mut times = Vec::new();
-    let mut drift = 0f32;
-    for i in 0..44 {
-        let start = Instant::now();
-        let output = m.predict(rgb).unwrap();
-        let elapsed = start.elapsed().as_secs_f64() * 1000.;
-        if i >= 4 {
-            times.push(elapsed);
-        }
-        for (a, b) in first.inverse_depth.iter().zip(output.inverse_depth) {
-            drift = drift.max((a - b).abs());
-        }
+    // Compare the two PyTorch profiles after identical output resizing. This isolates
+    // the profile choice from both MLX precision and output resolution.
+    let read = |name: &str| {
+        let bytes = std::fs::read(fixtures.join("large").join(name)).unwrap();
+        assert_eq!(bytes.len(), 1920 * 1080 * 4);
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| f32::from_le_bytes(*v) as f64)
+            .collect::<Vec<_>>()
+    };
+    let official = read("official");
+    let fitted = read("predict");
+    let avg = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let (a, b) = (avg(&official), avg(&fitted));
+    let (mut xy, mut xx, mut yy, mut mae) = (0., 0., 0., 0.);
+    for (&x, &y) in official.iter().zip(&fitted) {
+        xy += (x - a) * (y - b);
+        xx += (x - a).powi(2);
+        yy += (y - b).powi(2);
+        mae += (x - y).abs();
     }
-    times.sort_by(f64::total_cmp);
+    let range = official.iter().copied().fold(f64::NEG_INFINITY, f64::max)
+        - official.iter().copied().fold(f64::INFINITY, f64::min);
     println!(
-        "{precision} load {load:.2} ms first {cold:.2} ms p50 {:.2} ms p95 {:.2} ms MLX peak {:.1} MiB max repeat delta {drift:e}",
-        (times[19] + times[20]) / 2.,
-        times[37],
-        peak_memory() as f64 / 1048576.
+        "profile comparison: correlation {:.6}, raw MAE {:.4}% of official range",
+        xy / (xx * yy).sqrt(),
+        100. * mae / (range * official.len() as f64)
     );
+    for rgb in [small, full] {
+        reset_peak_memory();
+        let start = Instant::now();
+        let m = Da2::load(&model, Device::Gpu, dt).unwrap();
+        let load = start.elapsed().as_secs_f64() * 1000.;
+        let start = Instant::now();
+        let first = m.predict(rgb).unwrap();
+        let cold = start.elapsed().as_secs_f64() * 1000.;
+        let mut times = Vec::new();
+        let mut drift = 0f32;
+        for i in 0..44 {
+            let start = Instant::now();
+            let output = m.predict(rgb).unwrap();
+            let elapsed = start.elapsed().as_secs_f64() * 1000.;
+            if i >= 4 {
+                times.push(elapsed);
+            }
+            for (a, b) in first.inverse_depth.iter().zip(output.inverse_depth) {
+                drift = drift.max((a - b).abs());
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{}x{} {precision} load {load:.2} ms first {cold:.2} ms p50 {:.2} ms p95 {:.2} ms MLX peak {:.1} MiB max repeat delta {drift:e}",
+            rgb.width,
+            rgb.height,
+            (times[19] + times[20]) / 2.,
+            times[37],
+            peak_memory() as f64 / 1048576.
+        );
+    }
 }
 #[cfg(not(all(feature = "mlx", target_os = "macos")))]
 fn main() {
