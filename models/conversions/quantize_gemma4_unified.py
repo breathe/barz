@@ -11,7 +11,8 @@ Reads Google's published `model.safetensors` from SOURCE and writes a single sel
 - All decoder norms and `layer_scalar` stay bfloat16 under `language_model.model.<name>`.
 - All 10 vision embedder & projection tensors (`model.vision_embedder.*`, `model.embed_vision.*`)
   stay bfloat16 under their original published names.
-- Audio weights (`model.embed_audio.*`) are omitted.
+- The audio projection tensor (`model.embed_audio.embedding_projection.weight`, `[3840, 640]`,
+  4.9 MB) stays bfloat16 under its original published name.
 """
 
 import json
@@ -30,6 +31,7 @@ group_size = int(sys.argv[4])
 LM_PREFIX = "model.language_model."
 OUT_LM_PREFIX = "language_model.model."
 VISION_PREFIXES = ("model.vision_embedder.", "model.embed_vision.")
+AUDIO_PREFIX = "model.embed_audio."
 QUANT_SUFFIXES = (
     "embed_tokens.weight",
     ".self_attn.q_proj.weight",
@@ -45,9 +47,12 @@ src = mx.load(str(source_dir / "model.safetensors"))
 out = {}
 quantized_count = 0
 vision_count = 0
+audio_count = 0
 
 for name in sorted(src):
-    if name.startswith("model.embed_audio."):
+    if name.startswith(AUDIO_PREFIX):
+        out[name] = src[name]
+        audio_count += 1
         continue
     if name.startswith(VISION_PREFIXES):
         out[name] = src[name]
@@ -72,6 +77,7 @@ for name in sorted(src):
 
 assert quantized_count > 0, "no decoder matrices quantized"
 assert vision_count == 10, f"expected 10 vision tensors, got {vision_count}"
+assert audio_count == 1, f"expected 1 audio tensor, got {audio_count}"
 
 out_dir.mkdir(parents=True, exist_ok=True)
 for fname in (
@@ -90,6 +96,6 @@ config["quantization"] = {"group_size": group_size, "bits": bits}
 json.dump(config, open(out_dir / "config.json", "w", encoding="utf-8"), indent=2)
 print(
     f"quantized {quantized_count} decoder matrices ({bits}-bit, group_size={group_size}), "
-    f"kept {vision_count} vision tensors in bfloat16",
+    f"kept {vision_count} vision and {audio_count} audio tensors in bfloat16",
     flush=True,
 )

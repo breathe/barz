@@ -243,6 +243,11 @@
                 qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
                 gemma-4-12b-it-hf = self.packages.${system pkgs}.gemma-4-12b-it-hf;
               };
+          # Gemma 4 12B (`gemma4_unified`) audio projection outputs, causal-audio decoder
+          # distributions (including 1,024 straddle and mixed image+audio), and float32
+          # greedy transcriptions over CC0 speech clips.
+          BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA =
+            self.packages.${system pkgs}.gemma4-12b-audio-reference;
           # Qwen4-35B-A3B as Alibaba publishes it (114 GB), read by barz on MLX, and
           # transformers' distributions on it in float32 over the reference texts, with the
           # residual streams after each layer for the first text's first tokens.
@@ -542,6 +547,7 @@
           "BARZ_GEMMA4_12B_MLX_8BIT"
           "BARZ_GEMMA4_12B_REFERENCE_TESTDATA"
           "BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA"
+          "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
           # 29 GB, and a model no phone runs.
           "BARZ_QWEN4_BUNDLE"
         ];
@@ -576,10 +582,18 @@
               };
             };
           # Gemma 4 12B (`gemma4_unified`) quantized to 8 bits (groups of 64) for barz on MLX,
-          # keeping the 10 vision embedder/projection tensors in bfloat16 and omitting audio.
+          # keeping the 10 vision embedder/projection tensors and the 1 audio projection
+          # tensor (`model.embed_audio.embedding_projection.weight`, 4.9 MB) in bfloat16.
           gemma-4-12b-it-mlx-8bit = pkgs.callPackage ./models/conversions/gemma-4-12b-it-mlx.nix {
             name = "gemma-4-12b-it-mlx-8bit";
             source = pkgs.callPackage ./models/sources/gemma-4-12b-it.nix { };
+          };
+          # Gemma 4 12B (`gemma4_unified`) audio test clips (CC0 speech + synthetic boundaries)
+          # and float32 transformers 5.27.1 audio reference.
+          gemma4-12b-audio-clips = pkgs.callPackage ./nix/testdata/gemma4-12b-audio-clips.nix { };
+          gemma4-12b-audio-reference = pkgs.callPackage ./nix/testdata/gemma4-12b-audio-reference.nix {
+            qwen4-transformers = pkgs.callPackage ./nix/testdata/qwen4-transformers.nix { };
+            gemma-4-12b-it-hf = self.packages.${system pkgs}.gemma-4-12b-it-hf;
           };
           # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
           # (scripts/ios). A stable toolchain from fenix, pinned by the lock.

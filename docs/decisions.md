@@ -236,6 +236,36 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 - **2026-12-17 — Image preprocessing is byte-exact with transformers, in Rust, from RGB8.**
   It matches on all 18 cases, so a difference downstream is the model's.
   Measured at `9bcc6d5` on the M5 Mac: `provable run tests.barz-gen.gemma4_vision_reference`.
+- **2026-12-26 — Gemma 4 audio input: adopted, starting with 12B on MLX, files only up to
+  30 s.** Audio was previously listed as a non-goal in the open questions; the user asked
+  for audio understanding across barz's Gemma 4 models.
+  - **12B on MLX first, then E2B on MLX, then LiteRT / iPhone:** Google's published Gemma 4
+    12B (`gemma4_unified`) is encoder-free for audio — raw 16 kHz mono waveforms are framed
+    into 640-sample (40 ms) chunks, right-zero-padded to a multiple of 640, and projected by
+    a single BF16 tensor (`model.embed_audio.embedding_projection.weight`, `[3840, 640]`,
+    4.9 MB) through `RMSNorm(eps=1e-6, with_scale=False) -> Linear`, run in float32 in every
+    build so one relative tolerance covers float32 and quantized runs. Starting there settles
+    the audio tokens (`<|audio>` 256000, `<|audio|>` 258881, `<audio|>` 258883 — named
+    `eoa_token_index` in `config.json`), chat template, explicit causal `Input` variant,
+    session prefix reuse, WAV reader, and float32 reference harness before adding E2B's
+    12-layer causal chunked Conformer + 128-bin mel front end and LiteRT / iPhone memory
+    measurements.
+  - **Files only, 16 kHz mono, up to 30 s:** The library takes 16 kHz mono `f32` samples
+    (`1..=480,000`, refusing empty, longer, or non-finite input); WAV reading sits beside it,
+    accepting 16-bit PCM (scaled by `1/32768`) and 32-bit float and refusing other rates,
+    channel counts, and formats without resampling. Live microphone capture stays out of
+    scope for this step.
+  - **Audio attends causally, not bidirectionally:** In `transformers 5.27.1`
+    (`modeling_gemma4_unified.py:908-917`, `get_block_sequence_ids_for_mask`), bidirectional
+    blocks are built only for vision (`mm_token_type_ids == 1 | 2`), while audio positions
+    receive `-1` (standard causal attention). Vision spans therefore stay atomic and
+    bidirectional while audio uses a separate causal embedding input so mixed image+audio
+    prompts and prefix reuse keep each modality's exact attention semantics.
+  - **Conversion and reference:** `models/conversions/quantize_gemma4_unified.py` now keeps
+    `model.embed_audio.embedding_projection.weight` unquantized in BF16 alongside the 10
+    vision tensors. No claims are made about music understanding until measured; the
+    reference includes two CC0 1.0 Wikimedia Commons speech clips plus one synthesised
+    C-major triad probe.
 
 ## Qwen4
 

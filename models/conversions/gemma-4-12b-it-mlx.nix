@@ -1,8 +1,9 @@
 # Gemma 4 12B (`gemma4_unified`) quantized for barz on MLX in a pure offline build: every
 # decoder matrix affine-quantized by MLX (`mx.quantize`) to `bits` bits in groups of
 # `groupSize` (default 8 bits, groups of 64), norms and `layer_scalar` kept in bfloat16,
-# the 10 vision embedder/projection tensors kept in bfloat16 under their published names,
-# and audio tensors omitted.
+# the 10 vision embedder/projection tensors and the 1 audio projection tensor
+# (`model.embed_audio.embedding_projection.weight`, 4.9 MB) kept in bfloat16 under their
+# published names.
 #
 # nixpkgs' MLX runs on CPU here, which affine quantization does not need a GPU for.
 {
