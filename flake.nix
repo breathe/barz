@@ -971,40 +971,27 @@
 
       # The gate is the Mac's. It asks max-framework for x86_64-linux's part, and takes the
       # passes that machine signed from the binary cache. No aarch64-linux machine checks barz.
-      provable.targets.main =
-        let
-          everywhere = [
-            "fmt"
-            "clippy"
-            "compile"
-            "tests"
-            "tests-gpu"
-            "android-build"
-            "barz-dev"
-          ];
-        in
-        {
-          checks.aarch64-darwin = everywhere ++ [
-            "ios-build"
-            "ios-sim-tests"
-            "xcode-version"
-          ];
-          checks.x86_64-linux = everywhere;
-          channelAuthority = "this-machine";
-          channelCosigner = "this-machine-pq";
-          channelKeys = import ./nix/channel-keys.nix;
-          # Where the gate asks for x86_64-linux's part, and max-framework looks.
-          channelRemote = "origin";
-          passAuthority = "this-machine-pq";
-          passKeys = import ./nix/pass-keys.nix;
-          # Seconds. x86_64-linux with nothing to reuse has taken 37 to 66 minutes, and
-          # max-framework proves for other repositories at the same time.
-          wait = 7200;
-          # An admitted commit is pushed here by the gate, never forced.
-          land = {
-            remote = "origin";
-            branch = "main";
-          };
+      provable.targets.main = {
+        # Every check of these systems, but those declared with `on` (named, or scheduled).
+        systems = [
+          "aarch64-darwin"
+          "x86_64-linux"
+        ];
+        channelAuthority = "this-machine";
+        channelCosigner = "this-machine-pq";
+        channelKeys = import ./nix/channel-keys.nix;
+        # Where the gate asks for x86_64-linux's part, and max-framework looks.
+        channelRemote = "origin";
+        passAuthority = "this-machine-pq";
+        passKeys = import ./nix/pass-keys.nix;
+        # Seconds. x86_64-linux with nothing to reuse has taken 37 to 66 minutes, and
+        # max-framework proves for other repositories at the same time.
+        wait = 7200;
+        # An admitted commit is pushed here by the gate, never forced.
+        land = {
+          remote = "origin";
+          branch = "main";
         };
+      };
     };
 }
