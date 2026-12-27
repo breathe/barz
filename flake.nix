@@ -802,15 +802,13 @@
           xcode-version = provable.lib.check {
             host = true;
             command = [
-              "/bin/bash"
-              "scripts/ios/xcode-version.sh"
+              "${barzDev pkgs}/bin/barz-dev"
+              "ios"
+              "xcode-version"
             ];
             inputs = nixpkgs.lib.fileset.toSource {
               root = ./.;
-              fileset = nixpkgs.lib.fileset.unions [
-                ./scripts/ios/xcode-version.sh
-                ./scripts/ios/xcode-version.txt
-              ];
+              fileset = ./scripts/ios/xcode-version.txt;
             };
             generates = "GENERATED";
             always = true;

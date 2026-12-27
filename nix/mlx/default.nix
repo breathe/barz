@@ -73,6 +73,8 @@ let
       touch "$out/metal_$name"
     done
   '';
+  # Keep ./xcrun.sh separate until the next MLX bump: inlining it here changes
+  # `packages.mlx`'s derivation hash (which is rooted in `provable.builds`).
   xcrun = writeShellScriptBin "xcrun" ''
     export BARZ_METAL_VERSION=${metalVersion}
     export BARZ_METAL_HEADERS=${metalHeaders}

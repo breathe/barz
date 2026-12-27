@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const USAGE: &str = "\
 usage: barz-dev <command> ...
   regen flatc|litert|mlx   regenerate checked-in FlatBuffers / bindgen Rust bindings
-  ios provision            register org.barz.tests and development profile for ~/.barz/team";
+  ios provision            register org.barz.tests and development profile for ~/.barz/team
+  ios xcode-version        write host Xcode and iOS SDK versions to $GENERATED";
 
 type Result<T> = std::result::Result<T, (u8, String)>;
 fn err(msg: impl Into<String>) -> (u8, String) {
@@ -265,8 +266,25 @@ fn run_bindgen(
 fn ios(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("provision") => ios_provision(),
-        _ => Err(usage("usage: barz-dev ios provision")),
+        Some("xcode-version") => ios_xcode_version(),
+        _ => Err(usage("usage: barz-dev ios provision|xcode-version")),
     }
+}
+
+fn ios_xcode_version() -> Result<()> {
+    let generated = env::var_os("GENERATED").ok_or_else(|| err("GENERATED is not set"))?;
+    let mut out = capture(clean_cmd("/usr/bin/xcodebuild")?.arg("-version"))?;
+    out.push('\n');
+    for sdk in ["iphoneos", "iphonesimulator"] {
+        let ver = capture(clean_cmd("/usr/bin/xcrun")?.args(["--sdk", sdk, "--show-sdk-version"]))?;
+        let build = capture(clean_cmd("/usr/bin/xcrun")?.args(["--sdk", sdk, "--show-sdk-build-version"]))?;
+        out.push_str(&format!("{sdk} {ver} {build}\n"));
+    }
+    let to = PathBuf::from(generated).join("scripts/ios/xcode-version.txt");
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent).map_err(|e| err(format!("mkdir {}: {e}", parent.display())))?;
+    }
+    fs::write(&to, out).map_err(|e| err(format!("write {}: {e}", to.display())))
 }
 
 fn ios_provision() -> Result<()> {
