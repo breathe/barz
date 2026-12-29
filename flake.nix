@@ -695,33 +695,199 @@
       # The GPU tests (every test named `*gpu*`) are a family of their own, `tests-gpu`, the
       # only checks given the machine's GPU: on Linux a confined check's /dev otherwise holds
       # no render device, and Vulkan finds only a software one, too small for Gemma 4.
+      # On macOS, the three whole-model Qwen4 float32 tests are split into `tests-float32`
+      # (`on.every` weekly, outside the `main` gate; docs/decisions.md), with `float32-split`
+      # checking the partition in the gate so a misspelt or renamed test fails immediately.
       provable.checks = forSystems (
         pkgs:
         let
+          isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+          # What the tests read from the tree when they run: only what nextest needs. They
+          # take their data from the store, by the BARZ_* variables each is given (`members`),
+          # or embed it when compiled; so an edit that leaves a test's binary as it was
+          # runs it again for nothing, and a test that reads more fails here.
+          testData = nixpkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = nixpkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./.config/nextest.toml
+            ];
+          };
+          # Exact `(binary, test)` pairs moved from `tests-gpu` to `tests-float32` on macOS.
+          # Nextest filters in `apart` run against single-binary metadata inside
+          # `provable.lib.cargo`, where `binary_id(...)` errors on every other binary, so the
+          # filter matches by exact unique `test(=...)` name and `float32-split` verifies both
+          # `binary_id` and `test` across the compiled workspace.
+          float32Tests = [
+            {
+              binary = "barz-gen::qwen4_long";
+              test = "a_long_conversation_in_float32_on_the_gpu_follows_the_reference";
+            }
+            {
+              binary = "barz-gen::qwen4_mlx";
+              test = "qwen4_next_token_distributions_in_float32_on_the_gpu_are_the_references";
+            }
+            {
+              binary = "barz-gen::qwen4_mlx_vision";
+              test = "distributions_with_images_in_float32_on_the_gpu_are_the_references";
+            }
+          ];
+          float32Filter = pkgs.lib.concatMapStringsSep " | " (t: "test(=${t.test})") float32Tests;
+          gpuFilter = if isDarwin then "test(/gpu/) & not (${float32Filter})" else "test(/gpu/)";
+          defaultFilter =
+            if isDarwin then "not ((${float32Filter}) | (${gpuFilter}))" else "not ((test(/gpu/)))";
           checks = provable.lib.cargo {
             inherit pkgs;
             src = cargoSrc;
             shell = self.devShells.${system pkgs}.checks;
-            # What the tests read from the tree when they run: only what nextest needs. They
-            # take their data from the store, by the BARZ_* variables each is given (`members`),
-            # or embed it when compiled; so an edit that leaves a test's binary as it was
-            # runs it again for nothing, and a test that reads more fails here.
-            data = nixpkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = nixpkgs.lib.fileset.unions [
-                ./Cargo.toml
-                ./.config/nextest.toml
-              ];
-            };
+            data = testData;
             members = testVariables pkgs;
             # Given the GPU, and saying so: with BARZ_GPU_REQUIRED a GPU test that finds no
             # device, or whose delegate chose a software renderer, fails (barz-testing).
-            apart.gpu = {
-              filter = "test(/gpu/)";
-              gpu = true;
-              env.BARZ_GPU_REQUIRED = "1";
+            apart = {
+              gpu = {
+                filter = gpuFilter;
+                gpu = true;
+                env.BARZ_GPU_REQUIRED = "1";
+              };
+            }
+            // pkgs.lib.optionalAttrs isDarwin {
+              float32 = {
+                filter = float32Filter;
+                gpu = true;
+                env.BARZ_GPU_REQUIRED = "1";
+              };
             };
           };
+          float32SplitScript =
+            let
+              jq = "${pkgs.jq}/bin/jq";
+              core = "${pkgs.coreutils}/bin";
+              diff = "${pkgs.diffutils}/bin/diff";
+              expectedTests = pkgs.lib.concatMapStringsSep "\n" (t: "${t.binary}::${t.test}") float32Tests;
+              expectedMembers = pkgs.lib.concatMapStringsSep "\n" (
+                t: builtins.replaceStrings [ "::" "/" ] [ "." "-" ] t.binary
+              ) float32Tests;
+            in
+            pkgs.writeShellScript "barz-float32-split" ''
+              set -euo pipefail
+              default_filter=${pkgs.lib.escapeShellArg defaultFilter}
+              gpu_filter=${pkgs.lib.escapeShellArg gpuFilter}
+              f32_filter=${pkgs.lib.escapeShellArg float32Filter}
+
+              printf '%s\n' ${pkgs.lib.escapeShellArg expectedTests} | ${core}/sort > "$TMPDIR/expected_f32"
+              printf '%s\n' ${pkgs.lib.escapeShellArg expectedMembers} | ${core}/sort -u > "$TMPDIR/expected_f32_members"
+
+              : > "$TMPDIR/all"
+              : > "$TMPDIR/fam_tests"
+              : > "$TMPDIR/fam_gpu"
+              : > "$TMPDIR/fam_f32"
+
+              matched_from_json() {
+                ${jq} -r '."rust-suites" | to_entries[] | .key as $b
+                  | .value.testcases | to_entries[]
+                  | select((.value.ignored | not) and ((.value."filter-match".status // "matches") == "matches"))
+                  | "\($b)::\(.key)"'
+              }
+
+              all_from_json() {
+                ${jq} -r '."rust-suites" | to_entries[] | .key as $b
+                  | .value.testcases | to_entries[]
+                  | select(.value.ignored | not)
+                  | "\($b)::\(.key)"'
+              }
+
+              for item in "$COMPILED/items"/*; do
+                [ -d "$item" ] || continue
+                member=$(${core}/basename "$item")
+                package=$(${jq} -r '."rust-binaries"[]."package-id"' "$item/binaries.json")
+                folder=$(${jq} -r --arg p "$package" '.workspace_root as $root | .packages[]
+                  | select(.id == $p) | .manifest_path | ltrimstr($root + "/") | rtrimstr("Cargo.toml")' \
+                  "$item/cargo.json")
+                ${core}/mkdir -p "./$folder"
+
+                list_json() {
+                  cargo nextest list --binaries-metadata "$item/binaries.json" \
+                    --cargo-metadata "$item/cargo.json" --target-dir-remap "$item/target" \
+                    --workspace-remap "$PWD" --message-format json -E "$1"
+                }
+
+                list_json "$default_filter" > "$TMPDIR/out_tests.json"
+                list_json "$gpu_filter" > "$TMPDIR/out_gpu.json"
+                list_json "$f32_filter" > "$TMPDIR/out_f32.json"
+
+                all_from_json < "$TMPDIR/out_tests.json" >> "$TMPDIR/all"
+                matched_from_json < "$TMPDIR/out_tests.json" > "$TMPDIR/m_tests"
+                matched_from_json < "$TMPDIR/out_gpu.json" > "$TMPDIR/m_gpu"
+                matched_from_json < "$TMPDIR/out_f32.json" > "$TMPDIR/m_f32"
+
+                ${core}/cat "$TMPDIR/m_tests" >> "$TMPDIR/fam_tests"
+                ${core}/cat "$TMPDIR/m_gpu" >> "$TMPDIR/fam_gpu"
+                ${core}/cat "$TMPDIR/m_f32" >> "$TMPDIR/fam_f32"
+
+                for pair in "tests:m_tests" "tests-gpu:m_gpu" "tests-float32:m_f32"; do
+                  fam="''${pair%%:*}"
+                  file="$TMPDIR/''${pair#*:}"
+                  if [ -s "$file" ]; then
+                    if [ ! -e "$COMPILED/$fam/$member" ]; then
+                      echo "float32-split: $member has tests in $fam but is missing from $COMPILED/$fam" >&2
+                      exit 1
+                    fi
+                  else
+                    if [ -e "$COMPILED/$fam/$member" ]; then
+                      echo "float32-split: $member has no tests in $fam but is present in $COMPILED/$fam" >&2
+                      exit 1
+                    fi
+                  fi
+                done
+              done
+
+              for f in all fam_tests fam_gpu fam_f32; do
+                ${core}/sort "$TMPDIR/$f" > "$TMPDIR/$f.sorted"
+                ${core}/mv "$TMPDIR/$f.sorted" "$TMPDIR/$f"
+              done
+
+              if ! ${diff} -u "$TMPDIR/expected_f32" "$TMPDIR/fam_f32" >&2; then
+                echo "float32-split: tests-float32 does not match declared float32Tests (misspelt or renamed test?)" >&2
+                exit 1
+              fi
+
+              if [ ! -d "$COMPILED/tests-float32" ]; then
+                echo "float32-split: $COMPILED/tests-float32 directory is missing" >&2
+                exit 1
+              fi
+              (cd "$COMPILED/tests-float32" && ${core}/ls -1) | ${core}/sort > "$TMPDIR/actual_f32_members"
+              if ! ${diff} -u "$TMPDIR/expected_f32_members" "$TMPDIR/actual_f32_members" >&2; then
+                echo "float32-split: tests-float32 member binaries do not match expected float32Tests" >&2
+                exit 1
+              fi
+
+              check_disjoint() {
+                local a="$1" b="$2"
+                local overlap
+                overlap=$(${core}/comm -12 "$TMPDIR/fam_$a" "$TMPDIR/fam_$b")
+                if [ -n "$overlap" ]; then
+                  echo "float32-split: overlap between $a and $b:" >&2
+                  printf '%s\n' "$overlap" >&2
+                  exit 1
+                fi
+              }
+              check_disjoint tests gpu
+              check_disjoint tests f32
+              check_disjoint gpu f32
+
+              ${core}/sort -u "$TMPDIR/fam_tests" "$TMPDIR/fam_gpu" "$TMPDIR/fam_f32" > "$TMPDIR/union"
+              if ! ${diff} -u "$TMPDIR/all" "$TMPDIR/union" >&2; then
+                echo "float32-split: union of tests, tests-gpu and tests-float32 differs from all non-ignored tests" >&2
+                exit 1
+              fi
+
+              printf 'float32-split ok: tests=%d tests-gpu=%d tests-float32=%d total=%d\n' \
+                "$(${core}/wc -l < "$TMPDIR/fam_tests")" \
+                "$(${core}/wc -l < "$TMPDIR/fam_gpu")" \
+                "$(${core}/wc -l < "$TMPDIR/fam_f32")" \
+                "$(${core}/wc -l < "$TMPDIR/all")"
+            '';
         in
         checks
         // {
@@ -738,6 +904,27 @@
               "--version"
             ];
             inputs = barzDevSrc;
+            timeout = 300;
+          };
+        }
+        // pkgs.lib.optionalAttrs isDarwin {
+          # The three whole-model Qwen4 float32 GPU tests run on a weekly schedule (`on.every`)
+          # and before MLX/float32 landings, outside the `main` gate (docs/decisions.md).
+          tests-float32 = provable.lib.check (
+            checks.tests-float32
+            // {
+              exclusive = [ "gpu" ];
+              on.every = 7 * 86400;
+              needs = [ "float32-split" ];
+            }
+          );
+          # Proves the `tests` / `tests-gpu` / `tests-float32` split on the compiled test
+          # binaries so a misspelt or renamed test fails in the gate instead of disappearing.
+          float32-split = provable.lib.check {
+            shell = self.devShells.${system pkgs}.checks;
+            inputs = testData;
+            consumes.COMPILED = "compile";
+            command = [ float32SplitScript ];
             timeout = 300;
           };
         }

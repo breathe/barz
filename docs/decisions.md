@@ -3313,6 +3313,54 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   version apart, so what clippy and the tests passed was not what the phone's build used. A
   new Rust arrives with a take of provable and runs every Rust check again. If one breaks
   barz, the flake says so in `provable.differs.rust`, with the reason, and stays at its own.
+- **2026-12-29 — Whole-model Qwen4 float32 GPU tests run weekly (`tests-float32`), not on
+  every landing.** Three tests in `barz-gen` load the entire 35B Qwen4 model in float32
+  (`76.0 GiB` MLX peak on the 128 GiB M5 Max Mac) and dominate gate wall time while varying
+  sharply with macOS GPU/memory state (`a_long_conversation_in_float32` ranged from `267 s`
+  to `3,264 s` across recorded runs and stalled inside `IOGPUMetalCommandQueue
+  submitCommandBuffers:count:` even on the same binary, while the 4-bit and 8-bit long
+  tests stayed steady at `60–90 s`). In a clean gate run (`20261229T084912385Z-32744` on the
+  M5 Max Mac):
+  - `barz-gen::qwen4_long` `a_long_conversation_in_float32_on_the_gpu_follows_the_reference`:
+    `2,981 s`
+  - `barz-gen::qwen4_mlx_vision`
+    `distributions_with_images_in_float32_on_the_gpu_are_the_references`: `731 s` (`3,438 s`
+    and `3,547 s` in other runs)
+  - `barz-gen::qwen4_mlx`
+    `qwen4_next_token_distributions_in_float32_on_the_gpu_are_the_references` (renamed from
+    `next_token_distributions_in_float32_on_the_gpu_are_the_references` so `test(=...)`
+    stays unique alongside Gemma 4's test of that name, since `provable.lib.cargo` evaluates
+    family filters against single-binary metadata where `binary_id(...)` rejects every other
+    binary): `696 s`
+  - The other 12 GPU tests in those three binaries took about `630 s` together.
+
+  On macOS, `flake.nix` splits exactly those three tests into `tests-float32`
+  (`provable.lib.cargo`'s `apart.float32`, keeping `gpu = true`, `BARZ_GPU_REQUIRED = "1"`,
+  and `exclusive = [ "gpu" ]`) with `on.every = 604800` (one week), which removes them from
+  `provable.targets.main` while `provable status` tracks when the family is overdue and
+  `provable prove --due` or `provable prove tests-float32` runs it. A fast CPU check
+  `float32-split` (required in `main` and a `needs` of `tests-float32`) verifies on
+  `compile`'s output that every declared `(binary_id, test)` matches once, no extra test
+  enters `tests-float32`, pairwise overlaps across `tests`, `tests-gpu`, and `tests-float32`
+  are empty, and their union equals all non-ignored workspace tests, so a misspelt, renamed,
+  or colliding test name fails in the gate rather than disappearing silently. Everything
+  else stays in the gate: `residual_streams_in_float32_on_the_gpu_are_the_references`
+  (~`11 s`) and `embeddings_in_float32_on_the_gpu_are_the_references` (~`2 s`), which check
+  float32 math against the reference; `next_token_distributions_in_the_published_floats`
+  (BF16); all 4-bit and 8-bit tests including long conversations; Gemma 4's float32 tests;
+  and all LiteRT tests.
+
+  What the gate no longer catches on every landing: a whole-model Qwen4 float32 drift too
+  small to show up in BF16 or quantized scores, or drift that appears only in long float32
+  contexts beyond what `residual_streams_in_float32` and `embeddings_in_float32` cover.
+  Policy: the lander runs `tests-float32` at least weekly whenever `barz-gen`, `barz-mlx`
+  or the MLX pin have changed since its last pass, and always **before** landing an MLX
+  version bump, a change to the float32 path, or a change to those tests or their reference
+  data. A failure in `tests-float32` blocks further `barz-gen` and `barz-mlx` landings until
+  it is explained.
+  Measured at `3352a74` on the M5 Max Mac: gate run `20261229T084912385Z-32744` (and
+  `1abbd57` / `8c6a54c` variance runs of `qwen4_long`); split verified by `provable prove
+  float32-split`.
 
 ## Generation and sampling
 
@@ -3454,41 +3502,6 @@ is dropped. None is a gap in status.md until then.
   (2026-12-26, above; confirmed boxes on absent frames `77.6% -> 7.1%`, cross-scene
   `12.69% -> 0.77%`). Still undecided whether to change `By::Whole` matching itself (e.g. a
   higher `min_whole_inliers` threshold for unrelated scenes, or an in-box presence check).
-- **`qwen4_long` float32 runtime variance and gate cadence.** On the 128 GiB M5 Max Mac,
-  `a_long_conversation_in_float32_on_the_gpu_follows_the_reference` (MLX peak `76.0 GiB`;
-  identical `top-1 0.986, KL mean 0.0030, 14/14 opened, 13/14 exact` on every completed run)
-  varied from `267 s` to `3,264 s` across recorded gate runs and alternated sharply in a
-  controlled check of `1abbd57` vs `8c6a54c` (plus `8c6a54c` with only
-  `mlx_set_cache_limit(..., KEPT)` removed; all three built with `8c6a54c`'s `nix develop
-  .#checks` linking the same `libmlxc.dylib`):
-
-  | run | commit | `BarzMirror` | wall (inference) | footprint (peak) | compressed | swap before → after |
-  |---|---|---|---:|---:|---:|---|
-  | `run1` | `1abbd57` | open | 306 s (295 s) | (unwatched) | — | — |
-  | `run2` | `8c6a54c` | open | 777 s (765 s) | (unwatched) | — | — |
-  | `run3` | `1abbd57` | open | 350 s (340 s) | (unwatched) | — | — |
-  | `run4` | `8c6a54c` | open | 1,489 s (1,477 s) | (unwatched) | — | — |
-  | `run5` | `8c6a54c` (no cap) | open | timeout 1,800 s | 102.5G (102.5G) | 65G | 4.02G → 11.25G |
-  | `w1` | `1abbd57` | closed | 584 s (576 s) | 102.5G (104.1G) | 65G | 2.97G → 4.94G |
-  | `w2` | `8c6a54c` | closed | timeout 720 s | 68.2G (73.8G) | 14G | 4.60G → 3.69G |
-  | `w3` | `1abbd57` | closed | timeout 720 s | 102.5G (102.6G) | 65G | 3.63G → 4.56G |
-
-  The same `1abbd57` binary ran in 301 s and then went past 720 s (stalling inside
-  `IOGPUMetalCommandQueue submitCommandBuffers:count:` / `mach_msg2_trap`, the same stack
-  seen in slow `8c6a54c` runs), so the comparison cannot blame a commit: it shows the Mac's
-  state is enough to cause the slowdown, not which state, nor that barz contributes nothing.
-  Meanwhile the 4-bit and 8-bit long-conversation tests in the same binary stayed steady at
-  60–90 s across three recorded gate runs, and a gate run had float32 slow (~13 min) with
-  swap flat at 656 MiB (so growing swap is not required; what stands out is float32's 76 GiB
-  MLX peak on a 128 GiB machine). One check remains for after the next Mac restart: run
-  `1abbd57` and `8c6a54c` once each, first thing. Open choice: whether a 76 GiB float32 check
-  should run on every landing that touches `barz-gen`, or on its own less often while keeping
-  the quantized long-conversation tests in the gate.
-  Measured at `1abbd57` and `8c6a54c` on the M5 Max Mac: `BARZ_GPU_REQUIRED=1
-  BARZ_QWEN4_HF=... BARZ_QWEN4_LONG_REFERENCE_TESTDATA=... qwen4_long
-  a_long_conversation_in_float32_on_the_gpu_follows_the_reference --exact --nocapture`
-  (binaries built with `nix develop .#checks -c cargo test --no-run -p barz-gen --features
-  mlx --test qwen4_long`).
 - **Region naming in the Mac visual mirror.** DINOv3 is self-supervised and has no words of
   its own, so showing a short text description of what semantic meaning a clicked or
   highlighted pixel region represents requires either asking Gemma 4 / Qwen4 in barz to name

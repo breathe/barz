@@ -34,8 +34,10 @@
   GPU tests (`*gpu*`) run one at a time (`.config/nextest.toml`): each Qwen4 one puts the
   whole model on the GPU.
 - `provable prove` runs the checks the flake declares (`fmt`, `clippy`, `compile`, the
-  `tests.*`) and reuses a pass until something they read changes. Records are in
-  `.provable/`.
+  `tests.*`, `tests-gpu.*`, and on macOS `float32-split`) and reuses a pass until something
+  they read changes; checks declared `on.named` or `on.every` (such as `tests-float32`, the
+  three whole-model Qwen4 float32 GPU tests) run when named (`provable prove tests-float32`)
+  or via `provable prove --due` (policy in `docs/decisions.md`). Records are in `.provable/`.
 - To land a commit: `cargo fmt`, `git add`, `provable prove --brief --staged`, commit, then
   `provable admit --brief main`. It asks max-framework for x86_64-linux's part, waits for it
   (up to two hours; about one when nothing can be reused) and pushes the commit to `origin` itself: do

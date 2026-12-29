@@ -123,8 +123,12 @@ fn measured(weights: Weights) -> Option<Measured> {
     Some(measure(&mut lm, &texts, &tokenizer))
 }
 
+// Prefixed with `qwen4_` so `flake.nix`'s `test(=...)` filter selects only Qwen4's slow
+// float32 test (`gemma4_mlx` and `gemma4_12b_mlx` have the unprefixed name, and
+// `provable.lib.cargo` runs nextest against single-binary metadata where `binary_id(...)`
+// fails on every other binary).
 #[test]
-fn next_token_distributions_in_float32_on_the_gpu_are_the_references() {
+fn qwen4_next_token_distributions_in_float32_on_the_gpu_are_the_references() {
     let Some(measured) = measured(Weights::Float32) else {
         return;
     };

@@ -1301,17 +1301,18 @@ compared, since they part at the first differing token and hide where it came fr
 ### On the GPU and on devices
 
 GPU tests prove they ran on the GPU: `barz_testing::on_gpu_hardware` captures the delegate's
-log and requires a hardware adapter, and the `tests-gpu` checks are given the machine's GPU
-(`gpu = true`) with `BARZ_GPU_REQUIRED` set. On iOS the tests run on the phone through the
-test host above; on Android they are built for a device.
+log and requires a hardware adapter, and the `tests-gpu` and `tests-float32` checks are given
+the machine's GPU (`gpu = true`) with `BARZ_GPU_REQUIRED` set. On iOS the tests run on the
+phone through the test host above; on Android they are built for a device.
 
 ## How barz is built and checked
 
 - **The flake**: the Rust toolchain for `aarch64-darwin`, `x86_64-linux` and
-  `aarch64-linux`; provable's `fmt`, `clippy`, `compile`, `tests` and `tests-gpu` checks,
+  `aarch64-linux`; provable's `fmt`, `clippy`, `compile`, `tests`, `tests-gpu`,
+  `tests-float32` (macOS only, `on.every` weekly) and `float32-split` (macOS only) checks,
   and the platforms' (`ios-build`, `xcode`, `android-build`, `ios-tests`). `main`
-  requires them of `aarch64-darwin`, the ones run when named excepted, and of `x86_64-linux`
-  those that are not iOS's.
+  requires them of `aarch64-darwin`, the ones declared `on.named` or `on.every` excepted,
+  and of `x86_64-linux` those that are not macOS/iOS's.
 - **How a commit lands** (`provable admit main`, on the Mac): the gate proves the Mac's part,
   asks for x86_64-linux's by a signed ref on `origin` (`refs/provable/wanted/main`), and waits.
   max-framework finds the request, runs the checks in a checkout of its own and puts its
@@ -1324,6 +1325,14 @@ test host above; on Android they are built for a device.
   the XCFrameworks, the camera app built from them with `xcodebuild` (unsigned, so it needs
   no team), and every test binary built for a device. A commit that no longer builds for
   iOS, in Rust or in Swift, does not land.
+- **`tests-float32` and `float32-split`**, on the Mac: the three whole-model Qwen4 float32
+  GPU tests (`qwen4_long`, `qwen4_mlx`, `qwen4_mlx_vision`) split out of `tests-gpu` into a
+  scheduled family (`on.every` = one week, `gpu = true`, `exclusive = [ "gpu" ]`), excluded
+  from `main` and run via `provable prove tests-float32` or `provable prove --due`
+  (`provable status` flags when overdue; policy in `docs/decisions.md`). `float32-split` is
+  a fast CPU check required in `main` (and a `needs` of `tests-float32`) that checks
+  `compile`'s binaries so a misspelt or renamed test fails in the gate instead of dropping
+  out silently.
 - **`history-recording` and `history-score`**, run when named (`provable prove
   history-score`), on the Mac: what each history costs Qwen4's answers. The first has the model
   talk through four conversations under each, not thinking and thinking, and its output is the
@@ -1345,7 +1354,8 @@ test host above; on Android they are built for a device.
   A commit that no longer builds for Android does not land.
 - **Tests** run by hand with nextest, as the checks run them: one process a test.
 - **When a test runs again.** `compile` builds every test binary, and each binary is a
-  check of its own (`tests.<crate>.<binary>`, the GPU's in `tests-gpu`), run again when its
+  check of its own (`tests.<crate>.<binary>`, the GPU's in `tests-gpu`, and the three slow
+  whole-model Qwen4 float32 tests in `tests-float32` on macOS), run again when its
   binary, its shell, its test data or what it reads from the tree changes. That last is only
   the workspace's `Cargo.toml` and `.config/nextest.toml` (`data` in the flake). Test data
   comes from the store by `BARZ_*` variables, and the flake says which each binary reads
