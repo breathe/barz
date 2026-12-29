@@ -69,7 +69,9 @@ models/
 
 - Every input a converter would otherwise decide for itself is stated: for Gemma 4,
   litert-torch fetches LiteRT-LM metadata from a moving branch, so the recipe pins it and
-  passes it, and states the task (text and images) rather than letting the exporter infer it.
+  passes it, and states the task (`multimodal_lm`: text, images, and audio, with a single
+  30 s `audio_750` `dynamic_wi8_afp32` encoder and float32 `audio_adapter_750`) rather than
+  letting the exporter infer it.
 - Conversions are deterministic; the one random value (the bundle's uuid) is replaced with
   one derived from the bundle's bytes, so `nix build --rebuild` reproduces it byte for byte.
 - Each converted model is checked for accuracy against the reference of its source.
@@ -89,7 +91,7 @@ thinking).
 (`models/conversions/gemma-4-e2b-it-mlx.nix`), the matrices rounded to 4 bits in groups of a
 given size (MLX's affine quantization: each group a scale and a bias), the rest as published.
 It leaves out the vision and audio models and their settings, which `with_vision.py` puts back
-as the source has them, in 16-bit floats. Nothing in barz reads the audio ones yet.
+as the source has them, in 16-bit floats (read by `Gemma4MlxVision` and `Gemma4MlxAudio`).
 
 Weights trained to be rounded are not rounded again. Google's quantization-aware trained
 Gemma 4 (`models/sources/gemma-4-e2b-it-qat.nix`, its 16-bit floats) holds at most 16 values
@@ -253,8 +255,10 @@ prefix reuse never cuts inside a bidirectional image span (while preserving `kee
 complete-image reuse `keep >= e` on text-only edits). Audio embeddings use the separate
 `Input::CausalEmbedding` variant, which `Gemma4Mlx` keeps out of `image_spans` and vision
 split guards so audio stays strictly causal (even alongside an image in the same prompt) and
-prefix reuse works across turns and up to the first changed audio frame. Video stays refused
-on Gemma 4; LiteRT bundles and Qwen4 explicitly refuse `Input::CausalEmbedding`.
+prefix reuse works across turns and up to the first changed audio frame. `BundleLm` accepts
+`Input::CausalEmbedding` on Gemma 4 E2B (`per_layer_embedder.window == 1` and rewindable
+cache, copying `<pad>` into `per_layer_embeddings`) and refuses it on Qwen4; video stays
+refused on Gemma 4 and Qwen4 explicitly refuses `Input::CausalEmbedding`.
 
 ### The assistant, opened
 
@@ -266,8 +270,9 @@ LiteRT-LM bundle, for LiteRT; a folder is a model as Hugging Face holds it (`con
 converted by `mlx-lm`), for MLX, on a Mac's GPU. Above that the two are one: the agent holds its model as a `Box<dyn CausalLm>`.
 Its family is the one whose marks the model's tokenizer has (`Family::of`): Gemma 4 or
 Qwen4, with its vision models loaded eagerly if they are there (so `image_tokens` is checked
-at open) and optional audio encoders validated at open (`audio::device_for`, refusing unknown
-`audio_config.model_type`) and loaded lazily on the first valid audio clip. The
+at open) and optional audio encoders validated at open (`mlx::audio::spec` refusing unknown
+`audio_config.model_type`, or `litert::audio::present` checking the three bundle sections)
+and loaded lazily on the first valid audio clip. The
 `session` event says the family and the runtime, and nothing in the configuration does.
 What a family or a runtime lacks is refused in words, a setting that only LiteRT has
 (`threads`, `gpu_cache`, `xnnpack_weight_cache`, a `device` of `cpu`) given with a folder
@@ -394,18 +399,17 @@ of the family's budgets. `gemma4::expand_images` and `gemma4::expand_media` writ
 image and audio rows into the prompt. `barz_agent::gemma4::Gemma4` encodes each image and
 audio clip once.
 
-### Gemma 4's audio (12B and E2B on MLX)
+### Gemma 4's audio (MLX and LiteRT)
 
-Gemma 4 audio (`models::gemma4::audio` and `models::gemma4::mlx::audio`) shares one input
-contract and dispatches the encoder strictly on `audio_config.model_type` (refusing unknown
-types with an error):
+Gemma 4 audio (`models::gemma4::audio`, `models::gemma4::mlx::audio`, and
+`models::gemma4::litert::audio`) shares one input contract and one Rust front end:
 
 - **Input and WAV reading**: the library takes 16 kHz mono finite `f32` samples
-  (`1..=480,000`, up to 30.0 s). `audio::read_wav` / `audio::read_wav_file` accept 16-bit
-  signed PCM (divided by `32768.0`) and 32-bit IEEE float WAVs, refusing other sample rates,
-  channel counts, formats, and non-finite samples with an error naming what was found (no
-  resampling).
-- **12B (`gemma4_unified_audio`, encoder-free)**: `audio::frame` splits the waveform into
+  (`1..=480,000` on 12B, `161..=480,000` on E2B, up to 30.0 s). `audio::read_wav` /
+  `audio::read_wav_file` accept 16-bit signed PCM (divided by `32768.0`) and 32-bit IEEE
+  float WAVs, refusing other sample rates, channel counts, formats, and non-finite samples
+  with an error naming what was found (no resampling).
+- **12B (`gemma4_unified_audio`, MLX, encoder-free)**: `audio::frame` splits the waveform into
   640-sample (40 ms) chunks, right-zero-padded to a multiple of 640 (`ceil(N / 640)` tokens,
   `1..=750`). `Gemma4MlxAudio` loads `model.embed_audio.embedding_projection.weight`
   (`[3840, 640]`, BF16) widened to IEEE float32 on the CPU (avoiding MLX's default GPU
@@ -414,27 +418,41 @@ types with an error):
   Because 12B hallucinates text on non-speech clips under a plain `"Transcribe this audio."`
   prompt (`decisions.md`), callers of 12B should use a prompt that explicitly permits saying
   there is no speech.
-- **E2B (`gemma4_audio`, USM Conformer)**: `audio::mel_spectrogram` computes the 128-bin
-  HTK log-mel spectrogram (20 ms Hann window, 10 ms hop, 512-point radix-2 FFT, `floor =
-  1e-3`, matching `Gemma4AudioFeatureExtractor`) and `audio::mel_token_count` computes the
-  exact post-subsampling token count (`0` for `< 161` samples, `ceil(((N - 161) / 160 + 1) /
-  4)` for `161..=480,000`, up to 750 tokens). `Gemma4MlxAudio` runs two stride-2 2-D
-  subsampling convolutions (`128, 32` channels, no-bias `LayerNorm`, `ReLU`, linear
-  projection), 12 chunked-causal USM Conformer layers (`chunk = 12`, strict left window
-  `(q - k) < 12`, `right = 0`, sinusoidal relative positions, clipped linears, causal
-  depthwise 1-D conv `k = 5`), `output_proj`, tail stripping, and `embed_audio`. Conformer
-  convs and linears default to stored `BF16`; attention scores/softmax/per-dim scale, norms,
-  and `embed_audio` run in float32.
-- **Prompt and mask**: `<|audio|>` expands to `<|audio>` (`256000`), one
+- **E2B (`gemma4_audio`, USM Conformer, MLX and LiteRT)**: `audio::mel_spectrogram` computes
+  the 128-bin HTK log-mel spectrogram (20 ms Hann window, 10 ms hop, 512-point radix-2 FFT,
+  `floor = 1e-3`, matching `Gemma4AudioFeatureExtractor`) and `audio::mel_token_count`
+  computes the exact post-subsampling token count (`0` for `< 161` samples,
+  `ceil(((N - 161) / 160 + 1) / 4)` for `161..=480,000`, up to 750 tokens).
+  - On MLX, `Gemma4MlxAudio` runs two stride-2 2-D subsampling convolutions (`128, 32`
+    channels, no-bias `LayerNorm`, `ReLU`, linear projection), 12 chunked-causal USM
+    Conformer layers (`chunk = 12`, strict left window `(q - k) < 12`, `right = 0`,
+    sinusoidal relative positions, clipped linears, causal depthwise 1-D conv `k = 5`),
+    `output_proj`, tail stripping, and `embed_audio`. Conformer convs and linears default to
+    stored `BF16`; attention scores/softmax/per-dim scale, norms, and `embed_audio` run in
+    float32.
+  - On LiteRT, `models/conversions/gemma-4-e2b-it.nix` exports `tf_lite_audio_encoder_hw`
+    (`audio_750`, `[1, 3000, 128] -> [1, 750, 1536]`, quantized with `dynamic_wi8_afp32`),
+    unquantized float32 `tf_lite_audio_adapter` (`audio_adapter_750`), and
+    `tf_lite_end_of_audio` (`eoa`) alongside the 14 unchanged text and vision sections.
+    `Gemma4Audio` routes strictly by `mel.valid_frames` (ignoring multiple-of-128 right
+    padding), zero-pads the tail to 3,000 frames, verifies the output mask is leading
+    `mel.num_tokens` true, and runs `audio_adapter_750` and `eoa` on CPU. On GPU it compiles
+    the encoder with `Accelerators::GPU | Accelerators::CPU`: the 2 SSCP `CONV_2D` ops and
+    12 Conformer `DEPTHWISE_CONV_2D` ops carry per-channel quantization scales that the
+    Metal GPU delegate does not accelerate and run on XNNPACK CPU, while the Conformer's
+    attention and feed-forward layers run on Metal (one `283 MiB` residency set, float
+    activations); on CPU it compiles with `Accelerators::CPU`.
+- **Prompt, mask, and lazy loading**: `<|audio|>` expands to `<|audio>` (`256000`), one
   `Input::CausalEmbedding` per audio token, and `<audio|>` (`258883`, `eoa_token_index`).
   Audio positions attend strictly causally (excluded from 12B's bidirectional vision blocks;
-  `<pad>` for E2B's per-layer embeddings). `Assistant::on_mlx` validates `audio::device_for`
-  eagerly at open (`cpu` for 12B, `gpu` for E2B, refusing unknown `audio_config.model_type`
-  and leaving models without audio weights with no audio encoder) and loads `Gemma4MlxAudio`
-  lazily on the first valid audio clip (uniformly for both models, emitting `loading`/`loaded`
-  once between `turn_start` and `prompt`, and rolling back and retrying on a later clip if
-  loading fails). `Assistant::send_audio` / `Agent::send_with` / `barz_send_audio` /
-  `barz-cli --audio` accept `Media::Audio(Audio)` on both 12B and E2B.
+  `<pad>` for E2B's per-layer embeddings on both MLX and LiteRT). Both `Assistant::on_mlx`
+  and `Assistant::on_litert` wrap the audio encoder in `LazyAudio`, rejecting empty,
+  too-short (`1..=160` samples on E2B), over-30 s, and non-finite clips before loading
+  weights, emitting `loading`/`loaded` once between `turn_start` and `prompt` on the first
+  valid clip, and rolling back and retrying on a later clip if loading fails. Older
+  image-only LiteRT bundles without the three audio sections still open and run text and
+  photos cleanly. `Assistant::send_audio` / `Agent::send_with` / `barz_send_audio` /
+  `barz-cli --audio` accept `Media::Audio(Audio)` across 12B MLX, E2B MLX, and E2B LiteRT.
 
 ### Qwen4's images
 

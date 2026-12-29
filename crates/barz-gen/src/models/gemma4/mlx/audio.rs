@@ -210,10 +210,17 @@ pub struct Gemma4MlxAudio {
     kind: Kind,
 }
 
-/// Which device `Gemma4MlxAudio::load` uses for the model in `dir`, or `Ok(None)` when
-/// `audio_config` is absent/null or the audio weights were not bundled into
+/// Device and minimum valid 16 kHz sample count for a Gemma 4 MLX audio encoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioSpec {
+    pub device: Device,
+    pub min_samples: usize,
+}
+
+/// Device and minimum sample count for the Gemma 4 MLX audio encoder in `dir`, or `Ok(None)`
+/// when `audio_config` is absent/null or the audio weights were not bundled into
 /// `model.safetensors`. Returns an error for any unknown `audio_config.model_type`.
-pub fn device_for(dir: &Path) -> Result<Option<Device>> {
+pub fn spec(dir: &Path) -> Result<Option<AudioSpec>> {
     let config = config(dir)?;
     let audio = &config["audio_config"];
     if audio.is_null() {
@@ -225,11 +232,17 @@ pub fn device_for(dir: &Path) -> Result<Option<Device>> {
     let s = Stream::new(Device::Cpu);
     let arrays = s.load_safetensors(&dir.join("model.safetensors")).map_err(runtime)?;
     match model_type {
-        UNIFIED_TYPE => Ok(arrays.contains_key(PROJECTION).then_some(Device::Cpu)),
+        UNIFIED_TYPE => Ok(arrays.contains_key(PROJECTION).then_some(AudioSpec {
+            device: Device::Cpu,
+            min_samples: 1,
+        })),
         CONFORMER_TYPE => {
             let has_proj = arrays.contains_key(PROJECTION);
             let has_tower = arrays.keys().any(|k| k.starts_with(TOWER));
-            Ok((has_proj && has_tower).then_some(Device::Gpu))
+            Ok((has_proj && has_tower).then_some(AudioSpec {
+                device: Device::Gpu,
+                min_samples: audio::MEL_MIN_SAMPLES,
+            }))
         }
         other => Err(invalid(format!(
             "config.json: unsupported audio_config.model_type {other:?} (expected {UNIFIED_TYPE:?} or {CONFORMER_TYPE:?})"
@@ -243,7 +256,7 @@ pub fn device_for(dir: &Path) -> Result<Option<Device>> {
 /// `audio_config` is absent/null or the audio weights were not bundled into
 /// `model.safetensors`, and returns an error for any unknown `audio_config.model_type`.
 pub fn present(dir: &Path) -> Result<bool> {
-    Ok(device_for(dir)?.is_some())
+    Ok(spec(dir)?.is_some())
 }
 
 fn build_rel_pos_enc(hidden: usize, context_size: usize) -> Vec<f32> {

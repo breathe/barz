@@ -461,6 +461,148 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   on the M5 Max Mac: `/usr/bin/time -l ./target/release/barz --model <gemma-4-e2b-it-qat-mlx-4bit> "Say hello in one word."`,
   `cargo nextest run -p barz-agent --lib -E 'test(lazy_audio)'`, and
   `provable run tests-gpu.barz-ffi.c`.
+- **2026-12-29 — Gemma 4 E2B audio on LiteRT: own conversion (`audio_750` `dynamic_wi8_afp32`
+  + float32 `audio_adapter_750`) with `Accelerators::GPU | Accelerators::CPU` on GPU and lazy
+  loading.**
+  - **Bundle direction:** barz's own conversion (`models/conversions/gemma-4-e2b-it.nix`
+    switched to `--task=multimodal_lm` with a single 30 s `audio_750` signature
+    `[1, 3000, 128] -> [1, 750, 1536]`, `dynamic_wi8_afp32` on `tf_lite_audio_encoder_hw`
+    ~284 MiB, unquantized float32 `tf_lite_audio_adapter` `audio_adapter_750` `9.01 MiB`, and
+    `tf_lite_end_of_audio` `eoa`) rather than Google's published bundle's JAX streaming
+    `tf_lite_audio_encoder_hw` (`80.19 MiB`, `INT2/4/8` + `FLOAT16`, 50 state tensors).
+    Section-by-section SHA-256 verification comparing the image-only bundle at `88a5ceb`
+    (`fv918xcbxi9j4hjz4bjsd4sraa1wv38r-gemma-4-e2b-it-litertlm`) against the multimodal
+    bundle (`077npr8qpdmjnv7ka3cd2nqw7qjahdqa-gemma-4-e2b-it-litertlm`, hashing each
+    `Bundle::open` section's `[range.start..range.end]` slice) confirmed **all 14 existing
+    sections** (`LlmMetadataProto`, `ExecutorMetadataProto`, `HF_Tokenizer_Zlib`,
+    `tf_lite_prefill_decode`, `tf_lite_embedder`, `tf_lite_per_layer_embedder`,
+    `tf_lite_vision_encoder`, `tf_lite_vision_adapter`, `tf_lite_end_of_vision`, and all 5
+    weight sections) remain **100% byte-identical** to the image-only bundle.
+  - **Driver self-check (`BundleLm` with `Input::CausalEmbedding`):** batched `prefill_inputs`
+    vs 1-by-1 `decode_input` on `andrew_keen` (182 inputs) agreed bit-exact on CPU
+    (`max_abs = 0.0`, `KL = 0.0`) and to `max_abs = 1.091e-4`, `KL = 1.822e-10` on GPU
+    (`top1 = 4754 == hf_ref`); fresh-state replay of identical `f32_rows` across all 40
+    post-prompt positions of `andrew_keen` agreed bit-exact (`max_abs = 0.0`, `max_kl = 0.0`)
+    on both CPU and GPU; unquantized float32 `audio_750` + float32 `audio_adapter_750` matched
+    `transformers 5.27.1` to `rel_rms = 2.82e-5`, `worst_cos = 1.00000000`.
+  - **CPU trial comparison (1-thread CPU, `/usr/bin/time -l` + `barz_testing::memory`,
+    baseline before load `5.5 MiB`, each with the `9.01 MiB` float32 adapter; the three
+    rejected variants' rows were measured once from trial bundles that are no longer kept,
+    and each can be rebuilt by changing the `audio_encoder` recipe in
+    `models/conversions/gemma-4-e2b-it.nix` from `dynamic_wi8_afp32` to `dynamic_wi4b32_afp32`,
+    `weight_only_wi4_afp32`, or `weight_only_wi8_afp32`):**
+
+    | Variant | File size | Load | 3 s / 30 s warm | Footprint after load | Peak footprint | Max RSS |
+    |---|---:|---:|---:|---:|---:|---:|
+    | `dynamic_wi4b32_afp32` | `169.6 MiB` | `85.8 ms` | `712 / 722 ms` | `207.9 MiB` | `429.0 MiB` | `608.7 MiB` |
+    | `dynamic_wi8_afp32` | `293.2 MiB` | `174.7 ms` | `338 / 345 ms` | `328.5 MiB` | `590.4 MiB` | `893.5 MiB` |
+    | `weight_only_wi4_afp32` | `153.9 MiB` | `12.6 ms` | `5,018 / 5,078 ms` | `45.3 MiB` | `1,463.8 MiB` | `1,627.5 MiB` |
+    | `weight_only_wi8_afp32` | `293.3 MiB` | `599.4 ms` | `378 / 387 ms` | `2,287.0 MiB` | `2,508.1 MiB` | `2,809.8 MiB` |
+
+    Both weight-only variants expand to float32 on CPU (`1.46–2.51 GiB` peak footprint) and
+    are disqualified on CPU memory alone. Baseline CPU `BundleLm` with `f32_rows` scored
+    `top-1 = 0.8934`, `mean KL = 0.31653` over the 272 post-prompt positions against the HF
+    float32 reference.
+
+    | CPU Candidate (vs `f32_rows`, 272 pos) | Agree | Mean KL | Worst case (mean KL) | vs HF top-1 / KL | Speech WER (`andrew` / `jim`) | 14 no-speech (`allowed` / `plain`) |
+    |---|---:|---:|---|---:|---|---|
+    | `dynamic_wi4b32_afp32` | `0.9375` | `0.12265` | `jim_stolze` (`0.34314`) | `0.8750 / 0.38319` | `0.0000 / 0.0370` (`Sterling`) | `0/7 / 0/7` |
+    | **`dynamic_wi8_afp32`** | **`0.9706`** | **`0.02931`** | **`mixed_image_audio` (`0.04378`)** | **`0.8971 / 0.28780`** | **`0.0000 / 0.0370` (verbatim `f32_rows`)** | **`0/7 / 0/7`** |
+    | `weight_only_wi4_afp32` | `0.9559` | `0.10311` | `jim_stolze` (`0.27432`) | `0.8860 / 0.38192` | `0.0000 / 0.1111` (worse) | `0/7 / 1/7` (`drums_groove`) |
+    | `weight_only_wi8_afp32` | `0.9522` | `0.03877` | `jim_stolze` (`0.07839`) | `0.8824 / 0.28216` | `0.0000 / 0.0370` (`Sterling`) | `0/7 / 1/7` (`drums_groove`) |
+    | BF16 sensitivity comparison (`mlx_bf16_cpu`) | `0.9559` | `0.04483` | `jim_stolze` (`0.08142`) | `0.8934 / 0.27843` | `0.0000 / 0.0741` (`Starsi`, no `in`) | `1/7` (`silence_zero`) / `1/7` (`drums_groove`) |
+
+    - **CPU decoder perturbation sweep (why the rule was revised after CPU results, before any
+      GPU run):** feeding our IEEE float32 encoder (`mlx_f32_cpu`, matching `f32_rows` to
+      `rel_rms = 1.42e-5 .. 5.14e-4`, `cos = 1.0000000`) against `f32_rows` into CPU `BundleLm`
+      already produces `mean KL = 0.04473` (`andrew_keen`, `1.42e-5`), `0.03592` (`jim_stolze`,
+      `5.15e-5`), `0.02242` (`silence_zero`, `4.10e-5`), and `0.04355` (`quiet_tone`,
+      `5.14e-4`), with `max_logit_diff = 5.4–9.1`. On `silence_zero`, a synthetic `±eps` sweep
+      shows a step jump between `eps = 1e-7` (`0.000000`) and `eps = 1e-6` (`pos 0..=2`
+      bit-exact `0.00000`, `pos 3` jumping `0.7` logits, `mean KL = 0.01718`, `max_logit_diff =
+      3.955`, identical on 1-by-1 decode without `prefill_128`), plateauing at `0.03259`
+      (`1e-5`), `0.03927` (`1e-4`), and `0.03414` (`1e-3`), while a single-element `(r0, c0)`
+      perturbation up to `1e-2` stays `0.000000`. Discrete activation-quantization threshold
+      flipping is the likely cause, though the sweep shows the jump itself rather than where it
+      arises. (Separately, replaying the frozen `(f32_rows, mlx_bf16_cpu)` pair through
+      `Gemma4Mlx(Device::Cpu, Weights::Stored)` over the 5 audio-only cases gave `mean KL =
+      0.0351` against `0.000245` for BF16 vs float32 on `Device::Gpu`; the cause on MLX CPU is
+      unknown and not pursued since barz's MLX E2B runs on GPU.)
+    - **Revised per-backend rule (fixed before GPU measurements, keeping `0.02` / `0.05`
+      visible and WER + no-speech independent):** mean KL `<= max(0.02, BF16 mean on that
+      backend)`, worst case `<= max(0.05, BF16 worst case there)` (`0.0448` / `0.0814` on CPU),
+      speech WER no worse than `f32_rows` on both clips, no invented speech where `f32_rows`
+      has none on either prompt, and memory marks unchanged. Under this rule,
+      `dynamic_wi8_afp32` passes on CPU — its `0.02931` / `0.04378` sits within CPU
+      `BundleLm`'s noise — while the other three fail.
+    - **`dynamic_wi4b32_afp32` zero-scale INT4 tensors (XNNPACK fallback):** seven blockwise-32
+      INT4 tensors had zero `float16` block scales (`layer_11.self_attn.q_proj` 1/32,768,
+      `layer_10.self_attn.q_proj` 2, `layer_9.self_attn.k_proj` 1, `layer_9.self_attn.q_proj`
+      11, `layer_7.self_attn.q_proj` 7, `layer_4.lconv1d.linear_end` 41,
+      `layer_0.self_attn.post` 59), causing XNNPACK rejection and making 4-bit 2.1× slower than
+      8-bit on CPU.
+  - **Mac GPU verification (M5 Max, Metal delegate) — `dynamic_wi8_afp32` passes every mark:**
+    - **GPU `BundleLm` smoothness:** `f32_rows` vs `mlx_f32_cpu` across all 4 clips and
+      synthetic `eps = 1e-7..1e-4` on `silence_zero` all gave `mean KL = 0.000000`
+      (`max_logit_diff <= 0.0002`); `mlx_bf16_cpu` vs `f32_rows` over 272 positions gave
+      `agree = 0.9963`, `mean KL = 0.00029`, worst case `straddle_512 = 0.00085`. Therefore the
+      original strict **`0.02` mean / `0.05` worst-case** marks apply in full on GPU.
+    - **Metal delegate accelerator set (`Accelerators::GPU | Accelerators::CPU`):** compiling
+      `tf_lite_audio_encoder_hw` with `Accelerators::GPU` alone fails (`code 504`) because
+      Metal rejects per-channel quantization scales on `CONV_2D` and `DEPTHWISE_CONV_2D`. With
+      `Accelerators::GPU | Accelerators::CPU`, the 14 conv ops fall back to XNNPACK CPU while
+      the Conformer attention and feed-forward layers run on Metal in one `283 MiB` residency
+      set. Re-measured on the shipped bundle (`077npr8qpdmjnv7ka3cd2nqw7qjahdqa`): load
+      `327.0 ms` (warm OS cache), **`3s_cold = 72.4 ms`**, **`3s_warm = 57.6 ms`**,
+      **`30s_warm = 61.5 ms`** (`4 ms` gap between 3 s and 30 s on Mac), footprint
+      `before = 2.2 MiB`, **`after_load = 394.1 MiB`**, **`peak = 672.7 MiB`**
+      (`705,365,240 B`), max RSS `738.6 MiB` (`774,438,912 B`). With decoder, vision,
+      LiftFeat tracker, and audio all loaded on Mac (`an_audio_clip_with_tracker_headroom_on_the_gpu`):
+      `3s_cold_turn = 406.9 ms` (`load_ms = 273.0 ms`), `30s_turn = 195.2 ms`,
+      `3s_warm_turn = 109.3 ms`, peak `3,394.6 MiB`.
+    - **GPU deciding comparison (`dynamic_wi8_afp32` `GPU+CPU` -> GPU `BundleLm`, 272 pos)
+      beside CPU (`dynamic_wi8_afp32` CPU -> CPU `BundleLm`, 272 pos):**
+      - **GPU (strict marks `mean KL <= 0.02`, worst `<= 0.05`):** baseline GPU `BundleLm`
+        with `f32_rows` vs HF float32 reference scored `top-1 = 0.9007`, `mean KL = 0.26502`.
+        `dynamic_wi8_afp32` vs `f32_rows` scored **`agree = 0.9853`** (268/272), **`mean KL =
+        0.00200`** (10× below `0.02`), worst case **`mixed_image_audio = 0.00941`** (5.3× below
+        `0.05`; `andrew_keen 0.00018`, `jim_stolze 0.00111`, `silence_zero 0.00013`,
+        `quiet_tone 0.00011`, `straddle_512 0.00136`), and vs HF **`top-1 = 0.9007 / mean KL =
+        0.26681`** — `top-1` against the HF reference is `0.9007` (`0.90`) for `f32_rows` as
+        well, showing that gap belongs to the 4-bit decoder rather than to this encoder.
+        Greedy speech WER (`0.0000 / 0.0370` vs HF f32; unverified transcripts) and all 14
+        no-speech probes are **character-identical** to `f32_rows` (`7/7` `"No speech."` on
+        `no_speech_allowed`, `0` invented speech where `f32_rows` has none). (By contrast,
+        running `dynamic_wi8` with `Accelerators::CPU` into GPU `BundleLm` gave `mean KL =
+        0.01358`, worst `straddle_512 = 0.03625`, `jim_stolze` WER `0.0741`, and `527 ms`
+        encode; the GPU test therefore verifies both Metal hardware creation and that the GPU
+        encoder outputs differ from CPU (`max_abs(gpu, cpu) = 20.18 > 0.1`, `gpu_cos = 0.99976`
+        vs `cpu_cos = 0.99207` on `andrew_keen`; mutating the GPU test to `accelerators(false)`
+        gives `max_abs = 0.0000` and fails).)
+      - **CPU (own CPU limits `mean KL <= 0.0448`, worst `<= 0.0814` — the strict `0.02` /
+        `0.05` GPU marks are NOT met on CPU):** `dynamic_wi8_afp32` vs `f32_rows` scored
+        `agree = 0.9706`, `mean KL = 0.02931`, worst case `mixed_image_audio = 0.04378`, vs HF
+        `top-1 = 0.8971 / KL = 0.28780`, verbatim `f32_rows` speech WER (`0.0000 / 0.0370`),
+        and `0/7 / 0/7` invented speech.
+    - **Lazy loading & early short-clip refusal:** `Assistant::on_litert` reuses `LazyAudio`
+      when `litert::audio::present(bundle)` is true (leaving older image-only bundles working
+      unchanged), and `LazyAudio` now refuses `1..=160` samples before loading weights for E2B
+      on both MLX and LiteRT (12B keeps `min_samples = 1`).
+    - **Pending:** iPhone 16 Pro confirmation — dumping phone encoder rows from
+      `gemma4_litert_audio_matches_reference_gpu` (`Documents/audio_rows`) to score through the
+      Mac GPU decoder (`score_dumped_phone_audio_rows_on_mac_gpu` under the same `0.02` /
+      `0.05` marks), plus cold/warm 3 s latency and `>= 1.5 GiB` available headroom with
+      decoder, vision, and tracking loaded (`an_audio_clip_with_tracker_headroom_on_the_gpu`;
+      `audio_204` is only added if 3 s on phone saves `> 150 ms`).
+  Measured at the commit adding this entry (`git log -S 'Gemma 4 E2B audio on LiteRT: own conversion' -- docs/decisions.md`)
+  on the M5 Max Mac:
+  `cargo run --release -p barz-gen --example gemma4_litert_audio_probe -- --sensitivity-sweep --gpu <gemma-4-e2b-it-qat-mlx-4bit> <bundle> <e2b-audio-ref>`,
+  `cargo run --release -p barz-gen --example gemma4_litert_audio_probe -- --gpu --bf16-mlx-cpu <gemma-4-e2b-it-qat-mlx-4bit> <bundle> <e2b-audio-ref>`,
+  `/usr/bin/time -l cargo run --release -p barz-gen --example gemma4_litert_audio_probe -- --mem-only --gpu-cpu <bundle> <e2b-audio-ref>`,
+  `cargo run --release -p barz-gen --example gemma4_litert_audio_probe -- --gpu --audio-gpu-cpu <bundle> <e2b-audio-ref> -- <bundle>`,
+  `provable run tests.barz-gen.gemma4_litert_audio`,
+  `provable run tests-gpu.barz-gen.gemma4_litert_audio`,
+  `provable run tests.barz-ffi.c`, and `provable run tests-gpu.barz-ffi.c`.
 
 ## Qwen4
 

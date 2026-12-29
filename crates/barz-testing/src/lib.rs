@@ -166,6 +166,25 @@ unsafe extern "C" {
     fn proc_pid_rusage(pid: libc::c_int, flavor: libc::c_int, buffer: *mut libc::rusage_info_t) -> libc::c_int;
 }
 
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn os_proc_available_memory() -> usize;
+}
+
+/// On iOS, bytes of memory headroom left before jetsam (`os_proc_available_memory`); `None`
+/// elsewhere.
+pub fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "ios")]
+    {
+        // Safety: plain OS query taking no arguments.
+        Some(unsafe { os_proc_available_memory() as u64 })
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        None
+    }
+}
+
 /// This process's memory now.
 pub fn memory() -> Memory {
     #[cfg(any(target_os = "macos", target_os = "ios"))]

@@ -439,10 +439,7 @@ impl Step {
             for (row, input) in rows.chunks_exact_mut(embedder.width).zip(inputs) {
                 match input {
                     Input::Token(t) => embedder.run(&[], *t as i32, row)?,
-                    Input::Embedding(e, _) => row.copy_from_slice(e),
-                    Input::CausalEmbedding(_) => {
-                        return Err(invalid("LiteRT bundles do not yet take causal audio embeddings"));
-                    }
+                    Input::Embedding(e, _) | Input::CausalEmbedding(e) => row.copy_from_slice(e),
                 }
             }
         }
@@ -459,9 +456,9 @@ impl Step {
                     Input::Embedding(..) if per_layer_embedder.window > 1 => {
                         per_layer_embedder.run(&so_far, NO_TOKEN, row)?
                     }
-                    Input::Embedding(..) => row.copy_from_slice(pad_per_layer),
-                    Input::CausalEmbedding(_) => {
-                        return Err(invalid("LiteRT bundles do not yet take causal audio embeddings"));
+                    Input::Embedding(..) | Input::CausalEmbedding(_) => {
+                        debug_assert_eq!(per_layer_embedder.window, 1);
+                        row.copy_from_slice(pad_per_layer);
                     }
                 }
                 so_far.push(input.token().map_or(NO_TOKEN, |t| t as i32));
@@ -821,9 +818,17 @@ impl BundleLm {
                     )));
                 }
                 Input::Embedding(..) => {}
-                Input::CausalEmbedding(_) => {
-                    return Err(invalid("LiteRT bundles do not yet take causal audio embeddings"));
+                Input::CausalEmbedding(_) if self.per_layer_embedder.window > 1 || !self.cache.rewindable() => {
+                    return Err(invalid("this LiteRT bundle does not take causal audio embeddings"));
                 }
+                Input::CausalEmbedding(e) if e.len() != self.embedder.width => {
+                    return Err(invalid(format!(
+                        "a causal audio embedding of {} values; this model's are {}",
+                        e.len(),
+                        self.embedder.width
+                    )));
+                }
+                Input::CausalEmbedding(_) => {}
             }
         }
         Ok(())

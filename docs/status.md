@@ -24,9 +24,9 @@ measurements behind an item are in decisions.md; how the code works today is
 ## Models and backends
 
 - **Qwen4 on MLX runs from the published weights alone.**
-- **Gemma 4 audio**: implemented for Gemma 4 12B and E2B on MLX (16 kHz mono files up to
-  30 s) in `barz-gen`, `barz-agent`, `barz.h` (`barz_send_audio`), and `barz-cli`; LiteRT /
-  iPhone audio is not yet implemented.
+- **Gemma 4 audio on iPhone**: phone-side verification of LiteRT E2B audio on an iPhone 16 Pro
+  (encoder row accuracy on phone Metal, cold/warm latency, and `>= 1.5 GiB` headroom with
+  decoder, vision and tracking loaded) has not yet been run.
 
 ## Applications and the C interface
 

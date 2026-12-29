@@ -40,10 +40,10 @@ fn reads_every_section() {
     }
     let bundle = bundle();
     assert_eq!(bundle.version, (1, 9, 0));
-    assert_eq!(bundle.sections.len(), 14);
+    assert_eq!(bundle.sections.len(), 19);
     let count = |kind| bundle.sections.iter().filter(|s| s.kind == kind).count();
-    assert_eq!(count(SectionType::TfliteModel), 6);
-    assert_eq!(count(SectionType::TfliteWeights), 5);
+    assert_eq!(count(SectionType::TfliteModel), 9);
+    assert_eq!(count(SectionType::TfliteWeights), 7);
     assert_eq!(count(SectionType::HfTokenizerZlib), 1);
     assert_eq!(count(SectionType::LlmMetadataProto), 1);
     assert_eq!(count(SectionType::ExecutorMetadataProto), 1);
@@ -53,6 +53,8 @@ fn reads_every_section() {
         "tf_lite_per_layer_embedder",
         "tf_lite_vision_encoder",
         "tf_lite_vision_adapter",
+        "tf_lite_audio_encoder_hw",
+        "tf_lite_audio_adapter",
     ] {
         assert!(
             bundle.section(SectionType::TfliteModel, Some(model)).is_some(),
@@ -61,6 +63,12 @@ fn reads_every_section() {
         assert!(
             bundle.section(SectionType::TfliteWeights, Some(model)).is_some(),
             "{model}'s weights"
+        );
+    }
+    for model in ["tf_lite_end_of_vision", "tf_lite_end_of_audio"] {
+        assert!(
+            bundle.section(SectionType::TfliteModel, Some(model)).is_some(),
+            "{model}"
         );
     }
     // The decoder can name its own weights and the embedder's, which it shares.

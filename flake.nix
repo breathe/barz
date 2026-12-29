@@ -316,6 +316,7 @@
                 "BARZ_GEMMA4_MLX_QAT"
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
+                "BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA"
                 "BARZ_QWEN4_HF"
               ];
               "barz-gen.gemma4" = [ "BARZ_GEMMA4_TOKENIZER_TESTDATA" ];
@@ -330,6 +331,12 @@
               "barz-gen.gemma4_litert" = [
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_TOKENIZER_TESTDATA"
+              ];
+              "barz-gen.gemma4_litert_audio" = [
+                "BARZ_GEMMA4_BUNDLE"
+              ]
+              ++ mac [
+                "BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA"
               ];
               "barz-gen.gemma4_long" = [
                 "BARZ_GEMMA4_BUNDLE"

@@ -17,7 +17,9 @@ use barz_gen::bundle::VisionOptions;
 use barz_gen::bundle::{BundleLm, Device, Options};
 use barz_gen::causal_lm::CausalLm;
 use barz_gen::chat::Effort;
+use barz_gen::models::gemma4::audio::{AudioEncoder, MEL_MIN_SAMPLES};
 use barz_gen::models::gemma4::image::Vision;
+use barz_gen::models::gemma4::litert::audio::{self as gemma4_litert_audio, AudioOptions, Gemma4Audio};
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
 use barz_gen::models::qwen4::vision::{self as qwen4_vision, Qwen4Vision};
 use barz_gen::tokenizer::Tokenizer;
@@ -284,34 +286,35 @@ fn device(gpu: bool) -> &'static str {
 /// What an assistant's agent is made of, loaded.
 type Loaded = (Box<dyn CausalLm>, Box<dyn Format>);
 
-/// Loads a Gemma 4 [`AudioEncoder`](barz_gen::models::gemma4::audio::AudioEncoder) on the first
-/// valid audio clip, telling `events` (`loading` / `loaded`) once it succeeds. A failed load
-/// leaves the slot empty so a later clip retries, while `Agent::send_with` rolls back the
-/// failed turn so later text or audio turns continue cleanly.
-#[cfg(any(test, all(feature = "mlx", target_os = "macos")))]
+/// Loads a Gemma 4 [`AudioEncoder`] on the first valid audio clip, telling `events`
+/// (`loading` / `loaded`) once it succeeds. A failed load leaves the slot empty so a later
+/// clip retries, while `Agent::send_with` rolls back the failed turn so later text or audio
+/// turns continue cleanly.
 struct LazyAudio {
     events: Events,
     device: &'static str,
-    load: Box<dyn FnMut() -> Result<Box<dyn barz_gen::models::gemma4::audio::AudioEncoder>, String>>,
-    loaded: Option<Box<dyn barz_gen::models::gemma4::audio::AudioEncoder>>,
+    min_samples: usize,
+    load: Box<dyn FnMut() -> Result<Box<dyn AudioEncoder>, String>>,
+    loaded: Option<Box<dyn AudioEncoder>>,
 }
 
-#[cfg(any(test, all(feature = "mlx", target_os = "macos")))]
 impl LazyAudio {
     fn new(
         events: Events,
         device: &'static str,
-        load: impl FnMut() -> Result<Box<dyn barz_gen::models::gemma4::audio::AudioEncoder>, String> + 'static,
+        min_samples: usize,
+        load: impl FnMut() -> Result<Box<dyn AudioEncoder>, String> + 'static,
     ) -> Self {
         Self {
             events,
             device,
+            min_samples,
             load: Box::new(load),
             loaded: None,
         }
     }
 
-    fn get_or_load(&mut self) -> barz_gen::causal_lm::Result<&mut dyn barz_gen::models::gemma4::audio::AudioEncoder> {
+    fn get_or_load(&mut self) -> barz_gen::causal_lm::Result<&mut dyn AudioEncoder> {
         if self.loaded.is_none() {
             let load = &mut self.load;
             let encoder = self
@@ -324,8 +327,7 @@ impl LazyAudio {
     }
 }
 
-#[cfg(any(test, all(feature = "mlx", target_os = "macos")))]
-impl barz_gen::models::gemma4::audio::AudioEncoder for LazyAudio {
+impl AudioEncoder for LazyAudio {
     fn embed(
         &mut self,
         frames: &barz_gen::models::gemma4::audio::Frames,
@@ -335,11 +337,18 @@ impl barz_gen::models::gemma4::audio::AudioEncoder for LazyAudio {
 
     fn embed_samples(&mut self, samples: &[f32]) -> barz_gen::causal_lm::Result<Vec<std::sync::Arc<[f32]>>> {
         use barz_gen::models::gemma4::audio::{MAX_SAMPLES, SAMPLE_RATE};
-        // Reject malformed clips before loading weights or emitting a `loading` event.
+        // Reject malformed or too-short clips before loading weights or emitting a `loading` event.
         if samples.is_empty() {
             return Err(barz_gen::causal_lm::Error::Invalid(
                 "Gemma 4 audio: audio clip is empty (0 samples)".into(),
             ));
+        }
+        if samples.len() < self.min_samples {
+            return Err(barz_gen::causal_lm::Error::Invalid(format!(
+                "Gemma 4 audio: audio clip has {} samples, shorter than the {} samples needed for one frame",
+                samples.len(),
+                self.min_samples,
+            )));
         }
         if samples.len() > MAX_SAMPLES {
             return Err(barz_gen::causal_lm::Error::Invalid(format!(
@@ -424,7 +433,6 @@ impl Assistant {
     /// are there, or Qwen4 with its own, likewise.
     #[cfg(all(feature = "mlx", target_os = "macos"))]
     fn on_mlx(config: &Config, events: &Events, tokenizer: Tokenizer, family: Family) -> Result<Loaded, String> {
-        use barz_gen::models::gemma4::audio::AudioEncoder;
         use barz_gen::models::gemma4::mlx::audio::{self as gemma4_audio, Gemma4MlxAudio};
         use barz_gen::models::gemma4::mlx::vision::{self, Gemma4MlxVision};
         use barz_gen::models::gemma4::mlx::{self as gemma4, Gemma4Mlx};
@@ -455,11 +463,11 @@ impl Assistant {
                     vision = Some(takes(config, loaded)?);
                 }
                 let mut audio: Option<Box<dyn AudioEncoder>> = None;
-                if let Some(audio_dev) = gemma4_audio::device_for(&config.model).map_err(at)? {
+                if let Some(spec) = gemma4_audio::spec(&config.model).map_err(at)? {
                     let dir = config.model.clone();
                     let events = events.clone();
-                    let dev = device(audio_dev == gemma4::Device::Gpu);
-                    audio = Some(Box::new(LazyAudio::new(events, dev, move || {
+                    let dev = device(spec.device == gemma4::Device::Gpu);
+                    audio = Some(Box::new(LazyAudio::new(events, dev, spec.min_samples, move || {
                         Gemma4MlxAudio::load(&dir)
                             .map(|loaded| Box::new(loaded) as Box<dyn AudioEncoder>)
                             .map_err(|e| format!("{}: {e}", dir.display()))
@@ -553,9 +561,27 @@ impl Assistant {
                     Gemma4Vision::load(bundle, options).map_err(|e| e.to_string())
                 })?;
                 let vision = takes(config, vision)?;
-                Box::new(
-                    Gemma4::new(tokenizer, Some(vision), config.image_tokens).thinking_tokens(config.thinking_tokens),
-                )
+                let mut format =
+                    Gemma4::new(tokenizer, Some(vision), config.image_tokens).thinking_tokens(config.thinking_tokens);
+                if gemma4_litert_audio::present(bundle) {
+                    let model_path = config.model.clone();
+                    let on_gpu = config.device == Device::Gpu;
+                    let env = environment.clone();
+                    let events = events.clone();
+                    let lazy = LazyAudio::new(events, device(on_gpu), MEL_MIN_SAMPLES, move || {
+                        let bundle = Bundle::open(&model_path).map_err(|e| format!("{}: {e}", model_path.display()))?;
+                        let options = AudioOptions {
+                            accelerators: gemma4_litert_audio::accelerators(on_gpu),
+                            environment: env.clone(),
+                            ..AudioOptions::default()
+                        };
+                        Gemma4Audio::load(&bundle, options)
+                            .map(|loaded| Box::new(loaded) as Box<dyn AudioEncoder>)
+                            .map_err(|e| e.to_string())
+                    });
+                    format = format.audio(Box::new(lazy));
+                }
+                Box::new(format)
             }
             Family::Qwen4 => {
                 let qwen4 = Qwen4::new(tokenizer)
@@ -900,7 +926,7 @@ mod tests {
         // Loader closure fails once (simulating a missing/misshapen tensor), then succeeds.
         let load_attempts = Rc::new(Cell::new(0usize));
         let attempts_in_closure = load_attempts.clone();
-        let lazy = LazyAudio::new(events.clone(), "gpu", move || {
+        let lazy = LazyAudio::new(events.clone(), "gpu", MEL_MIN_SAMPLES, move || {
             let n = attempts_in_closure.get() + 1;
             attempts_in_closure.set(n);
             if n == 1 {
@@ -927,9 +953,9 @@ mod tests {
         assert!(events_named("loading").is_empty());
         assert_eq!(assistant.agent().transcript().len(), 2);
 
-        // 2. Malformed audio clips fail before attempting any weight load.
+        // 2. Malformed and too-short (1..=160 for E2B) audio clips fail before attempting any weight load.
         let bad_rate = Audio {
-            samples: Arc::from([0.0f32; 160]),
+            samples: Arc::from([0.0f32; 320]),
             sample_rate: 44_100,
         };
         assert!(assistant.send_audio("bad rate", bad_rate).is_err());
@@ -938,6 +964,16 @@ mod tests {
             sample_rate: 16_000,
         };
         assert!(assistant.send_audio("bad nan", bad_nan).is_err());
+        let too_short_1 = Audio {
+            samples: Arc::from([0.0f32; 1]),
+            sample_rate: 16_000,
+        };
+        assert!(assistant.send_audio("too short 1", too_short_1).is_err());
+        let too_short_160 = Audio {
+            samples: Arc::from([0.0f32; 160]),
+            sample_rate: 16_000,
+        };
+        assert!(assistant.send_audio("too short 160", too_short_160).is_err());
         assert_eq!(load_attempts.get(), 0);
         assert!(events_named("loading").is_empty());
         assert_eq!(assistant.agent().transcript().len(), 2);
