@@ -172,8 +172,10 @@ On a Mac, a single RGB frame can be mapped to relative inverse depth, with large
 
 For keeping a box on a thing while the camera moves: the captured image is the reference,
 and each later frame is matched against it, by a local feature model run on the GPU and
-matching that is exactly the reference implementation's (every tie fixed). Matching keeps
-up with the camera's frames on the phone: a small part of a frame, not the larger.
+matching that is exactly the reference implementation's (every tie fixed). A box is drawn
+only on evidence from the thing itself, strong evidence marked apart from weak, and nothing
+is drawn otherwise. Matching keeps up with the camera's frames on the phone: a small part of
+a frame, not the larger.
 
 ## Correctness
 

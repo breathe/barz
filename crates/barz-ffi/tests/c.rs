@@ -723,6 +723,123 @@ fn a_tracker_follows_boxes_without_an_assistant() {
     unsafe { barz_tracker_close(tracker) };
 }
 
+/// Over the C tracker boundary: local keypoint matches report `found && own`, a low-keypoint
+/// box on a shifted same scene falls back to dense (`found && !own && agreed == 0`), and an
+/// absent box (day-2 `box 2` in `BARZ_LIFTFEAT_TESTDATA`, or a blank frame) reports `!found`.
+#[test]
+fn a_tracker_reports_dense_and_absent_boxes_over_c() {
+    if absent("BARZ_LIFTFEAT_TESTDATA") {
+        return;
+    }
+    let dir = barz_testing::data_path("BARZ_LIFTFEAT_TESTDATA");
+    let model = CString::new(dir.join("liftfeat_480x640.tflite").to_str().unwrap()).unwrap();
+    let tracker = unsafe { barz_tracker_open(model.as_ptr(), false) };
+    assert!(!tracker.is_null(), "{}", last_error());
+
+    let (w, h) = (640usize, 480usize);
+    let load_rgb = |name: &str| -> Vec<u8> {
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let (words, rest) = bytes.as_chunks::<4>();
+        assert!(rest.is_empty());
+        let chw: Vec<f32> = words.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let plane = w * h;
+        let mut rgb = vec![0u8; plane * 3];
+        for i in 0..plane {
+            rgb[i * 3] = (chw[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgb[i * 3 + 1] = (chw[plane + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgb[i * 3 + 2] = (chw[2 * plane + i].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+        rgb
+    };
+    let ref_rgb = load_rgb("ref_input.f32");
+    let live_rgb = load_rgb("live_input.f32");
+    assert!(unsafe { barz_tracker_reference(tracker, ref_rgb.as_ptr(), w, h) });
+
+    // Boxes 0, 1, 2 from boxes.txt (normalized to [0, 1]).
+    let boxes = [
+        100.0 / 639.0,
+        100.0 / 479.0,
+        300.0 / 639.0,
+        300.0 / 479.0,
+        350.0 / 639.0,
+        150.0 / 479.0,
+        560.0 / 639.0,
+        400.0 / 479.0,
+        0.0 / 639.0,
+        400.0 / 479.0,
+        60.0 / 639.0,
+        470.0 / 479.0,
+    ];
+    let mut out = [BarzFollowed {
+        found: false,
+        own: false,
+        agreed: 0,
+        corners: [0.0; 8],
+    }; 3];
+    assert!(
+        unsafe { barz_tracker_follow(tracker, live_rgb.as_ptr(), w, h, boxes.as_ptr(), 3, out.as_mut_ptr()) },
+        "{}",
+        last_error()
+    );
+    assert!(out[0].found && out[0].own && out[0].agreed >= 20, "{:?}", out[0]);
+    assert!(out[1].found && out[1].own && out[1].agreed >= 20, "{:?}", out[1]);
+    assert!(!out[2].found, "absent day-2 box 2 must not be found: {:?}", out[2]);
+
+    // Shifted + softly defocused same scene (+24, +16): keypoint count inside small box 2 drops
+    // below 6 so it matches via dense (`found && !own && agreed == 0`).
+    let mut shifted_sharp = vec![0u8; ref_rgb.len()];
+    for y in 0..h {
+        let sy = y.saturating_sub(16);
+        for x in 0..w {
+            let sx = x.saturating_sub(24);
+            shifted_sharp[(y * w + x) * 3..][..3].copy_from_slice(&ref_rgb[(sy * w + sx) * 3..][..3]);
+        }
+    }
+    let mut shifted = vec![0u8; ref_rgb.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0u32; 3];
+            let mut cnt = 0u32;
+            for dy in -3isize..=3 {
+                let yy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                for dx in -3isize..=3 {
+                    let xx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let off = (yy * w + xx) * 3;
+                    for c in 0..3 {
+                        acc[c] += shifted_sharp[off + c] as u32;
+                    }
+                    cnt += 1;
+                }
+            }
+            let dst = (y * w + x) * 3;
+            for c in 0..3 {
+                shifted[dst + c] = (acc[c] / cnt) as u8;
+            }
+        }
+    }
+    assert!(
+        unsafe { barz_tracker_follow(tracker, shifted.as_ptr(), w, h, boxes.as_ptr(), 3, out.as_mut_ptr()) },
+        "{}",
+        last_error()
+    );
+    assert!(
+        out[2].found && !out[2].own && out[2].agreed == 0,
+        "expected dense match on defocused shifted box 2: {:?}",
+        out[2]
+    );
+
+    // Blank frame drops every box.
+    let blank = vec![128u8; ref_rgb.len()];
+    assert!(
+        unsafe { barz_tracker_follow(tracker, blank.as_ptr(), w, h, boxes.as_ptr(), 3, out.as_mut_ptr()) },
+        "{}",
+        last_error()
+    );
+    assert!(out.iter().all(|b| !b.found), "blank frame must find nothing: {out:?}");
+
+    unsafe { barz_tracker_close(tracker) };
+}
+
 /// Shared Gemma 4 C audio check (MLX and LiteRT): only decoder and vision load at `barz_open`;
 /// malformed or too-short clips before the first valid clip do not trigger an audio load;
 /// turn 1 emits `loading` and `loaded` for `"audio"` once between `turn_start` and `prompt`;

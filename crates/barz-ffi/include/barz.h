@@ -113,13 +113,16 @@ const char *barz_call_detect(BarzCall *call, const char *what, size_t *len);
 
 typedef struct BarzTracker BarzTracker;
 
-// Where a box is in a followed frame, in fractions of it.
+// Where a box is in a followed frame, in fractions of it. A box is reported as found only
+// on evidence from the thing itself (local keypoint matches or a passing dense template
+// match); scene-only projections are not emitted.
 typedef struct BarzFollowed {
   // Whether the box was found; the rest is meaningless if not.
   bool found;
-  // By the matches inside the box itself, not the whole image's.
+  // True when placed by local keypoint matches inside the box itself (strong evidence,
+  // confirmed); false when placed by dense template matching (weak evidence, estimated).
   bool own;
-  // How many matches agreed with where it was placed.
+  // How many local keypoint matches agreed with where it was placed (0 for dense matches).
   size_t agreed;
   // Its four corners, x then y, from the top left clockwise: the box turned and scaled.
   double corners[8];

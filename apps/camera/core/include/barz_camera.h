@@ -34,7 +34,9 @@ BarzCamera *barz_camera_open(const char *config, BarzEventFn on_event, void *con
 bool barz_camera_send(BarzCamera *camera, const char *text, const uint8_t *rgb, size_t width, size_t height);
 
 // One later frame of the scene being followed, lying as the photo did. Tells a
-// "track_frame" event. False if nothing is being followed or it failed.
+// "track_frame" event whose boxes carry `found` (`false` when absent) and, when found,
+// `by` (`"own"` for local keypoint matches, `"dense"` for dense template matches) and
+// `agreed` (`0` for `"dense"`). False if nothing is being followed or it failed.
 bool barz_camera_track_frame(BarzCamera *camera, const uint8_t *rgb, size_t width, size_t height);
 
 // Ends following, if it was on.

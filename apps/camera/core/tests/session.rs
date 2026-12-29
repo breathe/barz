@@ -269,6 +269,7 @@ fn session(device: &str) {
     assert!(unsafe { barz_track_frame(barz, moved.as_ptr(), *width, *height) });
     let found = &told.named("track_frame", from)[0]["boxes"][0];
     assert_eq!(found["found"], true, "{found}");
+    assert_eq!(found["by"], "own", "{found}");
     let corner = (
         found["corners"][0][0].as_f64().unwrap(),
         found["corners"][0][1].as_f64().unwrap(),
@@ -280,6 +281,13 @@ fn session(device: &str) {
         expected[0]
     );
 
+    // An unrelated blank frame drops the box rather than projecting a scene-only box.
+    let blank = vec![128u8; rgb.len()];
+    let from = told.lines.len();
+    assert!(unsafe { barz_track_frame(barz, blank.as_ptr(), *width, *height) });
+    let absent_box = &told.named("track_frame", from)[0]["boxes"][0];
+    assert_eq!(absent_box["found"], false, "{absent_box}");
+
     // Stopped, a frame is refused again.
     let from = told.lines.len();
     unsafe { barz_stop_tracking(barz) };
@@ -287,7 +295,7 @@ fn session(device: &str) {
     let mem_stopped = told.named("memory", from);
     assert_eq!(mem_stopped.len(), 1, "{mem_stopped:?}");
     assert_memory(&mem_stopped[0], "stopped");
-    assert_eq!(mem_stopped[0]["frames"], 2, "{}", mem_stopped[0]);
+    assert_eq!(mem_stopped[0]["frames"], 3, "{}", mem_stopped[0]);
     assert!(!unsafe { barz_track_frame(barz, coffee.2.as_ptr(), coffee.0, coffee.1) });
 
     // A new photo, and asked at once to track a thing nobody has found yet: the model

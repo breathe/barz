@@ -13,10 +13,10 @@ struct DrawnBox: Identifiable {
 
 /// How a followed box is presented on screen.
 enum FollowedBoxStyle: Equatable {
-    /// Placed by matches inside the box itself (`By::Own`): solid green outline and pill.
+    /// Placed by local keypoint matches inside the box itself (`By::Own`): solid green outline and pill.
     case confirmed
-    /// Projected only from the whole scene (`By::Whole`): faded dashed outline, muted pill,
-    /// and `· estimated` suffix; never counted as matched.
+    /// Placed by dense template matching (`By::Dense`, or any non-`"own"` source): faded dashed
+    /// outline, muted pill, and `· estimated` suffix; never counted as matched.
     case estimated
 }
 
@@ -25,7 +25,7 @@ struct FollowedBox: Identifiable {
     let id = UUID()
     let label: String
     let corners: [CGPoint]
-    /// Placed by the matches inside it, not the whole frame's.
+    /// Placed by local keypoint matches inside the box itself (`"own"`), not an estimated match.
     let byItsOwn: Bool
 
     var style: FollowedBoxStyle { byItsOwn ? .confirmed : .estimated }

@@ -5,6 +5,7 @@
 //! Positions here are fractions of an image, 0 at its left and top, 1 at its right and
 //! bottom, so they hold whatever size an image is shown or handed over at.
 
+use crate::dense::{DenseTemplate, prepare_centered_grid};
 use crate::{Features, Followed, Point, Rect, Settings, Tracker};
 use barz_infer::litert::LiteRt;
 use barz_infer::{LoadedModel, Runtime, Tensor};
@@ -342,11 +343,60 @@ pub struct Frame {
     pub boxes: Vec<Option<Followed>>,
 }
 
+#[inline]
+fn rect_cache_key(r: Rect) -> [u64; 4] {
+    [r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()]
+}
+
+#[derive(Debug)]
+struct ReferenceState {
+    tracker: Tracker,
+    lie: Lie,
+    /// Mean-centered unit descriptor grid `[60 * 80 * 64]` of the reference photo.
+    centered_grid: Vec<f32>,
+    /// Cached dense templates keyed by exact net-pixel `Rect` bit patterns for the current
+    /// reference photo; cleared on a new reference photo or [`ImageTracker::stop`].
+    templates: Vec<([u64; 4], DenseTemplate)>,
+}
+
+impl ReferenceState {
+    /// Returns dense templates aligned with `rects`, reusing cached entries only when their
+    /// exact net-pixel `Rect` matches, and building fresh templates for any new/changed box.
+    fn templates_for(&mut self, rects: &[Rect]) -> &[([u64; 4], DenseTemplate)] {
+        let keys: Vec<[u64; 4]> = rects.iter().copied().map(rect_cache_key).collect();
+        let exact_match = self.templates.len() == keys.len()
+            && self
+                .templates
+                .iter()
+                .zip(&keys)
+                .all(|((cached_key, _), k)| cached_key == k);
+        if !exact_match {
+            let prev = std::mem::take(&mut self.templates);
+            let mut next = Vec::with_capacity(rects.len());
+            for (&rect, key) in rects.iter().zip(keys) {
+                if let Some((_, tmpl)) = prev.iter().find(|(k, _)| *k == key) {
+                    next.push((key, tmpl.clone()));
+                } else {
+                    next.push((key, DenseTemplate::build(&self.centered_grid, rect)));
+                }
+            }
+            self.templates = next;
+        }
+        &self.templates
+    }
+}
+
 /// LiftFeat following boxes from a reference image into later images of the same scene.
+///
+/// Boxes with enough local keypoint matches are placed as [`crate::By::Own`] (confirmed);
+/// boxes without enough local matches are matched against their frozen frame-0 dense
+/// descriptor template (`DescCentered` full-frame, [`crate::By::Dense`], estimated) and
+/// dropped (`None`) when the dense match fails its gate. Scene-only `By::Whole` projections
+/// are never emitted.
 #[derive(Debug)]
 pub struct ImageTracker {
     model: LiftFeat,
-    following: Option<(Tracker, Lie)>,
+    following: Option<ReferenceState>,
 }
 
 impl ImageTracker {
@@ -360,7 +410,8 @@ impl ImageTracker {
     }
 
     /// Takes `rgb` (`height` rows of `width` RGB pixels) as the reference: the image boxes
-    /// are drawn on, and later images are matched against.
+    /// are drawn on, and later images are matched against. Clears any previously cached
+    /// dense templates.
     pub fn reference(&mut self, rgb: &[u8], width: usize, height: usize) -> Result<Reference, String> {
         if !sized(rgb, width, height) {
             return Err(format!(
@@ -369,12 +420,18 @@ impl ImageTracker {
             ));
         }
         let lie = Lie::of(width, height);
-        let (reference, network_ms) = self
+        let (reference, raw_grid, network_ms) = self
             .model
-            .features(rgb, width, height, lie)
+            .features_with_grid(rgb, width, height, lie)
             .map_err(|e| format!("the tracker, on the reference: {e}"))?;
         let keypoints = reference.points.len();
-        self.following = Some((Tracker::new(reference, Settings::default()), lie));
+        let centered_grid = prepare_centered_grid(&raw_grid);
+        self.following = Some(ReferenceState {
+            tracker: Tracker::new(reference, Settings::default()),
+            lie,
+            centered_grid,
+            templates: Vec::new(),
+        });
         Ok(Reference { keypoints, network_ms })
     }
 
@@ -383,7 +440,7 @@ impl ImageTracker {
         self.following.is_some()
     }
 
-    /// Forgets the reference. Whether there was one.
+    /// Forgets the reference and clears cached templates. Whether there was one.
     pub fn stop(&mut self) -> bool {
         self.following.take().is_some()
     }
@@ -394,16 +451,16 @@ impl ImageTracker {
         if !sized(rgb, width, height) {
             return Err(format!("a frame of {} bytes is not {width} by {height} RGB", rgb.len()));
         }
-        let Some((tracker, reference_lie)) = &self.following else {
+        let Some(state) = &mut self.following else {
             return Err("a frame to follow, but nothing is being followed".into());
         };
         let lie = Lie::of(width, height);
-        if lie != *reference_lie {
+        if lie != state.lie {
             return Err("the frame is turned the other way from the reference".into());
         }
-        let (live, network_ms) = self
+        let (live, raw_grid, network_ms) = self
             .model
-            .features(rgb, width, height, lie)
+            .features_with_grid(rgb, width, height, lie)
             .map_err(|e| format!("the tracker, on a frame: {e}"))?;
         let rects: Vec<Rect> = boxes
             .iter()
@@ -418,7 +475,17 @@ impl ImageTracker {
             })
             .collect();
         let start = Instant::now();
-        let followed = tracker.follow(&live, &rects);
+        let (mut followed, whole) = state.tracker.follow_own_and_whole(&live, &rects);
+        if followed.iter().any(Option::is_none) {
+            let live_centered = prepare_centered_grid(&raw_grid);
+            let templates = state.templates_for(&rects);
+            for ((slot, &rect), (_, tmpl)) in followed.iter_mut().zip(&rects).zip(templates) {
+                if slot.is_none() {
+                    let hit = tmpl.search(&live_centered, rect, whole);
+                    *slot = hit.into_followed();
+                }
+            }
+        }
         let match_ms = start.elapsed().as_secs_f64() * 1e3;
         let point = |p: Point| {
             let (x, y) = lie.out_of_net(p.x, p.y);
@@ -524,5 +591,115 @@ mod tests {
         // Portrait: img_x = ny = 10, img_y = nx = 60.
         assert!((port[60 * 60 + 10] - 0.8).abs() < 1e-6);
         assert_eq!(port[10 * 60 + 60], 0.0);
+    }
+
+    #[test]
+    fn template_cache_clears_on_new_reference_and_updates_when_one_box_changes() {
+        use crate::dense::{DENSE_CHANNELS, DENSE_GRID_CELLS, DENSE_GRID_H, DENSE_GRID_W};
+        let make_grid = |seed: u64| -> Vec<f32> {
+            let mut raw = vec![0.0f32; DENSE_CHANNELS * DENSE_GRID_CELLS];
+            for gy in 0..DENSE_GRID_H {
+                for gx in 0..DENSE_GRID_W {
+                    let idx = gy * DENSE_GRID_W + gx;
+                    for c in 0..DENSE_CHANNELS {
+                        let mut x = seed
+                            .wrapping_add((gy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            .wrapping_add((gx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                            .wrapping_add((c as u64).wrapping_mul(0x94D0_49BB_1331_11EB));
+                        x ^= x >> 30;
+                        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                        x ^= x >> 27;
+                        raw[c * DENSE_GRID_CELLS + idx] = ((x as f64) / (u64::MAX as f64) * 2.0 - 1.0) as f32;
+                    }
+                }
+            }
+            let mut smooth = vec![0.0f32; raw.len()];
+            for c in 0..DENSE_CHANNELS {
+                let base = c * DENSE_GRID_CELLS;
+                for gy in 0..DENSE_GRID_H {
+                    for gx in 0..DENSE_GRID_W {
+                        let mut s = 0.0f32;
+                        for dy in -1i32..=1 {
+                            let yy = (gy as i32 + dy).clamp(0, DENSE_GRID_H as i32 - 1) as usize;
+                            let wy = if dy == 0 { 2.0 } else { 1.0 };
+                            for dx in -1i32..=1 {
+                                let xx = (gx as i32 + dx).clamp(0, DENSE_GRID_W as i32 - 1) as usize;
+                                let wx = if dx == 0 { 2.0 } else { 1.0 };
+                                s += wx * wy * raw[base + yy * DENSE_GRID_W + xx];
+                            }
+                        }
+                        smooth[base + gy * DENSE_GRID_W + gx] = s;
+                    }
+                }
+            }
+            prepare_centered_grid(&smooth)
+        };
+        let grid_a = make_grid(10);
+        let grid_b = make_grid(20);
+        let empty_features = Features::from_points(vec![], vec![], NET_CHANNELS);
+        let box0 = Rect {
+            x0: 80.0,
+            y0: 80.0,
+            x1: 160.0,
+            y1: 160.0,
+        };
+        let box1 = Rect {
+            x0: 260.0,
+            y0: 140.0,
+            x1: 340.0,
+            y1: 220.0,
+        };
+        let box1_moved = Rect {
+            x0: 400.0,
+            y0: 260.0,
+            x1: 480.0,
+            y1: 340.0,
+        };
+
+        let mut state = ReferenceState {
+            tracker: Tracker::new(empty_features.clone(), Settings::default()),
+            lie: Lie { transposed: false },
+            centered_grid: grid_a.clone(),
+            templates: Vec::new(),
+        };
+        // First call caches [box0, box1].
+        let _ = state.templates_for(&[box0, box1]);
+        assert_eq!(state.templates.len(), 2);
+        let hit_orig_1 = state.templates[1].1.search(&grid_a, box1, None);
+        assert!(hit_orig_1.passes(), "{hit_orig_1:?}");
+
+        // Changing box 1 only must NOT return box1's old template.
+        let _ = state.templates_for(&[box0, box1_moved]);
+        assert_eq!(state.templates.len(), 2);
+        assert_eq!(state.templates[0].0, rect_cache_key(box0));
+        assert_eq!(state.templates[1].0, rect_cache_key(box1_moved));
+        let hit_new_1 = state.templates[1].1.search(&grid_a, box1_moved, None);
+        let fresh_1 = DenseTemplate::build(&grid_a, box1_moved).search(&grid_a, box1_moved, None);
+        assert_eq!(hit_new_1, fresh_1);
+        // And it must land at box1_moved (~440, 300), not box1 (~300, 180).
+        let cx = 0.5 * (hit_new_1.rect.x0 + hit_new_1.rect.x1);
+        let cy = 0.5 * (hit_new_1.rect.y0 + hit_new_1.rect.y1);
+        assert!((cx - 440.0).abs() <= 2.0 && (cy - 300.0).abs() <= 2.0, "{hit_new_1:?}");
+
+        // Replacing ReferenceState (as ImageTracker::reference does on a new photo) clears
+        // templates and builds against grid_b, NOT grid_a.
+        state = ReferenceState {
+            tracker: Tracker::new(empty_features, Settings::default()),
+            lie: Lie { transposed: false },
+            centered_grid: grid_b.clone(),
+            templates: Vec::new(),
+        };
+        assert!(state.templates.is_empty());
+        let _ = state.templates_for(&[box0, box1_moved]);
+        let hit_on_b = state.templates[0].1.search(&grid_b, box0, None);
+        let hit_on_a = state.templates[0].1.search(&grid_a, box0, None);
+        assert!(
+            hit_on_b.passes(),
+            "new reference template must match grid_b: {hit_on_b:?}"
+        );
+        assert!(
+            !hit_on_a.passes(),
+            "new reference template must not match old grid_a: {hit_on_a:?}"
+        );
     }
 }

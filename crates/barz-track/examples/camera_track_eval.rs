@@ -955,6 +955,7 @@ mod eval {
                                 match f.by {
                                     By::Own => own_vis += 1,
                                     By::Whole => whole_vis += 1,
+                                    By::Dense => {}
                                 }
                             }
                             if let Some(sp) = &strict_preds {

@@ -30,7 +30,9 @@ measurements behind an item are in decisions.md; how the code works today is
 - **No Kotlin over the C interface**, and no Swift wrapper of `barz.h` itself
   (Swift wraps only the camera's calls; one for tools written in Swift has no user yet).
 - **The camera app**: the photo is one of the video frames, not sharper; a thing that itself
-  moves is not followed; the live camera is still checked only by hand (isolated simulator
+  moves is not followed (decisions.md, 2026-12-29: a frozen frame-0 LiftFeat dense template
+  reaches an unconstrained oracle ceiling of `13.1%` on moved frames, so following moving
+  objects requires a stronger model); the live camera is still checked only by hand (isolated simulator
   presentation checks run in `ios-sim-tests`, and saved-picture `barz-dev ios app selftest`
   and camera-free `barz-dev ios app screens` exist, though `screens` is started by hand and the
   keyboard does not show while a UI test types).

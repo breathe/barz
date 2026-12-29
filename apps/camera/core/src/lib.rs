@@ -20,8 +20,9 @@
 //!   as the model wrote it, how many boxes it held, and the milliseconds;
 //! - `boxes`: the boxes now drawn, after a turn that changed them;
 //! - `tracking`: following began (`on`, with the reference's keypoints) or ended, and why;
-//! - `track_frame`: one later frame: where each box is, by what, and the milliseconds the
-//!   network and the matching took;
+//! - `track_frame`: one later frame: where each box is, by what (`"own"` for local keypoint
+//!   matches, `"dense"` for estimated dense template matches; `"found": false` when absent),
+//!   and the milliseconds the network and the matching took;
 //! - `memory`: the process's memory at key points (`at`: `"loaded"`, `"turn"`, `"following"`,
 //!   `"stopped"`): `now_bytes`, `peak_bytes` (the process-lifetime peak since launch), and on
 //!   iOS `available_bytes` (headroom remaining before jetsam). On macOS and iOS these are the
@@ -529,23 +530,7 @@ impl Camera {
             Ok(frame) => frame,
             Err(e) => return self.events().fail(e),
         };
-        let list: Vec<Value> = boxes
-            .iter()
-            .zip(&frame.boxes)
-            .map(|(drawn, found)| match found {
-                None => json!({"label": drawn.label, "found": false}),
-                Some(found) => {
-                    let corners: Vec<Value> = found.corners.iter().map(|corner| json!([corner.x, corner.y])).collect();
-                    json!({
-                        "label": drawn.label,
-                        "found": true,
-                        "corners": corners,
-                        "by": found.by.name(),
-                        "agreed": found.agreed,
-                    })
-                }
-            })
-            .collect();
+        let list = track_frame_boxes_json(&boxes, &frame.boxes);
         self.events().emit(
             "track_frame",
             json!({
@@ -567,9 +552,79 @@ impl Camera {
     }
 }
 
+/// Formats followed boxes for the `"track_frame"` JSON event.
+pub(crate) fn track_frame_boxes_json(boxes: &[LabelledBox], followed: &[Option<barz_track::Followed>]) -> Vec<Value> {
+    boxes
+        .iter()
+        .zip(followed)
+        .map(|(drawn, found)| match found {
+            None => json!({"label": drawn.label, "found": false}),
+            Some(found) => {
+                let corners: Vec<Value> = found.corners.iter().map(|corner| json!([corner.x, corner.y])).collect();
+                json!({
+                    "label": drawn.label,
+                    "found": true,
+                    "corners": corners,
+                    "by": found.by.name(),
+                    "agreed": found.agreed,
+                })
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_frame_json_emits_own_dense_and_absent() {
+        let mk_box = |label: &str| LabelledBox {
+            label: label.into(),
+            x0: 0.1,
+            y0: 0.1,
+            x1: 0.3,
+            y1: 0.3,
+        };
+        let corners = [
+            barz_track::Point { x: 0.1, y: 0.1 },
+            barz_track::Point { x: 0.3, y: 0.1 },
+            barz_track::Point { x: 0.3, y: 0.3 },
+            barz_track::Point { x: 0.1, y: 0.3 },
+        ];
+        let rect = Rect {
+            x0: 0.1,
+            y0: 0.1,
+            x1: 0.3,
+            y1: 0.3,
+        };
+        let drawn = [mk_box("cup"), mk_box("mug"), mk_box("gone")];
+        let followed = [
+            Some(barz_track::Followed {
+                rect,
+                corners,
+                by: barz_track::By::Own,
+                agreed: 14,
+            }),
+            Some(barz_track::Followed {
+                rect,
+                corners,
+                by: barz_track::By::Dense,
+                agreed: 0,
+            }),
+            None,
+        ];
+        let out = track_frame_boxes_json(&drawn, &followed);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["found"], true);
+        assert_eq!(out[0]["by"], "own");
+        assert_eq!(out[0]["agreed"], 14);
+        assert_eq!(out[1]["found"], true);
+        assert_eq!(out[1]["by"], "dense");
+        assert_eq!(out[1]["agreed"], 0);
+        assert_eq!(out[2]["found"], false);
+        assert!(out[2].get("by").is_none());
+    }
 
     #[test]
     fn the_cameras_settings_are_taken_out_of_the_assistants() {

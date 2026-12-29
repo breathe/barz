@@ -829,18 +829,30 @@ published network in PyTorch. It runs on the GPU in full precision.
 - `Tracker::follow`: each box drawn on the reference is placed in another image by the
   similarity (scale, turn, shift) most matches inside it agree on, fitted to two matches at a
   time from a fixed generator 200 times, then refitted to all within 6 pixels; with fewer
-  than 6 agreeing, by the whole image's transform; else not at all.
+  than 6 agreeing, by the whole image's transform; else not at all. `Tracker::follow_own_and_whole`
+  returns the same `By::Own` results alongside the refined whole-image transform from one pass;
+- `barz_track::dense`: full-frame mean-centered LiftFeat dense template matching (`By::Dense`).
+  Each frame's `60 × 80 × 64` unit descriptor grid is spatially mean-centered and L2-renormalized
+  per cell (`prepare_centered_grid`); a frozen `3..=5 × 3..=5` inset reference template
+  (`DenseTemplate`) is scanned stride-2 over the full `40 × 30` coarse grid, refined with a
+  `5 × 5` stride-1 scan and 3-step bilinear sub-pixel fit, and accepted when `peak >= 0.65`,
+  `PSR >= 2.5`, and `margin >= 0.16`. When whole-image `T_cam` is valid with scale in
+  `[0.4, 2.5]`, template offsets and output box corners are warped by `T_cam`'s linear part;
+  when `T_cam` is invalid, the template is searched unwarped at scale `1.0` across the full
+  frame and keeps frame-0 box dimensions.
 
-The arithmetic is double precision and every tie is fixed, so results are the reference's
-(`track.py`), not close to them. A thing that itself moves is not followed, only a scene the
-camera moves through, and a box placed by the whole image's transform suits a flat or
-distant scene.
+The arithmetic in `Tracker` is double precision and every tie is fixed, so `Tracker::follow`
+matches the reference (`track.py`), not close to it. A thing that itself moves is not
+followed, only a scene the camera moves through.
 
 **The tracker is an object of its own** (`barz_track::liftfeat::ImageTracker`, the `litert`
 feature; in C `barz_tracker_open`, `_reference`, `_follow`, `_stop`, `_close`): LiftFeat on
 LiteRT, a reference image, and where boxes drawn on it are in later frames, in fractions of
-the image. A tall frame is turned over its diagonal into LiftFeat's wide one, so an upright
-phone frame fills it. It needs no assistant.
+the image. `ImageTracker::follow` returns `By::Own` (confirmed) when local in-box keypoints
+agree, falls back to `By::Dense` (`agreed = 0`, estimated; templates cached per box slice and
+cleared on a new reference photo or stop) when `By::Own` does not fire, and returns `None`
+otherwise—never emitting scene-only `By::Whole` projections. A tall frame is turned over its
+diagonal into LiftFeat's wide one, so an upright phone frame fills it. It needs no assistant.
 
 ### DINOv3 ViT dense patch features on MLX
 
@@ -913,10 +925,11 @@ prints what each did.
 installed and run by `nix run .#barz-dev -- ios app`): `Assistant.swift` wraps the calls, `Model.swift`
 turns events into what the screen shows, `Camera.swift` gives upright 480 by 640 frames, and
 the photo is one of them, so what is followed is what was photographed. While following,
-`ContentView.swift` draws `By::Own` boxes as solid green outlines with solid green label pills
-and immediately demotes `By::Whole` scene-only projections to faded dashed yellow outlines
-labelled `<label> · estimated` on a dark pill; `EventLog.swift` and the status bar count
-`By::Own` as matched and `By::Whole` separately as estimated (never as found/matched). Its
+`ContentView.swift` draws `By::Own` (`"own"`) boxes as solid green outlines with solid green
+label pills and renders `By::Dense` (`"dense"`, or any non-`"own"` value) estimated matches as
+faded dashed yellow outlines labelled `<label> · estimated` on a dark pill; `EventLog.swift`
+and the status bar count `"own"` as matched and non-`"own"` separately as estimated (never as
+found/matched). Boxes without passing local or dense evidence are not drawn (`"found": false`). Its
 App ID is its own, `org.barz.camera`, with the two kernel capabilities; the models are copied
 once into its Documents folder, where each session's record is kept too (copy them off a device
 with `xcrun devicectl device copy from --device DEVICE --domain-type appDataContainer

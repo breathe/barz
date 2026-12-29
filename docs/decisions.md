@@ -2415,6 +2415,120 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   none of the reference data S/16 has.
   Measured on the M5 Mac by the application that uses it, on a private frame, before this
   was committed: barz has no command that reproduces it.
+- **2026-12-29 — In-box gain-adjusted RGB thumbnail check for suppressing stray `By::Whole`
+  boxes failed pre-registered SA-V Holdout A and was dropped.**
+  - **What was tried and dropped:** keeping strict `Tracker` (`0.80 / 6 px / 6`) unchanged so
+    `By::Own` stayed bit-identical, and suppressing `By::Whole` ("estimated") boxes unless
+    `in_frame_frac >= 0.25` and the warped `7×7` inset RGB L1 on a `120×160×3` thumbnail
+    (`58 KiB`), compensated by a per-channel median gain fitted on a `12×12` grid over a
+    `3×3`-blurred thumbnail, was `<= 0.20` (no extra whole-frame inlier or spread gate).
+    Its exploratory part-1 harness was not kept after the candidate failed.
+  - **Pre-registered Holdout A split and results:** Meta SA-V `val` (`sav_val.tar`, SHA-256
+    `81b83d9a24aec921e39e532e933a86496d12c001ebb733591c9f29a3f205a83b`, CC BY 4.0, local
+    only outside Git/Nix/cache) split deterministically by video ID
+    (`barz-sav-val-split-v1`, SHA-256) into Holdout A (`77` videos: `28` landscape, `49`
+    portrait, `140` objects, `7,714` frames at `6 fps`, `10,418` present / `4,236` absent /
+    `0` missing / `73` tiny unannotated) and Holdout B (`78` videos, kept sealed until the
+    revised candidate below was frozen). Video-level 95% bootstrap CIs on Holdout A:
+
+    | Policy | `WGood` (`IoU>=0.5`, 57 clips) | Present `By::Whole` `IoU<0.5` drawn | Absent `By::Whole` (72 clips) | In-frame absent (67 clips) | Out-frame absent (31 clips) | Cross-scene Any (385 pairs, `Own=2`) | Static `Succ@0.5` (34 clips) | Occlusion paired loss (of 55 base-rec) |
+    |---|---:|---:|---:|---:|---:|---:|---:|---:|
+    | Baseline (`0.80/6/6`) | `1036/1036` (`100.0%`) | `6626/6626` (`100.0%`) | `3433/4236` (`81.0%` `[73.9, 86.9]`) | `2815/2815` (`100.0%`) | `618/618` (`100.0%`) | `81/385` (`21.0%` `[16.4, 26.2]`, `W=79`) | `38.75%` | `0/55` (`med 3.0`) |
+    | Trivial `in_frame >= 0.25` | `1036/1036` (`100.0%`) | `6271/6626` (`94.6%`) | `2815/4236` (`66.5%` `[57.0, 74.2]`) | `2815/2815` (`100.0%`) | `0/618` (`0.0%`) | `77/385` (`20.0%` `[15.3, 25.2]`, `W=75`) | `38.75%` | `0/55` (`med 3.0`) |
+    | Trivial `Gate-only` (`inl>=16, spr>=0.25`) | `897/1036` (`86.6%` `[73.5, 96.1]`) | `4235/6626` (`63.9%`) | `1802/4236` (`42.5%` `[26.8, 61.4]`) | `1447/2815` (`51.4%` `[31.1, 73.2]`) | `355/618` (`57.4%`) | `2/385` (`0.5%` `[0.0, 1.3]`, `W=0`) | `37.05%` | `9/55` (`med 2.0`) |
+    | Dropped candidate (`6/0.0/0.25/gain<=0.20`) | `924/1036` (`89.2%` `[80.2, 96.0]`) | `3872/6626` (`58.4%`) | `1662/4236` (`39.2%` `[29.4, 47.9]`) | `1662/2815` (`59.0%` `[48.0, 69.4]`) | `0/618` (`0.0%`) | `37/385` (`9.6%` `[6.5, 13.0]`, `W=35`) | `36.75%` | `4/55` (`med 3.0`) |
+
+    Failed three pre-registered marks: combined absent `39.24%` (limit `<= 25%`), in-frame
+    absent `59.04%` (lost to `Gate-only` `51.40%`), and cross-scene `37/385` (limit `<= 7`).
+    Static `Succ@0.5` sat on the exact `-2.00 pp` limit (`36.75%` vs `38.75%`). On handheld
+    video, baseline `By::Whole` was right on only `1,036 / 11,095` (`9.3%`) of frames where it
+    was drawn; diagnosis on Holdout A showed `56.8%` (`3,761 / 6,626`) of wrong-while-present
+    `By::Whole` frames had a background-aligned `T_cam` (`bg_l1 <= 0.15`, i.e., independent
+    object motion or deformation), while `61.5%` (`637 / 1,036`) of correct `By::Whole` boxes
+    came from smooth/small objects that never received a `By::Own`.
+  - **`BARZ_LIFTFEAT_TESTDATA` `box 2` correction:** visual inspection of `ref_input.f32` and
+    `live_input.f32` showed they are St. Peter's Square photographed on two different days
+    (sunny summer vs. overcast winter), and `box 2` (`0..60, 400..470`) is a tourist standing
+    on the pavement in `ref` who is **absent** in `live`, where `T_cam(box 2)` lands on empty
+    cobblestones. Treating `box 2` as a must-keep in part 1 was an error that also steered
+    earlier `0.80`-era choices. `Tracker::follow` / `tests/liftfeat.rs` stay bit-identical to
+    `track.py`, while `ImageTracker` below drops `box 2`.
+- **2026-12-29 — Frozen frame-0 LiftFeat dense matching is not a moving-object tracker, but
+  replaces `By::Whole` in `ImageTracker` (`By::Dense`, validated on SA-V Holdout B).**
+  - **Moving-object ceiling (Holdout A):** evaluating frozen frame-0 dense templates hit the
+    pre-set stop rule for moving objects. Even an unconstrained no-gate oracle ceiling reached
+    only `26.60%` `Succ@0.5` (`+3.34 pp` over baseline `23.26%`, recovering only
+    `493 / 3,761 = 13.1%` of moved `WBad` frames; `presence_eval --moving-oracle` reproduces
+    the unconstrained `DescCentered full` oracle ceiling). A moving-object tracker requires a
+    stronger model (a separate project and the user's decision; tracked in `docs/status.md`).
+  - **Replacement shipped in `barz_track::dense` and `ImageTracker`:**
+    - `Tracker::follow` stays bit-identical to `track.py` (`By::Own` and `By::Whole`).
+    - `ImageTracker::follow` keeps `By::Own` bit-identical (confirmed), drops `By::Whole`
+      completely (never emitted; a time-limited `By::Whole` added `< 2 pp` at `< 20%`
+      precision), and matches non-`Own` boxes via **`DescCentered` full-frame**
+      (`barz_track::dense::DenseTemplate`: per-frame spatial mean subtraction across the
+      `60×80×64` unit descriptor grid, L2-renormalized per cell; coarse stride-2 `40×30` scan,
+      `5×5` stride-1 fine scan, 3-step bilinear sub-pixel refinement; gate `peak >= 0.65`,
+      `PSR >= 2.5`, `margin >= 0.16`), emitting `By::Dense` (`"dense"`, `agreed = 0`, drawn as
+      `"estimated"`) on pass and `None` (`"found": false`) otherwise.
+    - When whole-image `T_cam` is valid with scale in `[0.4, 2.5]`, template offsets and output
+      box corners are warped by `T_cam`'s linear part; when `T_cam` is invalid (absent or scale
+      outside `[0.4, 2.5]`), the template is searched unwarped at scale `1.0` across the full
+      frame and keeps frame-0 box dimensions.
+    - **Why `DescCentered full` (`0.65 / 2.5 / 0.16`) was chosen before opening Holdout B:**
+      best 2-fold video out-of-fold recall on A (`99.3%` of baseline vs. `DescRaw local±16`
+      `89.1%` and `DescCentered local±16` `95.3%`; `DescBgWhitened` added background stats for
+      no OOF gain and was dropped), `0` dense-only cross-scene locks on A (`2/385` vs.
+      `DescRaw local`'s `3/385` right on the `<= 1%` limit), wider absent headroom on A
+      (`7.29%` vs. `DescCentered local`'s `9.92%`, with 2-fold OOF `11.45%` near the `12%`
+      limit), full-frame search needing no valid `T_cam` to locate the object, and `3-box` Mac
+      CPU p95 under `1.5 ms`.
+  - **Pre-registered Holdout B verdict — OVERALL VERDICT: PASS (single run on 78 unseen SA-V
+    `val` videos: `26` landscape, `52` portrait, `153` objects, `8,403` frames, `12,565`
+    present / `4,306` absent / `0` missing / `76` tiny unannotated; spent Holdout A beside it):**
+
+    | Mark | Limit | Holdout A (spent, 77 videos) | **Holdout B (unseen, 78 videos)** |
+    |---|---|---|---|
+    | 1. `By::Own` bit-identical | `true` | `true` (PASS) | **`true` (PASS)** |
+    | 2. Absent any-box | `<= 12.0%` | `309/4236` (`7.29%` `[3.35, 13.09]`, base `83.95%`) | **`483/4306` (`11.22%` `[5.29, 18.03]`, base `88.02%`; Own `213`, Dense `270`) (PASS)** |
+    | 3. Cross-scene any-box | `<= 1.0%` | `2/385` (`0.52%` `[0.00, 1.30]`, `Own=2, Dense=0`) | **`3/390` (`0.77%` `[0.00, 1.79]`, base `15.13%`; `Own=2, Dense=1`) (PASS)** |
+    | 4. Correct (`IoU>=0.5`) vs base | `>= 80.0%` | `93.5%` clip (`21.74/23.26%`), `95.0%` raw (`2204/2321`) | **`99.8%` clip (`23.26/23.32%`), `95.0%` raw (`3002/3159`) (PASS)** |
+    | 5. Wrong boxes/min cut | `>= 70.0%` | `92.5` vs `518.5/min` (`-82.2%`) | **`111.3` vs `549.3/min` (`-79.7%`) (PASS)** |
+    | 6. Static stratum vs base | `>= 80.0%` | `35.45/38.75%` (`91.5%`, 34 clips) | **`37.98/39.50%` (`96.2%`, 33 clips) (PASS)** |
+    | 7. CC0 & testdata | `>= 7/8`, `0/1 Own`, `2 off`, dense `<= 2 px` | `CC0 8/8`, `0/1` `0.000 px`, `2` off, dense `1.03/1.58 px` | **`CC0 8/8` (`Succ@0.5 100%`, `SynthAbs 24/84` vs `82/84`), `0/1` `0.000 px`, `2` off, dense `1.03/1.58 px` (PASS)** |
+    | 8. Added 3-box CPU (Mac) | `<= 1.5 ms` p95 | `p50 1.105 / p95 1.346 / max 1.492 ms` | **`p50 0.840 / p95 1.019 / max 1.058 ms` (PASS)** |
+
+    Un-gated reports on Holdout B: moving stratum (`45` clips) `12.47%` vs. baseline `11.45%`
+    (`+1.02 pp`); CC0 photometric stress (`clean`, `gain 0.60/1.60`, `wb warm/cool`,
+    `gamma 0.70/1.40` on all 14 scenes, CPU LiftFeat): **`14/14` kept across all 7 conditions
+    (`98/98`, including `1/1` non-`Own`)**. Library parity check against the frozen evaluation
+    path: `0` presence/`By`/score mismatches across all `16,947` Holdout B records and `765`
+    cross-scene boxes (`max_rect_diff = 0.000e0`, `max_score_diff = 0.000e0`), and `0`
+    mismatches across all `14,727` Holdout A records and `700` cross-scene boxes (`0.000e0` on
+    `14,724/14,727`; `3` records with `T_cam` scale `2.64–2.94 > 2.5` differed by `6.44–7.61 px`
+    because the library fixes an out-of-range placement fallback so the output box stays
+    unwarped at scale `1.0`).
+  - **Limits and trade-offs (stated plainly):**
+    1. Mark 2 passed at `11.22%` against the `12.0%` limit with a wide video-level 95% CI
+       (`[5.29%, 18.03%]`).
+    2. Quick recovery after short occlusion (`1..=24` absent frames, delay `0..=4` visible
+       frames) fell from `44/277` (`med 2.0, p95 21.0`) to **`25/277`** (`med 5.0, p95 28.0`,
+       `21` paired losses; Holdout A: `55 -> 42/299`, `20` paired losses).
+    3. About half of accepted dense boxes are wrong (`50.6%` precision on B: `1,040` good,
+       `746` bad, `270` absent; `47.3%` on A), which is why `By::Dense` is drawn as
+       `"estimated"` and never counted as confirmed.
+    4. **Phone CPU cost is unmeasured** (Mac M5 Max 3-box p95 is `1.019 ms`; measure on iPhone
+       before relying on the latency budget).
+    5. **Both SA-V `val` holdouts (A and B) are now spent**; any future tracking evaluation
+       requires fresh videos.
+  Measured at the commit adding this entry (`git log -S 'validated on SA-V Holdout B' --
+  docs/decisions.md`) on the M5 Max Mac:
+  `presence_eval --prepare-sav <sav_val> <prepared> --holdout B --allow-holdout-b`,
+  `presence_eval --extract <liftfeat_480x640.tflite> <prepared> <holdout_b.bin>`,
+  `presence_eval --eval-b <holdout_b.bin> --static-cache <static_r2.bin> --testdata
+  <liftfeat-litert> --photo-stress <liftfeat_480x640.tflite> <sharper-photo-manifest.json>
+  <sharper-photo-dir>`, and `presence_eval --moving-oracle <holdout_a.bin>`
+  (built with `cargo build --release -p barz-track --features litert --example presence_eval`).
 
 ## Correctness and references
 
@@ -3507,20 +3621,6 @@ is dropped. None is a gap in status.md until then.
   (`d_avg` `+8.5 pp`). Still open for Step 2: evaluating tuned RANSAC settings in the camera
   app, sub-patch refinement on DINOv3, occlusion gating, template renewal (on longer clips
   than DAVIS to catch slow drift), or a coarse-DINOv3 + fine-LiftFeat hybrid.
-- **Strict `By::Whole` false locks when an object leaves or the scene changes.** In the
-  2026-12-26 `camera_track_eval` measurements of unchanged strict `Tracker` (`0.80 / 6 px / 6`),
-  `By::Whole` alone drew boxes on **`355/504` (`70.4%`)** of held-out absent object-frames
-  across 52 DAVIS `train` clips (longest streak `57` consecutive frames on `miami-surf`;
-  combined `391/504 = 77.6%` with strict `By::Own` `36/504 = 7.1%`, `Own` streak `7`),
-  `78/120` (`65.0%`, streak `15`, `Own` `0/120`) on the 8 `tune` clips, and `100.0%` (streak
-  `19`, `Own` `0.0%`) on the 30 `val` clips. Across unrelated cross-scene pairs (any-box lock),
-  strict `By::Whole` locked on **`31/260` (`11.92%`)** of held-out pairs (combined `33/260 =
-  12.69%` `[8.85%, 16.92%]`, `Own` `2/260 = 0.77%`), `6/56` (`10.71%`, `Own` `0/56`) on `tune`,
-  and `31/150` (`20.67%`, `Own` `0/150`) on `val`. `BarzCamera` now demotes `By::Whole`
-  visually to a faded dashed `"estimated"` outline and no longer counts it as matched
-  (2026-12-26, above; confirmed boxes on absent frames `77.6% -> 7.1%`, cross-scene
-  `12.69% -> 0.77%`). Still undecided whether to change `By::Whole` matching itself (e.g. a
-  higher `min_whole_inliers` threshold for unrelated scenes, or an in-box presence check).
 - **Cause of `qwen4_long` float32 runtime variance.** In paired runs on the 128 GiB M5 Max
   Mac (`3352a74:docs/decisions.md` has the table), `8c6a54c` ran slower than `1abbd57`, but
   `1abbd57` also stalled inside `IOGPUMetalCommandQueue submitCommandBuffers:count:`, so the

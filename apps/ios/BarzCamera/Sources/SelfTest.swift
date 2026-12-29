@@ -84,33 +84,33 @@ final class SelfTest {
                 fields: ["keypoints": 512, "network_ms": 25.0, "match_ms": 17.0, "boxes": boxes])
         }
 
-        // Case 1: First-frame `whole` with no prior `own`.
-        let firstWhole = AppModel()
-        firstWhole.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
+        // Case 1: First-frame `dense` with no prior `own`.
+        let firstDense = AppModel()
+        firstDense.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
         let ev1 = trackEvent(
             seq: 2,
-            boxes: [["label": "cup", "found": true, "by": "whole", "agreed": 42, "corners": corners]])
-        firstWhole.heard(ev1)
-        guard firstWhole.phase == .following else { return "first-frame whole: phase was \(firstWhole.phase)" }
-        guard firstWhole.followed.count == 1 else { return "first-frame whole: expected 1 box, got \(firstWhole.followed.count)" }
-        let b1 = firstWhole.followed[0]
-        guard !b1.byItsOwn, b1.style == .estimated else { return "first-frame whole: box was not demoted to estimated" }
+            boxes: [["label": "cup", "found": true, "by": "dense", "agreed": 0, "corners": corners]])
+        firstDense.heard(ev1)
+        guard firstDense.phase == .following else { return "first-frame dense: phase was \(firstDense.phase)" }
+        guard firstDense.followed.count == 1 else { return "first-frame dense: expected 1 box, got \(firstDense.followed.count)" }
+        let b1 = firstDense.followed[0]
+        guard !b1.byItsOwn, b1.style == .estimated else { return "first-frame dense: box was not demoted to estimated" }
         guard b1.labelParts.name == "cup", b1.labelParts.qualifier == " · estimated",
             b1.displayLabel == "cup · estimated"
         else {
-            return "first-frame whole: labelParts=\(b1.labelParts), displayLabel=\(b1.displayLabel.debugDescription)"
+            return "first-frame dense: labelParts=\(b1.labelParts), displayLabel=\(b1.displayLabel.debugDescription)"
         }
         let sum1 = EventLog.summary(of: ev1)
         let wantSum1 = "0 of 1 matched, 1 estimated, network 25 ms, matching 17 ms"
-        guard sum1 == wantSum1, !sum1.contains("found") else { return "first-frame whole: summary was \(sum1.debugDescription)" }
-        guard firstWhole.activity == "Following: \(wantSum1)", !firstWhole.activity.contains("found") else {
-            return "first-frame whole: activity was \(firstWhole.activity.debugDescription)"
+        guard sum1 == wantSum1, !sum1.contains("found") else { return "first-frame dense: summary was \(sum1.debugDescription)" }
+        guard firstDense.activity == "Following: \(wantSum1)", !firstDense.activity.contains("found") else {
+            return "first-frame dense: activity was \(firstDense.activity.debugDescription)"
         }
-        guard firstWhole.log.rows.last?.summary == wantSum1 else {
-            return "first-frame whole: EventLog row was \(firstWhole.log.rows.last?.summary.debugDescription ?? "nil")"
+        guard firstDense.log.rows.last?.summary == wantSum1 else {
+            return "first-frame dense: EventLog row was \(firstDense.log.rows.last?.summary.debugDescription ?? "nil")"
         }
 
-        // Case 2: Own -> Whole -> none -> Own (immediate demotion, no hold).
+        // Case 2: Own -> Dense -> none -> Own (immediate demotion, no hold).
         let seqModel = AppModel()
         seqModel.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
 
@@ -126,25 +126,25 @@ final class SelfTest {
             seqModel.log.rows.last?.summary == wantOwn
         else { return "own1: unexpected status \(seqModel.activity.debugDescription)" }
 
-        let evWhole = trackEvent(
+        let evDense = trackEvent(
             seq: 3,
-            boxes: [["label": "cup", "found": true, "by": "whole", "agreed": 67, "corners": corners]])
-        seqModel.heard(evWhole)
+            boxes: [["label": "cup", "found": true, "by": "dense", "agreed": 0, "corners": corners]])
+        seqModel.heard(evDense)
         guard seqModel.followed.count == 1, !seqModel.followed[0].byItsOwn, seqModel.followed[0].style == .estimated,
             seqModel.followed[0].displayLabel == "cup · estimated"
-        else { return "own->whole: box was not demoted immediately" }
-        guard EventLog.summary(of: evWhole) == wantSum1, seqModel.activity == "Following: \(wantSum1)",
+        else { return "own->dense: box was not demoted immediately" }
+        guard EventLog.summary(of: evDense) == wantSum1, seqModel.activity == "Following: \(wantSum1)",
             seqModel.log.rows.last?.summary == wantSum1, !seqModel.activity.contains("found")
-        else { return "own->whole: unexpected status \(seqModel.activity.debugDescription)" }
+        else { return "own->dense: unexpected status \(seqModel.activity.debugDescription)" }
 
         let evNone = trackEvent(seq: 4, boxes: [["label": "cup", "found": false]])
         seqModel.heard(evNone)
-        guard seqModel.followed.isEmpty else { return "whole->none: expected 0 boxes, got \(seqModel.followed.count)" }
+        guard seqModel.followed.isEmpty else { return "dense->none: expected 0 boxes, got \(seqModel.followed.count)" }
         let wantNone = "0 of 1 matched, network 25 ms, matching 17 ms"
         guard EventLog.summary(of: evNone) == wantNone, seqModel.activity == "Following: \(wantNone)",
             seqModel.log.rows.last?.summary == wantNone, !seqModel.activity.contains("estimated"),
             !seqModel.activity.contains("found")
-        else { return "whole->none: unexpected status \(seqModel.activity.debugDescription)" }
+        else { return "dense->none: unexpected status \(seqModel.activity.debugDescription)" }
 
         let evOwn2 = trackEvent(
             seq: 5,
@@ -154,12 +154,12 @@ final class SelfTest {
             seqModel.followed[0].displayLabel == "cup", seqModel.activity == "Following: \(wantOwn)"
         else { return "none->own: box did not recover to confirmed" }
 
-        // Case 3: Mixed multi-box frame (1 own + 1 whole + 1 none) and empty-label estimated box.
+        // Case 3: Mixed multi-box frame (1 own + 1 dense + 1 none) and empty-label estimated box.
         let evMixed = trackEvent(
             seq: 6,
             boxes: [
                 ["label": "cup", "found": true, "by": "own", "agreed": 12, "corners": corners],
-                ["label": "", "found": true, "by": "whole", "agreed": 30, "corners": corners],
+                ["label": "", "found": true, "by": "dense", "agreed": 0, "corners": corners],
                 ["label": "book", "found": false],
             ])
         seqModel.heard(evMixed)
@@ -173,6 +173,17 @@ final class SelfTest {
         guard EventLog.summary(of: evMixed) == wantMixed, seqModel.activity == "Following: \(wantMixed)",
             seqModel.log.rows.last?.summary == wantMixed
         else { return "mixed: unexpected status \(seqModel.activity.debugDescription)" }
+
+        // Case 3b: Unknown `by` value still renders as `.estimated` (never confirmed).
+        let evUnknownBy = trackEvent(
+            seq: 7,
+            boxes: [["label": "cup", "found": true, "by": "other", "agreed": 0, "corners": corners]])
+        seqModel.heard(evUnknownBy)
+        guard seqModel.followed.count == 1, !seqModel.followed[0].byItsOwn,
+            seqModel.followed[0].style == .estimated,
+            seqModel.followed[0].displayLabel == "cup · estimated",
+            EventLog.summary(of: evUnknownBy) == wantSum1
+        else { return "unknown by: expected estimated presentation" }
 
         // Case 4: Offscreen label suppression & clamped placement across all four edges + large text.
         func rectCorners(_ x0: CGFloat, _ y0: CGFloat, _ x1: CGFloat, _ y1: CGFloat) -> [CGPoint] {
@@ -432,12 +443,12 @@ final class SelfTest {
             let syncModel = AppModel(camera: cam)
             syncModel.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
             guard let cgB = two[1].cgImage else { return "standIn: cgImage nil" }
-            syncModel.heard(evWhole, standIn: (cgB, 1, nil))
+            syncModel.heard(evDense, standIn: (cgB, 1, nil))
             guard syncModel.standInStep == 1, syncModel.standInFrame != nil,
                 syncModel.followed.count == 1, syncModel.followed[0].style == .estimated
             else { return "standIn: AppModel synchronized track_frame update failed" }
             syncModel.retake()
-            syncModel.heard(evWhole, standIn: (cgB, 1, nil))
+            syncModel.heard(evDense, standIn: (cgB, 1, nil))
             guard syncModel.phase == .live, syncModel.standInStep == 0, syncModel.followed.isEmpty else {
                 return "standIn: late track_frame after retake overwrote reset state"
             }
@@ -535,7 +546,7 @@ final class SelfTest {
         if !found {
             return .ok(ParsedTrackBox(found: false, by: nil, corners: []))
         }
-        guard let by = box["by"] as? String, by == "own" || by == "whole" else {
+        guard let by = box["by"] as? String, by == "own" || by == "dense" else {
             return .invalid("invalid 'by' for found box: \(box["by"] ?? "nil")")
         }
         guard let corners = box["corners"] as? [[Double]], corners.count == 4,

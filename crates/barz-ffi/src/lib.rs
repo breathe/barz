@@ -68,15 +68,18 @@ pub struct BarzTracker {
     tracker: ImageTracker,
 }
 
-/// Where a box is in a followed frame, in fractions of it.
+/// Where a box is in a followed frame, in fractions of it (`barz.h`). A box is reported as
+/// found only on evidence from the thing itself (local keypoint matches or a passing dense
+/// template match).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BarzFollowed {
     /// Whether the box was found; the rest is meaningless if not.
     pub found: bool,
-    /// By the matches inside the box itself, not the whole image's.
+    /// True when placed by local keypoint matches inside the box itself (strong evidence,
+    /// confirmed); false when placed by dense template matching (weak evidence, estimated).
     pub own: bool,
-    /// How many matches agreed with where it was placed.
+    /// How many local keypoint matches agreed with where it was placed (`0` for dense matches).
     pub agreed: usize,
     /// Its four corners, x then y, from the top left clockwise: the box turned and scaled.
     pub corners: [f64; 8],

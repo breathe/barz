@@ -20,6 +20,7 @@
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 pub mod da2;
+pub mod dense;
 pub use dinov3::Rgb8;
 pub mod dinov3;
 #[cfg(feature = "litert")]
@@ -386,6 +387,9 @@ pub enum By {
     /// Too few inside it agreed: the whole image's matches, which is right for a scene
     /// that moved as one and wrong for a thing that moved in it.
     Whole,
+    /// Too few local keypoints inside it agreed: matched directly against the box's frozen
+    /// frame-0 dense LiftFeat descriptor template (`barz_track::dense`), drawn as estimated.
+    Dense,
 }
 
 impl By {
@@ -394,6 +398,7 @@ impl By {
         match self {
             By::Own => "own",
             By::Whole => "whole",
+            By::Dense => "dense",
         }
     }
 }
@@ -510,6 +515,58 @@ impl Tracker {
             .iter()
             .map(|&(i, j)| (self.reference.points[i], other.points[j]))
             .unzip()
+    }
+
+    /// Follows each of `boxes` using only its own in-box keypoint matches (`By::Own`),
+    /// returning `(own_boxes, whole_transform)` from a single matching and whole-image RANSAC
+    /// pass. `own_boxes` are bit-identical to the `By::Own` results of [`Self::follow`];
+    /// `whole_transform` is the refined whole-image similarity (when at least 2 matches
+    /// agreed), used by [`crate::dense::DenseTemplate::search`] to warp template offsets.
+    pub fn follow_own_and_whole(
+        &self,
+        other: &Features,
+        boxes: &[Rect],
+    ) -> (Vec<Option<Followed>>, Option<Similarity>) {
+        let (from, to) = self.matched(other);
+        let (whole, _) = agreed(&from, &to, self.settings.rounds_whole, &self.settings);
+        let own_boxes = boxes
+            .iter()
+            .map(|rect| {
+                let (inside_from, inside_to): (Vec<Point>, Vec<Point>) = from
+                    .iter()
+                    .zip(&to)
+                    .filter(|(a, _)| rect.holds(**a))
+                    .map(|(a, b)| (*a, *b))
+                    .unzip();
+                let (own, own_in) = agreed(&inside_from, &inside_to, self.settings.rounds, &self.settings);
+                let own_agreed = own_in.iter().filter(|inlier| **inlier).count();
+                let transform = match own {
+                    Some(own) if own_agreed >= self.settings.min_inliers => own,
+                    _ => return None,
+                };
+                let corners = rect.corners().map(|corner| transform.apply(corner));
+                let over = |pick: fn(&Point) -> f64, least: bool| {
+                    corners
+                        .iter()
+                        .map(pick)
+                        .fold(if least { f64::INFINITY } else { f64::NEG_INFINITY }, |a, b| {
+                            if least { a.min(b) } else { a.max(b) }
+                        })
+                };
+                Some(Followed {
+                    rect: Rect {
+                        x0: over(|p| p.x, true),
+                        y0: over(|p| p.y, true),
+                        x1: over(|p| p.x, false),
+                        y1: over(|p| p.y, false),
+                    },
+                    corners,
+                    by: By::Own,
+                    agreed: own_agreed,
+                })
+            })
+            .collect();
+        (own_boxes, whole)
     }
 
     /// Where each of `boxes`, drawn on the reference, is in the other image: none for one
