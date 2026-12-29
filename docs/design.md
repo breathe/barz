@@ -210,8 +210,8 @@ hide where it came from.
 - **macOS and Linux**: the libraries, the tests and the GPU on each (Metal; Vulkan through
   WebGPU).
 - **iOS**: barz built for a device and the simulator as XCFrameworks an Xcode project links,
-  its tests run on a phone and in the simulator, the phone's test data kept to what the
-  tests read, and applications packaged for the App Store (LiteRT's libraries as
+  Rust tests run on a phone and BarzCamera's event tests in the simulator. Keep phone data to what the
+  tests read and package applications for the App Store (LiteRT's libraries as
   frameworks). What Nix can pin it pins; the machine's Xcode builds only what needs it, and
   a new Xcode is noticed as a change.
 - **Android**: all of it Nix's; the libraries and tests built for a device and run on one,

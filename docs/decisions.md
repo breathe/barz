@@ -3280,6 +3280,11 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   libraries and a bridging header: one folder per library holds both a device's and the
   simulator's, Xcode embeds and signs the dynamic ones, and Swift imports the C interface
   by name.
+- **2026-12-29 — Keep the simulator for BarzCamera's event tests.** We dropped the
+  proposed Rust simulator runner. It would exercise the simulator's LiteRT libraries,
+  but most cases repeat the Mac tests on the same GPU. Only the phone exercises the
+  device libraries, GPU and memory limits together. Keep building both XCFramework
+  slices and running the Rust suite on the phone.
 - **2026-12-26 — `ios-sim-tests` runs `BarzCamera --selftest-events` in the Mac gate inside
   an isolated CoreSimulator `--set`.** `scripts/ios/sim-tests.sh` always refreshes the
   XCFrameworks from the commit's source (`build.sh xcframeworks`, incremental via Cargo, so a

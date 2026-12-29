@@ -192,6 +192,27 @@ app_sim() {
   echo "built $out/sim-app/Build/Products/Debug-iphonesimulator/BarzCamera.app"
 }
 
+# Check the tools a caller can actually be missing, in one place, instead of exiting silently
+# under `set -e` (e.g. `command -v cmake`).
+require_tools() {
+  local need_litert=$1 missing=()
+  x /usr/bin/xcodebuild -version >/dev/null 2>&1 || missing+=("xcodebuild (install Xcode and select it with xcode-select)")
+  if [ -n "${BARZ_IOS_PINNED:-}" ]; then
+    [ -d "$BARZ_IOS_PINNED" ] || missing+=("pinned directory $BARZ_IOS_PINNED (pass --pinned DIR from the flake's ios-pinned)")
+  else
+    command -v nix >/dev/null 2>&1 || missing+=("nix (install Nix or pass --pinned DIR)")
+    if [ "$need_litert" -eq 1 ]; then
+      command -v cmake >/dev/null 2>&1 || missing+=("cmake (run in the development shell: provable shell -- scripts/ios/build.sh ...)")
+      command -v ninja >/dev/null 2>&1 || missing+=("ninja (run in the development shell: provable shell -- scripts/ios/build.sh ...)")
+    fi
+  fi
+  if [ ${#missing[@]} -gt 0 ]; then
+    printf 'scripts/ios/build.sh: missing required tools:\n' >&2
+    printf '  - %s\n' "${missing[@]}" >&2
+    exit 1
+  fi
+}
+
 if [ "${1:-}" = --pinned ]; then
   export BARZ_IOS_PINNED=$2
   shift 2
@@ -199,12 +220,13 @@ fi
 command=${1:-}
 shift || true
 case "$command" in
-litert) litert "${1:-}" ;;
-xcframeworks) xcframeworks ;;
-tests) tests ;;
-app) app "$@" ;;
-app-sim) app_sim ;;
+litert) require_tools 1; litert "${1:-}" ;;
+xcframeworks) require_tools 1; xcframeworks ;;
+tests) require_tools 1; tests ;;
+app) require_tools 0; app "$@" ;;
+app-sim) require_tools 0; app_sim ;;
 check)
+  require_tools 1
   xcframeworks
   app
   tests
