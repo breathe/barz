@@ -174,14 +174,17 @@ final class SelfTest {
             seqModel.log.rows.last?.summary == wantMixed
         else { return "mixed: unexpected status \(seqModel.activity.debugDescription)" }
 
-        // Case 3b: Unknown `by` value still renders as `.estimated` (never confirmed).
+        // Case 3b: Unknown `by` value still renders as `.estimated` (never confirmed), in a
+        // model of its own: case 7 reads the mixed boxes `seqModel` holds.
+        let unknownModel = AppModel()
+        unknownModel.heard(syntheticEvent(seq: 1, name: "tracking", fields: ["on": true, "keypoints": 512, "network_ms": 25.0]))
         let evUnknownBy = trackEvent(
-            seq: 7,
+            seq: 2,
             boxes: [["label": "cup", "found": true, "by": "other", "agreed": 0, "corners": corners]])
-        seqModel.heard(evUnknownBy)
-        guard seqModel.followed.count == 1, !seqModel.followed[0].byItsOwn,
-            seqModel.followed[0].style == .estimated,
-            seqModel.followed[0].displayLabel == "cup · estimated",
+        unknownModel.heard(evUnknownBy)
+        guard unknownModel.followed.count == 1, !unknownModel.followed[0].byItsOwn,
+            unknownModel.followed[0].style == .estimated,
+            unknownModel.followed[0].displayLabel == "cup · estimated",
             EventLog.summary(of: evUnknownBy) == wantSum1
         else { return "unknown by: expected estimated presentation" }
 
