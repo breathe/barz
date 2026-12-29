@@ -838,23 +838,13 @@
         # barz for iOS, on the Mac. Host checks: Xcode's compiler, linker and SDKs are the
         # machine's, and so is the phone.
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-          # The machine's Xcode and iOS SDKs are those of the committed file, which `ios-build`
-          # reads: a new Xcode fails this until `provable update xcode-version` writes it
-          # there, and barz is then built with it before a commit lands. It asks each time.
-          xcode-version = provable.lib.check {
-            host = true;
-            command = [
-              "${barzDev pkgs}/bin/barz-dev"
-              "ios"
-              "xcode-version"
-            ];
-            inputs = nixpkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = ./scripts/ios/xcode-version.txt;
-            };
-            generates = "GENERATED";
-            always = true;
-            timeout = 300;
+          # The machine's Xcode is that of the committed file, which `ios-build` reads: a new
+          # Xcode fails this until `provable update xcode` writes it there, and barz is then
+          # built with it before a commit lands. It asks each time.
+          xcode = provable.lib.xcode {
+            inherit pkgs;
+            root = ./.;
+            file = "scripts/ios/xcode";
           };
           # Everything of barz that is built for iOS, built: the libraries for a device and
           # the simulator as XCFrameworks, the camera app from them (unsigned), and every
@@ -869,7 +859,7 @@
               "check"
             ];
             inputs = iosSrc;
-            needs = [ "xcode-version" ];
+            needs = [ "xcode" ];
             cache = [ "BARZ_IOS_OUT" ];
             timeout = 3600;
           };

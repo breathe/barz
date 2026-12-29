@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str = "\
 usage: nix run .#barz-dev -- <command> ...
-  regen flatc|litert|mlx                                     regenerate FlatBuffers / bindgen Rust bindings
-  ios provision|xcode-version|app|device-tests|run-on-device iOS tools and tests
-  mirror build|run|selftest                                  build, launch, or self-test BarzMirror.app";
+  regen flatc|litert|mlx                       regenerate FlatBuffers / bindgen Rust bindings
+  ios provision|app|device-tests|run-on-device iOS tools and tests
+  mirror build|run|selftest                    build, launch, or self-test BarzMirror.app";
 
 pub(crate) type Result<T> = std::result::Result<T, (u8, String)>;
 
@@ -193,7 +193,6 @@ mod tests {
         for bad in [
             vec!["ios", "provision", "--help"],
             vec!["ios", "provision", "--dry-run"],
-            vec!["ios", "xcode-version", "--extra"],
             vec!["regen", "litert", "--help"],
             vec!["regen", "flatc", "extra"],
             vec!["mirror", "build", "--help"],

@@ -1,15 +1,12 @@
-use crate::{
-    capture, clean_cmd, copy_dir_all, err, nix_build, read_team, repo_root, run_ok, usage, Ctx, Result, TempDir,
-};
+use crate::{clean_cmd, copy_dir_all, err, nix_build, read_team, repo_root, run_ok, usage, Ctx, Result, TempDir};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 const IOS_USAGE: &str = "\
 usage: nix run .#barz-dev -- ios <command> ...
   provision                                register org.barz.tests and profile for ~/.barz/team
-  xcode-version                            write host Xcode and iOS SDK versions to $GENERATED
   app build|install|data|selftest|screens  build, install, copy data, or test BarzCamera
   device-tests [OPTS] [PACKAGE[.NAME]]...  run workspace iOS test binaries on attached phone
   run-on-device DEV LIB BIN [OPTS] [-- A]  wrap, sign, install, and launch one iOS test binary";
@@ -27,28 +24,11 @@ const CAMERA_BUNDLE: &str = "org.barz.camera";
 pub(crate) fn run(args: &[&str]) -> Result<()> {
     match args {
         ["provision"] => provision(),
-        ["xcode-version"] => xcode_version(),
         ["app", rest @ ..] => app(rest),
         ["device-tests", rest @ ..] => crate::ios_device::device_tests(rest),
         ["run-on-device", rest @ ..] => crate::ios_device::run_on_device(rest),
         _ => Err(usage(IOS_USAGE)),
     }
-}
-
-fn xcode_version() -> Result<()> {
-    let generated = env::var_os("GENERATED").ok_or_else(|| err("GENERATED is not set"))?;
-    let mut out = capture(clean_cmd("/usr/bin/xcodebuild")?.arg("-version"))?;
-    out.push('\n');
-    for sdk in ["iphoneos", "iphonesimulator"] {
-        let ver = capture(clean_cmd("/usr/bin/xcrun")?.args(["--sdk", sdk, "--show-sdk-version"]))?;
-        let build = capture(clean_cmd("/usr/bin/xcrun")?.args(["--sdk", sdk, "--show-sdk-build-version"]))?;
-        out.push_str(&format!("{sdk} {ver} {build}\n"));
-    }
-    let to = PathBuf::from(generated).join("scripts/ios/xcode-version.txt");
-    if let Some(parent) = to.parent() {
-        fs::create_dir_all(parent).ctx(parent.display())?;
-    }
-    fs::write(&to, out).ctx(to.display())
 }
 
 fn provision() -> Result<()> {
