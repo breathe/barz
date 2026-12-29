@@ -12,7 +12,7 @@ use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::models::gemma4::audio::{self, AudioEncoder, MEL_MIN_SAMPLES};
 use barz_gen::models::gemma4::litert::audio::{self as gemma4_audio, AudioOptions, Gemma4Audio};
 use barz_gen::models::gemma4::litert::vision::Gemma4Vision;
-use barz_gen::models::gemma4::{AUDIO, BEGIN_AUDIO, END_AUDIO};
+use barz_gen::models::gemma4::{BEGIN_AUDIO, END_AUDIO};
 use barz_litert::{Accelerators, EnvironmentOptions, LogSeverity};
 use barz_litertlm::Bundle;
 use barz_testing::absent;
@@ -281,8 +281,8 @@ fn gemma4_litert_audio_boundaries_causality_and_image_only_compat() {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod reference {
     use super::*;
-    use barz_gen::models::gemma4::IMAGE;
     use barz_gen::models::gemma4::image::{self, Rgb8, Vision};
+    use barz_gen::models::gemma4::{AUDIO, IMAGE};
     use barz_gen::tokenizer::Tokenizer;
     use serde_json::Value;
     use std::collections::{BTreeSet, HashMap};
