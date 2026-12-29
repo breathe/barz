@@ -588,12 +588,31 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       when `litert::audio::present(bundle)` is true (leaving older image-only bundles working
       unchanged), and `LazyAudio` now refuses `1..=160` samples before loading weights for E2B
       on both MLX and LiteRT (12B keeps `min_samples = 1`).
-    - **Pending:** iPhone 16 Pro confirmation — dumping phone encoder rows from
-      `gemma4_litert_audio_matches_reference_gpu` (`Documents/audio_rows`) to score through the
-      Mac GPU decoder (`score_dumped_phone_audio_rows_on_mac_gpu` under the same `0.02` /
-      `0.05` marks), plus cold/warm 3 s latency and `>= 1.5 GiB` available headroom with
-      decoder, vision, and tracking loaded (`an_audio_clip_with_tracker_headroom_on_the_gpu`;
-      `audio_204` is only added if 3 s on phone saves `> 150 ms`).
+    - **iPhone 16 Pro confirmation (at `3352a74`, single readings):**
+      - `gemma4_litert_audio_matches_reference_gpu` passed on the phone, decoder included.
+        Scoring the phone's dumped encoder rows through the Mac GPU decoder
+        (`score_dumped_phone_audio_rows_on_mac_gpu`) matched the Mac's own GPU encoder to the
+        digits printed: `mean KL = 0.00200` (limit `<= 0.02`), worst case `mixed_image_audio =
+        0.00941` (limit `<= 0.05`), agreement `0.9853`, speech WER `0.0000 / 0.0370`.
+      - The encoder takes `388–405 ms` a clip regardless of length because `audio_750` always
+        runs 30 s (`750` tokens).
+      - With decoder, vision, and tracker loaded (`an_audio_clip_with_tracker_headroom_on_the_gpu`):
+        a 3 s clip's whole turn took `3,712 ms` cold and `664 ms` warm; a 30 s clip took
+        `1,385 ms`. Available memory was `3,829 MiB` after opening and `3,250 MiB` at its
+        lowest report (mark `>= 1,536 MiB`); peak footprint `2,930 MiB`.
+      - `audio_204` (only to be added if it saves `> 150 ms` on a 3 s clip) is left as an
+        open question below rather than built now: ~`390 ms` of the `664 ms` warm 3 s turn is
+        in the encoder, so a shorter signature would probably clear `150 ms`, but that saving
+        is unmeasured.
+      Measured at `3352a74` on the iPhone 16 Pro and M5 Max Mac (single run each; the full
+      `ios-tests` check was not run at `3352a74`; local logs kept outside Git under
+      `target/history/phone-audio-3352a74`): built with `scripts/ios/build.sh --pinned
+      <ios-pinned> tests`, then ran `gemma4_litert_audio_matches_reference_gpu` and
+      `an_audio_clip_with_tracker_headroom_on_the_gpu` singly via `barz-dev ios
+      run-on-device DEVICE LITERT_LIB TEST_BINARY --data ... --env ... -- --test-threads=1
+      --nocapture TEST_NAME`, and scored dumped rows on the Mac via `cargo test --release -p
+      barz-gen --features litert --test gemma4_litert_audio score_dumped_phone -- --ignored
+      --nocapture`.
   Measured at the commit adding this entry (`git log -S 'Gemma 4 E2B audio on LiteRT: own conversion' -- docs/decisions.md`)
   on the M5 Max Mac:
   `cargo run --release -p barz-gen --example gemma4_litert_audio_probe -- --sensitivity-sweep --gpu <gemma-4-e2b-it-qat-mlx-4bit> <bundle> <e2b-audio-ref>`,
@@ -3502,12 +3521,22 @@ is dropped. None is a gap in status.md until then.
   (2026-12-26, above; confirmed boxes on absent frames `77.6% -> 7.1%`, cross-scene
   `12.69% -> 0.77%`). Still undecided whether to change `By::Whole` matching itself (e.g. a
   higher `min_whole_inliers` threshold for unrelated scenes, or an in-box presence check).
+- **Cause of `qwen4_long` float32 runtime variance.** In paired runs on the 128 GiB M5 Max
+  Mac (`3352a74:docs/decisions.md` has the table), `8c6a54c` ran slower than `1abbd57`, but
+  `1abbd57` also stalled inside `IOGPUMetalCommandQueue submitCommandBuffers:count:`, so the
+  cause is not known. The one check left is running each commit once, straight after a Mac
+  restart.
 - **Region naming in the Mac visual mirror.** DINOv3 is self-supervised and has no words of
   its own, so showing a short text description of what semantic meaning a clicked or
   highlighted pixel region represents requires either asking Gemma 4 / Qwen4 in barz to name
   the clicked region on request, or pairing DINOv3 with a text-aligned head (e.g. DINO.txt)
   over a fixed vocabulary. Undecided; revisit after the recorded-clips comparison and Mirror
   v2.
+- **Gemma 4 E2B LiteRT short-clip audio signature (`audio_204`).** On the iPhone 16 Pro at
+  `3352a74` (single reading), the 30 s `audio_750` encoder took `388–405 ms` regardless of
+  clip length out of a `664 ms` warm 3 s turn. Adding an `audio_204` signature (the original
+  threshold was saving `> 150 ms` on a 3 s clip) would likely save more than `150 ms`, at the
+  cost of compiling, holding, and testing a second signature; unmeasured, not built yet.
 - **References deeper still.** The long conversation reaches 25,852 tokens of the 131,072
   Gemma 4 E2B takes. Whether to measure at 64k and 128k, and what that costs (the reference
   on the CPU, the cache on a phone), is open.
