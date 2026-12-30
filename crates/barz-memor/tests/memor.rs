@@ -203,6 +203,14 @@ fn preprocessing_rope_uv_and_se3_math() {
 
 #[test]
 fn track_head_config_radial_log_and_channel_unpacking() {
+    let invalid = TrackHeadConfig {
+        head_channels: 3,
+        ..Default::default()
+    };
+    assert!(matches!(
+        unpack_track_channels(&[0.0; 3], 1, &[[0.0; 2]], 16, 16, &invalid, None),
+        Err(Error::Config(_))
+    ));
     let hf_track_json = r#"{
       "conditioning_combine": "concat_mlp",
       "conditioning_frames": "src_tgt",

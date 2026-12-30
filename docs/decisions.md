@@ -4172,8 +4172,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       MiB`). The smaller FP32 errors are consistent with BF16 rounding across the upstream
       backbone and 4-layer VCT track head.
 
-  Measured at the commit adding this entry (`git log -S 'Memor Stage 2 (TrackingDecoder)' --
-  docs/decisions.md`) on the M5 Max Mac:
+  Measured at `475c331` on the M5 Max Mac:
   `PY=$(nix build --no-link --print-out-paths .#litert-torch)/bin/python3`,
   `"$PY" crates/barz-memor/tools/memor_reference.py --memor-src <memor-src> --model-dir <hf-dir> --out-dir <ref-dir> --with-tracking --dtype bf16 --device cpu --height 128 --width 128`,
   `cargo run --release -p barz-memor --features mlx --example memor_check -- --model-dir <hf-dir> --verify <ref-dir>/reference_bf16_128x128.safetensors --with-tracking --dtype bf16 --bench 3`

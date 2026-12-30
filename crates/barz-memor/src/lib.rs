@@ -1318,6 +1318,7 @@ pub fn unpack_track_channels(
     cfg: &TrackHeadConfig,
     effective_scale: Option<f32>,
 ) -> Result<UnpackedTracks> {
+    cfg.validate()?;
     let ch = cfg.head_channels;
     let slots = source_uv_per_slot.len();
     let total_entries = num_targets
