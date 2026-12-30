@@ -19,8 +19,10 @@
 //! - `GeometryDecoderMlx` (`VCTKVExporter` + `PoseDecoder`, `ScaleDecoder`, and
 //!   `PointmapDecoder` supporting both bundled `dpt`/`mogev2_conv` and `linear` heads)
 
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::TAU;
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]
@@ -1447,4 +1449,711 @@ impl TrackPrediction {
     pub fn visible_mask(&self) -> Vec<bool> {
         self.visibility.iter().map(|&p| p > 0.5).collect()
     }
+}
+
+impl GeometryPrediction {
+    /// Convert this `GeometryPrediction` into Memor's internal metric coordinate frame
+    /// (`metric = true, relative_to_first_view = false`), matching `GeometryPrediction.to_memor_coordinate`.
+    pub fn to_memor_coordinate(&self, scale_override: Option<f32>) -> Result<Self> {
+        let scale_factor = if self.metric {
+            None
+        } else {
+            let s = scale_override.ok_or_else(|| {
+                Error::Input(
+                    "cannot convert up-to-scale (metric=false) GeometryPrediction to Memor \
+                     metric coordinates without scale_override"
+                        .into(),
+                )
+            })?;
+            if !s.is_finite() || s <= 0.0 {
+                return Err(Error::Input(format!(
+                    "scale_override must be finite and positive, got {s}"
+                )));
+            }
+            Some(s)
+        };
+        let mut anchor = self.first_view_to_memor;
+        if let Some(s) = scale_factor {
+            anchor[0][3] *= s;
+            anchor[1][3] *= s;
+            anchor[2][3] *= s;
+        }
+        let mut c2w = self.camera_to_world.clone();
+        let mut local_points = self.local_points.clone();
+        let mut points = self.points.clone();
+        if let Some(s) = scale_factor {
+            for m in &mut c2w {
+                m[0][3] *= s;
+                m[1][3] *= s;
+                m[2][3] *= s;
+            }
+            for v in &mut local_points {
+                *v *= s;
+            }
+            for v in &mut points {
+                *v *= s;
+            }
+        }
+        if self.relative_to_first_view {
+            for m in &mut c2w {
+                *m = mat4_mul(anchor, *m);
+            }
+            for p in points.as_chunks_mut::<3>().0 {
+                let (x, y, z) = (p[0], p[1], p[2]);
+                p[0] = anchor[0][0] * x + anchor[0][1] * y + anchor[0][2] * z + anchor[0][3];
+                p[1] = anchor[1][0] * x + anchor[1][1] * y + anchor[1][2] * z + anchor[1][3];
+                p[2] = anchor[2][0] * x + anchor[2][1] * y + anchor[2][2] * z + anchor[2][3];
+            }
+        }
+        let mut translation = Vec::with_capacity(c2w.len());
+        let mut quaternion = Vec::with_capacity(c2w.len());
+        for m in &c2w {
+            translation.push([m[0][3], m[1][3], m[2][3]]);
+            let rot = [
+                [m[0][0], m[0][1], m[0][2]],
+                [m[1][0], m[1][1], m[1][2]],
+                [m[2][0], m[2][1], m[2][2]],
+            ];
+            quaternion.push(rotation_matrix_to_quaternion(rot));
+        }
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        Ok(Self {
+            num_views: self.num_views,
+            height: self.height,
+            width: self.width,
+            camera_to_world: c2w,
+            translation,
+            quaternion,
+            local_points,
+            points,
+            mask: self.mask.clone(),
+            scale: if self.metric { self.scale } else { scale_factor },
+            metric: true,
+            relative_to_first_view: false,
+            first_view_to_memor: identity,
+        })
+    }
+}
+
+/// Convert a 4×4 OpenCV `c2w` matrix into canonical 7D `[tx, ty, tz, qx, qy, qz, qw]` (`w >= 0`).
+pub fn pose_matrix_to_7d(c2w: [[f32; 4]; 4]) -> Result<[f32; 7]> {
+    for row in &c2w {
+        for &v in row {
+            if !v.is_finite() {
+                return Err(Error::Input("camera_pose matrix contains non-finite values".into()));
+            }
+        }
+    }
+    let rot = [
+        [c2w[0][0], c2w[0][1], c2w[0][2]],
+        [c2w[1][0], c2w[1][1], c2w[1][2]],
+        [c2w[2][0], c2w[2][1], c2w[2][2]],
+    ];
+    let q = rotation_matrix_to_quaternion(rot);
+    Ok([c2w[0][3], c2w[1][3], c2w[2][3], q[0], q[1], q[2], q[3]])
+}
+
+/// Canonicalize a 7D `[tx, ty, tz, qx, qy, qz, qw]` pose with unit quaternion (`w >= 0`).
+pub fn standardize_pose_7d(pose: [f32; 7]) -> Result<[f32; 7]> {
+    for &v in &pose {
+        if !v.is_finite() {
+            return Err(Error::Input("camera_pose contains non-finite values".into()));
+        }
+    }
+    let norm = (pose[3] * pose[3] + pose[4] * pose[4] + pose[5] * pose[5] + pose[6] * pose[6]).sqrt();
+    if norm < 1e-8 {
+        return Err(Error::Input("camera_pose quaternion must be nonzero".into()));
+    }
+    let sign = if pose[6] < 0.0 { -1.0 } else { 1.0 };
+    Ok([
+        pose[0],
+        pose[1],
+        pose[2],
+        sign * pose[3] / norm,
+        sign * pose[4] / norm,
+        sign * pose[5] / norm,
+        sign * pose[6] / norm,
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: 3D Referring Language Grounding config, WordPiece tokenizer, ALiBi
+// ---------------------------------------------------------------------------
+
+/// Safetensors metadata key carrying an embedded BERT `vocab.txt` inside `grounding/model.safetensors`.
+pub const GROUNDING_VOCAB_METADATA_KEY: &str = "memor.grounding_vocab";
+
+/// Camera conditioning mode for `GroundingDecoder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraEncodingType {
+    None,
+    Rotation,
+    RotationTranslation,
+}
+
+impl CameraEncodingType {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "none" => Ok(Self::None),
+            "rotation" => Ok(Self::Rotation),
+            "rotation_translation" => Ok(Self::RotationTranslation),
+            other => Err(Error::Config(format!(
+                "unsupported grounding camera_encoding {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Architecture configuration for the 3D referring language grounding head (`grounding/config.json`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundingConfig {
+    pub dim: usize,
+    pub depth: usize,
+    pub num_heads: usize,
+    pub mlp_hidden_dim: usize,
+    pub qkv_bias: bool,
+    pub layer_scale_init: f32,
+    pub norm_eps: f32,
+    pub qk_norm: bool,
+    pub qk_norm_eps: f32,
+    pub camera_encoding: CameraEncodingType,
+    pub text_dim: usize,
+    pub text_vocab_size: usize,
+    pub text_type_vocab_size: usize,
+    pub text_num_layers: usize,
+    pub text_num_heads: usize,
+    pub text_intermediate_size: usize,
+    pub text_layer_norm_eps: f32,
+    pub text_max_length: usize,
+}
+
+impl Default for GroundingConfig {
+    fn default() -> Self {
+        Self {
+            dim: 4096,
+            depth: 4,
+            num_heads: 32,
+            mlp_hidden_dim: 8192,
+            qkv_bias: false,
+            layer_scale_init: 1e-5,
+            norm_eps: 1e-5,
+            qk_norm: true,
+            qk_norm_eps: 1e-6,
+            camera_encoding: CameraEncodingType::RotationTranslation,
+            text_dim: 768,
+            text_vocab_size: 30528,
+            text_type_vocab_size: 2,
+            text_num_layers: 12,
+            text_num_heads: 12,
+            text_intermediate_size: 3072,
+            text_layer_norm_eps: 1e-12,
+            text_max_length: 512,
+        }
+    }
+}
+
+impl GroundingConfig {
+    pub fn from_json_str(json: &str) -> Result<Self> {
+        let v: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| Error::Config(format!("invalid grounding config.json: {e}")))?;
+        let root = v
+            .as_object()
+            .ok_or_else(|| Error::Config("grounding config.json root must be an object".into()))?;
+        let obj = match root.get("grounding").and_then(|x| x.as_object()) {
+            Some(inner) => inner,
+            None => root,
+        };
+        let def = Self::default();
+        let get_usize = |key: &str, fallback: usize| -> Result<usize> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(fallback),
+                Some(val) => val
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| Error::Config(format!("{key} must be a non-negative integer"))),
+            }
+        };
+        let get_f32 = |key: &str, fallback: f32| -> Result<f32> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(fallback),
+                Some(val) => val
+                    .as_f64()
+                    .map(|x| x as f32)
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| Error::Config(format!("{key} must be finite"))),
+            }
+        };
+        let get_bool = |key: &str, fallback: bool| -> Result<bool> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(fallback),
+                Some(val) => val
+                    .as_bool()
+                    .ok_or_else(|| Error::Config(format!("{key} must be a boolean"))),
+            }
+        };
+
+        let dim = get_usize("dim", def.dim)?;
+        let mlp_hidden_dim = match obj.get("mlp_hidden_dim") {
+            None | Some(serde_json::Value::Null) => {
+                let ratio = get_f32("mlp_ratio", 3.0)?;
+                let base = ((((dim as f64) * (ratio as f64)) as usize) * 2) / 3;
+                base.div_ceil(8) * 8
+            }
+            Some(_) => get_usize("mlp_hidden_dim", def.mlp_hidden_dim)?,
+        };
+        let camera_encoding = match obj.get("camera_encoding") {
+            None | Some(serde_json::Value::Null) => def.camera_encoding,
+            Some(val) => {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| Error::Config("camera_encoding must be a string".into()))?;
+                CameraEncodingType::parse(s)?
+            }
+        };
+
+        let cfg = Self {
+            dim,
+            depth: get_usize("depth", def.depth)?,
+            num_heads: get_usize("num_heads", def.num_heads)?,
+            mlp_hidden_dim,
+            qkv_bias: get_bool("qkv_bias", def.qkv_bias)?,
+            layer_scale_init: get_f32("layer_scale_init", def.layer_scale_init)?,
+            norm_eps: get_f32("norm_eps", def.norm_eps)?,
+            qk_norm: get_bool("qk_norm", def.qk_norm)?,
+            qk_norm_eps: get_f32("qk_norm_eps", def.qk_norm_eps)?,
+            camera_encoding,
+            text_dim: get_usize("text_dim", def.text_dim)?,
+            text_vocab_size: get_usize("text_vocab_size", def.text_vocab_size)?,
+            text_type_vocab_size: get_usize("text_type_vocab_size", def.text_type_vocab_size)?,
+            text_num_layers: get_usize("text_num_layers", def.text_num_layers)?,
+            text_num_heads: get_usize("text_num_heads", def.text_num_heads)?,
+            text_intermediate_size: get_usize("text_intermediate_size", def.text_intermediate_size)?,
+            text_layer_norm_eps: get_f32("text_layer_norm_eps", def.text_layer_norm_eps)?,
+            text_max_length: get_usize("text_max_length", def.text_max_length)?,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn from_json_file(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+        Self::from_json_str(&text)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.dim == 0 || self.num_heads == 0 || !self.dim.is_multiple_of(self.num_heads) {
+            return Err(Error::Config(format!(
+                "grounding.dim ({}) must be positive and divisible by num_heads ({})",
+                self.dim, self.num_heads
+            )));
+        }
+        if self.depth == 0 || self.mlp_hidden_dim == 0 {
+            return Err(Error::Config(
+                "grounding.depth and mlp_hidden_dim must be positive".into(),
+            ));
+        }
+        if !self.norm_eps.is_finite()
+            || self.norm_eps <= 0.0
+            || !self.qk_norm_eps.is_finite()
+            || self.qk_norm_eps <= 0.0
+            || !self.text_layer_norm_eps.is_finite()
+            || self.text_layer_norm_eps <= 0.0
+        {
+            return Err(Error::Config("grounding eps values must be finite and positive".into()));
+        }
+        if self.text_dim == 0 || self.text_num_heads == 0 || !self.text_dim.is_multiple_of(self.text_num_heads) {
+            return Err(Error::Config(format!(
+                "grounding.text_dim ({}) must be positive and divisible by text_num_heads ({})",
+                self.text_dim, self.text_num_heads
+            )));
+        }
+        if self.text_vocab_size == 0
+            || self.text_num_layers == 0
+            || self.text_intermediate_size == 0
+            || self.text_max_length < 2
+        {
+            return Err(Error::Config("invalid grounding text-encoder dimensions".into()));
+        }
+        Ok(())
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.dim / self.num_heads
+    }
+
+    pub fn text_head_dim(&self) -> usize {
+        self.text_dim / self.text_num_heads
+    }
+}
+
+/// Compute exact ALiBi per-head slopes matching `memor/models/grounding_text.py::get_alibi_slopes`.
+pub fn alibi_slopes(num_heads: usize) -> Result<Vec<f32>> {
+    if num_heads == 0 {
+        return Err(Error::Config("alibi_slopes requires num_heads > 0".into()));
+    }
+    fn slopes_pow2(n: usize) -> Vec<f64> {
+        let log2_n = (n as f64).log2();
+        let start = 2.0f64.powf(-(2.0f64.powf(-(log2_n - 3.0))));
+        (0..n).map(|i| start * start.powi(i as i32)).collect()
+    }
+    fn slopes_f64(n: usize) -> Vec<f64> {
+        if n.is_power_of_two() {
+            slopes_pow2(n)
+        } else {
+            let closest = 1usize << ((usize::BITS - 1) - n.leading_zeros());
+            let mut out = slopes_pow2(closest);
+            let extra = slopes_f64(2 * closest);
+            for val in extra.into_iter().step_by(2).take(n - closest) {
+                out.push(val);
+            }
+            out
+        }
+    }
+    Ok(slopes_f64(num_heads).into_iter().map(|x| x as f32).collect())
+}
+
+fn is_bert_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+        || matches!(c as u32, 0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000)
+}
+
+fn is_bert_control(c: char) -> bool {
+    if matches!(c, '\t' | '\n' | '\r') {
+        return false;
+    }
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x00AD | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x206F | 0xFEFF
+        )
+}
+
+fn is_bert_punctuation(c: char) -> bool {
+    let cp = c as u32;
+    if (33..=47).contains(&cp) || (58..=64).contains(&cp) || (91..=96).contains(&cp) || (123..=126).contains(&cp) {
+        return true;
+    }
+    // Common Unicode punctuation blocks (General Punctuation, CJK Symbols/Punctuation, Latin-1 punct).
+    matches!(
+        cp,
+        0x00A1
+            | 0x00A7
+            | 0x00AB
+            | 0x00B6
+            | 0x00B7
+            | 0x00BB
+            | 0x00BF
+            | 0x2010..=0x2027
+            | 0x2030..=0x205E
+            | 0x3001..=0x3003
+            | 0x3008..=0x3011
+            | 0x3014..=0x301F
+            | 0xFF01..=0xFF0F
+            | 0xFF1A..=0xFF20
+            | 0xFF3B..=0xFF40
+            | 0xFF5B..=0xFF65
+    )
+}
+
+fn is_chinese_char(c: char) -> bool {
+    let cp = c as u32;
+    (0x4E00..=0x9FFF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x20000..=0x2A6DF).contains(&cp)
+        || (0x2A700..=0x2B73F).contains(&cp)
+        || (0x2B740..=0x2B81F).contains(&cp)
+        || (0x2B820..=0x2CEAF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0x2F800..=0x2FA1F).contains(&cp)
+}
+
+/// Strip combining marks and Latin-1 / Latin Extended-A diacritics (uncased BERT NFD).
+fn strip_accents_lowercase(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    for c in token.chars().flat_map(char::to_lowercase) {
+        let cp = c as u32;
+        if (0x0300..=0x036F).contains(&cp) {
+            continue;
+        }
+        let base = match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+            'ď' => 'd',
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' => 'g',
+            'ĥ' => 'h',
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' => 'i',
+            'ĵ' => 'j',
+            'ķ' => 'k',
+            'ĺ' | 'ļ' | 'ľ' => 'l',
+            'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ō' | 'ŏ' | 'ő' => 'o',
+            'ŕ' | 'ŗ' | 'ř' => 'r',
+            'ś' | 'ŝ' | 'ş' | 'š' => 's',
+            'ţ' | 'ť' => 't',
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+            'ŵ' => 'w',
+            'ý' | 'ÿ' | 'ŷ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            other => other,
+        };
+        out.push(base);
+    }
+    out
+}
+
+/// Standalone uncased BERT WordPiece tokenizer matching `memor/models/grounding_text.py`.
+#[derive(Debug, Clone)]
+pub struct BertWordPieceTokenizer {
+    vocab: HashMap<String, i32>,
+    special_tokens: HashSet<String>,
+    pub pad_token_id: i32,
+    pub unk_token_id: i32,
+    pub cls_token_id: i32,
+    pub sep_token_id: i32,
+    max_input_chars_per_word: usize,
+}
+
+impl BertWordPieceTokenizer {
+    pub fn from_vocab_text(text: &str) -> Result<Self> {
+        let mut vocab = HashMap::new();
+        for (idx, line) in text.lines().enumerate() {
+            let tok = line.trim_end_matches('\r');
+            vocab.insert(tok.to_string(), idx as i32);
+        }
+        if vocab.is_empty() {
+            return Err(Error::Config("WordPiece vocabulary must not be empty".into()));
+        }
+        let need = |name: &str| -> Result<i32> {
+            vocab
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::Config(format!("WordPiece vocab missing required token {name:?}")))
+        };
+        let pad_token_id = need("[PAD]")?;
+        let unk_token_id = need("[UNK]")?;
+        let cls_token_id = need("[CLS]")?;
+        let sep_token_id = need("[SEP]")?;
+        let mut special_tokens = HashSet::new();
+        for tok in ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"] {
+            if vocab.contains_key(tok) {
+                special_tokens.insert(tok.to_string());
+            }
+        }
+        Ok(Self {
+            vocab,
+            special_tokens,
+            pad_token_id,
+            unk_token_id,
+            cls_token_id,
+            sep_token_id,
+            max_input_chars_per_word: 100,
+        })
+    }
+
+    pub fn from_vocab_file(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+        Self::from_vocab_text(&text)
+    }
+
+    /// Read embedded `memor.grounding_vocab` directly from a `.safetensors` file header
+    /// without loading any tensor weights.
+    pub fn from_safetensors_metadata(safetensors_path: &Path) -> Result<Option<Self>> {
+        let mut file = std::fs::File::open(safetensors_path)
+            .map_err(|e| Error::Io(format!("open {}: {e}", safetensors_path.display())))?;
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf)
+            .map_err(|e| Error::Io(format!("read safetensors header length: {e}")))?;
+        let header_len = u64::from_le_bytes(len_buf) as usize;
+        if header_len == 0 || header_len > 64 * 1024 * 1024 {
+            return Err(Error::Config(format!(
+                "unexpected safetensors header length {header_len} in {}",
+                safetensors_path.display()
+            )));
+        }
+        let mut hdr_bytes = vec![0u8; header_len];
+        file.read_exact(&mut hdr_bytes)
+            .map_err(|e| Error::Io(format!("read safetensors header: {e}")))?;
+        let hdr: serde_json::Value = serde_json::from_slice(&hdr_bytes)
+            .map_err(|e| Error::Config(format!("invalid safetensors header JSON: {e}")))?;
+        let vocab_text = hdr
+            .get("__metadata__")
+            .and_then(|m| m.get(GROUNDING_VOCAB_METADATA_KEY))
+            .and_then(|v| v.as_str());
+        match vocab_text {
+            Some(text) => Ok(Some(Self::from_vocab_text(text)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab.len()
+    }
+
+    fn wordpiece_tokenize(&self, token: &str) -> Vec<String> {
+        let chars: Vec<char> = token.chars().collect();
+        if chars.len() > self.max_input_chars_per_word {
+            return vec!["[UNK]".to_string()];
+        }
+        let mut sub_tokens = Vec::new();
+        let mut start = 0usize;
+        while start < chars.len() {
+            let mut end = chars.len();
+            let mut cur_substr: Option<String> = None;
+            while start < end {
+                let piece: String = chars[start..end].iter().collect();
+                let candidate = if start > 0 { format!("##{piece}") } else { piece };
+                if self.vocab.contains_key(&candidate) {
+                    cur_substr = Some(candidate);
+                    break;
+                }
+                end -= 1;
+            }
+            match cur_substr {
+                Some(found) => {
+                    sub_tokens.push(found);
+                    start = end;
+                }
+                None => return vec!["[UNK]".to_string()],
+            }
+        }
+        sub_tokens
+    }
+
+    /// Tokenize `text` into uncased WordPiece tokens (without `[CLS]`/`[SEP]`).
+    pub fn tokenize(&self, text: &str) -> Vec<String> {
+        let mut cleaned = String::with_capacity(text.len());
+        for c in text.chars() {
+            if c == '\0' || c == '\u{FFFD}' || is_bert_control(c) {
+                continue;
+            }
+            if is_bert_whitespace(c) {
+                cleaned.push(' ');
+            } else if is_chinese_char(c) {
+                cleaned.push(' ');
+                cleaned.push(c);
+                cleaned.push(' ');
+            } else {
+                cleaned.push(c);
+            }
+        }
+
+        let mut tokens = Vec::new();
+        for raw_token in cleaned.split_whitespace() {
+            if self.special_tokens.contains(raw_token) {
+                tokens.push(raw_token.to_string());
+                continue;
+            }
+            let normalized = strip_accents_lowercase(raw_token);
+            let mut current = String::new();
+            for c in normalized.chars() {
+                if is_bert_punctuation(c) {
+                    if !current.is_empty() {
+                        if self.special_tokens.contains(&current) {
+                            tokens.push(std::mem::take(&mut current));
+                        } else {
+                            let word = std::mem::take(&mut current);
+                            tokens.extend(self.wordpiece_tokenize(&word));
+                        }
+                    }
+                    let mut p = String::new();
+                    p.push(c);
+                    if self.special_tokens.contains(&p) {
+                        tokens.push(p);
+                    } else {
+                        tokens.extend(self.wordpiece_tokenize(&p));
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            if !current.is_empty() {
+                if self.special_tokens.contains(&current) {
+                    tokens.push(current);
+                } else {
+                    tokens.extend(self.wordpiece_tokenize(&current));
+                }
+            }
+        }
+        tokens
+    }
+
+    /// Encode one prompt to `[CLS] ... [SEP]` token IDs truncated to `max_length`.
+    pub fn encode(&self, text: &str, max_length: usize) -> Result<Vec<i32>> {
+        if max_length < 2 {
+            return Err(Error::Input(format!("max_length must be >= 2, got {max_length}")));
+        }
+        let pieces = self.tokenize(text);
+        let limit = max_length - 2;
+        let mut ids = Vec::with_capacity(pieces.len().min(limit) + 2);
+        ids.push(self.cls_token_id);
+        for piece in pieces.into_iter().take(limit) {
+            ids.push(self.vocab.get(&piece).copied().unwrap_or(self.unk_token_id));
+        }
+        ids.push(self.sep_token_id);
+        Ok(ids)
+    }
+
+    /// Encode a batch of prompts into padded row-major `(input_ids [Q * max_len], lengths, max_len)`.
+    pub fn encode_batch(&self, texts: &[&str], max_length: usize) -> Result<(Vec<i32>, Vec<usize>, usize)> {
+        if texts.is_empty() {
+            return Err(Error::Input("provide at least one prompt to encode".into()));
+        }
+        let mut seqs = Vec::with_capacity(texts.len());
+        let mut lengths = Vec::with_capacity(texts.len());
+        let mut max_len = 0usize;
+        for &t in texts {
+            let trimmed = t.trim();
+            if trimmed.is_empty() {
+                return Err(Error::Input("provide at least one nonempty text prompt".into()));
+            }
+            let seq = self.encode(trimmed, max_length)?;
+            max_len = max_len.max(seq.len());
+            lengths.push(seq.len());
+            seqs.push(seq);
+        }
+        let mut flat = vec![self.pad_token_id; texts.len() * max_len];
+        for (row, seq) in seqs.iter().enumerate() {
+            flat[row * max_len..row * max_len + seq.len()].copy_from_slice(seq);
+        }
+        Ok((flat, lengths, max_len))
+    }
+}
+
+/// Options controlling `GroundingDecoder` scoring.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroundingDecodeOptions {
+    /// When `false`, condition only on camera rotation (zero translation).
+    pub use_translation: bool,
+    /// Number of 3D query points scored per point-stream batch.
+    pub point_batch_size: usize,
+}
+
+impl Default for GroundingDecodeOptions {
+    fn default() -> Self {
+        Self {
+            use_translation: true,
+            point_batch_size: 4096,
+        }
+    }
+}
+
+/// 3D referring language grounding scores over queried 3D points in Memor metric coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundingPrediction {
+    pub prompts: Vec<String>,
+    pub num_points: usize,
+    /// Row-major `[num_points, prompts.len()]` FP32 logits (`NaN` where `valid_mask[p] == false`).
+    pub logits: Vec<f32>,
+    /// Row-major `[num_points, prompts.len()]` FP32 sigmoid scores in `[0, 1]` (`NaN` where invalid).
+    pub scores: Vec<f32>,
+    /// Per-point validity mask (`num_points` entries).
+    pub valid_mask: Vec<bool>,
+    /// Canonicalized `[Q][7]` native metric camera poses if camera conditioning was supplied.
+    pub camera_pose: Option<Vec<[f32; 7]>>,
 }

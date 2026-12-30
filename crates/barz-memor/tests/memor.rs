@@ -1,10 +1,11 @@
 use barz_memor::{
-    DecodeOptions, Error, MAX_DENSE_VIEWS, MemorConfig, PointmapHeadKind, Rgb8, TrackConditioningCombine,
-    TrackConditioningFrames, TrackFrameToken, TrackHeadConfig, TrackUvTarget, build_pose_prediction,
-    closed_form_pose_inverse, invert_radial_log_displacement, make_rope_periods, mat4_mul, normalize_f32_nchw_to_nhwc,
-    normalize_pose_7d_f64, normalized_view_plane_uv, pose_7d_to_matrix, preprocess_rgb8_nhwc,
-    quaternion_to_rotation_matrix, rope_tables_2d, rotation_matrix_to_quaternion, transform_points_se3,
-    uniform_grid_indices, unpack_track_channels, valid_pointmap_mask,
+    BertWordPieceTokenizer, CameraEncodingType, DecodeOptions, Error, GroundingConfig, MAX_DENSE_VIEWS, MemorConfig,
+    PointmapHeadKind, Rgb8, TrackConditioningCombine, TrackConditioningFrames, TrackFrameToken, TrackHeadConfig,
+    TrackUvTarget, alibi_slopes, build_pose_prediction, closed_form_pose_inverse, invert_radial_log_displacement,
+    make_rope_periods, mat4_mul, normalize_f32_nchw_to_nhwc, normalize_pose_7d_f64, normalized_view_plane_uv,
+    pose_7d_to_matrix, pose_matrix_to_7d, preprocess_rgb8_nhwc, quaternion_to_rotation_matrix, rope_tables_2d,
+    rotation_matrix_to_quaternion, standardize_pose_7d, transform_points_se3, uniform_grid_indices,
+    unpack_track_channels, valid_pointmap_mask,
 };
 
 fn hf_config_json() -> &'static str {
@@ -288,16 +289,167 @@ fn track_head_config_radial_log_and_channel_unpacking() {
     assert!(u4.confidence.is_none() && u4.uv.is_none() && u4.displacement.is_none());
 }
 
+#[test]
+fn grounding_config_alibi_tokenizer_and_to_memor_coordinate() {
+    let hf_grounding_json = r#"{
+      "camera_encoding": "rotation_translation",
+      "depth": 4,
+      "dim": 4096,
+      "layer_scale_init": 1e-05,
+      "mlp_hidden_dim": 8192,
+      "mlp_ratio": 3.0,
+      "norm_eps": 1e-05,
+      "num_heads": 32,
+      "qk_norm": true,
+      "qk_norm_eps": 1e-06,
+      "qkv_bias": false,
+      "text_dim": 768,
+      "text_intermediate_size": 3072,
+      "text_layer_norm_eps": 1e-12,
+      "text_max_length": 512,
+      "text_num_heads": 12,
+      "text_num_layers": 12,
+      "text_type_vocab_size": 2,
+      "text_vocab_size": 30528
+    }"#;
+    let gcfg = GroundingConfig::from_json_str(hf_grounding_json).expect("valid HF grounding config");
+    assert_eq!(gcfg.dim, 4096);
+    assert_eq!(gcfg.depth, 4);
+    assert_eq!(gcfg.head_dim(), 128);
+    assert_eq!(gcfg.text_head_dim(), 64);
+    assert_eq!(gcfg.camera_encoding, CameraEncodingType::RotationTranslation);
+
+    let bad_cam = hf_grounding_json.replace("\"rotation_translation\"", "\"bad_mode\"");
+    assert!(matches!(
+        GroundingConfig::from_json_str(&bad_cam),
+        Err(Error::Config(_))
+    ));
+    let bad_heads = hf_grounding_json.replace("\"text_num_heads\": 12", "\"text_num_heads\": 7");
+    assert!(matches!(
+        GroundingConfig::from_json_str(&bad_heads),
+        Err(Error::Config(_))
+    ));
+
+    // ALiBi slopes: power-of-two (8) and non-power-of-two (12, Jina-BERT).
+    let s8 = alibi_slopes(8).unwrap();
+    assert_eq!(s8.len(), 8);
+    assert!((s8[0] - 0.5).abs() < 1e-6);
+    assert!((s8[7] - 0.5f32.powi(8)).abs() < 1e-6);
+
+    let s12 = alibi_slopes(12).unwrap();
+    assert_eq!(s12.len(), 12);
+    assert_eq!(&s12[..8], &s8[..]);
+    let s16 = alibi_slopes(16).unwrap();
+    assert!((s12[8] - s16[0]).abs() < 1e-6);
+    assert!((s12[9] - s16[2]).abs() < 1e-6);
+    assert!((s12[10] - s16[4]).abs() < 1e-6);
+    assert!((s12[11] - s16[6]).abs() < 1e-6);
+
+    // Standalone uncased WordPiece tokenizer: accents, punctuation, CJK, subwords, truncation.
+    let vocab_text = "\
+[PAD]\n\
+[UNK]\n\
+[CLS]\n\
+[SEP]\n\
+[MASK]\n\
+the\n\
+red\n\
+chair\n\
+##s\n\
+cafe\n\
+.\n\
+-\n\
+中\n\
+文\n\
+floor\n";
+    let tok = BertWordPieceTokenizer::from_vocab_text(vocab_text).unwrap();
+    assert_eq!(tok.vocab_size(), 15);
+    assert_eq!(
+        tok.tokenize("The RED Café-chairs. 中文 unknownword"),
+        vec!["the", "red", "cafe", "-", "chair", "##s", ".", "中", "文", "[UNK]"]
+    );
+    let ids = tok.encode("The red chairs.", 6).unwrap();
+    // Truncated to 4 wordpieces + [CLS] + [SEP]: [CLS], the(5), red(6), chair(7), ##s(8), [SEP]
+    assert_eq!(ids, vec![2, 5, 6, 7, 8, 3]);
+
+    let (batch_ids, lens, max_len) = tok.encode_batch(&["red chair", "floor"], 16).unwrap();
+    assert_eq!(lens, vec![4, 3]);
+    assert_eq!(max_len, 4);
+    assert_eq!(batch_ids, vec![2, 6, 7, 3, 2, 14, 3, 0]);
+    assert!(matches!(tok.encode_batch(&["   "], 16), Err(Error::Input(_))));
+
+    // Pose 7D standardization + pose_matrix_to_7d + GeometryPrediction::to_memor_coordinate.
+    let neg_w = standardize_pose_7d([1.0, 2.0, 3.0, 0.0, 0.0, 0.0, -2.0]).unwrap();
+    assert!((neg_w[6] - 1.0).abs() < 1e-6);
+    assert!(matches!(
+        standardize_pose_7d([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+        Err(Error::Input(_))
+    ));
+
+    let raw0 = normalize_pose_7d_f64([0.4, -0.3, 1.2, 0.1, -0.2, 0.3, 0.9]);
+    let raw1 = normalize_pose_7d_f64([1.1, 0.5, 2.0, -0.15, 0.25, 0.1, 0.95]);
+    let pose_rel = build_pose_prediction(&[raw0, raw1], raw0, Some(2.0), DecodeOptions::default()).unwrap();
+    let pose_mem = build_pose_prediction(
+        &[raw0, raw1],
+        raw0,
+        Some(2.0),
+        DecodeOptions {
+            metric: true,
+            relative_to_first_view: false,
+        },
+    )
+    .unwrap();
+    let local = vec![0.2, -0.1, 1.5, -0.4, 0.3, 2.0];
+    let world_rel = transform_points_se3(&local, 2, 1, 1, &pose_rel.camera_to_world).unwrap();
+    let world_mem = transform_points_se3(&local, 2, 1, 1, &pose_mem.camera_to_world).unwrap();
+    let mask = valid_pointmap_mask(&local, &world_rel).unwrap();
+    let geom_rel = barz_memor::GeometryPrediction {
+        num_views: 2,
+        height: 1,
+        width: 1,
+        camera_to_world: pose_rel.camera_to_world,
+        translation: pose_rel.translation,
+        quaternion: pose_rel.quaternion,
+        local_points: local.clone(),
+        points: world_rel,
+        mask,
+        scale: pose_rel.scale,
+        metric: true,
+        relative_to_first_view: true,
+        first_view_to_memor: pose_rel.first_view_to_memor,
+    };
+    let converted = geom_rel.to_memor_coordinate(None).unwrap();
+    assert!(converted.metric && !converted.relative_to_first_view);
+    for (a, b) in converted.points.iter().zip(world_mem.iter()) {
+        assert!((a - b).abs() < 1e-4, "to_memor_coordinate point mismatch: {a} vs {b}");
+    }
+    let p7_a = pose_matrix_to_7d(converted.camera_to_world[1]).unwrap();
+    let p7_b = pose_matrix_to_7d(pose_mem.camera_to_world[1]).unwrap();
+    for (a, b) in p7_a.iter().zip(p7_b.iter()) {
+        assert!((a - b).abs() < 1e-4, "to_memor_coordinate pose mismatch: {a} vs {b}");
+    }
+
+    // Up-to-scale geometry refuses to_memor_coordinate(None) and succeeds with scale_override.
+    let mut geom_unscaled = geom_rel;
+    geom_unscaled.metric = false;
+    geom_unscaled.scale = None;
+    assert!(matches!(geom_unscaled.to_memor_coordinate(None), Err(Error::Input(_))));
+    let scaled_back = geom_unscaled.to_memor_coordinate(Some(1.5)).unwrap();
+    assert!(scaled_back.metric && !scaled_back.relative_to_first_view);
+    assert_eq!(scaled_back.scale, Some(1.5));
+}
+
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 mod mlx_gpu_tests {
     use super::make_rgb;
     use barz_memor::mlx::{
-        Dtype, GeometryDecoderMlx, MemorMlx, SceneMemoryMlx, TrackingDecoderMlx, synthetic_tensors,
-        synthetic_tracking_tensors,
+        Dtype, GeometryDecoderMlx, GroundingDecoderMlx, MemorMlx, SceneMemoryMlx, TrackingDecoderMlx,
+        synthetic_grounding_tensors, synthetic_tensors, synthetic_tracking_tensors,
     };
     use barz_memor::{
-        DecodeOptions, Error, MemorConfig, PointmapHeadKind, Rgb8, TrackCameraFrame, TrackConditioningCombine,
-        TrackConditioningFrames, TrackDecodeOptions, TrackFrameToken, TrackHeadConfig, TrackQuery,
+        BertWordPieceTokenizer, CameraEncodingType, DecodeOptions, Error, GroundingConfig, GroundingDecodeOptions,
+        MemorConfig, PointmapHeadKind, Rgb8, TrackCameraFrame, TrackConditioningCombine, TrackConditioningFrames,
+        TrackDecodeOptions, TrackFrameToken, TrackHeadConfig, TrackQuery, pose_matrix_to_7d,
     };
 
     fn tiny_cfg(head: PointmapHeadKind) -> MemorConfig {
@@ -743,6 +895,241 @@ mod mlx_gpu_tests {
         mem.reset();
         assert!(matches!(
             tracker.decode_dense(&mem, &mut geom, 0, &opts),
+            Err(Error::Input(_))
+        ));
+    }
+
+    #[test]
+    fn memor_stage3_gpu_grounding_prompts_camera_ephemeral_kv_and_reset() {
+        let cfg = tiny_cfg(PointmapHeadKind::Linear);
+        let mut base = synthetic_tensors(&cfg, 101);
+        let memor = MemorMlx::from_tensors(cfg.clone(), &mut base, Dtype::Float32, barz_mlx::Device::Gpu).unwrap();
+        let mut geom = GeometryDecoderMlx::from_tensors(
+            cfg.clone(),
+            &mut base,
+            Some(PointmapHeadKind::Linear),
+            Dtype::Float32,
+            barz_mlx::Device::Gpu,
+        )
+        .unwrap();
+
+        let vocab_text = "\
+[PAD]\n\
+[UNK]\n\
+[CLS]\n\
+[SEP]\n\
+the\n\
+red\n\
+chair\n\
+a\n\
+wooden\n\
+table\n\
+near\n\
+window\n\
+.\n\
+floor\n";
+        let tokenizer = BertWordPieceTokenizer::from_vocab_text(vocab_text).unwrap();
+
+        let gcfg = GroundingConfig {
+            dim: cfg.embed_dim,
+            depth: 2,
+            num_heads: cfg.num_heads,
+            mlp_hidden_dim: cfg.mlp_hidden_dim,
+            qkv_bias: false,
+            layer_scale_init: 1e-5,
+            norm_eps: 1e-5,
+            qk_norm: true,
+            qk_norm_eps: 1e-6,
+            camera_encoding: CameraEncodingType::RotationTranslation,
+            text_dim: 24,
+            text_vocab_size: tokenizer.vocab_size(),
+            text_type_vocab_size: 2,
+            text_num_layers: 2,
+            text_num_heads: 3, // non-power-of-two ALiBi heads
+            text_intermediate_size: 48,
+            text_layer_norm_eps: 1e-12,
+            text_max_length: 32,
+        };
+        let mut grd_tensors = synthetic_grounding_tensors(&gcfg, 303);
+        let mut grounding = GroundingDecoderMlx::from_tensors(
+            gcfg.clone(),
+            tokenizer.clone(),
+            &mut grd_tensors,
+            Dtype::Float32,
+            barz_mlx::Device::Gpu,
+        )
+        .unwrap();
+
+        let bufs = make_views(4, 8, 8, 500);
+        let views = as_rgb8(&bufs, 8, 8);
+        let mut mem = memor.build_memory_rgb8(&views[..2]).unwrap();
+
+        // 1. decode_geometry refuses view-0-anchored or up-to-scale GeometryPrediction.
+        let pred_rel = geom.decode(&mem, DecodeOptions::default()).unwrap();
+        let prompts = ["the red chair", "a wooden table near the window.", "floor"];
+        let opts = GroundingDecodeOptions::default();
+        assert!(matches!(
+            grounding.decode_geometry(&mem, &pred_rel, &prompts, None, &opts),
+            Err(Error::Input(_))
+        ));
+        let pred_unscaled = geom
+            .decode(
+                &mem,
+                DecodeOptions {
+                    metric: false,
+                    relative_to_first_view: false,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            grounding.decode_geometry(&mem, &pred_unscaled, &prompts, None, &opts),
+            Err(Error::Input(_))
+        ));
+
+        // 2. Converting to Memor metric coordinates succeeds and produces finite valid scores.
+        let pred_mem = pred_rel.to_memor_coordinate(None).unwrap();
+        let cam0 = pred_mem.camera_to_world[0];
+        let g_rt = grounding
+            .decode_geometry(&mem, &pred_mem, &prompts, Some(&[cam0]), &opts)
+            .unwrap();
+        assert_eq!(g_rt.num_points, 2 * 8 * 8);
+        assert_eq!(g_rt.logits.len(), 2 * 8 * 8 * 3);
+        assert_eq!(g_rt.camera_pose.as_ref().unwrap().len(), 3);
+        for (i, &ok) in g_rt.valid_mask.iter().enumerate() {
+            for q in 0..3 {
+                let l = g_rt.logits[i * 3 + q];
+                let s = g_rt.scores[i * 3 + q];
+                if ok {
+                    assert!(l.is_finite() && s.is_finite() && (0.0..=1.0).contains(&s));
+                } else {
+                    assert!(l.is_nan() && s.is_nan());
+                }
+            }
+        }
+
+        // 3. Prompt cache equivalence + clear_prompt_cache() + point_batch_size chunking invariance.
+        let g_cached = grounding
+            .decode_geometry(&mem, &pred_mem, &prompts, Some(&[cam0]), &opts)
+            .unwrap();
+        for (a, b) in g_rt.logits.iter().zip(g_cached.logits.iter()) {
+            if a.is_nan() {
+                assert!(b.is_nan());
+            } else {
+                assert_eq!(a, b, "prompt cache changed logits");
+            }
+        }
+        grounding.clear_prompt_cache();
+        let g_chunked = grounding
+            .decode_geometry(
+                &mem,
+                &pred_mem,
+                &prompts,
+                Some(&[cam0]),
+                &GroundingDecodeOptions {
+                    use_translation: true,
+                    point_batch_size: 11,
+                },
+            )
+            .unwrap();
+        for (a, b) in g_rt.logits.iter().zip(g_chunked.logits.iter()) {
+            if a.is_nan() {
+                assert!(b.is_nan());
+            } else {
+                assert!((a - b).abs() < 1e-4, "point_batch_size changed logits: {a} vs {b}");
+            }
+        }
+
+        // 4. use_translation=false and no-camera paths produce distinct finite outputs.
+        let g_rot = grounding
+            .decode_geometry(
+                &mem,
+                &pred_mem,
+                &prompts,
+                Some(&[cam0]),
+                &GroundingDecodeOptions {
+                    use_translation: false,
+                    point_batch_size: 64,
+                },
+            )
+            .unwrap();
+        let g_nocam = grounding
+            .decode_geometry(&mem, &pred_mem, &prompts, None, &opts)
+            .unwrap();
+        let diff_rt_rot = g_rt
+            .logits
+            .iter()
+            .zip(g_rot.logits.iter())
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let diff_rot_nocam = g_rot
+            .logits
+            .iter()
+            .zip(g_nocam.logits.iter())
+            .filter(|(a, b)| a.is_finite() && b.is_finite())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff_rt_rot > 1e-6, "use_translation=false had no effect");
+        assert!(diff_rot_nocam > 1e-6, "camera rotation had no effect");
+
+        // 5. Direct decode_points with mixed valid/invalid/NaN points and per-prompt cameras.
+        let pts = vec![
+            0.1,
+            0.2,
+            1.5, // valid
+            f32::NAN,
+            0.0,
+            1.0, // non-finite -> NaN output
+            -0.3,
+            0.4,
+            2.0, // masked out via valid_mask=false
+        ];
+        let cam_p0 = pose_matrix_to_7d(pred_mem.camera_to_world[0]).unwrap();
+        let cam_p1 = pose_matrix_to_7d(pred_mem.camera_to_world[1]).unwrap();
+        let g_pts = grounding
+            .decode_points(
+                &mem,
+                &["red chair", "floor"],
+                &pts,
+                Some(&[true, true, false]),
+                Some(&[cam_p0, cam_p1]),
+                &opts,
+            )
+            .unwrap();
+        assert_eq!(g_pts.valid_mask, vec![true, false, false]);
+        assert!(g_pts.logits[0].is_finite() && g_pts.logits[1].is_finite());
+        assert!(g_pts.logits[2].is_nan() && g_pts.logits[4].is_nan());
+
+        // 6. CameraEncodingType::None + qk_norm=false variant in BF16.
+        let gcfg_none = GroundingConfig {
+            qk_norm: false,
+            camera_encoding: CameraEncodingType::None,
+            ..gcfg
+        };
+        let mut grd_none_tensors = synthetic_grounding_tensors(&gcfg_none, 404);
+        let mut grounding_none = GroundingDecoderMlx::from_tensors(
+            gcfg_none,
+            tokenizer,
+            &mut grd_none_tensors,
+            Dtype::BFloat16,
+            barz_mlx::Device::Gpu,
+        )
+        .unwrap();
+        let g_none = grounding_none
+            .decode_points(&mem, &["floor"], &pts[..3], None, Some(&[cam_p0]), &opts)
+            .unwrap();
+        assert!(g_none.logits[0].is_finite() && (0.0..=1.0).contains(&g_none.scores[0]));
+
+        // 7. Online extend to 4 views works with fresh ephemeral KV, and reset() fails cleanly.
+        mem.extend_rgb8(&memor, &views[2..4]).unwrap();
+        let g_ext = grounding
+            .decode_points(&mem, &["red chair"], &pts[..3], None, None, &opts)
+            .unwrap();
+        assert!(g_ext.logits[0].is_finite());
+
+        mem.reset();
+        assert!(matches!(
+            grounding.decode_points(&mem, &["red chair"], &pts[..3], None, None, &opts),
             Err(Error::Input(_))
         ));
     }

@@ -1,5 +1,5 @@
-//! Native macOS MLX inference for Memor Stages 1–2 (`SceneMemory`, `GeometryDecoder`,
-//! and `TrackingDecoder`).
+//! Native macOS MLX inference for Memor Stages 1–3 (`SceneMemory`, `GeometryDecoder`,
+//! `TrackingDecoder`, and `GroundingDecoder`).
 //!
 //! Separately licensed for **noncommercial research only** (including outputs and results)
 //! under Meta's FAIR Noncommercial Research License v1 and FAIR Acceptable Use Policy
@@ -8,11 +8,12 @@
 #![cfg(all(feature = "mlx", target_os = "macos"))]
 
 use crate::{
-    DecodeOptions, Error, GeometryPrediction, MemorConfig, PointmapHeadKind, PosePrediction, Result, Rgb8,
+    BertWordPieceTokenizer, CameraEncodingType, DecodeOptions, Error, GeometryPrediction, GroundingConfig,
+    GroundingDecodeOptions, GroundingPrediction, MemorConfig, PointmapHeadKind, PosePrediction, Result, Rgb8,
     TrackCameraFrame, TrackConditioningCombine, TrackDecodeOptions, TrackFrameToken, TrackHeadConfig, TrackPrediction,
-    TrackQuery, build_pose_prediction, normalize_f32_nchw_to_nhwc, normalize_pose_7d_f64, normalized_view_plane_uv,
-    preprocess_rgb8_nhwc, rope_tables_2d, transform_points_se3, uniform_grid_indices, unpack_track_channels,
-    valid_pointmap_mask,
+    TrackQuery, alibi_slopes, build_pose_prediction, normalize_f32_nchw_to_nhwc, normalize_pose_7d_f64,
+    normalized_view_plane_uv, pose_matrix_to_7d, preprocess_rgb8_nhwc, rope_tables_2d, standardize_pose_7d,
+    transform_points_se3, uniform_grid_indices, unpack_track_channels, valid_pointmap_mask,
 };
 use barz_mlx as mlx;
 use std::collections::BTreeMap;
@@ -1406,7 +1407,7 @@ impl VctKvExporter {
 
 struct CrossAttentionReader {
     projq: Linear,
-    q_norm: ZeroCenteredHeadwiseRmsNorm,
+    q_norm: Option<ZeroCenteredHeadwiseRmsNorm>,
     proj: Linear,
     num_heads: i32,
     head_dim: i32,
@@ -1422,24 +1423,52 @@ impl CrossAttentionReader {
         cfg: &MemorConfig,
         dtype: Dtype,
     ) -> Result<Self> {
-        let projq = Linear::from_tensors(
+        Self::from_tensors_dims(
             stream,
             tensors,
-            &format!("{prefix}.projq"),
-            dtype.as_mlx(),
+            prefix,
+            cfg.embed_dim,
+            cfg.num_heads,
             cfg.qkv_bias,
-        )?;
-        let q_norm =
-            ZeroCenteredHeadwiseRmsNorm::from_tensors(stream, tensors, &format!("{prefix}.q_norm"), cfg.qk_norm_eps)?;
+            true,
+            cfg.qk_norm_eps,
+            dtype,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_tensors_dims(
+        stream: &mlx::Stream,
+        tensors: &mut BTreeMap<String, mlx::Array>,
+        prefix: &str,
+        dim: usize,
+        num_heads: usize,
+        qkv_bias: bool,
+        qk_norm: bool,
+        qk_norm_eps: f32,
+        dtype: Dtype,
+    ) -> Result<Self> {
+        let projq = Linear::from_tensors(stream, tensors, &format!("{prefix}.projq"), dtype.as_mlx(), qkv_bias)?;
+        let q_norm = if qk_norm {
+            Some(ZeroCenteredHeadwiseRmsNorm::from_tensors(
+                stream,
+                tensors,
+                &format!("{prefix}.q_norm"),
+                qk_norm_eps,
+            )?)
+        } else {
+            take_optional_tensor(tensors, &format!("{prefix}.q_norm.weight"));
+            None
+        };
         let proj = Linear::from_tensors(stream, tensors, &format!("{prefix}.proj"), dtype.as_mlx(), true)?;
-        let head_dim = cfg.head_dim() as i32;
+        let head_dim = (dim / num_heads) as i32;
         Ok(Self {
             projq,
             q_norm,
             proj,
-            num_heads: cfg.num_heads as i32,
+            num_heads: num_heads as i32,
             head_dim,
-            dim: cfg.embed_dim as i32,
+            dim: dim as i32,
             scale: (head_dim as f32).powf(-0.5),
         })
     }
@@ -1455,14 +1484,38 @@ impl CrossAttentionReader {
         let (batch, num_q) = (shape[0], shape[1]);
         let total_q = batch * num_q;
         let q = self.projq.forward(stream, x)?;
-        let q = stream
+        let mut q = stream
             .reshape(&q, &[1, total_q, self.num_heads, self.head_dim])
             .map_err(map_mlx)?;
-        let q = self.q_norm.forward(stream, &q)?;
+        if let Some(qn) = &self.q_norm {
+            q = qn.forward(stream, &q)?;
+        }
         let qt = stream.transpose(&q, &[0, 2, 1, 3]).map_err(map_mlx)?;
         let att = stream
             .attention(&qt, vct_k_bhd, vct_v_bhd, self.scale, mlx::Mask::All)
             .map_err(map_mlx)?;
+        let att = stream.transpose(&att, &[0, 2, 1, 3]).map_err(map_mlx)?;
+        let att = stream.reshape(&att, &[batch, num_q, self.dim]).map_err(map_mlx)?;
+        self.proj.forward(stream, &att)
+    }
+
+    fn forward_with_kv_fn(
+        &self,
+        stream: &mlx::Stream,
+        x: &mlx::Array,
+        attend: impl FnOnce(&mlx::Array, f32) -> Result<mlx::Array>,
+    ) -> Result<mlx::Array> {
+        let shape = x.shape();
+        let (batch, num_q) = (shape[0], shape[1]);
+        let q = self.projq.forward(stream, x)?;
+        let mut q = stream
+            .reshape(&q, &[batch, num_q, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+        if let Some(qn) = &self.q_norm {
+            q = qn.forward(stream, &q)?;
+        }
+        let qt = stream.transpose(&q, &[0, 2, 1, 3]).map_err(map_mlx)?;
+        let att = attend(&qt, self.scale)?;
         let att = stream.transpose(&att, &[0, 2, 1, 3]).map_err(map_mlx)?;
         let att = stream.reshape(&att, &[batch, num_q, self.dim]).map_err(map_mlx)?;
         self.proj.forward(stream, &att)
@@ -1594,6 +1647,40 @@ impl VctBlock {
         })
     }
 
+    fn from_tensors_grounding(
+        stream: &mlx::Stream,
+        tensors: &mut BTreeMap<String, mlx::Array>,
+        prefix: &str,
+        cfg: &GroundingConfig,
+        dtype: Dtype,
+    ) -> Result<Self> {
+        let norm2 = LayerNorm::from_tensors(stream, tensors, &format!("{prefix}.norm2"), cfg.norm_eps)?;
+        let cross_attn = CrossAttentionReader::from_tensors_dims(
+            stream,
+            tensors,
+            &format!("{prefix}.cross_attn"),
+            cfg.dim,
+            cfg.num_heads,
+            cfg.qkv_bias,
+            cfg.qk_norm,
+            cfg.qk_norm_eps,
+            dtype,
+        )?;
+        let ls2 = take_f32(stream, tensors, &format!("{prefix}.ls2.gamma"))?;
+        let norm3 = LayerNorm::from_tensors(stream, tensors, &format!("{prefix}.norm3"), cfg.norm_eps)?;
+        let mlp = SwiGlu::from_tensors(stream, tensors, &format!("{prefix}.mlp"), cfg.mlp_hidden_dim, dtype)?;
+        let ls3 = take_f32(stream, tensors, &format!("{prefix}.ls3.gamma"))?;
+        Ok(Self {
+            norm2,
+            cross_attn,
+            ls2,
+            self_attn: None,
+            norm3,
+            mlp,
+            ls3,
+        })
+    }
+
     fn forward(
         &self,
         stream: &mlx::Stream,
@@ -1620,6 +1707,35 @@ impl VctBlock {
         }
 
         // 3. SwiGLU FFN.
+        let ln3 = self.norm3.forward_f32(stream, &residual)?;
+        let mlp_out = self.mlp.forward(stream, &ln3)?;
+        let mlp_f32 = stream.astype(&mlp_out, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?;
+        let mlp_scaled = stream.multiply(&mlp_f32, &self.ls3).map_err(map_mlx)?;
+        stream.add(&residual, &mlp_scaled).map_err(map_mlx)
+    }
+
+    fn forward_with_kv_fn(
+        &self,
+        stream: &mlx::Stream,
+        x: &mlx::Array,
+        attend: impl FnOnce(&mlx::Array, f32) -> Result<mlx::Array>,
+    ) -> Result<mlx::Array> {
+        let mut residual = if x.dtype() == mlx::dtype::MLX_FLOAT32 {
+            x.clone()
+        } else {
+            stream.astype(x, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?
+        };
+
+        let ln2 = self.norm2.forward_f32(stream, &residual)?;
+        let cross = self.cross_attn.forward_with_kv_fn(stream, &ln2, attend)?;
+        let cross_f32 = stream.astype(&cross, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?;
+        let cross_scaled = stream.multiply(&cross_f32, &self.ls2).map_err(map_mlx)?;
+        residual = stream.add(&residual, &cross_scaled).map_err(map_mlx)?;
+
+        if let Some(sa) = &self.self_attn {
+            residual = sa.forward(stream, &residual)?;
+        }
+
         let ln3 = self.norm3.forward_f32(stream, &residual)?;
         let mlp_out = self.mlp.forward(stream, &ln3)?;
         let mlp_f32 = stream.astype(&mlp_out, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?;
@@ -3267,6 +3383,912 @@ pub fn load_stage1(
 }
 
 // ---------------------------------------------------------------------------
+// Stage 3: GroundingDecoderMlx (Jina-BERT ALiBi text encoder + 4-layer dual-stream VCT)
+// ---------------------------------------------------------------------------
+
+struct JinaBertLayer {
+    wqkv: Linear,
+    out_proj: Linear,
+    norm1: LayerNorm,
+    gated_layers: Linear,
+    wo: Linear,
+    norm2: LayerNorm,
+    num_heads: i32,
+    head_dim: i32,
+    embed_dim: i32,
+    intermediate_size: i32,
+    scale: f32,
+    dtype: Dtype,
+}
+
+impl JinaBertLayer {
+    fn from_tensors(
+        stream: &mlx::Stream,
+        tensors: &mut BTreeMap<String, mlx::Array>,
+        prefix: &str,
+        cfg: &GroundingConfig,
+        dtype: Dtype,
+    ) -> Result<Self> {
+        let wqkv = Linear::from_tensors(stream, tensors, &format!("{prefix}.mixer.Wqkv"), dtype.as_mlx(), true)?;
+        let out_proj = Linear::from_tensors(
+            stream,
+            tensors,
+            &format!("{prefix}.mixer.out_proj"),
+            dtype.as_mlx(),
+            true,
+        )?;
+        let norm1 = LayerNorm::from_tensors(stream, tensors, &format!("{prefix}.norm1"), cfg.text_layer_norm_eps)?;
+        let gated_layers = Linear::from_tensors(
+            stream,
+            tensors,
+            &format!("{prefix}.mlp.gated_layers"),
+            dtype.as_mlx(),
+            false,
+        )?;
+        let wo = Linear::from_tensors(stream, tensors, &format!("{prefix}.mlp.wo"), dtype.as_mlx(), true)?;
+        let norm2 = LayerNorm::from_tensors(stream, tensors, &format!("{prefix}.norm2"), cfg.text_layer_norm_eps)?;
+        let head_dim = cfg.text_head_dim() as i32;
+        Ok(Self {
+            wqkv,
+            out_proj,
+            norm1,
+            gated_layers,
+            wo,
+            norm2,
+            num_heads: cfg.text_num_heads as i32,
+            head_dim,
+            embed_dim: cfg.text_dim as i32,
+            intermediate_size: cfg.text_intermediate_size as i32,
+            scale: (head_dim as f32).powf(-0.5),
+            dtype,
+        })
+    }
+
+    fn forward(
+        &self,
+        stream: &mlx::Stream,
+        x_f32: &mlx::Array,
+        alibi_bias: &mlx::Array,
+        valid_key_cond: Option<&mlx::Array>,
+        neg_10000: &mlx::Array,
+    ) -> Result<mlx::Array> {
+        let shape = x_f32.shape();
+        let (batch, seq_len) = (shape[0], shape[1]);
+
+        let qkv = self.wqkv.forward(stream, x_f32)?;
+        let qkv = stream
+            .reshape(&qkv, &[batch, seq_len, 3, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+        let q = stream
+            .slice(
+                &qkv,
+                &[0, 0, 0, 0, 0],
+                &[batch, seq_len, 1, self.num_heads, self.head_dim],
+            )
+            .map_err(map_mlx)?;
+        let q = stream
+            .reshape(&q, &[batch, seq_len, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+        let k = stream
+            .slice(
+                &qkv,
+                &[0, 0, 1, 0, 0],
+                &[batch, seq_len, 2, self.num_heads, self.head_dim],
+            )
+            .map_err(map_mlx)?;
+        let k = stream
+            .reshape(&k, &[batch, seq_len, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+        let v = stream
+            .slice(
+                &qkv,
+                &[0, 0, 2, 0, 0],
+                &[batch, seq_len, 3, self.num_heads, self.head_dim],
+            )
+            .map_err(map_mlx)?;
+        let v = stream
+            .reshape(&v, &[batch, seq_len, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+
+        let q_bh = stream.transpose(&q, &[0, 2, 1, 3]).map_err(map_mlx)?;
+        let k_bh = stream.transpose(&k, &[0, 2, 1, 3]).map_err(map_mlx)?;
+        let v_bh = stream.transpose(&v, &[0, 2, 1, 3]).map_err(map_mlx)?;
+
+        let q_f = if q_bh.dtype() == mlx::dtype::MLX_FLOAT32 {
+            q_bh
+        } else {
+            stream.astype(&q_bh, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?
+        };
+        let k_f = if k_bh.dtype() == mlx::dtype::MLX_FLOAT32 {
+            k_bh
+        } else {
+            stream.astype(&k_bh, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?
+        };
+        let kt_f = stream.transpose(&k_f, &[0, 1, 3, 2]).map_err(map_mlx)?;
+        let raw_scores = stream.matmul(&q_f, &kt_f).map_err(map_mlx)?;
+        let scale_arr = mlx::Array::scalar(self.scale);
+        let scaled = stream.multiply(&raw_scores, &scale_arr).map_err(map_mlx)?;
+        let mut scores = stream.subtract(&scaled, alibi_bias).map_err(map_mlx)?;
+        if let Some(cond) = valid_key_cond {
+            scores = stream.select(cond, &scores, neg_10000).map_err(map_mlx)?;
+        }
+        let attn_f = stream.softmax(&scores, 3).map_err(map_mlx)?;
+        let attn = if self.dtype == Dtype::Float32 {
+            attn_f
+        } else {
+            stream.astype(&attn_f, self.dtype.as_mlx()).map_err(map_mlx)?
+        };
+        let ctx = stream.matmul(&attn, &v_bh).map_err(map_mlx)?;
+        let ctx = stream.transpose(&ctx, &[0, 2, 1, 3]).map_err(map_mlx)?;
+        let ctx = stream
+            .reshape(&ctx, &[batch, seq_len, self.embed_dim])
+            .map_err(map_mlx)?;
+        let attn_out = self.out_proj.forward(stream, &ctx)?;
+        let attn_out_f32 = if attn_out.dtype() == mlx::dtype::MLX_FLOAT32 {
+            attn_out
+        } else {
+            stream.astype(&attn_out, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?
+        };
+        let sum1 = stream.add(&attn_out_f32, x_f32).map_err(map_mlx)?;
+        let h = self.norm1.forward_f32(stream, &sum1)?;
+
+        // GEGLU FFN: wo(gelu(gated) * non_gated)
+        let proj = self.gated_layers.forward(stream, &h)?;
+        let gated = stream
+            .slice(&proj, &[0, 0, 0], &[batch, seq_len, self.intermediate_size])
+            .map_err(map_mlx)?;
+        let non_gated = stream
+            .slice(
+                &proj,
+                &[0, 0, self.intermediate_size],
+                &[batch, seq_len, 2 * self.intermediate_size],
+            )
+            .map_err(map_mlx)?;
+        let act = gelu_exact(stream, &gated)?;
+        let hidden = stream.multiply(&act, &non_gated).map_err(map_mlx)?;
+        let mlp_out = self.wo.forward(stream, &hidden)?;
+        let mlp_out_f32 = if mlp_out.dtype() == mlx::dtype::MLX_FLOAT32 {
+            mlp_out
+        } else {
+            stream.astype(&mlp_out, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?
+        };
+        let sum2 = stream.add(&mlp_out_f32, &h).map_err(map_mlx)?;
+        self.norm2.forward_f32(stream, &sum2)
+    }
+}
+
+struct JinaBertTextEncoder {
+    word_embeddings: mlx::Array,
+    /// Pre-sliced row 0 of `token_type_embeddings` (`[1, 1, text_dim]` FP32), since
+    /// `token_type_ids` is always zeros.
+    token_type_zero: Option<mlx::Array>,
+    emb_ln: LayerNorm,
+    layers: Vec<JinaBertLayer>,
+    slopes: Vec<f32>,
+    vocab_size: usize,
+    num_heads: usize,
+}
+
+impl JinaBertTextEncoder {
+    fn from_tensors(
+        stream: &mlx::Stream,
+        tensors: &mut BTreeMap<String, mlx::Array>,
+        prefix: &str,
+        cfg: &GroundingConfig,
+        dtype: Dtype,
+    ) -> Result<Self> {
+        let word_embeddings = take_f32(stream, tensors, &format!("{prefix}.embeddings.word_embeddings.weight"))?;
+        let token_type_zero = if cfg.text_type_vocab_size > 0 {
+            let tt = take_f32(
+                stream,
+                tensors,
+                &format!("{prefix}.embeddings.token_type_embeddings.weight"),
+            )?;
+            let row0 = stream.slice(&tt, &[0, 0], &[1, cfg.text_dim as i32]).map_err(map_mlx)?;
+            let row0 = stream.reshape(&row0, &[1, 1, cfg.text_dim as i32]).map_err(map_mlx)?;
+            row0.eval().map_err(map_mlx)?;
+            Some(row0)
+        } else {
+            take_optional_tensor(tensors, &format!("{prefix}.embeddings.token_type_embeddings.weight"));
+            None
+        };
+        let emb_ln = LayerNorm::from_tensors(stream, tensors, &format!("{prefix}.emb_ln"), cfg.text_layer_norm_eps)?;
+        let mut layers = Vec::with_capacity(cfg.text_num_layers);
+        for i in 0..cfg.text_num_layers {
+            layers.push(JinaBertLayer::from_tensors(
+                stream,
+                tensors,
+                &format!("{prefix}.encoder.layers.{i}"),
+                cfg,
+                dtype,
+            )?);
+        }
+        let slopes = alibi_slopes(cfg.text_num_heads)?;
+        Ok(Self {
+            word_embeddings,
+            token_type_zero,
+            emb_ln,
+            layers,
+            slopes,
+            vocab_size: cfg.text_vocab_size,
+            num_heads: cfg.text_num_heads,
+        })
+    }
+
+    /// Encode padded `input_ids` `[Q, S]` into FP32 hidden states `[Q, S, text_dim]`.
+    fn forward(
+        &self,
+        stream: &mlx::Stream,
+        input_ids_flat: &[i32],
+        lengths: &[usize],
+        max_len: usize,
+    ) -> Result<mlx::Array> {
+        let q = lengths.len();
+        for &id in input_ids_flat {
+            if id < 0 || (id as usize) >= self.vocab_size {
+                return Err(Error::Input(format!(
+                    "token id {id} out of range for text_vocab_size={}",
+                    self.vocab_size
+                )));
+            }
+        }
+        let ids_arr = mlx::Array::from_i32(input_ids_flat, &[q as i32, max_len as i32]);
+        let mut x = stream.take(&self.word_embeddings, &ids_arr, 0).map_err(map_mlx)?;
+        if let Some(tt0) = &self.token_type_zero {
+            x = stream.add(&x, tt0).map_err(map_mlx)?;
+        }
+        x = self.emb_ln.forward_f32(stream, &x)?;
+
+        // Build symmetric ALiBi bias [1, H, S, S] in FP32.
+        let mut alibi = Vec::with_capacity(self.num_heads * max_len * max_len);
+        for &slope in &self.slopes {
+            for i in 0..max_len {
+                for j in 0..max_len {
+                    alibi.push((i.abs_diff(j) as f32) * slope);
+                }
+            }
+        }
+        let alibi_arr = mlx::Array::from_f32(&alibi, &[1, self.num_heads as i32, max_len as i32, max_len as i32]);
+
+        let needs_mask = lengths.iter().any(|&l| l < max_len);
+        let valid_cond = if needs_mask {
+            let mut mask_vals = Vec::with_capacity(q * max_len);
+            for &len in lengths {
+                for j in 0..max_len {
+                    mask_vals.push(if j < len { 1i32 } else { 0i32 });
+                }
+            }
+            let mask_i32 = mlx::Array::from_i32(&mask_vals, &[q as i32, 1, 1, max_len as i32]);
+            let one_i32 = mlx::Array::scalar_i32(1);
+            Some(stream.greater_equal(&mask_i32, &one_i32).map_err(map_mlx)?)
+        } else {
+            None
+        };
+        let neg_10000 = mlx::Array::scalar(-10000.0);
+
+        for layer in &self.layers {
+            x = layer.forward(stream, &x, &alibi_arr, valid_cond.as_ref(), &neg_10000)?;
+        }
+        Ok(x)
+    }
+}
+
+struct GroundingLayerKvExporter {
+    norm_y: LayerNorm,
+    projk: Linear,
+    projv: Linear,
+    k_norm: Option<ZeroCenteredHeadwiseRmsNorm>,
+    num_heads: i32,
+    head_dim: i32,
+}
+
+impl GroundingLayerKvExporter {
+    fn from_tensors(
+        stream: &mlx::Stream,
+        tensors: &mut BTreeMap<String, mlx::Array>,
+        prefix: &str,
+        cfg: &GroundingConfig,
+        dtype: Dtype,
+    ) -> Result<Self> {
+        let norm_y = LayerNorm::from_tensors(stream, tensors, &format!("{prefix}.norm_y"), cfg.norm_eps)?;
+        let projk = Linear::from_tensors(
+            stream,
+            tensors,
+            &format!("{prefix}.projk"),
+            dtype.as_mlx(),
+            cfg.qkv_bias,
+        )?;
+        let projv = Linear::from_tensors(
+            stream,
+            tensors,
+            &format!("{prefix}.projv"),
+            dtype.as_mlx(),
+            cfg.qkv_bias,
+        )?;
+        let k_norm = if cfg.qk_norm {
+            Some(ZeroCenteredHeadwiseRmsNorm::from_tensors(
+                stream,
+                tensors,
+                &format!("{prefix}.k_norm"),
+                cfg.qk_norm_eps,
+            )?)
+        } else {
+            take_optional_tensor(tensors, &format!("{prefix}.k_norm.weight"));
+            None
+        };
+        Ok(Self {
+            norm_y,
+            projk,
+            projv,
+            k_norm,
+            num_heads: cfg.num_heads as i32,
+            head_dim: cfg.head_dim() as i32,
+        })
+    }
+
+    /// Project raw FP32 AAT scene-memory embeddings `[N, C]` into ephemeral `[1, H, N, D]` K, V.
+    fn export_memory(&self, stream: &mlx::Stream, embeddings_f32: &mlx::Array) -> Result<(mlx::Array, mlx::Array)> {
+        let n = embeddings_f32.shape()[0];
+        let normed = self.norm_y.forward_f32(stream, embeddings_f32)?;
+        let k = self.projk.forward(stream, &normed)?;
+        let mut k = stream
+            .reshape(&k, &[1, n, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+        if let Some(kn) = &self.k_norm {
+            k = kn.forward(stream, &k)?;
+        }
+        let k_bhd = stream.transpose(&k, &[0, 2, 1, 3]).map_err(map_mlx)?;
+
+        let v = self.projv.forward(stream, &normed)?;
+        let v = stream
+            .reshape(&v, &[1, n, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+        let v_bhd = stream.transpose(&v, &[0, 2, 1, 3]).map_err(map_mlx)?;
+        Ok((k_bhd, v_bhd))
+    }
+
+    /// Project updated FP32 language states `[Q, L_t, C]` into `[Q, H, L_t, D]` K, V.
+    fn export_language(&self, stream: &mlx::Stream, lang_f32: &mlx::Array) -> Result<(mlx::Array, mlx::Array)> {
+        let sh = lang_f32.shape();
+        let (q, seq) = (sh[0], sh[1]);
+        let normed = self.norm_y.forward_f32(stream, lang_f32)?;
+        let k = self.projk.forward(stream, &normed)?;
+        let mut k = stream
+            .reshape(&k, &[q, seq, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+        if let Some(kn) = &self.k_norm {
+            k = kn.forward(stream, &k)?;
+        }
+        let k_bhd = stream.transpose(&k, &[0, 2, 1, 3]).map_err(map_mlx)?;
+
+        let v = self.projv.forward(stream, &normed)?;
+        let v = stream
+            .reshape(&v, &[q, seq, self.num_heads, self.head_dim])
+            .map_err(map_mlx)?;
+        let v_bhd = stream.transpose(&v, &[0, 2, 1, 3]).map_err(map_mlx)?;
+        Ok((k_bhd, v_bhd))
+    }
+}
+
+struct Mlp2F32 {
+    fc1: Linear,
+    fc2: Linear,
+}
+
+impl Mlp2F32 {
+    fn from_tensors(stream: &mlx::Stream, tensors: &mut BTreeMap<String, mlx::Array>, prefix: &str) -> Result<Self> {
+        let fc1 = Linear::from_tensors(stream, tensors, &format!("{prefix}.0"), mlx::dtype::MLX_FLOAT32, true)?;
+        let fc2 = Linear::from_tensors(stream, tensors, &format!("{prefix}.2"), mlx::dtype::MLX_FLOAT32, true)?;
+        Ok(Self { fc1, fc2 })
+    }
+
+    fn forward(&self, stream: &mlx::Stream, x_f32: &mlx::Array) -> Result<mlx::Array> {
+        let h = self.fc1.forward(stream, x_f32)?;
+        let h = gelu_exact(stream, &h)?;
+        self.fc2.forward(stream, &h)
+    }
+}
+
+/// Decoupled 3D referring language grounding decoder (`GroundingDecoder`) on macOS MLX.
+///
+/// Runs a standalone ALiBi Jina-BERT text encoder (reading `memor.grounding_vocab` from
+/// `grounding/model.safetensors` metadata with zero external `jinaai/*` files), caches
+/// prompt-only text projections across decode calls, and projects its 4 per-layer scene-memory
+/// KV banks **ephemerally** inside each decode call (dropping them before returning).
+pub struct GroundingDecoderMlx {
+    config: GroundingConfig,
+    dtype: Dtype,
+    stream: mlx::Stream,
+    tokenizer: BertWordPieceTokenizer,
+    text_encoder: JinaBertTextEncoder,
+    text_projection: Linear,
+    point_projection: Mlp2F32,
+    rotation_projection: Option<Mlp2F32>,
+    translation_projection: Option<Mlp2F32>,
+    kv_exporters: Vec<GroundingLayerKvExporter>,
+    language_blocks: Vec<VctBlock>,
+    point_blocks: Vec<VctBlock>,
+    points_norm: LayerNorm,
+    readout: Linear,
+    prompt_cache: Option<(Vec<String>, mlx::Array, Vec<usize>)>,
+}
+
+impl fmt::Debug for GroundingDecoderMlx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroundingDecoderMlx")
+            .field("dtype", &self.dtype)
+            .field("dim", &self.config.dim)
+            .field("depth", &self.config.depth)
+            .field("camera_encoding", &self.config.camera_encoding)
+            .field("vocab_size", &self.tokenizer.vocab_size())
+            .field("prompt_cached", &self.prompt_cache.is_some())
+            .finish()
+    }
+}
+
+impl GroundingDecoderMlx {
+    pub fn config(&self) -> &GroundingConfig {
+        &self.config
+    }
+
+    pub fn dtype(&self) -> Dtype {
+        self.dtype
+    }
+
+    pub fn tokenizer(&self) -> &BertWordPieceTokenizer {
+        &self.tokenizer
+    }
+
+    /// Clear cached prompt text features (prompt-only cache; scene KV is never cached).
+    pub fn clear_prompt_cache(&mut self) {
+        self.prompt_cache = None;
+    }
+
+    /// Load `grounding/config.json` and `grounding/model.safetensors` from a local
+    /// `facebook/memor/grounding` directory.
+    ///
+    /// Resolves the WordPiece vocabulary from `vocab_path` if supplied, otherwise from
+    /// the embedded `memor.grounding_vocab` safetensors header metadata, falling back to
+    /// `grounding_dir/vocab.txt`.
+    pub fn load(grounding_dir: &Path, vocab_path: Option<&Path>, dtype: Dtype) -> Result<Self> {
+        let config = GroundingConfig::from_json_file(&grounding_dir.join("config.json"))?;
+        let weights_path = grounding_dir.join("model.safetensors");
+        let tokenizer = if let Some(vp) = vocab_path {
+            BertWordPieceTokenizer::from_vocab_file(vp)?
+        } else if let Some(tok) = BertWordPieceTokenizer::from_safetensors_metadata(&weights_path)? {
+            tok
+        } else {
+            let fallback = grounding_dir.join("vocab.txt");
+            if fallback.is_file() {
+                BertWordPieceTokenizer::from_vocab_file(&fallback)?
+            } else {
+                return Err(Error::Config(format!(
+                    "no WordPiece vocabulary found in {} metadata or {}",
+                    weights_path.display(),
+                    fallback.display()
+                )));
+            }
+        };
+        let stream = mlx::Stream::new(mlx::Device::Gpu);
+        let mut tensors = stream.load_safetensors(&weights_path).map_err(map_mlx)?;
+        Self::from_tensors(config, tokenizer, &mut tensors, dtype, mlx::Device::Gpu)
+    }
+
+    /// Construct from an in-memory tensor map (draining consumed `grounding_head.*` or
+    /// unprefixed grounding keys).
+    pub fn from_tensors(
+        config: GroundingConfig,
+        tokenizer: BertWordPieceTokenizer,
+        tensors: &mut BTreeMap<String, mlx::Array>,
+        dtype: Dtype,
+        device: mlx::Device,
+    ) -> Result<Self> {
+        config.validate()?;
+        let stream = mlx::Stream::new(device);
+
+        let has_prefix = tensors.keys().any(|k| k.starts_with("grounding_head."));
+        let pfx = if has_prefix { "grounding_head." } else { "" };
+
+        let text_encoder =
+            JinaBertTextEncoder::from_tensors(&stream, tensors, &format!("{pfx}text_encoder"), &config, dtype)?;
+        let text_projection =
+            Linear::from_tensors(&stream, tensors, &format!("{pfx}text_projection"), dtype.as_mlx(), true)?;
+        let point_projection = Mlp2F32::from_tensors(&stream, tensors, &format!("{pfx}point_projection"))?;
+        let rotation_projection = match config.camera_encoding {
+            CameraEncodingType::Rotation | CameraEncodingType::RotationTranslation => Some(Mlp2F32::from_tensors(
+                &stream,
+                tensors,
+                &format!("{pfx}rotation_projection"),
+            )?),
+            CameraEncodingType::None => None,
+        };
+        let translation_projection = match config.camera_encoding {
+            CameraEncodingType::RotationTranslation => Some(Mlp2F32::from_tensors(
+                &stream,
+                tensors,
+                &format!("{pfx}translation_projection"),
+            )?),
+            CameraEncodingType::None | CameraEncodingType::Rotation => None,
+        };
+
+        let mut kv_exporters = Vec::with_capacity(config.depth);
+        let mut language_blocks = Vec::with_capacity(config.depth);
+        let mut point_blocks = Vec::with_capacity(config.depth);
+        for i in 0..config.depth {
+            kv_exporters.push(GroundingLayerKvExporter::from_tensors(
+                &stream,
+                tensors,
+                &format!("{pfx}kv_exporters.{i}"),
+                &config,
+                dtype,
+            )?);
+            language_blocks.push(VctBlock::from_tensors_grounding(
+                &stream,
+                tensors,
+                &format!("{pfx}language_blocks.{i}"),
+                &config,
+                dtype,
+            )?);
+            point_blocks.push(VctBlock::from_tensors_grounding(
+                &stream,
+                tensors,
+                &format!("{pfx}point_blocks.{i}"),
+                &config,
+                dtype,
+            )?);
+        }
+
+        let points_norm = LayerNorm::from_tensors(&stream, tensors, &format!("{pfx}points_norm"), config.norm_eps)?;
+        let readout = Linear::from_tensors(
+            &stream,
+            tensors,
+            &format!("{pfx}readout"),
+            mlx::dtype::MLX_FLOAT32,
+            true,
+        )?;
+
+        Ok(Self {
+            config,
+            dtype,
+            stream,
+            tokenizer,
+            text_encoder,
+            text_projection,
+            point_projection,
+            rotation_projection,
+            translation_projection,
+            kv_exporters,
+            language_blocks,
+            point_blocks,
+            points_norm,
+            readout,
+            prompt_cache: None,
+        })
+    }
+
+    /// Encode text prompts through Jina-BERT + `text_projection` into FP32 `[Q, L_t, dim]`
+    /// and per-prompt unpadded token lengths (prompt-only cached).
+    pub fn encode_prompts(&mut self, prompts: &[&str]) -> Result<(mlx::Array, Vec<usize>)> {
+        if prompts.is_empty() {
+            return Err(Error::Input("provide at least one nonempty text prompt".into()));
+        }
+        let trimmed: Vec<String> = prompts.iter().map(|s| s.trim().to_string()).collect();
+        if trimmed.iter().any(|s| s.is_empty()) {
+            return Err(Error::Input("provide at least one nonempty text prompt".into()));
+        }
+        if let Some((cached_prompts, cached_feats, cached_lens)) = &self.prompt_cache
+            && *cached_prompts == trimmed
+        {
+            return Ok((cached_feats.clone(), cached_lens.clone()));
+        }
+
+        let refs: Vec<&str> = trimmed.iter().map(|s| s.as_str()).collect();
+        let (input_ids, lengths, max_len) = self.tokenizer.encode_batch(&refs, self.config.text_max_length)?;
+        let text_hidden = self.text_encoder.forward(&self.stream, &input_ids, &lengths, max_len)?;
+        let projected = self.text_projection.forward(&self.stream, &text_hidden)?;
+        let projected_f32 = if projected.dtype() == mlx::dtype::MLX_FLOAT32 {
+            projected
+        } else {
+            self.stream
+                .astype(&projected, mlx::dtype::MLX_FLOAT32)
+                .map_err(map_mlx)?
+        };
+        projected_f32.eval().map_err(map_mlx)?;
+        self.prompt_cache = Some((trimmed, projected_f32.clone(), lengths.clone()));
+        Ok((projected_f32, lengths))
+    }
+
+    /// Read an `mlx::Array` to host `Vec<f32>`.
+    pub fn to_f32(&self, arr: &mlx::Array) -> Result<Vec<f32>> {
+        self.stream.to_f32(arr).map_err(map_mlx)
+    }
+
+    /// Score arbitrary 3D points (flat row-major `[N, 3]` in **Memor metric coordinates**)
+    /// against `prompts` using `memory` (with ephemeral per-layer scene-memory KV dropped
+    /// before returning).
+    ///
+    /// Optional `camera_poses` accepts either 1 canonical `[tx, ty, tz, qx, qy, qz, qw]` pose
+    /// (broadcast to all prompts) or `prompts.len()` per-prompt poses, in Memor metric coordinates.
+    pub fn decode_points(
+        &mut self,
+        memory: &SceneMemoryMlx,
+        prompts: &[&str],
+        points_memor: &[f32],
+        valid_mask: Option<&[bool]>,
+        camera_poses: Option<&[[f32; 7]]>,
+        options: &GroundingDecodeOptions,
+    ) -> Result<GroundingPrediction> {
+        let emb = memory
+            .embeddings_f32
+            .as_ref()
+            .ok_or_else(|| Error::Input("SceneMemory is empty; build or extend before grounding".into()))?;
+        let emb_shape = emb.shape();
+        if emb_shape.len() != 2 || emb_shape[1] != self.config.dim as i32 {
+            return Err(Error::Input(format!(
+                "SceneMemory embedding dim {:?} does not match grounding dim {}",
+                emb_shape, self.config.dim
+            )));
+        }
+        if options.point_batch_size == 0 {
+            return Err(Error::Input("point_batch_size must be positive".into()));
+        }
+        if !points_memor.len().is_multiple_of(3) {
+            return Err(Error::Input(format!(
+                "points_memor length {} must be divisible by 3",
+                points_memor.len()
+            )));
+        }
+        let num_points = points_memor.len() / 3;
+        if let Some(vm) = valid_mask
+            && vm.len() != num_points
+        {
+            return Err(Error::Input(format!(
+                "valid_mask length {} != num_points {num_points}",
+                vm.len()
+            )));
+        }
+
+        let (text_all, lengths) = self.encode_prompts(prompts)?;
+        let prompt_strings: Vec<String> = prompts.iter().map(|s| s.trim().to_string()).collect();
+        let num_prompts = prompt_strings.len();
+
+        let canonical_cams: Option<Vec<[f32; 7]>> = match camera_poses {
+            None => None,
+            Some(poses) => {
+                if poses.len() != 1 && poses.len() != num_prompts {
+                    return Err(Error::Input(format!(
+                        "camera_poses length {} must be 1 or prompts.len() ({num_prompts})",
+                        poses.len()
+                    )));
+                }
+                let mut std_poses = Vec::with_capacity(num_prompts);
+                if poses.len() == 1 {
+                    let p = standardize_pose_7d(poses[0])?;
+                    for _ in 0..num_prompts {
+                        std_poses.push(p);
+                    }
+                } else {
+                    for &raw in poses {
+                        std_poses.push(standardize_pose_7d(raw)?);
+                    }
+                }
+                Some(std_poses)
+            }
+        };
+
+        let mut eff_valid = Vec::with_capacity(num_points);
+        let mut valid_indices = Vec::new();
+        let mut valid_xyz = Vec::new();
+        for (idx, xyz) in points_memor.as_chunks::<3>().0.iter().enumerate() {
+            let finite = xyz[0].is_finite() && xyz[1].is_finite() && xyz[2].is_finite();
+            let ok = finite && valid_mask.is_none_or(|m| m[idx]);
+            eff_valid.push(ok);
+            if ok {
+                valid_indices.push(idx);
+                valid_xyz.extend_from_slice(xyz);
+            }
+        }
+
+        let mut logits_out = vec![f32::NAN; num_points * num_prompts];
+        let mut scores_out = vec![f32::NAN; num_points * num_prompts];
+        if valid_indices.is_empty() {
+            return Ok(GroundingPrediction {
+                prompts: prompt_strings,
+                num_points,
+                logits: logits_out,
+                scores: scores_out,
+                valid_mask: eff_valid,
+                camera_pose: canonical_cams,
+            });
+        }
+
+        // Optional FP32 camera conditioning [Q, C].
+        let cam_emb: Option<mlx::Array> = match (&canonical_cams, &self.rotation_projection) {
+            (Some(cams), Some(rot_mlp)) => {
+                let q_i32 = num_prompts as i32;
+                let mut q_vals = Vec::with_capacity(num_prompts * 4);
+                let mut t_vals = Vec::with_capacity(num_prompts * 3);
+                for c in cams {
+                    t_vals.extend_from_slice(&c[0..3]);
+                    q_vals.extend_from_slice(&c[3..7]);
+                }
+                let q_arr = mlx::Array::from_f32(&q_vals, &[q_i32, 4]);
+                let mut emb_c = rot_mlp.forward(&self.stream, &q_arr)?;
+                if let Some(trans_mlp) = &self.translation_projection
+                    && options.use_translation
+                {
+                    let t_arr = mlx::Array::from_f32(&t_vals, &[q_i32, 3]);
+                    let t_emb = trans_mlp.forward(&self.stream, &t_arr)?;
+                    emb_c = self.stream.add(&emb_c, &t_emb).map_err(map_mlx)?;
+                }
+                Some(self.stream.expand_dims(&emb_c, 1).map_err(map_mlx)?)
+            }
+            _ => None,
+        };
+
+        let depth = self.config.depth;
+        let q_i32 = num_prompts as i32;
+        let c_i32 = self.config.dim as i32;
+        let h_i32 = self.config.num_heads as i32;
+        let d_i32 = self.config.head_dim() as i32;
+
+        // Ephemeral per-layer scene-memory KV projection (never persisted on SceneMemoryMlx).
+        let mut mem_ks = Vec::with_capacity(depth);
+        let mut mem_vs = Vec::with_capacity(depth);
+        for l in 0..depth {
+            let (km, vm) = self.kv_exporters[l].export_memory(&self.stream, emb)?;
+            mem_ks.push(km);
+            mem_vs.push(vm);
+        }
+
+        // Language stream runs once across all depth layers, exporting live language KV per layer.
+        let mut lang = text_all;
+        let mut lang_ks = Vec::with_capacity(depth);
+        let mut lang_vs = Vec::with_capacity(depth);
+        for l in 0..depth {
+            lang = self.language_blocks[l].forward(&self.stream, &lang, &mem_ks[l], &mem_vs[l])?;
+            let (kl, vl) = self.kv_exporters[l].export_language(&self.stream, &lang)?;
+            lang_ks.push(kl);
+            lang_vs.push(vl);
+        }
+        drop(lang);
+
+        // Stream valid 3D query points in batches through the 4 point blocks + FP32 readout.
+        let num_valid = valid_indices.len();
+        let mut start = 0usize;
+        while start < num_valid {
+            let end = (start + options.point_batch_size).min(num_valid);
+            let p_cnt = (end - start) as i32;
+            let xyz_arr = mlx::Array::from_f32(&valid_xyz[start * 3..end * 3], &[p_cnt, 3]);
+            let pts_base = self.point_projection.forward(&self.stream, &xyz_arr)?;
+            let pts_1pc = self.stream.expand_dims(&pts_base, 0).map_err(map_mlx)?;
+            let mut pts = match &cam_emb {
+                Some(ce) => self.stream.add(&pts_1pc, ce).map_err(map_mlx)?,
+                None if num_prompts > 1 => self
+                    .stream
+                    .broadcast_to(&pts_1pc, &[q_i32, p_cnt, c_i32])
+                    .map_err(map_mlx)?,
+                None => pts_1pc,
+            };
+
+            for l in 0..depth {
+                let km = &mem_ks[l];
+                let vm = &mem_vs[l];
+                let kl = &lang_ks[l];
+                let vl = &lang_vs[l];
+                pts = self.point_blocks[l].forward_with_kv_fn(&self.stream, &pts, |qt, scale| {
+                    let mut per_prompt = Vec::with_capacity(num_prompts);
+                    for (qi, &len_q) in lengths.iter().enumerate() {
+                        let q_idx = qi as i32;
+                        let qt_q = self
+                            .stream
+                            .slice(qt, &[q_idx, 0, 0, 0], &[q_idx + 1, h_i32, p_cnt, d_i32])
+                            .map_err(map_mlx)?;
+                        let kl_q = self
+                            .stream
+                            .slice(kl, &[q_idx, 0, 0, 0], &[q_idx + 1, h_i32, len_q as i32, d_i32])
+                            .map_err(map_mlx)?;
+                        let vl_q = self
+                            .stream
+                            .slice(vl, &[q_idx, 0, 0, 0], &[q_idx + 1, h_i32, len_q as i32, d_i32])
+                            .map_err(map_mlx)?;
+                        let joint_k = self.stream.concatenate(&[km, &kl_q], 2).map_err(map_mlx)?;
+                        let joint_v = self.stream.concatenate(&[vm, &vl_q], 2).map_err(map_mlx)?;
+                        let att_q = self
+                            .stream
+                            .attention(&qt_q, &joint_k, &joint_v, scale, mlx::Mask::All)
+                            .map_err(map_mlx)?;
+                        per_prompt.push(att_q);
+                    }
+                    if per_prompt.len() == 1 {
+                        Ok(per_prompt.into_iter().next().unwrap())
+                    } else {
+                        let refs: Vec<&mlx::Array> = per_prompt.iter().collect();
+                        self.stream.concatenate(&refs, 0).map_err(map_mlx)
+                    }
+                })?;
+            }
+
+            let normed = self.points_norm.forward_f32(&self.stream, &pts)?;
+            let raw_qp1 = self.readout.forward(&self.stream, &normed)?;
+            let raw_pq1 = self.stream.transpose(&raw_qp1, &[1, 0, 2]).map_err(map_mlx)?;
+            let batch_logits = self.stream.to_f32(&raw_pq1).map_err(map_mlx)?;
+
+            for (local_i, &orig_idx) in valid_indices[start..end].iter().enumerate() {
+                for qi in 0..num_prompts {
+                    let logit = batch_logits[local_i * num_prompts + qi];
+                    if !logit.is_finite() {
+                        return Err(Error::Runtime(format!(
+                            "non-finite grounding logit at point {orig_idx}, prompt {qi}: {logit}"
+                        )));
+                    }
+                    let score = 1.0 / (1.0 + (-logit).exp());
+                    let out_off = orig_idx * num_prompts + qi;
+                    logits_out[out_off] = logit;
+                    scores_out[out_off] = score;
+                }
+            }
+            start = end;
+        }
+
+        // Explicitly drop ephemeral scene & language KV banks before returning.
+        drop(mem_ks);
+        drop(mem_vs);
+        drop(lang_ks);
+        drop(lang_vs);
+
+        Ok(GroundingPrediction {
+            prompts: prompt_strings,
+            num_points,
+            logits: logits_out,
+            scores: scores_out,
+            valid_mask: eff_valid,
+            camera_pose: canonical_cams,
+        })
+    }
+
+    /// Score all world points of a `GeometryPrediction` against `prompts`.
+    ///
+    /// Explicitly refuses view-0-anchored (`relative_to_first_view = true`) or up-to-scale
+    /// (`metric = false`) geometry; callers convert via `geometry.to_memor_coordinate(...)` first.
+    pub fn decode_geometry(
+        &mut self,
+        memory: &SceneMemoryMlx,
+        geometry: &GeometryPrediction,
+        prompts: &[&str],
+        camera_poses_c2w: Option<&[[[f32; 4]; 4]]>,
+        options: &GroundingDecodeOptions,
+    ) -> Result<GroundingPrediction> {
+        if !geometry.metric || geometry.relative_to_first_view {
+            return Err(Error::Input(
+                "GroundingDecoderMlx::decode_geometry requires Memor metric coordinates \
+                 (metric=true, relative_to_first_view=false); call \
+                 geometry.to_memor_coordinate(...) first"
+                    .into(),
+            ));
+        }
+        let poses_7d = match camera_poses_c2w {
+            None => None,
+            Some(mats) => {
+                let mut v = Vec::with_capacity(mats.len());
+                for &m in mats {
+                    v.push(pose_matrix_to_7d(m)?);
+                }
+                Some(v)
+            }
+        };
+        self.decode_points(
+            memory,
+            prompts,
+            &geometry.points,
+            Some(&geometry.mask),
+            poses_7d.as_deref(),
+            options,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Deterministic synthetic weight builder for zero-file gate tests
 // ---------------------------------------------------------------------------
 
@@ -3569,6 +4591,116 @@ pub fn synthetic_tracking_tensors(
             }
         }
     }
+
+    b.map
+}
+
+/// Build deterministic synthetic weights for `GroundingDecoderMlx` matching `grounding/model.safetensors`.
+pub fn synthetic_grounding_tensors(cfg: &GroundingConfig, seed: u64) -> BTreeMap<String, mlx::Array> {
+    let mut b = SynthBuilder::new(seed);
+    let c = cfg.dim as i32;
+    let m = cfg.mlp_hidden_dim as i32;
+    let hd = cfg.head_dim() as i32;
+    let td = cfg.text_dim as i32;
+    let ti = cfg.text_intermediate_size as i32;
+    let tv = cfg.text_vocab_size as i32;
+
+    b.put(
+        "grounding_head.text_encoder.embeddings.word_embeddings.weight",
+        &[tv, td],
+        0.04,
+    );
+    if cfg.text_type_vocab_size > 0 {
+        b.put(
+            "grounding_head.text_encoder.embeddings.token_type_embeddings.weight",
+            &[cfg.text_type_vocab_size as i32, td],
+            0.02,
+        );
+    }
+    b.put_const("grounding_head.text_encoder.emb_ln.weight", &[td], 1.0);
+    b.put_const("grounding_head.text_encoder.emb_ln.bias", &[td], 0.0);
+
+    for i in 0..cfg.text_num_layers {
+        let lp = format!("grounding_head.text_encoder.encoder.layers.{i}");
+        b.put(format!("{lp}.mixer.Wqkv.weight"), &[3 * td, td], 0.04);
+        b.put(format!("{lp}.mixer.Wqkv.bias"), &[3 * td], 0.01);
+        b.put(format!("{lp}.mixer.out_proj.weight"), &[td, td], 0.04);
+        b.put(format!("{lp}.mixer.out_proj.bias"), &[td], 0.01);
+        b.put_const(format!("{lp}.norm1.weight"), &[td], 1.0);
+        b.put_const(format!("{lp}.norm1.bias"), &[td], 0.0);
+        b.put(format!("{lp}.mlp.gated_layers.weight"), &[2 * ti, td], 0.04);
+        b.put(format!("{lp}.mlp.wo.weight"), &[td, ti], 0.04);
+        b.put(format!("{lp}.mlp.wo.bias"), &[td], 0.01);
+        b.put_const(format!("{lp}.norm2.weight"), &[td], 1.0);
+        b.put_const(format!("{lp}.norm2.bias"), &[td], 0.0);
+    }
+
+    b.put("grounding_head.text_projection.weight", &[c, td], 0.04);
+    b.put("grounding_head.text_projection.bias", &[c], 0.01);
+
+    b.put("grounding_head.point_projection.0.weight", &[c, 3], 0.04);
+    b.put("grounding_head.point_projection.0.bias", &[c], 0.01);
+    b.put("grounding_head.point_projection.2.weight", &[c, c], 0.04);
+    b.put("grounding_head.point_projection.2.bias", &[c], 0.01);
+
+    if matches!(
+        cfg.camera_encoding,
+        CameraEncodingType::Rotation | CameraEncodingType::RotationTranslation
+    ) {
+        b.put("grounding_head.rotation_projection.0.weight", &[c, 4], 0.04);
+        b.put("grounding_head.rotation_projection.0.bias", &[c], 0.01);
+        b.put("grounding_head.rotation_projection.2.weight", &[c, c], 0.04);
+        b.put("grounding_head.rotation_projection.2.bias", &[c], 0.01);
+    }
+    if cfg.camera_encoding == CameraEncodingType::RotationTranslation {
+        b.put("grounding_head.translation_projection.0.weight", &[c, 3], 0.04);
+        b.put("grounding_head.translation_projection.0.bias", &[c], 0.01);
+        b.put("grounding_head.translation_projection.2.weight", &[c, c], 0.04);
+        b.put("grounding_head.translation_projection.2.bias", &[c], 0.01);
+    }
+
+    for i in 0..cfg.depth {
+        let kp = format!("grounding_head.kv_exporters.{i}");
+        b.put_const(format!("{kp}.norm_y.weight"), &[c], 1.0);
+        b.put_const(format!("{kp}.norm_y.bias"), &[c], 0.0);
+        b.put(format!("{kp}.projk.weight"), &[c, c], 0.04);
+        b.put(format!("{kp}.projv.weight"), &[c, c], 0.04);
+        if cfg.qkv_bias {
+            b.put(format!("{kp}.projk.bias"), &[c], 0.01);
+            b.put(format!("{kp}.projv.bias"), &[c], 0.01);
+        }
+        if cfg.qk_norm {
+            b.put(format!("{kp}.k_norm.weight"), &[hd], 0.02);
+        }
+
+        for stream_name in ["language_blocks", "point_blocks"] {
+            let bp = format!("grounding_head.{stream_name}.{i}");
+            b.put_const(format!("{bp}.norm2.weight"), &[c], 1.0);
+            b.put_const(format!("{bp}.norm2.bias"), &[c], 0.0);
+            b.put(format!("{bp}.cross_attn.projq.weight"), &[c, c], 0.04);
+            if cfg.qkv_bias {
+                b.put(format!("{bp}.cross_attn.projq.bias"), &[c], 0.01);
+            }
+            if cfg.qk_norm {
+                b.put(format!("{bp}.cross_attn.q_norm.weight"), &[hd], 0.02);
+            }
+            b.put(format!("{bp}.cross_attn.proj.weight"), &[c, c], 0.04);
+            b.put(format!("{bp}.cross_attn.proj.bias"), &[c], 0.01);
+            b.put_const(format!("{bp}.ls2.gamma"), &[c], 0.1);
+            b.put_const(format!("{bp}.norm3.weight"), &[c], 1.0);
+            b.put_const(format!("{bp}.norm3.bias"), &[c], 0.0);
+            b.put(format!("{bp}.mlp.w12.weight"), &[2 * m, c], 0.04);
+            b.put(format!("{bp}.mlp.w12.bias"), &[2 * m], 0.01);
+            b.put(format!("{bp}.mlp.w3.weight"), &[c, m], 0.04);
+            b.put(format!("{bp}.mlp.w3.bias"), &[c], 0.01);
+            b.put_const(format!("{bp}.ls3.gamma"), &[c], 0.1);
+        }
+    }
+
+    b.put_const("grounding_head.points_norm.weight", &[c], 1.0);
+    b.put_const("grounding_head.points_norm.bias", &[c], 0.0);
+    b.put("grounding_head.readout.weight", &[1, c], 0.04);
+    b.put("grounding_head.readout.bias", &[1], 0.01);
 
     b.map
 }

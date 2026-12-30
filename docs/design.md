@@ -193,14 +193,18 @@ one application is in barz's libraries.
   crate dependency graphs) builds multi-view `SceneMemory` (20-layer DINOv3 ViT-7B/16
   encoder + 16-layer alternating local/global consolidator), decodes metric 3D camera
   poses, per-scene metric scale, and camera/world pointmaps (`GeometryDecoder`, supporting
-  both DPT/`mogev2_conv` and linear pointmap heads), and decodes sparse or dense 4D point
+  both DPT/`mogev2_conv` and linear pointmap heads), decodes sparse or dense 4D point
   tracks (`TrackingDecoder`, sharing `GeometryDecoder`'s projected VCT KV bank with
   query-frame/target-frame/camera-frame conditioning, 3D points, visibility, confidence,
-  image-plane UV, and radial-log-inverted 3D displacement) from user-supplied local weights.
-  Dense attention routing supports both offline bidirectional consolidation (`build_memory`)
-  and online causal group extension (`extend`) for strictly fewer than 32 cumulative views,
-  refusing cumulative `>= 32` views before mutating state, with explicit `reset()` to clear
-  memory and decoder caches. Grounding decoding is deferred to a later stage.
+  image-plane UV, and radial-log-inverted 3D displacement), and scores 3D referring
+  language prompts against 3D points in Memor's internal metric coordinates
+  (`GroundingDecoder`, with an embedded uncased BERT WordPiece tokenizer, fine-tuned
+  Jina-CLIP-v1 ALiBi BERT text encoder, dual-stream 4-layer VCT over ephemeral per-layer
+  scene-memory KV exporters, and optional camera-pose conditioning) from user-supplied local
+  weights. Dense attention routing supports both offline bidirectional consolidation
+  (`build_memory`) and online causal group extension (`extend`) for strictly fewer than 32
+  cumulative views, refusing cumulative `>= 32` views before mutating state, with explicit
+  `reset()` to clear memory and decoder caches. Navigation decoding is not included.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it

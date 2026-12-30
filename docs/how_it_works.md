@@ -33,10 +33,10 @@ barz-sam3d-body opt-in SAM 3D Body (3DB) estimator on macOS MLX (separately lice
                 under Meta's SAM License), driving barz-body with local user weights
 barz-dinotxt    opt-in DINOv3 dino.txt vision-language alignment on macOS MLX (separately
                 licensed under Meta's DINOv3 License), with decoupled frame/prompt caching
-barz-memor      opt-in Memor SceneMemory, GeometryDecoder, and TrackingDecoder on macOS MLX
-                (separately licensed for noncommercial research only under FAIR
-                Noncommercial Research License v1 + FAIR AUP; excluded from apps and
-                permissive crates)
+barz-memor      opt-in Memor SceneMemory, GeometryDecoder, TrackingDecoder, and
+                GroundingDecoder on macOS MLX (separately licensed for noncommercial
+                research only under FAIR Noncommercial Research License v1 + FAIR AUP;
+                excluded from apps and permissive crates)
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
 apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
@@ -1124,21 +1124,24 @@ verifies tokenization, backbone, head, text tower, `logit_scale`, global logits,
 cosine parity against `crates/barz-dinotxt/tools/dinotxt_reference.py` and runs
 synchronized cold/warm GPU benchmarks and storage estimates.
 
-### Memor 3D scene memory, geometry, and 4D tracking (`barz-memor`, Stages 1–2)
+### Memor 3D scene memory, geometry, 4D tracking, and 3D grounding (`barz-memor`, Stages 1–3)
 
 `barz-memor` is a standalone, opt-in workspace crate separately licensed for noncommercial
 research only under Meta's FAIR Noncommercial Research License v1 and FAIR Acceptable Use
 Policy (`crates/barz-memor/LICENSE` and `NOTICE`), kept strictly out of all application and
 permissive crate dependency graphs, with zero `barz-litert` dependency and zero edits to
 `barz-mlx` or `barz-mlx-sys`. Without features it provides pure-Rust configuration
-validation (`MemorConfig`, `TrackHeadConfig`), ImageNet RGB8 preprocessing
-(`preprocess_rgb8_nhwc`), 2D axial RoPE tables (`rope_tables_2d`, both special-first and
-patch-first), uniform bin-center query subsampling (`uniform_grid_indices`), MoGe v2
-normalized UV plane grids (`normalized_view_plane_uv`), OpenCV camera SE(3) /
-FP64-normalized XYZW quaternion / pointmap coordinate math (`pose_7d_to_matrix`,
-`closed_form_pose_inverse`, `rotation_matrix_to_quaternion`, `transform_points_se3`), and
-4D track radial-log displacement inversion (`invert_radial_log_displacement`) and channel
-unpacking (`unpack_track_channels`).
+validation (`MemorConfig`, `TrackHeadConfig`, `GroundingConfig`), ImageNet RGB8
+preprocessing (`preprocess_rgb8_nhwc`), 2D axial RoPE tables (`rope_tables_2d`, both
+special-first and patch-first), uniform bin-center query subsampling
+(`uniform_grid_indices`), MoGe v2 normalized UV plane grids (`normalized_view_plane_uv`),
+OpenCV camera SE(3) / FP64-normalized XYZW quaternion / pointmap coordinate math
+(`pose_7d_to_matrix`, `closed_form_pose_inverse`, `rotation_matrix_to_quaternion`,
+`transform_points_se3`, `GeometryPrediction::to_memor_coordinate`), 4D track radial-log
+displacement inversion (`invert_radial_log_displacement`) and channel unpacking
+(`unpack_track_channels`), and the uncased BERT WordPiece tokenizer
+(`BertWordPieceTokenizer`, reading either embedded `memor.grounding_vocab` safetensors
+metadata or a local `vocab.txt`) plus ALiBi slope calculation (`alibi_slopes`).
 
 With `--features mlx` on macOS, `MemorMlx` + `GeometryDecoderMlx` load user-supplied local
 `facebook/memor` safetensors (`config.json` + `model.safetensors`, no weight conversion
@@ -1187,11 +1190,24 @@ required) in `BFloat16` (default, matching upstream `torch.bfloat16`) or `Float3
    dense `(T, H, W, ...)` and sparse `(T, K, ...)` queries are supported; sparse mode
    deduplicates unique `(source_view, patch_y, patch_x)` slots and matches dense mode
    identically at queried pixels.
+5. **3D language grounding decoder (`GroundingDecoderMlx`):** loads `grounding/config.json`
+   and `grounding/model.safetensors` directly (which bundles both the fine-tuned
+   Jina-CLIP-v1 ALiBi BERT text encoder weights and, when embedded, the WordPiece
+   vocabulary — zero dependency on `jinaai/jina-clip-implementation` or
+   `jinaai/jina-bert-flash-implementation`). Encodes prompts through the 12-layer post-norm
+   ALiBi GEGLU BERT text tower and `text_projection` (prompt-cached, clearable via
+   `clear_prompt_cache()`), projects scene-memory tokens ephemerally through 4 dedicated
+   per-layer `GroundingLayerKVExporter`s (never persisted on `SceneMemoryMlx`), runs the
+   4-layer dual-stream language + point VCT (with exact joint softmax over scene memory and
+   live unpadded prompt tokens per prompt, plus FP32 3D point and optional camera rotation /
+   translation MLP conditioning), and outputs FP32 per-point logits and sigmoid scores in
+   Memor's internal metric coordinate system.
 
 All weights, reference outputs, and fixtures stay strictly local and are never committed to
 Git, packaged in Nix, or pushed to `provable.builds`. `crates/barz-memor/tools/memor_reference.py`
 and `examples/memor_check.rs` verify finite outputs and offline/online parity at 2 and 4
-views against upstream `facebookresearch/memor` `exact_eager` (geometry and 4D tracking).
+views against upstream `facebookresearch/memor` `exact_eager` (geometry, 4D tracking, and
+3D grounding).
 
 ## How applications use barz
 

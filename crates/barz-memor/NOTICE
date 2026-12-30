@@ -1,9 +1,10 @@
 NOTICE — barz-memor
 
 This crate (`crates/barz-memor`) implements native Rust / MLX inference for
-Stages 1–2 of Memor (SceneMemory encoder + consolidator, GeometryDecoder: pose,
-scale, and DPT/linear pointmap heads, and TrackingDecoder: sparse/dense 4D point
-tracking) and is separately licensed for
+Stages 1–3 of Memor (SceneMemory encoder + consolidator, GeometryDecoder: pose,
+scale, and DPT/linear pointmap heads, TrackingDecoder: sparse/dense 4D point
+tracking, and GroundingDecoder: 3D referring language grounding) and is
+separately licensed for
 **noncommercial research only** under Meta's FAIR Noncommercial Research
 License v1 (updated December 22, 2025) and the FAIR Acceptable Use Policy, reproduced
 in full in `LICENSE` in this directory.
@@ -45,6 +46,28 @@ Separate provenance & verified hashes:
   - `tracking/model.safetensors` SHA-256
     `17b1247137eccc71cbf07f087ff03a06cd8f5c84a7d84e3d4843318ccb5ec85f`
     (verified against `SHA256SUMS`, Stage 2 TrackingDecoder).
+  - `grounding/config.json` SHA-256
+    `ba07b29a2f592e2e49f6c3e2667a8ec736426672753257d0710bd7f7e7eb9b6f`
+    (verified against `SHA256SUMS`, Stage 3 GroundingDecoder).
+  - `grounding/model.safetensors` SHA-256
+    `0ffd4132a60b67d7527c9d434766d323e4be10f1241c475518c2e281d770c4a3`
+    (verified against `SHA256SUMS`, 5.59 GB / Stage 3 GroundingDecoder; embeds
+    the fine-tuned ALiBi Jina-BERT text encoder weights and
+    `memor.grounding_vocab` WordPiece vocabulary directly in safetensors header
+    metadata).
+- Separate Jina-CLIP-v1 provenance check (not downloaded or used):
+  - `jinaai/jina-clip-v1` (pinned HF revision
+    `ceb3e44ca4d6eceaa4f3fb58b1c1a5748b3f29b6`) declares `apache-2.0` on its HF
+    model card, while its `config.json` `auto_map` references two separate code
+    repositories with stricter or missing licenses:
+    `jinaai/jina-clip-implementation` (`39e6a55ae971b59bea6e44675d237c99762e7ee2`,
+    `cc-by-nc-4.0`) and `jinaai/jina-bert-flash-implementation`
+    (`b78d1595de294f13ffe7b19d6cd63892a6e4e7a4`, no declared license).
+  - `barz-memor` does NOT download, depend on, or execute any `jinaai/*`
+    repository: both the text encoder weights and `memor.grounding_vocab` are
+    bundled in `facebook/memor/grounding/model.safetensors`, and the ALiBi BERT
+    encoder and WordPiece tokenizer are implemented directly in Rust matching
+    `facebookresearch/memor` (`035ac739`).
 - Model weights, local reference outputs, and fixtures are NOT included in this
   repository, NOT packaged in Nix, and NOT pushed to any shared binary cache.
   Callers supply their own authorized local download of `facebook/memor`.

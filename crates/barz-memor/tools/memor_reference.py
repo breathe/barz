@@ -69,10 +69,13 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=20261230)
     parser.add_argument("--with-tracking", action="store_true", help="Also generate Stage 2 TrackingDecoder references")
     parser.add_argument("--tracking-dir", type=Path, default=None, help="Local tracking/ dir (default: <model-dir>/tracking)")
+    parser.add_argument("--with-grounding", action="store_true", help="Also generate Stage 3 GroundingDecoder references")
+    parser.add_argument("--grounding-dir", type=Path, default=None, help="Local grounding/ dir (default: <model-dir>/grounding)")
     args = parser.parse_args()
 
     sys.path.insert(0, str(args.memor_src.resolve()))
     from memor.decoders.geometry import GeometryDecoder
+    from memor.decoders.grounding import GroundingDecoder
     from memor.decoders.tracking import TrackingDecoder
     from memor.models.memor import Memor
 
@@ -127,8 +130,26 @@ def main() -> None:
             store_weights_in_compute_dtype=(compute_dtype == torch.bfloat16),
         )
 
+    grounding = None
+    if args.with_grounding:
+        grounding_dir = (args.grounding_dir or (model_dir / "grounding")).resolve()
+        print(f"Loading GroundingDecoder from {grounding_dir}...", flush=True)
+        grounding = GroundingDecoder.from_checkpoint(
+            grounding_dir,
+            device=device,
+            compute_dtype=compute_dtype,
+            fold_weights=False,
+            store_weights_in_compute_dtype=(compute_dtype == torch.bfloat16),
+        )
+
     images_4 = make_synthetic_views(4, args.height, args.width, args.seed)
     images_2 = images_4[:2].clone()
+
+    grounding_prompts = [
+        "the red chair",
+        "a wooden table near the window.",
+        "floor",
+    ]
 
     # Deterministic sparse queries covering multiple source views AND two points inside the
     # same patch (tests deduplication + round-half-to-even + multi-source conditioning).
@@ -180,7 +201,61 @@ def main() -> None:
             if pred.displacement is not None:
                 tensors[f"{prefix}_trk_{tag}_disp"] = pred.displacement.cpu().float().contiguous()
 
+    def record_grounding(prefix: str, mem, geom_pred) -> None:
+        if grounding is None:
+            return
+        geom_mem = geom_pred.to_memor_coordinate()
+        pts_flat = geom_mem.points.reshape(-1, 3).cpu().float()
+        mask_flat = geom_mem.mask.reshape(-1).cpu()
+        valid_idx = torch.nonzero(mask_flat, as_tuple=False).reshape(-1)
+        # Sample up to 64 evenly strided valid 3D points across all views for fast exact CPU parity.
+        if valid_idx.numel() > 64:
+            picks = torch.linspace(0, valid_idx.numel() - 1, steps=64).long()
+            valid_idx = valid_idx[picks]
+        sample_pts = pts_flat[valid_idx].contiguous()
+        cam0_c2w = geom_mem.camera_to_world[0].cpu().float().contiguous()
+        tensors[f"{prefix}_grd_points"] = sample_pts
+        tensors[f"{prefix}_grd_cam0_c2w"] = cam0_c2w
+
+        pred_nocam = grounding.decode(
+            mem,
+            grounding_prompts,
+            sample_pts,
+            camera_pose=None,
+            use_translation=True,
+        )
+        pred_cam_rt = grounding.decode(
+            mem,
+            grounding_prompts,
+            sample_pts,
+            camera_pose=cam0_c2w,
+            use_translation=True,
+        )
+        pred_cam_r = grounding.decode(
+            mem,
+            grounding_prompts,
+            sample_pts,
+            camera_pose=cam0_c2w,
+            use_translation=False,
+        )
+        for tag, pred in (("nocam", pred_nocam), ("cam_rt", pred_cam_rt), ("cam_r", pred_cam_r)):
+            tensors[f"{prefix}_grd_{tag}_logits"] = pred.logits.cpu().float().contiguous()
+            tensors[f"{prefix}_grd_{tag}_scores"] = pred.scores.cpu().float().contiguous()
+
     with torch.no_grad():
+        if grounding is not None:
+            print("Running GroundingDecoder tokenizer + text_encoder...", flush=True)
+            tokenizer = grounding.grounding_head.text_encoder.ensure_tokenizer()
+            tok_ids, _, tok_lens = tokenizer.encode_batch(
+                grounding_prompts, max_length=grounding.config.text_max_length
+            )
+            text_feats, _ = grounding.grounding_head.encode_prompts(
+                grounding_prompts, compute_dtype=compute_dtype
+            )
+            tensors["grd_prompt_ids"] = tok_ids.to(torch.int32).cpu().contiguous()
+            tensors["grd_prompt_lengths"] = torch.tensor(tok_lens, dtype=torch.int32)
+            tensors["grd_text_features"] = text_feats.cpu().float().contiguous()
+
         # 1. Encoder standalone check on 2 views.
         print("Running encoder on 2 views...", flush=True)
         enc_patches_2, enc_cls_2 = model.encode_views(images_2, compute_dtype=compute_dtype)
@@ -206,6 +281,7 @@ def main() -> None:
             tensors["v2_off_lin_local"] = lin2.local_points.cpu().float().contiguous()
             tensors["v2_off_lin_world"] = lin2.points.cpu().float().contiguous()
             record_tracks("v2_off", mem2, dpt2.scale)
+            record_grounding("v2_off", mem2, dpt2)
 
             # 3. 4-view ONLINE causal extension: extend mem2 with views [2:4]!
             print("Running 4-view online exact_eager (build 2 + extend 2)...", flush=True)
@@ -221,6 +297,7 @@ def main() -> None:
             tensors["v4_on_lin_local"] = lin4_on.local_points.cpu().float().contiguous()
             tensors["v4_on_lin_world"] = lin4_on.points.cpu().float().contiguous()
             record_tracks("v4_on", mem2, dpt4_on.scale)
+            record_grounding("v4_on", mem2, dpt4_on)
 
         # 4. 4-view OFFLINE bidirectional SceneMemory + DPT & Linear geometry.
         print("Running 4-view offline exact_eager...", flush=True)
@@ -241,6 +318,7 @@ def main() -> None:
             tensors["v4_off_lin_local"] = lin4_off.local_points.cpu().float().contiguous()
             tensors["v4_off_lin_world"] = lin4_off.points.cpu().float().contiguous()
             record_tracks("v4_off", mem4, dpt4_off.scale)
+            record_grounding("v4_off", mem4, dpt4_off)
 
     for name, t in tensors.items():
         check_finite(name, t)

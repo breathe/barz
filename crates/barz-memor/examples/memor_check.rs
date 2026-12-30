@@ -11,9 +11,10 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use barz_memor::mlx::{Dtype, GeometryDecoderMlx, TrackingDecoderMlx, load_stage1};
+    use barz_memor::mlx::{Dtype, GeometryDecoderMlx, GroundingDecoderMlx, TrackingDecoderMlx, load_stage1};
     use barz_memor::{
-        DecodeOptions, GeometryPrediction, PointmapHeadKind, TrackDecodeOptions, TrackPrediction, TrackQuery,
+        DecodeOptions, GeometryPrediction, GroundingDecodeOptions, GroundingPrediction, PointmapHeadKind,
+        TrackDecodeOptions, TrackPrediction, TrackQuery, pose_matrix_to_7d,
     };
     use std::path::PathBuf;
     use std::time::Instant;
@@ -137,10 +138,43 @@ mod mac {
         Ok(())
     }
 
+    fn check_grounding_pred(
+        prefix: &str,
+        pred: &GroundingPrediction,
+        get_ref: &dyn Fn(&str) -> RefResult,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        compare(
+            &format!("{prefix}_logits"),
+            &pred.logits,
+            &get_ref(&format!("{prefix}_logits"))?.1,
+        )?;
+        compare(
+            &format!("{prefix}_scores"),
+            &pred.scores,
+            &get_ref(&format!("{prefix}_scores"))?.1,
+        )?;
+        Ok(())
+    }
+
+    fn unflatten_c2w(flat: &[f32]) -> Result<[[f32; 4]; 4], String> {
+        if flat.len() != 16 {
+            return Err(format!("expected 16 floats for c2w, got {}", flat.len()));
+        }
+        let mut m = [[0.0f32; 4]; 4];
+        for r in 0..4 {
+            for c in 0..4 {
+                m[r][c] = flat[r * 4 + c];
+            }
+        }
+        Ok(m)
+    }
+
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut model_dir: Option<PathBuf> = None;
         let mut tracking_dir: Option<PathBuf> = None;
         let mut with_tracking = false;
+        let mut grounding_dir: Option<PathBuf> = None;
+        let mut with_grounding = false;
         let mut verify_file: Option<PathBuf> = None;
         let mut dtype = Dtype::BFloat16;
         let mut bench_iters: usize = 0;
@@ -154,6 +188,11 @@ mod mac {
                     with_tracking = true;
                 }
                 "--with-tracking" => with_tracking = true,
+                "--grounding-dir" => {
+                    grounding_dir = Some(PathBuf::from(args.next().ok_or("--grounding-dir needs path")?));
+                    with_grounding = true;
+                }
+                "--with-grounding" => with_grounding = true,
                 "--verify" => verify_file = Some(PathBuf::from(args.next().ok_or("--verify needs path")?)),
                 "--dtype" => {
                     dtype = match args.next().ok_or("--dtype needs value")?.as_str() {
@@ -182,9 +221,20 @@ mod mac {
         } else {
             None
         };
+        let mut grounding = if with_grounding {
+            let gdir = grounding_dir.unwrap_or_else(|| model_dir.join("grounding"));
+            Some(GroundingDecoderMlx::load(&gdir, None, dtype)?)
+        } else {
+            None
+        };
+        let stages_tag = match (tracker.is_some(), grounding.is_some()) {
+            (false, false) => "1",
+            (true, false) => "1+2 (Tracking)",
+            (false, true) => "1+3 (Grounding)",
+            (true, true) => "1+2+3 (Tracking+Grounding)",
+        };
         println!(
-            "Loaded Memor Stage 1{} ({}) in {:.2}s (active={:.1} MiB, peak={:.1} MiB)",
-            if tracker.is_some() { "+2 (Tracking)" } else { "" },
+            "Loaded Memor Stage {stages_tag} ({}) in {:.2}s (active={:.1} MiB, peak={:.1} MiB)",
             dtype.as_str(),
             t_load.elapsed().as_secs_f64(),
             barz_mlx::active_memory() as f64 / (1024.0 * 1024.0),
@@ -222,8 +272,41 @@ mod mac {
             Vec::new()
         };
         let trk_opts = TrackDecodeOptions::default();
+        let grd_prompts = ["the red chair", "a wooden table near the window.", "floor"];
+        let grd_opts_rt = GroundingDecodeOptions::default();
+        let grd_opts_r = GroundingDecodeOptions {
+            use_translation: false,
+            ..GroundingDecodeOptions::default()
+        };
 
         println!("\n=== Parity vs exact_eager ({}x{}, {}) ===", h, w, dtype.as_str());
+
+        if let Some(grd) = &mut grounding {
+            let (got_ids, got_lens, _max_len) = grd
+                .tokenizer()
+                .encode_batch(&grd_prompts, grd.config().text_max_length)?;
+            let ref_ids_f32 = get_ref("grd_prompt_ids")?.1;
+            let ref_ids: Vec<i32> = ref_ids_f32.iter().map(|&x| x as i32).collect();
+            let ref_lens: Vec<usize> = get_ref("grd_prompt_lengths")?.1.iter().map(|&x| x as usize).collect();
+            if got_ids != ref_ids || got_lens != ref_lens {
+                return Err(format!(
+                    "grd tokenizer mismatch: got ids={got_ids:?} lens={got_lens:?} vs ref ids={ref_ids:?} lens={ref_lens:?}"
+                )
+                .into());
+            }
+            println!(
+                "  {:<24} exact match ({} tokens, lens={:?})",
+                "grd_prompt_ids",
+                got_ids.len(),
+                got_lens
+            );
+            let (text_feats, _) = grd.encode_prompts(&grd_prompts)?;
+            compare(
+                "grd_text_features",
+                &grd.to_f32(&text_feats)?,
+                &get_ref("grd_text_features")?.1,
+            )?;
+        }
 
         // 1. Encoder standalone (2 views).
         let (p2, c2) = memor.encode_f32_nchw(images_2, 2, h, w)?;
@@ -267,6 +350,37 @@ mod mac {
             check_track_pred("v2_off_trk_sp", &sp, &get_ref)?;
             check_track_pred("v2_off_trk_dn", &dn, &get_ref)?;
         }
+        if let Some(grd) = &mut grounding {
+            let pts = get_ref("v2_off_grd_points")?.1;
+            let cam7 = pose_matrix_to_7d(unflatten_c2w(&get_ref("v2_off_grd_cam0_c2w")?.1)?)?;
+            let p_nocam = grd.decode_points(&mem2, &grd_prompts, &pts, None, None, &grd_opts_rt)?;
+            let p_rt = grd.decode_points(&mem2, &grd_prompts, &pts, None, Some(&[cam7]), &grd_opts_rt)?;
+            let p_r = grd.decode_points(&mem2, &grd_prompts, &pts, None, Some(&[cam7]), &grd_opts_r)?;
+            check_grounding_pred("v2_off_grd_nocam", &p_nocam, &get_ref)?;
+            check_grounding_pred("v2_off_grd_cam_rt", &p_rt, &get_ref)?;
+            check_grounding_pred("v2_off_grd_cam_r", &p_r, &get_ref)?;
+            // Also verify full-scene decode_geometry on converted Memor metric coordinates.
+            let dpt2_mem = dpt2.to_memor_coordinate(None)?;
+            let full_grd = grd.decode_geometry(
+                &mem2,
+                &dpt2_mem,
+                &grd_prompts,
+                Some(&[dpt2_mem.camera_to_world[0]]),
+                &grd_opts_rt,
+            )?;
+            let finite_valid = full_grd.valid_mask.iter().enumerate().all(|(i, &ok)| {
+                !ok || (0..grd_prompts.len()).all(|q| full_grd.logits[i * grd_prompts.len() + q].is_finite())
+            });
+            if !finite_valid {
+                return Err("v2_off full decode_geometry produced non-finite output".into());
+            }
+            println!(
+                "  {:<24} finite ({} pts x {} prompts)",
+                "v2_off_grd_full_geom",
+                full_grd.num_points,
+                grd_prompts.len()
+            );
+        }
 
         // 3. 4-view online causal extension (build 2 + extend 2).
         let t_ext = Instant::now();
@@ -298,6 +412,16 @@ mod mac {
             let dn = trk.decode_dense(&mem2, &mut geom_dpt, 0, &trk_opts)?;
             check_track_pred("v4_on_trk_sp", &sp, &get_ref)?;
             check_track_pred("v4_on_trk_dn", &dn, &get_ref)?;
+        }
+        if let Some(grd) = &mut grounding {
+            let pts = get_ref("v4_on_grd_points")?.1;
+            let cam7 = pose_matrix_to_7d(unflatten_c2w(&get_ref("v4_on_grd_cam0_c2w")?.1)?)?;
+            let p_nocam = grd.decode_points(&mem2, &grd_prompts, &pts, None, None, &grd_opts_rt)?;
+            let p_rt = grd.decode_points(&mem2, &grd_prompts, &pts, None, Some(&[cam7]), &grd_opts_rt)?;
+            let p_r = grd.decode_points(&mem2, &grd_prompts, &pts, None, Some(&[cam7]), &grd_opts_r)?;
+            check_grounding_pred("v4_on_grd_nocam", &p_nocam, &get_ref)?;
+            check_grounding_pred("v4_on_grd_cam_rt", &p_rt, &get_ref)?;
+            check_grounding_pred("v4_on_grd_cam_r", &p_r, &get_ref)?;
         }
 
         // 4. 4-view offline bidirectional.
@@ -331,6 +455,16 @@ mod mac {
             check_track_pred("v4_off_trk_sp", &sp, &get_ref)?;
             check_track_pred("v4_off_trk_dn", &dn, &get_ref)?;
         }
+        if let Some(grd) = &mut grounding {
+            let pts = get_ref("v4_off_grd_points")?.1;
+            let cam7 = pose_matrix_to_7d(unflatten_c2w(&get_ref("v4_off_grd_cam0_c2w")?.1)?)?;
+            let p_nocam = grd.decode_points(&mem4, &grd_prompts, &pts, None, None, &grd_opts_rt)?;
+            let p_rt = grd.decode_points(&mem4, &grd_prompts, &pts, None, Some(&[cam7]), &grd_opts_rt)?;
+            let p_r = grd.decode_points(&mem4, &grd_prompts, &pts, None, Some(&[cam7]), &grd_opts_r)?;
+            check_grounding_pred("v4_off_grd_nocam", &p_nocam, &get_ref)?;
+            check_grounding_pred("v4_off_grd_cam_rt", &p_rt, &get_ref)?;
+            check_grounding_pred("v4_off_grd_cam_r", &p_r, &get_ref)?;
+        }
 
         println!(
             "\nCold single-run timings ({}x{}, {}): v2_build={:.1}ms, v2_dpt={:.1}ms, v2_lin={:.1}ms, v4_extend(+2)={:.1}ms, v4_on_dpt={:.1}ms, v4_off_build={:.1}ms, v4_off_dpt={:.1}ms",
@@ -358,6 +492,23 @@ mod mac {
             let mut lin_ms = Vec::with_capacity(bench_iters);
             let mut trk_sp_ms = Vec::with_capacity(bench_iters);
             let mut trk_dn_ms = Vec::with_capacity(bench_iters);
+            let mut grd_64_ms = Vec::with_capacity(bench_iters);
+            let mut grd_4k_ms = Vec::with_capacity(bench_iters);
+            let grd_bench_pts = if grounding.is_some() {
+                get_ref("v2_off_grd_points")?.1
+            } else {
+                Vec::new()
+            };
+            let grd_bench_cam = if grounding.is_some() {
+                Some([pose_matrix_to_7d(unflatten_c2w(&get_ref("v2_off_grd_cam0_c2w")?.1)?)?])
+            } else {
+                None
+            };
+            let dpt2_mem_bench = if grounding.is_some() {
+                Some(dpt2.to_memor_coordinate(None)?)
+            } else {
+                None
+            };
             for _ in 0..bench_iters {
                 let t0 = Instant::now();
                 let mem = memor.build_memory_f32_nchw(images_2, 2, h, w)?;
@@ -380,6 +531,20 @@ mod mac {
                     let _ = trk.decode_dense(&mem, &mut geom_dpt, 0, &trk_opts)?;
                     trk_dn_ms.push(t4.elapsed().as_secs_f64() * 1000.0);
                 }
+
+                if let Some(grd) = &mut grounding {
+                    let cam_slice = grd_bench_cam.as_ref().map(|c| c.as_slice());
+                    let t5 = Instant::now();
+                    let _ = grd.decode_points(&mem, &grd_prompts, &grd_bench_pts, None, cam_slice, &grd_opts_rt)?;
+                    grd_64_ms.push(t5.elapsed().as_secs_f64() * 1000.0);
+
+                    if let Some(dm) = &dpt2_mem_bench {
+                        let pts_4k = &dm.points[..dm.points.len().min(4096 * 3)];
+                        let t6 = Instant::now();
+                        let _ = grd.decode_points(&mem, &grd_prompts, pts_4k, None, cam_slice, &grd_opts_rt)?;
+                        grd_4k_ms.push(t6.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
             }
             build_ms.sort_by(f64::total_cmp);
             dpt_ms.sort_by(f64::total_cmp);
@@ -400,6 +565,14 @@ mod mac {
                 print!(
                     ", track_sparse(4q)={:.1}ms, track_dense={:.1}ms",
                     trk_sp_ms[mid], trk_dn_ms[mid]
+                );
+            }
+            if grounding.is_some() {
+                grd_64_ms.sort_by(f64::total_cmp);
+                grd_4k_ms.sort_by(f64::total_cmp);
+                print!(
+                    ", ground_64pts(3p)={:.1}ms, ground_4096pts(3p)={:.1}ms",
+                    grd_64_ms[mid], grd_4k_ms[mid]
                 );
             }
             println!();
