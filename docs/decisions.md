@@ -3784,6 +3784,73 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `cargo run --release -p barz-body --example mhr_check -- --assets <mhr-assets> --ref
   <ref_lod3.npz> --lod 3 --warmup 20 --iters 200`.
 
+- **2026-12-30 — Opt-in SAM 3D Body (`facebook/sam-3d-body-dinov3`) in standalone
+  `crates/barz-sam3d-body` under Meta's SAM License (Stage 2), paired with Apache-2.0 MHR
+  LOD 1/3 and zero TorchScript.** Explicit user exception to the permissive-only project
+  preference so SAM 3D Body can be used end to end inside `barz` while remaining cleanly
+  separable into its own repository if ever needed.
+  - **License & artifact boundary:** All SAM-derived code lives exclusively in
+    `crates/barz-sam3d-body` (`license-file = "LICENSE"` carrying Meta's SAM License plus
+    `NOTICE`) with opt-in `mlx = ["dep:barz-mlx"]` and zero `barz-litert` dependency.
+    `crates/barz-body` stays `MIT OR BSD-3-Clause` with no SAM-specific code (it gained only
+    the general `MhrModel::evaluate_subset` helper). Checkpoints (`model.ckpt`), converted
+    `model.safetensors`, reference tensors, and test photos stay strictly local and are never
+    committed to Git, packaged in Nix, or pushed to `provable.builds`.
+  - **Provenance (checked separately):**
+    - Checkpoint (local user-supplied only, Meta SAM License):
+      `facebook/sam-3d-body-dinov3` revision `11aaa346c7204874a1cbafe3d39a979080b2c55a`
+      (`model.ckpt`: `2,109,129,346` bytes, SHA-256
+      `b5a2f9d305dd02626b967aa2e86021fba07065df66ce7a7e00ffb9664f150abf`; `model_config.yaml`:
+      SHA-256 `1012fc3f39cb5e90e3f8fbadf7bded31604bfafdce0321d17a7c1a2d3f08b88d`; `LICENSE`:
+      SHA-256 `b3a5a0e2d973ab80e6610ccf1cffc40756050d0ace3cd4fec879b3ec290b2e9b`).
+    - Reference code (local parity generation only, Meta SAM License):
+      `facebookresearch/sam-3d-body` commit `b5c765a0d89d789985e186d396315e7590887b94`.
+    - Official Apache-2.0 MHR `v1.2.2` LOD 1 asset (local only, replacing TorchScript
+      `assets/mhr_model.pt`): `mhr-assets-v1-lod1.zip` SHA-256
+      `2ce8cb91de90873ec80813a0c587344738496819ba3f09fefbc5393c40dc6e2e` (contains `lod1.npz`,
+      SHA-256 `c49cbd7cb05938c9c650b8f52a267769b23eb3a901c4eba272a66336eedebef4`). Verified
+      against `assets/mhr_model.pt` on identical random pose/shape inputs: `18,439 × 3`
+      vertices max abs diff `6.10e-5 cm`, `127 × 8` skeleton state max abs diff `0.0` exact.
+  - **Recommended backbone dtype: `Float16` (decoder, camera encoder, and heads in `Float32`).**
+    Evaluated against CPU `float32` `facebookresearch/sam-3d-body` (`b5c765a0`) paired with
+    Apache-2.0 MHR LOD 1 on a local full-body dancer photo (active 3-crop hand refinement +
+    keypoint-prompted body decoder + wrist IK fusion):
+
+    | Device & backbone dtype | Mode (crops) | `backbone_out` cos | `mhr_model_params` cos | LOD 1 verts mean / max err | Warm median / p95 (`n=5`) | Peak MLX mem |
+    | --- | --- | ---: | ---: | ---: | ---: | ---: |
+    | CPU `f32` | `BodyOnly` (1) | `1.00000000` | `1.00000000` | `0.0003 / 0.0018 mm` | `1,789.6 ms` (1 run) | `3,699 MiB` |
+    | CPU `f32` | `Full` (3) | `1.00000000` | `1.00000000` | `0.0011 / 0.0073 mm` | `5,416.7 ms` (1 run) | `3,699 MiB` |
+    | GPU `f32` | `BodyOnly` (1) | `0.99999873` | `0.99999982` | `0.2441 / 0.7111 mm` | `133.9 / 141.3 ms` | `5,240 MiB` |
+    | GPU `f32` | `Full` (3) | `0.99999873` | `0.99966994` | `0.4561 / 2.3159 mm` | `653.8 / 680.9 ms` | `5,255 MiB` |
+    | **GPU `f16` (default)** | `BodyOnly` (1) | `0.99999772` | `0.99999987` | `0.1949 / 0.4871 mm` | `89.6 / 91.3 ms` (`165.5 ms` back-to-back) | `2,885 MiB` |
+    | **GPU `f16` (default)** | `Full` (3) | `0.99999772` | `0.99967946` | `0.4517 / 2.6243 mm` | `476.4 / 485.0 ms` | `2,900 MiB` |
+    | GPU `bf16` | `BodyOnly` (1) | `0.99988985` | `0.99999700` | `0.9099 / 2.8900 mm` | `176.3 / 181.6 ms` | `2,885 MiB` |
+    | GPU `bf16` | `Full` (3) | `0.99988985` | `0.99964716` | `0.5886 / 2.5748 mm` | `486.5 / 500.8 ms` | `2,900 MiB` |
+
+    `Float16` cuts peak GPU memory nearly in half (`2.89 GiB` vs `5.24 GiB`) while achieving
+    4.6× lower `BodyOnly` vertex error than `BFloat16` (`0.19 mm` vs `0.91 mm`) and equal or
+    better `Full` error (`0.45 mm` vs `0.59 mm`). On a second deterministic synthetic mannequin
+    fixture (`hand_valid = false`), CPU `f32` matched to `0.0021 mm` mean / `0.0056 mm` max
+    (`cos = 1.00000000`).
+  - **Measured per-stage latency breakdown (1 body crop, GPU `f16`, M5 Max Mac):**
+    - DINOv3 ViT-H/16+ backbone + mask + ray conditioning (1 crop): **`50.1 ms`** warm
+    - 6-layer promptable body decoder + 6× subset MHR (468 vertices on LOD 1): **`28.9 ms`**
+    - Final full-mesh MHR evaluation: **`8.6 ms`** (LOD 1, 18,439 vertices) or **`2.4–3.3 ms`**
+      (LOD 3, 4,899 vertices; `BodyOnly` LOD 3 median **`85.7 ms`**, min `84.2 ms`).
+    - `Full` mode runs 3 backbone crops (body + left hand + right hand) plus 2 hand decoders,
+      optional keypoint-prompted body refinement, and wrist IK, scaling ~3–5× over 1-crop
+      `BodyOnly` (`476.4 ms` median on GPU `f16`, LOD 1 or LOD 3).
+  - **What was tried and dropped:** Initial `prepare_crop` expanded bounding boxes straight to
+    `1:1` (`512×512`) instead of `TopdownAffine`'s two-step `0.75` portrait prior followed by
+    `1:1`, causing a `70.5 mm` vertex error (`backbone_out cos = 0.8836`); adding the `0.75`
+    step and keeping the affine solve in `f64` with `round_ties_even` dropped `x_norm` error
+    to `3.58e-7` (`cos = 1.00000000`) and CPU `f32` vertex error to `0.0003–0.0021 mm`.
+
+  Measured at this commit (on top of `c50ec06`) on the M5 Max Mac:
+  `python3 nix/testdata/convert_sam3d_body.py --src-dir <sam-3d-body-dinov3> --out-dir <converted>`,
+  `python3 nix/testdata/sam3d_body_reference.py --sam-src <sam-3d-body-src> --ckpt-dir <sam-3d-body-dinov3> --mhr-src <MHR-1.2.2> --mhr-assets <mhr-assets> --image <local-photo> --mode both --out-dir <ref>`,
+  `cargo run --release -p barz-sam3d-body --features mlx --example sam3d_body_check -- --model-dir <converted> --mhr-assets <mhr-assets> --verify <ref>/reference.safetensors --dtype f16 --mode both --lod 1 --bench 5`.
+
 ## Model and fixture provenance
 
 - **2026-12-27 — Check each new reference before adopting it.** Two sizes in a

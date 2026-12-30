@@ -25,6 +25,8 @@ barz-track      boxes followed between images by a local feature model's matches
 barz-whisper    Whisper speech transcription: pure-Rust log-mel front end and byte-level
                 BPE tokenizer, with optional macOS MLX inference
 barz-body       pure-Rust Momentum Human Rig (MHR) parametric 3D human body evaluator
+barz-sam3d-body opt-in SAM 3D Body (3DB) estimator on macOS MLX (separately licensed
+                under Meta's SAM License), driving barz-body with local user weights
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
 apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
@@ -945,8 +947,52 @@ computes non-linear pose-dependent corrective blendshapes (`batch6DFromXYZ` over
 joints `2..`, sparse linear activation, ReLU, and corrective basis accumulation skipping
 zero activations), and runs linear blend skinning (`skin_weights > 1e-5`) to produce posed
 3D vertices and world-space `[tx, ty, tz, qx, qy, qz, qw, scale]` joint states (`PosedMesh`),
-plus area-weighted unit vertex normals (`compute_vertex_normals`). Assets stay local and are
+plus area-weighted unit vertex normals (`compute_vertex_normals`). `MhrModel::evaluate_subset`
+evaluates the full skeleton and only a requested slice of vertex indices, matching `evaluate`
+bit-for-bit on those vertices without skinning the rest of the mesh. Assets stay local and are
 never stored in Git, Nix, or `provable.builds`.
+
+### SAM 3D Body (`barz-sam3d-body`)
+
+`barz-sam3d-body` is a standalone, opt-in workspace crate separately licensed under Meta's
+SAM License (`crates/barz-sam3d-body/LICENSE` and `NOTICE`), isolated from the permissively
+licensed `barz-body` rig evaluator and free of any `barz-litert` dependency. Without features
+it provides pure-Rust configuration validation (`Config`), top-down crop and `f64` 3-point
+affine preprocessing (`preprocess`: two-step `0.75 -> 1.0` aspect expansion, horizontal flip,
+CLIFF conditioning, exact PyTorch antialiased bilinear camera-ray downsampling and 99-channel
+Fourier encoding, DINOv3 2D RoPE tables, and random spatial positional embeddings), MHR pose
+parameter decoding and wrist IK fusion (`mhr_params`: Tait-Bryan Euler/quaternion conversions,
+continuous 6D/260D/54D body and hand decoding, sparse 70-keypoint regression over the 468
+referenced LOD 1 vertices, and perspective projection), and Wavefront `.obj` export
+(`write_obj`).
+
+With `--features mlx` on macOS, `Sam3dBodyMlx` runs the converted user-supplied local
+`facebook/sam-3d-body-dinov3` checkpoint (`config.json` + `model.safetensors`, produced
+offline by `nix/testdata/convert_sam3d_body.py`) with zero runtime Python and zero
+TorchScript:
+
+1. **Backbone:** 32-block DINOv3 ViT-H/16+ (`embed_dim = 1280`, `20` heads, `LayerNorm`
+   `eps = 1e-5`, SwiGLU, `LayerScale`, 1 CLS + 4 storage prefix tokens, 2D RoPE on patch
+   tokens only) running in `Float16` (recommended), `BFloat16`, or `Float32`.
+2. **Conditioning & promptable decoder (`Float32`):** adds `no_mask_embed`, concatenates the
+   99-channel camera-ray Fourier grid, projects via `1×1` conv + `LayerNorm2d`, and runs the
+   6-layer promptable transformer decoder (self-attention with `skip_first_pe` on layer 0,
+   cross-attention, GELU FFN). After each intermediate layer (`0..5`), the pose and camera
+   heads decode 204 MHR parameters, evaluate only the 468 vertices needed for `keypoint_mapping[:70]`
+   through `MhrModel::evaluate_subset` on Apache-2.0 MHR LOD 1, project to 2D, and update the
+   70 2D keypoint tokens (via bilinear `grid_sample` feature injection) and 70 pelvis-normalized
+   3D keypoint tokens.
+3. **Modes and output LOD:** `InferenceMode::BodyOnly` runs 1 body crop; `InferenceMode::Full`
+   runs 3 crops (body + horizontally flipped left hand + right hand), applies the 4 hand
+   validity criteria, optionally re-runs the body decoder with valid wrist/elbow keypoint
+   prompts reusing the cached body features, and fuses hand poses/scales/shapes and XZY wrist
+   IK. Final mesh vertices are evaluated once on the caller's chosen Apache-2.0 MHR output LOD
+   (e.g., LOD 1 with 18,439 vertices or LOD 3 with 4,899 vertices).
+
+Checkpoints, converted safetensors, and reference outputs stay strictly local and are never
+committed to Git, packaged in Nix, or pushed to `provable.builds`. `examples/sam3d_body_check.rs`
+provides both local parity/latency verification (`--verify`) against
+`nix/testdata/sam3d_body_reference.py` and end-to-end `.obj` mesh export (`--out-obj`).
 
 ## How applications use barz
 

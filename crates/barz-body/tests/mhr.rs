@@ -492,6 +492,38 @@ fn synthetic_mhr_neutral_non_neutral_correctives_and_normals() {
     assert_vec3_close(posed_corr.vertices[2], [9.0, 1.0, -2.0], 1e-5, "v2 corr");
     assert_vec3_close(posed_corr.vertices[3], posed_nocorr.vertices[3], 1e-6, "v3 unchanged");
 
+    // 3b. evaluate_subset matches evaluate identically for requested vertices and all joints.
+    let subset_indices = [7u32, 2, 0];
+    let subset = model
+        .evaluate_subset(
+            &MhrParams {
+                identity: &id,
+                model_parameters: &mp,
+                face_expression: Some(&expr),
+                apply_correctives: true,
+            },
+            &subset_indices,
+        )
+        .unwrap();
+    assert_eq!(subset.joint_states, posed_corr.joint_states);
+    assert_eq!(subset.vertices.len(), subset_indices.len());
+    for (k, &v) in subset_indices.iter().enumerate() {
+        assert_eq!(subset.vertices[k], posed_corr.vertices[v as usize]);
+    }
+    assert!(
+        model
+            .evaluate_subset(
+                &MhrParams {
+                    identity: &id,
+                    model_parameters: &mp,
+                    face_expression: Some(&expr),
+                    apply_correctives: true,
+                },
+                &[8],
+            )
+            .is_err()
+    );
+
     // 4. Vertex normals on a planar quad in the XZ plane (y = 0) with faces (0,1,5) and (1,6,5):
     // e1 = (1,0,0), e2 = (0,0,1) -> e1 x e2 = (0, -1, 0). Isolated vertex 2 gets [0,0,0].
     let normals = neutral.compute_vertex_normals(model.faces());

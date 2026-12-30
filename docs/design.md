@@ -50,7 +50,8 @@ frameworks. barz stays the smallest layer that runs the models it supports well.
 From the bottom: the runtimes' C interfaces and their safe wrappers (`barz-litert`,
 `barz-mlx`), LiteRT-LM bundles (`barz-litertlm`), pure inference (`barz-infer`), generation
 (`barz-gen`), the agent and the assistant (`barz-agent`), tracking (`barz-track`), speech
-transcription (`barz-whisper`), human body rig evaluation (`barz-body`), the C interface (`barz-ffi`), and applications (`apps/`),
+transcription (`barz-whisper`), human body rig evaluation (`barz-body`), SAM 3D Body
+estimation (`barz-sam3d-body`, opt-in, separately licensed under Meta's SAM License), the C interface (`barz-ffi`), and applications (`apps/`),
 each its own logic as a crate and its platform code. Each layer depends only on those below it. Models that are not language
 models use `barz-infer` alone. how_it_works.md has the full map.
 
@@ -154,6 +155,12 @@ one application is in barz's libraries.
   `lod<N>.npz`): given identity shape, model pose/scale parameters, and optional facial
   expression coefficients, it returns posed mesh vertices, 3D joint states, triangle faces,
   and per-vertex normals, with optional pose-dependent corrective blendshapes.
+- **On a Mac**, SAM 3D Body on MLX (`barz-sam3d-body`, a cleanly separated opt-in crate
+  under Meta's SAM License) estimates full-body MHR pose, shape, hand, and perspective
+  camera parameters from an RGB frame and person bounding box (`BodyOnly` 1-crop or `Full`
+  body + hand-refinement modes) using user-supplied local converted weights, evaluating the
+  3D mesh directly through `barz-body` on official Apache-2.0 MHR per-LOD `.npz` assets
+  with zero Python or TorchScript at runtime.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it
