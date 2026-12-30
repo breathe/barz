@@ -245,6 +245,8 @@ pub struct GenerationConfig {
     pub eos_token_id: i32,
     pub prev_sot_token_id: i32,
     pub no_timestamps_token_id: i32,
+    /// Optional `<|nospeech|>` token ID read from `generation_config.json` or the tokenizer.
+    pub no_speech_token_id: Option<i32>,
     pub max_length: usize,
     pub suppress_tokens: Vec<i32>,
     pub begin_suppress_tokens: Vec<i32>,
@@ -252,6 +254,16 @@ pub struct GenerationConfig {
     pub lang_to_id: BTreeMap<String, i32>,
     /// Map from task name (e.g. `"transcribe"`, `"translate"`) to token ID.
     pub task_to_id: BTreeMap<String, i32>,
+}
+
+fn opt_some_i32(v: &serde_json::Value, key: &str) -> Result<Option<i32>> {
+    match v.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(x) => x
+            .as_i64()
+            .map(|n| Some(n as i32))
+            .ok_or_else(|| Error::Config(format!("field {key} is not an integer"))),
+    }
 }
 
 fn opt_i32_vec(v: &serde_json::Value, key: &str) -> Result<Vec<i32>> {
@@ -292,6 +304,7 @@ impl GenerationConfig {
             eos_token_id: opt_i32(&v, "eos_token_id", model.eos_token_id)?,
             prev_sot_token_id: opt_i32(&v, "prev_sot_token_id", 50362)?,
             no_timestamps_token_id: opt_i32(&v, "no_timestamps_token_id", 50364)?,
+            no_speech_token_id: opt_some_i32(&v, "no_speech_token_id")?,
             max_length: opt_usize(&v, "max_length", model.max_target_positions)?,
             suppress_tokens: opt_i32_vec(&v, "suppress_tokens")?,
             begin_suppress_tokens: opt_i32_vec(&v, "begin_suppress_tokens")?,
@@ -311,6 +324,7 @@ impl GenerationConfig {
                 eos_token_id: model.eos_token_id,
                 prev_sot_token_id: 50362,
                 no_timestamps_token_id: 50364,
+                no_speech_token_id: None,
                 max_length: model.max_target_positions,
                 suppress_tokens: Vec::new(),
                 begin_suppress_tokens: Vec::new(),
@@ -370,12 +384,29 @@ impl Default for TranscribeOptions {
 }
 
 /// Result of transcribing one audio window (up to 30 s / 480,000 samples).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Transcript {
     /// Decoded UTF-8 transcript (special tokens stripped, trimmed).
     pub text: String,
     /// Generated token IDs (excluding prefix and terminal EOS).
     pub token_ids: Vec<i32>,
+    /// Log-probability (`log_softmax(logits)[tok]` after suppression, when enabled) for each
+    /// emitted token in [`Self::token_ids`] (excluding terminal EOS).
+    pub token_logprobs: Vec<f32>,
+    /// Mean token log-probability across all decoded steps including terminal EOS (matching
+    /// Hugging Face `transformers`' `_retrieve_avg_logprobs` and OpenAI Whisper), or `None` if
+    /// zero tokens were decoded (`max_new_tokens == Some(0)`).
+    pub avg_logprob: Option<f32>,
+    /// Unsuppressed `<|nospeech|>` softmax probability at `<|startoftranscript|>` in
+    /// [`Self::prefix_ids`] (matching Hugging Face `transformers`' `WhisperNoSpeechDetection`
+    /// and OpenAI Whisper), or `None` if the model has no `<|nospeech|>` token or the prefix
+    /// omits `decoder_start_token_id`.
+    ///
+    /// Note: `openai/whisper-large-v3-turbo` was distilled without `<|nospeech|>` supervision
+    /// and emits `no_speech_prob ≈ 0.0` even on pure silence; callers on `large-v3-turbo`
+    /// should gate silence/music hallucinations with [`Self::avg_logprob`],
+    /// [`Self::token_logprobs`], and energy/VAD rather than `no_speech_prob` alone.
+    pub no_speech_prob: Option<f32>,
     /// Full decoder prefix passed to the model (including any `<|startofprev|>` prompt).
     pub prefix_ids: Vec<i32>,
     /// `true` if decoding stopped because the token budget ran out instead of emitting EOS.

@@ -146,7 +146,9 @@ one application is in barz's libraries.
   of each DINOv3 patch it covers on the same frame.
 - **On a Mac**, Whisper on MLX (`barz-whisper`) transcribes up to 30 s of 16 kHz mono
   float32 audio (refusing longer input so callers cannot silently lose audio) with optional
-  initial-prompt biasing and token suppression.
+  initial-prompt biasing, token suppression, and per-transcript confidence signals
+  (per-token log-probabilities, average log-probability, and optional `<|nospeech|>`
+  probability at `<|startoftranscript|>`).
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it

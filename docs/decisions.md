@@ -3689,6 +3689,42 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `cargo run --release -p barz-whisper --features mlx --example whisper_check -- --model
   <whisper-large-v3-turbo> --ref-dir <ref> --dtype f32|f16|bf16 --device gpu --warmup` (with
   `--no-tf32 --check-f32-limits` for `f32`).
+- **2026-12-30 — Expose `token_logprobs`, `avg_logprob`, and `no_speech_prob` on
+  `barz_whisper::Transcript`; do not rely on `no_speech_prob` alone for
+  `whisper-large-v3-turbo`.** Downstream integration with `initial_prompt` biasing fixed
+  domain misrecognitions but needed confidence scores to filter hallucinations on quiet or
+  non-speech clips.
+  - **Reference definitions matched:** `avg_logprob` averages post-suppression token
+    log-probabilities across all decoded steps **including terminal EOS** (matching Hugging
+    Face `transformers`' `WhisperGenerationMixin._retrieve_avg_logprobs` and OpenAI Whisper),
+    `token_logprobs` exposes the parallel per-token log-probabilities (excluding EOS, so
+    short 1-token silence hallucinations are not diluted by a high-probability EOS step),
+    and `no_speech_prob` reads the unsuppressed `<|nospeech|>` softmax probability at the
+    `<|startoftranscript|>` position in `prefix_ids` (matching `WhisperNoSpeechDetection`,
+    with the `<|nospeech|>` ID read from `generation_config.json` or the tokenizer's
+    `added_tokens.json` rather than hardcoded). Both Rust and `hf_whisper_reference.py`
+    accumulate `log_softmax` / `softmax` in `f64` because `f32` accumulation over `51,866`
+    vocab logits loses `~1.3e-4` of tail mass.
+  - **Empirical finding on `openai/whisper-large-v3-turbo` (`41f01f3fe87f28c78e2fbf8b568835947dd65ed9`,
+    M5 Max CPU `f32`, `16/16` exact token matches and all `token_logprobs`, `avg_logprob`,
+    and `no_speech_prob` within `1e-4` of PyTorch `f64`-softmax reference):**
+    - **`no_speech_prob` is `0.000000` on all 16 runs** (silence, tone, noise, and speech
+      alike): `embed_tokens[50363]` (`<|nospeech|>`) remained untrained during distillation
+      (norm `1.164`, raw logit `-13.3` on pure silence vs max logit `+8.7`). `no_speech_prob`
+      is still useful on checkpoints where `<|nospeech|>` was trained (such as
+      `whisper-large-v3` or `large-v2`), but callers on `large-v3-turbo` must use
+      `avg_logprob`, `token_logprobs`, and energy/VAD instead.
+    - **`avg_logprob` and first-token probability cleanly separate speech from non-speech:**
+      all 5 prompted speech/command runs scored `avg_logprob ∈ [-0.1790, -0.0342]`
+      (`first_p ∈ [0.6612, 0.9730]`; unprompted speech/commands `[-0.4116, -0.1092]`),
+      whereas all 6 non-speech runs (silence, 440 Hz tone, low-level noise, plain and
+      prompted) scored `avg_logprob ∈ [-1.7459, -0.5194]` (`first_p ∈ [0.0365, 0.4165]`).
+  Measured at the commit adding this entry (`git log -S 'do not rely on' -- docs/decisions.md`)
+  on the M5 Max Mac (CPU):
+  `python3 nix/testdata/hf_whisper_reference.py --model <whisper-large-v3-turbo> --out-dir
+  <ref> --prompt "Viz, Cosmic Piano, symmetry, bananas, nanotexture." --clip ...`, then
+  `cargo run --release -p barz-whisper --features mlx --example whisper_check -- --model
+  <whisper-large-v3-turbo> --ref-dir <ref> --dtype f32 --device cpu --check-f32-limits`.
 
 ## Model and fixture provenance
 

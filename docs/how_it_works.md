@@ -914,11 +914,19 @@ refused with `Error::Input` so callers cannot silently lose audio. With the opt-
 feature on macOS (`barz_whisper::mlx::WhisperMlx`, built from Hugging Face `transformers`'
 Apache-2.0 `WhisperForConditionalGeneration`), the two-convolution 32-layer encoder and
 4-layer KV-cached decoder (with precomputed per-clip cross-attention K/V, tied `embed_tokens`
-output projection, and `suppress_tokens` / `begin_suppress_tokens` masking) run in `Float32`,
-`Float16`, or `BFloat16` over user-supplied local safetensors weights. Weights stay local
-and are never stored in Git or required by default checks. Live callers should detect speech
-before transcribing. The checkpoint suppresses the end token on the first step, so even
-silence can produce words. See the [precision and silence results](decisions.md).
+output projection, and `suppress_tokens` / `begin_suppress_tokens` masking) run in `Float32`, `Float16`, or
+`BFloat16` over user-supplied local safetensors weights. `Transcript` reports per-token
+log-probabilities (`token_logprobs`, computed in `f64` after suppression for each emitted
+token), `avg_logprob` (mean log-probability across all decoded steps including terminal EOS,
+matching Hugging Face `transformers`' `_retrieve_avg_logprobs`), and `no_speech_prob`
+(unsuppressed `<|nospeech|>` softmax probability at `<|startoftranscript|>` when the model
+defines `<|nospeech|>` in `generation_config.json` or its tokenizer, matching
+`WhisperNoSpeechDetection`). Weights stay local and are never stored in Git or required by
+default checks. Live callers should detect speech before transcribing and gate low-confidence
+hallucinations with `avg_logprob` / `token_logprobs` as well: the checkpoint suppresses the
+end token on the first step, and `openai/whisper-large-v3-turbo` was distilled without
+`<|nospeech|>` supervision (`no_speech_prob ≈ 0.0` even on silence). See the
+[precision and silence results](decisions.md).
 
 ## How applications use barz
 
@@ -1166,7 +1174,10 @@ describer text). `MirrorRenderer` also tracks offscreen GPU completion gaps (`pr
 when missing, requests camera permission only after weights load, records nothing, and
 displays display Hz, model ms/img, overlay age, memory and "Built with DINO" in the HUD.
 Because this is a local demo linking Nix's `libmlxc.dylib`/`libmlx.dylib` (where `libmlx`
-locates `mlx.metallib` beside it) and `libLiteRt.dylib` (where `barz-litert` locates
+locates `mlx.metallib` beside it; standalone downstream macOS `.app` bundles that must
+survive Nix garbage collection should copy `libmlxc.dylib`, `libmlx.dylib`, and
+`mlx.metallib` together into the bundle and rewrite their install names to `@loader_path`)
+and `libLiteRt.dylib` (where `barz-litert` locates
 `libLiteRtMetalAccelerator.dylib` beside it), `nix run .#barz-dev -- mirror build` writes
 `Vendor/mlx.xcconfig` with both local Nix store paths. `nix run .#barz-dev -- mirror selftest` runs
 a camera-free, person-free end-to-end check driving the production `MirrorController` and

@@ -203,15 +203,48 @@ fn main() {
             let dec_ms = t_dec.elapsed().as_secs_f64() * 1e3;
             let exact_toks = tr.token_ids == want_toks;
             let rep_punct = has_repeated_punctuation(&tr.text, 5);
+            let first_p = tr.token_logprobs.first().map(|&lp| lp.exp());
+            let avg_lp_str = tr.avg_logprob.map_or_else(|| "none".to_owned(), |v| format!("{v:+.4}"));
+            let first_p_str = first_p.map_or_else(|| "none".to_owned(), |v| format!("{v:.4}"));
+            let ns_str = tr
+                .no_speech_prob
+                .map_or_else(|| "none".to_owned(), |v| format!("{v:.6}"));
             println!(
-                "  [{mode_name}] dec={dec_ms:.1} ms ({} toks) | logits max={log_max:.2e} cos={log_cos:.7} | exact_toks={exact_toks} | rep_punct={rep_punct} | text={:?} (ref={:?})",
+                "  [{mode_name}] dec={dec_ms:.1} ms ({} toks) | logits max={log_max:.2e} cos={log_cos:.7} | avg_lp={avg_lp_str} first_p={first_p_str} ns={ns_str} | exact_toks={exact_toks} | rep_punct={rep_punct} | text={:?} (ref={:?})",
                 tr.token_ids.len(),
                 tr.text,
                 want_text
             );
-            if check_f32_limits && (log_cos < 0.99999 || !exact_toks || tr.text != want_text) {
-                eprintln!("FAIL {name} [{mode_name}]: log_cos={log_cos:.7} exact_toks={exact_toks}");
-                failed = true;
+            if check_f32_limits {
+                if log_cos < 0.99999 || !exact_toks || tr.text != want_text {
+                    eprintln!("FAIL {name} [{mode_name}]: log_cos={log_cos:.7} exact_toks={exact_toks}");
+                    failed = true;
+                }
+                if let Some(want_avg) = run_val.get("avg_logprob").and_then(|x| x.as_f64()) {
+                    let got = tr.avg_logprob.expect("avg_logprob") as f64;
+                    if (got - want_avg).abs() > 1e-4 {
+                        eprintln!("FAIL {name} [{mode_name}]: avg_logprob got={got:.6} want={want_avg:.6}");
+                        failed = true;
+                    }
+                }
+                if let Some(want_ns) = run_val.get("no_speech_prob").and_then(|x| x.as_f64()) {
+                    let got = tr.no_speech_prob.expect("no_speech_prob") as f64;
+                    if (got - want_ns).abs() > 1e-4 {
+                        eprintln!("FAIL {name} [{mode_name}]: no_speech_prob got={got:.6} want={want_ns:.6}");
+                        failed = true;
+                    }
+                }
+                if let Some(want_lps) = run_val.get("token_logprobs").and_then(|x| x.as_array()) {
+                    assert_eq!(tr.token_logprobs.len(), want_lps.len());
+                    for (idx, (&got, w)) in tr.token_logprobs.iter().zip(want_lps).enumerate() {
+                        let want = w.as_f64().unwrap();
+                        if ((got as f64) - want).abs() > 1e-4 {
+                            eprintln!("FAIL {name} [{mode_name}]: token_logprobs[{idx}] got={got:.6} want={want:.6}");
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
