@@ -31,6 +31,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "barz-body"
+version = "0.0.1"
+
+[[package]]
 name = "barz-camera"
 version = "0.0.1"
 dependencies = [

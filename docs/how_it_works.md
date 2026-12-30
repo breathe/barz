@@ -24,6 +24,7 @@ barz-track      boxes followed between images by a local feature model's matches
                 the model itself run on images
 barz-whisper    Whisper speech transcription: pure-Rust log-mel front end and byte-level
                 BPE tokenizer, with optional macOS MLX inference
+barz-body       pure-Rust Momentum Human Rig (MHR) parametric 3D human body evaluator
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
 apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
@@ -919,6 +920,25 @@ output projection, and `suppress_tokens` / `begin_suppress_tokens` masking) run 
 and are never stored in Git or required by default checks. Live callers should detect speech
 before transcribing. The checkpoint suppresses the end token on the first step, so even
 silence can produce words. See the [precision and silence results](decisions.md).
+
+### Momentum Human Rig (MHR) evaluation
+
+`barz-body` is a standalone pure-Rust crate with zero external crate dependencies. It reads
+official Apache-2.0 `facebookresearch/MHR` (`v1.2.2`) per-LOD asset files (`rig.npz` and
+`lod<N>.npz`, stored uncompressed as `ZIP_STORED` `.npy` archives) through its own
+`npz::NpzArchive` / `NpyArray` parser (explicitly refusing compressed entries, Fortran-order
+arrays, wrong schema versions, out-of-bounds indices, and non-finite inputs). Given `45`
+identity shape coefficients, `204` rigid/pose/scale `model_parameters`, and optional `72`
+facial expression coefficients (`MhrParams`), `MhrModel::evaluate` applies the identity and
+expression blendshapes to `base_shape`, maps `model_parameters` to `127 × 7` local joint
+parameters via `parameter_transform`, evaluates forward kinematics in `f64` over the
+precomputed out-of-place parallel prefix levels (`fk_indices`, `fk_sizes`), optionally
+computes non-linear pose-dependent corrective blendshapes (`batch6DFromXYZ` over non-root
+joints `2..`, sparse linear activation, ReLU, and corrective basis accumulation skipping
+zero activations), and runs linear blend skinning (`skin_weights > 1e-5`) to produce posed
+3D vertices and world-space `[tx, ty, tz, qx, qy, qz, qw, scale]` joint states (`PosedMesh`),
+plus area-weighted unit vertex normals (`compute_vertex_normals`). Assets stay local and are
+never stored in Git, Nix, or `provable.builds`.
 
 ## How applications use barz
 

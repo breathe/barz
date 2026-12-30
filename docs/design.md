@@ -50,7 +50,7 @@ frameworks. barz stays the smallest layer that runs the models it supports well.
 From the bottom: the runtimes' C interfaces and their safe wrappers (`barz-litert`,
 `barz-mlx`), LiteRT-LM bundles (`barz-litertlm`), pure inference (`barz-infer`), generation
 (`barz-gen`), the agent and the assistant (`barz-agent`), tracking (`barz-track`), speech
-transcription (`barz-whisper`), the C interface (`barz-ffi`), and applications (`apps/`),
+transcription (`barz-whisper`), human body rig evaluation (`barz-body`), the C interface (`barz-ffi`), and applications (`apps/`),
 each its own logic as a crate and its platform code. Each layer depends only on those below it. Models that are not language
 models use `barz-infer` alone. how_it_works.md has the full map.
 
@@ -147,6 +147,11 @@ one application is in barz's libraries.
 - **On a Mac**, Whisper on MLX (`barz-whisper`) transcribes up to 30 s of 16 kHz mono
   float32 audio (refusing longer input so callers cannot silently lose audio) with optional
   initial-prompt biasing and token suppression.
+- **Human body rig evaluation** (`barz-body`) evaluates the Apache-2.0 Momentum Human Rig
+  (MHR) in pure Rust from user-supplied local per-LOD asset files (`rig.npz` and
+  `lod<N>.npz`): given identity shape, model pose/scale parameters, and optional facial
+  expression coefficients, it returns posed mesh vertices, 3D joint states, triangle faces,
+  and per-vertex normals, with optional pose-dependent corrective blendshapes.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it
