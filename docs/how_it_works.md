@@ -25,6 +25,9 @@ barz-track      boxes followed between images by a local feature model's matches
 barz-vad        Streaming Silero voice activity detection and speech segmentation on CPU.
 barz-whisper    Whisper speech transcription: pure-Rust log-mel front end and byte-level
                 BPE tokenizer, with optional macOS MLX inference
+barz-avspeech   incremental audiovisual speech primitives: timestamped per-track mouth-crop
+                streaming, 16 kHz log-mel audio alignment, model-specific vocabulary helper,
+                and optional macOS MLX visual-feature caching and control-pair scoring
 barz-body       pure-Rust Momentum Human Rig (MHR) parametric 3D human body evaluator
 barz-sam3d-body opt-in SAM 3D Body (3DB) estimator on macOS MLX (separately licensed
                 under Meta's SAM License), driving barz-body with local user weights
@@ -956,6 +959,46 @@ Live callers should detect speech before transcribing. The checkpoint suppresses
 token on the first step, so even silence can produce words. On the silence fixture,
 `openai/whisper-large-v3-turbo` gave near-zero `no_speech_prob`. See the
 [precision and silence results](decisions.md).
+
+### Incremental audiovisual speech primitives (`barz-avspeech`)
+
+`barz-avspeech` is a standalone, permissively licensed (`MIT OR BSD-3-Clause`) crate with no
+default runtime dependencies and no `barz-litert` dependency. It returns diagnostic
+log-probability scores only and never authorizes commands.
+
+- **Streaming track manager (`stream.rs`):** `TrackManager` maintains bounded per-track rings
+  (`max_tracks` with LRU eviction and `max_cached_frames_per_track` FIFO eviction) of
+  timestamped 88×88 grayscale mouth crops (`MouthFrame`) normalized by `(px / 255 - mean) / std`.
+  Non-increasing timestamps trigger `IngestAction::ResetOverlap`, gaps exceeding
+  `max_frame_gap_s` trigger `IngestAction::ResetGap`, and `reset_track` / `reset_all` clear
+  track state explicitly so tracks never bleed into one another. Because the spatiotemporal
+  stem has a 5-frame temporal kernel (`[-2..=+2]`), frames settle strictly after a 2-frame
+  lookahead (`80 ms` at 25 Hz); `flush_track` emits the final 1–2 right-padded trailing frames
+  once and is idempotent on repeated calls (zero double-emission). `plan_window` maps a
+  requested `[end_s - duration_s, end_s]` window onto target 25 Hz timestamps, rejects
+  insufficient temporal coverage, excessive alignment error, narrow median lip widths, or
+  insufficient distinct source frames (`distinct_frame_ratio`, preventing 15 Hz cameras from
+  masquerading as 25 Hz), and reuses a cached visual feature only when its exact 5-frame
+  neighborhood matches the requested `EdgeMode` (`WindowZeroPadded` recomputes the 2 left and
+  2 right zero-padded window edges ephemerally to match fresh isolated-window recomputation;
+  `ContinuousTrack` reuses prior left track context when present).
+- **Audio frontend & vocabulary (`audio.rs`, `vocab.rs`):** `LogMelFrontend` slices
+  `[window_start_s, window_start_s + duration_s]` from contiguous 16 kHz mono PCM (refusing
+  uncovered windows or non-finite samples), computes 26-bin HTK log-mel frames via a
+  self-contained radix-2 FFT (25 ms window, 10 ms hop, 0.97 pre-emphasis), stacks 4 frames to
+  104-dim at 25 Hz, and applies per-frame LayerNorm. `TokenVocab` loads a model's own
+  `vocab.json` (`▁` word boundaries) so callers pass model-specific token IDs without assuming
+  Whisper token IDs.
+- **macOS MLX inference (`mlx.rs`, `--features mlx`):** `IncrementalAvSpeechMlx` lowers the
+  `5×7×7` temporal stem onto existing `barz-mlx` `conv2d` via 5-frame channel stacking (zero
+  `barz-mlx` changes), followed by 3×3 stride-2 max pooling, a 4-stage 2D ResNet, global
+  spatial average pooling, a bidirectional audiovisual Transformer encoder, and a causal
+  Transformer decoder scoring candidate token sequences with `f64` log-softmax in one batched
+  pass across `aligned`, `audio_only` (zeroed visual projection), `shifted_video` (explicit
+  `VideoShift::DelayFrames` / `AdvanceFrames`), and optional `video_only` (zeroed audio
+  projection). `score_candidates_offline` provides a stateless fresh-window baseline for
+  parity and benchmarking. No checkpoint is bundled; `examples/avspeech_bench.rs` benchmarks
+  synthetic full-scale models with zero external files.
 
 ### Momentum Human Rig (MHR) evaluation
 

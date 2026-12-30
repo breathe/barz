@@ -50,7 +50,8 @@ frameworks. barz stays the smallest layer that runs the models it supports well.
 From the bottom: the runtimes' C interfaces and their safe wrappers (`barz-litert`,
 `barz-mlx`), LiteRT-LM bundles (`barz-litertlm`), pure inference (`barz-infer`), generation
 (`barz-gen`), the agent and the assistant (`barz-agent`), tracking (`barz-track`), speech
-transcription (`barz-whisper`), human body rig evaluation (`barz-body`), SAM 3D Body
+transcription (`barz-whisper`), incremental audiovisual speech primitives (`barz-avspeech`),
+human body rig evaluation (`barz-body`), SAM 3D Body
 estimation (`barz-sam3d-body`, opt-in, separately licensed under Meta's SAM License), the C interface (`barz-ffi`), and applications (`apps/`),
 each its own logic as a crate and its platform code. Each layer depends only on those below it. Models that are not language
 models use `barz-infer` alone. how_it_works.md has the full map.
@@ -153,6 +154,16 @@ one application is in barz's libraries.
   initial-prompt biasing, token suppression, and per-transcript confidence signals
   (per-token log-probabilities, average log-probability, and optional `<|nospeech|>`
   probability at `<|startoftranscript|>`).
+- **Incremental audiovisual speech primitives** (`barz-avspeech`, pure-Rust streaming and
+  audio-visual alignment on all platforms with optional macOS MLX inference) ingest
+  timestamped per-track 88×88 grayscale mouth frames at 25 Hz and aligned 16 kHz mono audio
+  with bounded per-track memory, explicit resets on timestamp gaps, overlaps, and track
+  switches, a defined two-frame lookahead flush with no double-emission, distinct-frame
+  coverage reporting (so lower camera rates cannot masquerade as 25 Hz), and teacher-forced
+  candidate transcript scoring comparing aligned, audio-only, explicitly directed
+  shifted-video, and optional video-only controls using model-specific token IDs. It returns
+  diagnostic scores only and performs no command authorization; no restricted or
+  research-only checkpoint is bundled or adopted.
 - **Human body rig evaluation** (`barz-body`) evaluates the Apache-2.0 Momentum Human Rig
   (MHR) in pure Rust from user-supplied local per-LOD asset files (`rig.npz` and
   `lod<N>.npz`): given identity shape, model pose/scale parameters, and optional facial

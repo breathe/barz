@@ -1,0 +1,24 @@
+[package]
+name = "barz-avspeech"
+description = "Incremental audiovisual speech primitives: timestamped per-track mouth-frame streaming, 16 kHz log-mel audio alignment, and optional macOS MLX visual-frontend caching and control-pair candidate scoring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# No runtime by default: pure-Rust config, streaming track buffer, 16 kHz log-mel frontend,
+# alignment validation, and model-specific vocabulary helper compile on every platform.
+mlx = ["dep:barz-mlx"]
+
+[dependencies]
+barz-mlx = { workspace = true, optional = true }
+serde_json = "1"
+
+[dev-dependencies]
+barz-testing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+barz-avspeech = { path = ".", features = ["mlx"] }
+
+[lints]
+workspace = true
