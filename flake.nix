@@ -714,13 +714,10 @@
           # runs it again for nothing, and a test that reads more fails here.
           testData = nixpkgs.lib.fileset.toSource {
             root = ./.;
-            fileset = nixpkgs.lib.fileset.unions [
-              ./Cargo.toml
-              ./.config/nextest.toml
-            ];
+            fileset = ./.config/nextest.toml;
           };
           # Exact `(binary, test)` pairs moved from `tests-gpu` to `tests-float32` on macOS.
-          # Nextest filters in `apart` run against single-binary metadata inside
+          # This check lists each binary with its own metadata from
           # `provable.lib.cargo`, where `binary_id(...)` errors on every other binary, so the
           # filter matches by exact unique `test(=...)` name and `float32-split` verifies both
           # `binary_id` and `test` across the compiled workspace.
@@ -777,6 +774,9 @@
             in
             pkgs.writeShellScript "barz-float32-split" ''
               set -euo pipefail
+              # nextest needs a workspace marker even with supplied metadata.
+              # Keep unrelated workspace membership out of every test's inputs.
+              [ -e Cargo.toml ] || : > Cargo.toml
               default_filter=${pkgs.lib.escapeShellArg defaultFilter}
               gpu_filter=${pkgs.lib.escapeShellArg gpuFilter}
               f32_filter=${pkgs.lib.escapeShellArg float32Filter}

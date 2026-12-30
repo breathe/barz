@@ -3374,6 +3374,14 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 
 ## Build, tests and provable
 
+- **2026-12-30 — Keep unrelated workspace members out of Cargo test inputs.**
+  Adding the independent VAD crate invalidated even Qwen tests. Removing the root
+  manifest from test data alone would still leave workspace membership in every
+  binary's Cargo metadata. Take Provable `33df7482` and narrow the runtime data
+  together. Keep the real manifest as a compile input, resolve family filters over
+  the whole workspace and independently check the split with nextest. No required
+  test moves out of the gate.
+
 - **2026-12-17 — Tests are run by hand with nextest**, as the checks run them: plain `cargo
   test` runs tests on threads of one process, where two GPU tests' captures of standard
   error hung each other.
@@ -3861,6 +3869,62 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `python3 crates/barz-sam3d-body/tools/sam3d_body_reference.py --sam-src <sam-3d-body-src> --ckpt-dir <sam-3d-body-dinov3> --mhr-src <MHR-1.2.2> --mhr-assets <mhr-assets> --image <local-photo> --mode both --out-dir <ref>`,
   `cargo run --release -p barz-sam3d-body --features mlx --example sam3d_body_check -- --model-dir <converted> --mhr-assets <mhr-assets> --verify <ref>/reference.safetensors --dtype f16 --mode both --lod 1 --bench 5`.
 
+- **2026-12-30 — Independently implemented incremental audiovisual speech primitives in
+  `crates/barz-avspeech` (`MIT OR BSD-3-Clause`), lowering the 5-frame temporal stem onto
+  existing `barz-mlx` `conv2d` without adopting restricted checkpoints.**
+  - **Checkpoints checked and why none was adopted yet:**
+    - `facebookresearch/av_hubert` — Meta AV-HuBERT License: non-commercial research only
+      (code and checkpoints).
+    - `facebookresearch/muavic` and `nguyenvulebinh/AV-HuBERT-S2S` / `AV-HuBERT-MuAViC-en` —
+      `CC-BY-NC-4.0`: non-commercial only.
+    - `mpc001/auto_avsr` — Apache-2.0 code, while published LRS2/LRS3 pretrained checkpoints
+      carry non-commercial research dataset restrictions.
+    - `Junhua-Liao/Light-ASD` — MIT code trained on AVA-ActiveSpeaker (CC-BY-4.0 annotations
+      over third-party movie clips); produces active-speaker logits rather than audiovisual
+      transcript scoring.
+    None of these checkpoints meets barz's permissive checkpoint policy without a separate
+    authorization, so all research-only code, checkpoints, and private captures stay out of
+    `barz`. `crates/barz-avspeech` ships independently implemented, synthetic-tested streaming
+    and MLX scoring primitives with a local `config.json` + `model.safetensors` loader and a
+    separate model-specific `TokenVocab` helper (never assuming Whisper token IDs), returning
+    diagnostic control scores only and performing no command authorization.
+  - **Scope boundary — synthetic primitives vs real checkpoint support:** The MLX visual
+    frontend and AV Transformer in `crates/barz-avspeech/src/mlx.rs` currently verify
+    streaming cache semantics, control-pair scoring, and GPU latency on a synthetic
+    architecture (ReLU ResNet, per-modality projection before LayerNorm, sinusoidal encoder
+    positions). They are **not** compatible with real AV-HuBERT-family checkpoints (which
+    normalize concatenated features before projecting, use learned positional convolutions,
+    and use PReLU activations). Real model support requires selecting an authorized
+    checkpoint, matching its exact architecture and weight semantics, and passing a reference
+    comparison before claiming checkpoint compatibility.
+  - **5-frame folded `conv2d` vs `mlx_conv3d`:** Folding the `5×7×7` spatiotemporal stem
+    (`stride=(1,2,2)`, `padding=(2,3,3)`) into 5 input channels of `barz-mlx`'s existing
+    `conv2d` keeps `barz-mlx` and `barz-mlx-sys` unchanged and matches pure-Rust 3D
+    convolution to `< 2e-5` FP32 on CPU and GPU across `T = 1, 2, 5, 25` (verified in
+    `crates/barz-avspeech/tests/avspeech.rs`). This matches the synthetic Metal probe from
+    Desert vs Space (`AVConvolution.cpp` on pinned MLX), where 5-frame stacked `conv2d` ran
+    faster than `mlx_conv3d` (`~1.2 ms` vs `2.27 ms` on 25 frames, `max_abs < 3.4e-6` FP32).
+  - **Synchronized warm Mac GPU benchmark (full-scale synthetic ResNet-18 `64/128/256/512` +
+    12-layer 768-d AV Transformer encoder + 6-layer 768-d decoder, 3-control batched scoring,
+    `5` warmup / `20` timed iterations, M5 Max Mac):**
+
+    | Window & dtype | Batch fresh window med / p95 (`0/T` reused) | Incremental 1-frame advance `WindowZeroPadded` (`T-4/T` reused) | Incremental 1-frame advance `ContinuousTrack` (`T-2/T` reused) | Max abs vs CPU `f32` / vs GPU offline (`WindowZeroPadded`) | MLX active / peak mem |
+    | --- | ---: | ---: | ---: | ---: | ---: |
+    | `T=25` (1.0 s) `f32` | `17.63 / 28.38 ms` | `13.76 / 17.95 ms` (`push 2.99`, `score 10.86`, `1.28×`) | `14.27 / 18.06 ms` (`push 2.91`, `score 11.30`, `1.24×`) | `1.78e-3` / `0.00e0` | `595.7 / 715.8 MiB` |
+    | `T=25` (1.0 s) `f16` | `15.24 / 25.74 ms` | `13.34 / 20.42 ms` (`push 2.66`, `score 10.37`, `1.14×`) | `12.19 / 18.93 ms` (`push 2.62`, `score 9.02`, `1.25×`) | `7.85e-4` / `0.00e0` | `297.9 / 893.5 MiB` |
+    | `T=150` (6.0 s) `f32` | `82.86 / 96.40 ms` | `26.84 / 36.60 ms` (`push 3.40`, `score 23.35`, `3.09×`) | `29.73 / 32.54 ms` (`push 3.18`, `score 25.44`, `2.79×`) | `8.59e-4` / `4.06e-4` | `595.7 / 1,356.1 MiB` |
+    | `T=150` (6.0 s) `f16` | `69.06 / 81.80 ms` | `17.65 / 25.51 ms` (`push 2.55`, `score 15.48`, `3.91×`) | `15.91 / 19.26 ms` (`push 2.38`, `score 13.77`, `4.34×`) | `1.15e-3` / `1.48e-3` | `297.9 / 893.5 MiB` |
+
+    On 25-frame windows, incremental reuse yields a modest `1.14–1.28×` speedup because
+    Transformer encoder/decoder time (`~9–11 ms`) dominates 25-frame ResNet-18 time; on
+    6-second (`150`-frame) windows matching replay durations, visual-feature caching cuts
+    single-frame advance latency by **`3.09–4.34×`** (`69.1 ms -> 15.9–17.7 ms` in `f16`)
+    while matching fresh-window GPU scores to `0.00e0` (`T=25`) and `4.1e-4..1.5e-3` (`T=150`)
+    and CPU `f32` to `<= 1.8e-3`.
+
+  Measured on `implement/barz-avspeech` (branched from `8b0b7e0`) on the M5 Max Mac:
+  `cargo run --release -p barz-avspeech --features mlx --example avspeech_bench -- --dtype f32 --window-frames 25 --warmup 5 --iters 20` (repeated for `--dtype f16` and `--window-frames 150`).
+
 ## Model and fixture provenance
 
 - **2026-12-27 — Check each new reference before adopting it.** Two sizes in a
@@ -3891,6 +3955,14 @@ is dropped. None is a gap in status.md until then.
 - **When should tracking ask SAM 3 again?** Measure time to the first usable mask
   and tracking quality after occlusion. Discard late results from a different shot
   or prompt. Include absent objects and multiple matches in the comparison.
+- **Permissible audiovisual speech checkpoint for `barz-avspeech`.** The checked AVSR
+  checkpoints (`facebookresearch/av_hubert`, `facebookresearch/muavic`,
+  `nguyenvulebinh/AV-HuBERT-S2S`, and LRS2/LRS3 `mpc001/auto_avsr` weights) carry
+  non-commercial or dataset-restricted terms. Identify or train a permissively licensed
+  checkpoint (or record an explicit user exception), match its exact architecture semantics
+  (normalization order, positional encoding, activations, vocabulary), and verify it against
+  its reference implementation before claiming real-model compatibility or wiring real AVSR
+  weights into a live application.
 - **After SAM 3, would [dino.txt](https://github.com/facebookresearch/dinov3#pretrained-heads---zero-shot-tasks-with-dinotxt)
   help with fast cuts?** Check the ViT-L/16 backbone, alignment head and text encoder,
   vocabulary and reference code separately under the [provenance decision](#model-and-fixture-provenance).

@@ -31,6 +31,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "barz-avspeech"
+version = "0.0.1"
+dependencies = [
+ "barz-avspeech",
+ "barz-mlx",
+ "barz-testing",
+ "serde_json",
+]
+
+[[package]]
 name = "barz-body"
 version = "0.0.1"
 dependencies = [
