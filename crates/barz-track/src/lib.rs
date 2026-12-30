@@ -25,6 +25,7 @@ pub use dinov3::Rgb8;
 pub mod dinov3;
 #[cfg(feature = "litert")]
 pub mod liftfeat;
+pub mod sam3;
 
 /// How many pixels a descriptor's cell is across.
 pub const CELL: usize = 8;

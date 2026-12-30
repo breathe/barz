@@ -2529,6 +2529,54 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   <liftfeat-litert> --photo-stress <liftfeat_480x640.tflite> <sharper-photo-manifest.json>
   <sharper-photo-dir>`, and `presence_eval --moving-oracle <holdout_a.bin>`
   (built with `cargo build --release -p barz-track --features litert --example presence_eval`).
+- **2026-12-29 — SAM 3 image detector on Barz MLX (`barz_track::sam3`) matches Hugging Face
+  `transformers` `Sam3Model` (`5.22.1`) without changing `barz-mlx`.** Implemented in
+  `barz-track` (gated behind the opt-in `mlx` feature on macOS, pure-Rust config/tokenizer/
+  preprocess/postprocess everywhere) from Apache-2.0 Hugging Face `transformers 5.22.1`
+  (`modeling_sam3.py`, `modeling_clip.py`, `image_processing_sam3.py`; nothing copied from
+  Meta's repo). Reuses existing `barz-mlx` primitives only (`conv2d`, `conv_transpose2d`,
+  `attention`, `layer_norm`, `erf`, `log1p`, `sign`; `encode_boxes_sine` and exact
+  `inverse_sigmoid` run on the 800-float `[1, 200, 4]` box tensor per decoder layer on CPU).
+  Weights for Meta's `facebook/sam3` (revision `3c879f39826c281e95690f02c7821c4de09afae7`,
+  SAM License) are gated and stay strictly local—never in Git, Nix, or `provable.builds`;
+  the default tests in `crates/barz-track/tests/sam3.rs` use synthetic weights only.
+  - **Synthetic PyTorch parity (`transformers 5.22.1`, float32, `MLX_ENABLE_TF32=0`):** on
+    both divisible-window `gelu` PyTorch-layout and padded-window `quick_gelu`
+    `detector_model.` MLX-layout fixtures, `preprocess` matches `F.interpolate(...,
+    mode="bilinear", align_corners=False)` within `1.31e-6`, and every output tensor
+    (`pred_logits`, `presence_logit`, `pred_boxes`, `pred_masks`, `semantic_seg`, and
+    bilinear mask resize) matches PyTorch within `1.23e-6` max abs (`cos = 1.00000000`) on
+    both MLX CPU and Metal GPU.
+  - **Real checkpoint parity and warm Metal GPU timing (`examples/sam3_check.rs`,
+    `facebook/sam3` `3c879f39826c281e95690f02c7821c4de09afae7`, scikit-image CC0 `coffee.png`
+    `600×400`, prompts `"coffee cup"`, `"saucer"`, absent `"chandelier"`, single warm reading
+    on M5 Max):**
+    - `ClipTokenizer` matches Hugging Face `CLIPTokenizer` identically on all three prompts
+      (honoring `tokenizer_config.json`'s `pad_token = "<|endoftext|>"` over `config.json`'s
+      `pad_token_id = 1`).
+    - **Float32 (`--no-tf32`):** load `112.9 ms` (`3,209.5 MiB` active, `8,042.2 MiB` peak),
+      `encode_image` `702.6 ms`, `encode_text` `7.7–15.0 ms`, `segment_raw` `173.0–192.6 ms`.
+      Against PyTorch CPU float32: `presence_logit` abs error `6.68e-6–9.78e-6`,
+      `pred_logits` max `1.88e-4–4.67e-4` (`cos = 1.0000000`), `pred_boxes` max
+      `6.21e-5–2.97e-4`, `pred_masks` and `semantic_seg` `cos = 1.0000000`. Detections:
+      `"coffee cup"` `1` (`0.9326`), `"saucer"` `1` (`0.9867`), `"chandelier"` `0`
+      (`presence = 0.0003`).
+    - **Float16:** load `115.0 ms` (`1,606.0 MiB` active, `4,085.7 MiB` peak), `encode_image`
+      `261.0 ms`, `encode_text` `5.7–7.0 ms`, `segment_raw` `76.0–87.5 ms`. Detections match
+      Float32 closely (`"coffee cup"` `0.9324`, box within `0.1 px`, mask `38,294` vs.
+      `38,291 px`; `"saucer"` `0.9866`, mask `54,597` vs. `54,596 px`; `"chandelier"` `0`,
+      `presence = 0.0003`; logits `cos = 0.99978–1.00000`, masks `cos = 0.9974–0.9999`).
+    - **BFloat16:** load `113.1 ms` (`1,606.0 MiB` active, `4,085.7 MiB` peak), `encode_image`
+      `255.8 ms`, `encode_text` `3.0–4.5 ms`, `segment_raw` `77.5–96.0 ms`. Same detections
+      (`"coffee cup"` `0.9336`, box within `1.0 px`, mask `38,300 px`; `"saucer"` `0.9865`,
+      mask `54,593 px`; `"chandelier"` `0`, `presence = 0.0003`; logits
+      `cos = 0.9969–0.9998`, masks `cos = 0.9893–0.9933`).
+  Generate the local reference with `python3 nix/testdata/hf_sam3_reference.py
+  <facebook-sam3> <coffee.png> <pytorch-ref.safetensors>` using transformers 5.22.1.
+  Measured at `04b665a` on the M5 Max Mac: `cargo run --release -p barz-track --features mlx
+  --example sam3_check -- --model <facebook-sam3> --image <coffee.png> --ref
+  <pytorch-ref.safetensors> --dtype f32|bf16|f16 --device gpu --warmup --prompt "coffee cup"
+  --prompt "saucer" --prompt "chandelier"` (with `--no-tf32` for `f32`).
 
 ## Correctness and references
 
