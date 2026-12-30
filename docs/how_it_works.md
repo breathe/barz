@@ -22,6 +22,7 @@ barz-agent      transcript, history policy, tools, the agent loop; the assistant
                 application opens, and its events
 barz-track      boxes followed between images by a local feature model's matches, and
                 the model itself run on images
+barz-vad        Streaming Silero voice activity detection and speech segmentation on CPU.
 barz-whisper    Whisper speech transcription: pure-Rust log-mel front end and byte-level
                 BPE tokenizer, with optional macOS MLX inference
 barz-body       pure-Rust Momentum Human Rig (MHR) parametric 3D human body evaluator
@@ -901,6 +902,31 @@ prefixes and PyTorch vs. MLX convolution layouts). `encode_image`, `encode_text`
 prompt features across video frames. `facebook/sam3` weights are gated under Meta's SAM
 License and are never stored in this repository, packaged in Nix, or required by default
 checks.
+
+### Streaming voice activity detection
+
+Build the weights with `nix build --no-link --print-out-paths .#silero-vad`. Pass
+`silero.bin` in the resulting directory to `barz_vad::Model::load`. Keep its MIT
+`LICENSE` alongside any distributed copy. Nix extracts the pinned v6.3 archive's
+16 kHz tensors. The reference test checks every byte against the TorchScript
+state dictionary and every frame score against the original model on CC0 speech
+with silence at each end.
+
+Each `model.stream()` retains 64 previous samples and its own LSTM hidden and cell
+states. `score` takes 512 normalized mono float32 samples at a time. The windowed
+DFT uses the model's bases and reflected right edge. Four convolutions with ReLU
+reduce four spectral frames to one LSTM input. A rectified hidden state, linear
+projection and sigmoid give a speech probability. Reset after a discontinuity.
+
+For live transcription, construct `barz_vad::Segmenter::new(model.stream(),
+Default::default())`. Feed arbitrary chunks to `push`, then call `finish` at
+end of input. Queue each callback's slice for Whisper, copying it before returning
+if processing asynchronously. Three consecutive frames at or above 0.5 open an
+utterance with up to ten preceding frames. Thirteen consecutive frames below 0.35
+close it. These configurable starting values correspond to 96 ms of speech,
+320 ms of history and 416 ms of quiet. Continuous speech splits every 937 frames
+to fit Whisper's 30 s window. Only the final score uses zero padding for short
+input. The callback receives the original samples.
 
 ### Whisper speech transcription on MLX
 

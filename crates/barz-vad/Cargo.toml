@@ -1,0 +1,12 @@
+[package]
+name = "barz-vad"
+description = "Streaming Silero voice activity detection in pure Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+barz-testing.workspace = true
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@ members = [
   "crates/barz-cli",
   "crates/barz-testing",
   "crates/barz-track",
+  "crates/barz-vad",
   "crates/barz-whisper",
   "crates/barz-body",
   "crates/barz-ffi",

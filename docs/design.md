@@ -144,6 +144,9 @@ one application is in barz's libraries.
   phrase. It returns a presence score and zero or more instances, each with a
   confidence, a box and a pixel mask. A caller can map a chosen mask to the fraction
   of each DINOv3 patch it covers on the same frame.
+- **Voice activity detection** (`barz-vad`) runs Silero in pure Rust on the CPU. It
+  scores a live 16 kHz mono stream and segments it into utterances with pre-roll
+  and trailing silence for transcription. Independent streams share weights.
 - **On a Mac**, Whisper on MLX (`barz-whisper`) transcribes up to 30 s of 16 kHz mono
   float32 audio (refusing longer input so callers cannot silently lose audio) with optional
   initial-prompt biasing, token suppression, and per-transcript confidence signals

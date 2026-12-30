@@ -3720,6 +3720,16 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   using the same reference and `whisper_check` command with `--device gpu --no-tf32`
   in place of `--device cpu`. All 16 float32 token sequences matched on both devices.
 
+## Voice activity detection
+
+- **2026-12-30 — Run Silero v6.3 in pure Rust before transcription.** Whisper
+  Turbo's no-speech score was near zero even for silence in the comparison above.
+  A separate CPU detector lets callers skip transcription while keeping the GPU
+  free. Use the upstream 16 kHz weights and embedded TorchScript for parity.
+  Only the reference test needs PyTorch. Keep segmentation configurable because
+  short commands and dictation have different pauses. The defaults are provisional
+  pending microphone trials. Speech detection cannot identify the intended speaker.
+
 ## Human body rig
 
 - **2026-12-29 — Check the CRC of each rig array on load.** A flipped bit in a

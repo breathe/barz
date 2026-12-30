@@ -164,6 +164,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "barz-vad"
+version = "0.0.1"
+dependencies = [
+ "barz-testing",
+]
+
+[[package]]
 name = "barz-whisper"
 version = "0.0.1"
 dependencies = [

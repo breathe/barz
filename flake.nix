@@ -140,6 +140,10 @@
           BARZ_CONVERTED_TESTDATA = (converters pkgs).litert-torch-tiny;
           # LiftFeat converted, with PyTorch's outputs and the reference's keypoints, matches
           # and followed boxes for two photographs, read by barz-track's tests.
+          BARZ_SILERO_TESTDATA = pkgs.callPackage ./nix/testdata/silero.nix {
+            inherit (converters pkgs) litert-torch;
+            inherit (self.packages.${system pkgs}) silero-vad;
+          };
           BARZ_LIFTFEAT_TESTDATA = (converters pkgs).liftfeat-litert;
           BARZ_DA2_SMALL = self.packages.${system pkgs}.da2-small;
           BARZ_DA2_REFERENCE = self.packages.${system pkgs}.da2-reference;
@@ -435,6 +439,7 @@
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_TOKENIZER_TESTDATA"
               ];
+              "barz-vad.stream" = [ "BARZ_SILERO_TESTDATA" ];
               "barz-track" = [ "BARZ_LIFTFEAT_TESTDATA" ];
               "barz-track.liftfeat" = [ "BARZ_LIFTFEAT_TESTDATA" ];
               "barz-track.da2" = mac [
@@ -576,6 +581,7 @@
       packages = forSystems (
         pkgs:
         {
+          silero-vad = pkgs.callPackage ./models/sources/silero-vad.nix { };
           litert = litert pkgs;
           barz-dev = barzDev pkgs;
         }
