@@ -1,9 +1,0 @@
-# GPU tests run one at a time. Tests of one binary otherwise run side by side, and each
-# Qwen4 test puts the whole model on the GPU: four of them at once are more than the Linux
-# machine's Radeon holds (its device was lost while the fourth loaded).
-[test-groups]
-gpu = { max-threads = 1 }
-
-[[profile.default.overrides]]
-filter = 'test(/gpu/)'
-test-group = 'gpu'

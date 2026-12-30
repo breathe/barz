@@ -1,6 +1,0 @@
-# Made by `nix run .#barz-dev -- mirror`.
-Vendor/
-Generated/
-
-*.xcodeproj/
-/build/

@@ -1,5 +1,0 @@
-/target
-/.provable
-/result*
-/.claude/*
-!/.claude/settings.json
