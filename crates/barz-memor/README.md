@@ -34,16 +34,17 @@ Run from the Barz repository root in the development shell:
 
 ```sh
 # 1. Generate local exact_eager reference tensors (2 and 4 views, offline + online):
-python3 crates/barz-memor/tools/memor_reference.py \
+PY=$(nix build --no-link --print-out-paths .#litert-torch)/bin/python3
+"$PY" crates/barz-memor/tools/memor_reference.py \
   --memor-src "$MEMOR_SRC" \
   --model-dir "$MEMOR_HF_DIR" \
   --out-dir "$MEMOR_REF_DIR" \
   --dtype bf16
 
-# 2. Verify finite outputs and parity in Rust/MLX:
+# 2. Check finiteness and report numerical differences in Rust/MLX:
 cargo run --release -p barz-memor --features mlx --example memor_check -- \
   --model-dir "$MEMOR_HF_DIR" \
-  --verify "$MEMOR_REF_DIR" \
+  --verify "$MEMOR_REF_DIR/reference_bf16_128x128.safetensors" \
   --dtype bf16
 ```
 

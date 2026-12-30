@@ -4103,10 +4103,10 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       1.79e-7`, `v4_on_c2w 7.75e-7`, `v4_on_dpt 5.84e-6`, `v4_on_lin 9.78e-6`;
       `v4_off_embeddings 2.29e-3`, `v4_off_scale 4.47e-7`, `v4_off_c2w 5.02e-7`,
       `v4_off_dpt 6.56e-6`, `v4_off_lin 1.08e-5` (`active = 38,819.7 MiB`, `peak = 39,033.3
-      MiB`), confirming the small `bf16` delta is strictly BF16 rounding across 36 deep
-      ViT-7B/AAT layers rather than any implementation discrepancy.
+      MiB`). The smaller FP32 errors are consistent with rounding across the 36
+      ViT-7B/AAT layers in BF16.
 
-  Measured on `implement/barz-memor` (branched from `3661b9f`) on the M5 Max Mac:
+  Measured at `76cffc7` on the M5 Max Mac:
   `PY=$(nix build --no-link --print-out-paths .#litert-torch)/bin/python3`,
   `"$PY" crates/barz-memor/tools/memor_reference.py --memor-src <memor-src> --model-dir <hf-dir> --out-dir <ref-dir> --dtype bf16 --device cpu --height 128 --width 128`,
   `cargo run --release -p barz-memor --features mlx --example memor_check -- --model-dir <hf-dir> --verify <ref-dir>/reference_bf16_128x128.safetensors --dtype bf16 --bench 3`

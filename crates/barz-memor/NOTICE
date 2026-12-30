@@ -4,7 +4,7 @@ This crate (`crates/barz-memor`) implements native Rust / MLX inference for
 Stage 1 of Memor (SceneMemory encoder + consolidator and GeometryDecoder: pose,
 scale, and DPT/linear pointmap heads) and is separately licensed for
 **noncommercial research only** under Meta's FAIR Noncommercial Research
-License v1 (dated May 29, 2024) and the FAIR Acceptable Use Policy, reproduced
+License v1 (updated December 22, 2025) and the FAIR Acceptable Use Policy, reproduced
 in full in `LICENSE` in this directory.
 
 Copyright (c) Meta Platforms, Inc. and affiliates and Carnegie Mellon University.
