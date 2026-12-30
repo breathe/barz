@@ -16,6 +16,11 @@ use barz_mlx::{Array, Device, Function, Mask, Stream, dtype};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+/// Maximum number of settled visual-frontend patches evaluated in one MLX batch during
+/// [`IncrementalAvSpeechMlx::push_mouth_frames`], keeping peak patch and activation memory bounded
+/// regardless of input slice length.
+const MAX_VISUAL_PATCH_BATCH: usize = 32;
+
 /// Compute precision for the MLX visual frontend and encoder/decoder layers.
 /// Log-softmax scoring always accumulates in `f64` on CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1022,41 +1027,60 @@ impl IncrementalAvSpeechMlx {
         Ok(self.tracks.ingest_result(frame.track_id, action, newly_settled))
     }
 
-    /// Ingest a slice of mouth frames, batching settled visual-frontend patches across
-    /// consecutive frames of the same track into one MLX evaluation whenever possible.
+    /// Ingest a slice of mouth frames, validating every frame before mutating any track state
+    /// and evaluating settled visual-frontend patches in bounded sub-batches (at most
+    /// [`MAX_VISUAL_PATCH_BATCH`] patches per MLX call) while producing the exact same per-frame
+    /// [`IngestResult`]s as repeated [`Self::push_mouth_frame`] calls.
     pub fn push_mouth_frames(&mut self, frames: &[MouthFrame<'_>]) -> Result<Vec<IngestResult>> {
+        for &frame in frames {
+            TrackManager::validate_frame(frame)?;
+        }
+
+        let max_ring = self.tracks.window_config().max_cached_frames_per_track;
+        let batch_limit = MAX_VISUAL_PATCH_BATCH.min(max_ring).max(1);
         let mut results = Vec::with_capacity(frames.len());
         let mut idx = 0usize;
         while idx < frames.len() {
             let track_id = frames[idx].track_id;
-            let mut chunk_actions = Vec::new();
-            let mut chunk_patches = Vec::new();
-            let mut chunk_counts = Vec::new();
+            let mut projected_cached = self.tracks.cached_feature_count(track_id);
+            let mut chunk_patches = Vec::with_capacity(batch_limit);
             while idx < frames.len() && frames[idx].track_id == track_id {
                 let (action, patches) = self.tracks.ingest_frame(frames[idx])?;
-                // If an auto-reset occurred after earlier unsettled patches in this chunk,
-                // flush/discard earlier patches from the pre-reset segment immediately.
+                // Any reset or new segment cleared the track's prior cached features inside
+                // `ingest_frame`. Discard uncommitted pre-reset patches so they are not
+                // committed into the new segment, while keeping already-recorded pre-reset
+                // per-frame `IngestResult`s intact.
                 if matches!(
                     action,
                     crate::IngestAction::ResetGap { .. }
                         | crate::IngestAction::ResetOverlap { .. }
                         | crate::IngestAction::StartedNewSegment
-                ) && !chunk_patches.is_empty()
-                {
+                ) {
                     chunk_patches.clear();
-                    chunk_counts.fill(0);
+                    projected_cached = 0;
                 }
-                chunk_counts.push(patches.len());
+                let newly_settled = patches.len();
+                projected_cached = (projected_cached + newly_settled).min(max_ring);
+                results.push(IngestResult {
+                    action,
+                    newly_settled,
+                    pending_tail: self.tracks.pending_tail_count(track_id),
+                    cached_frames: projected_cached,
+                });
                 chunk_patches.extend(patches);
-                chunk_actions.push(action);
                 idx += 1;
+
+                if chunk_patches.len() >= batch_limit {
+                    let feats = self.eval_patches(&chunk_patches)?;
+                    self.tracks.commit_settled_features(track_id, &chunk_patches, feats)?;
+                    chunk_patches.clear();
+                    debug_assert_eq!(self.tracks.cached_feature_count(track_id), projected_cached);
+                }
             }
             if !chunk_patches.is_empty() {
                 let feats = self.eval_patches(&chunk_patches)?;
                 self.tracks.commit_settled_features(track_id, &chunk_patches, feats)?;
-            }
-            for (action, cnt) in chunk_actions.into_iter().zip(chunk_counts) {
-                results.push(self.tracks.ingest_result(track_id, action, cnt));
+                debug_assert_eq!(self.tracks.cached_feature_count(track_id), projected_cached);
             }
         }
         Ok(results)

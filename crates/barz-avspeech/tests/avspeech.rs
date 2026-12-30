@@ -829,4 +829,275 @@ mod mlx_tests {
             );
         }
     }
+
+    #[test]
+    fn push_mouth_frames_matches_sequential_across_subbatches_resets_and_invalid_batch_gpu() {
+        let cfg = Config::from_json(tiny_config_json()).unwrap();
+        let wcfg = WindowConfig {
+            max_window_s: 1.5,
+            max_cached_frames_per_track: 40,
+            ..WindowConfig::default()
+        };
+        let mut batched = IncrementalAvSpeechMlx::from_tensors(
+            cfg.clone(),
+            synthetic_tensors(&cfg, 123),
+            wcfg,
+            Device::Gpu,
+            Dtype::Float32,
+        )
+        .unwrap();
+        let mut seq = IncrementalAvSpeechMlx::from_tensors(
+            cfg.clone(),
+            synthetic_tensors(&cfg, 123),
+            wcfg,
+            Device::Gpu,
+            Dtype::Float32,
+        )
+        .unwrap();
+
+        let pcm = make_audio(16_000 * 10, 400.0);
+        let cand: &[u32] = &[6, 14, 21, 3];
+
+        // 1. Single same-track slice exceeding MAX_VISUAL_PATCH_BATCH (32) and max_cached_frames_per_track (40).
+        let long_patches: Vec<[u8; MOUTH_CROP_PIXELS]> = (0..45).map(|i| make_patch(3000 + i as u64)).collect();
+        let long_frames: Vec<MouthFrame<'_>> = (0..45)
+            .map(|i| MouthFrame {
+                track_id: 1,
+                timestamp_s: (i as f64 + 0.5) / 25.0,
+                mouth_width_px: 50.0,
+                gray_88x88: &long_patches[i],
+            })
+            .collect();
+
+        let batched_long = batched.push_mouth_frames(&long_frames).unwrap();
+        let seq_long: Vec<_> = long_frames.iter().map(|&f| seq.push_mouth_frame(f).unwrap()).collect();
+        assert_eq!(batched_long, seq_long);
+        assert_eq!(batched.tracks().cached_feature_count(1), 40);
+        assert_eq!(seq.tracks().cached_feature_count(1), 40);
+        assert_eq!(batched.tracks().pending_tail_count(1), 2);
+
+        let b_rep = batched
+            .score_candidates(
+                1,
+                1.80,
+                1.0,
+                0.0,
+                &pcm,
+                &[cand],
+                Some(VideoShift::DelayFrames(10)),
+                EdgeMode::WindowZeroPadded,
+                false,
+            )
+            .unwrap();
+        let s_rep = seq
+            .score_candidates(
+                1,
+                1.80,
+                1.0,
+                0.0,
+                &pcm,
+                &[cand],
+                Some(VideoShift::DelayFrames(10)),
+                EdgeMode::WindowZeroPadded,
+                false,
+            )
+            .unwrap();
+        assert_eq!(b_rep.diagnostics, s_rep.diagnostics);
+        for (a, b) in b_rep.comparisons[0]
+            .aligned
+            .token_logprobs
+            .iter()
+            .zip(s_rep.comparisons[0].aligned.token_logprobs.iter())
+        {
+            assert!((a - b).abs() < 1e-4, "subbatch aligned mismatch: {a} vs {b}");
+        }
+
+        // 2. Mid-batch resets (post-flush StartedNewSegment, ResetGap, ResetOverlap equal and
+        //    backward) plus track switching inside a single push_mouth_frames call.
+        assert_eq!(batched.flush_track(1).unwrap(), seq.flush_track(1).unwrap());
+
+        let mixed_patches: Vec<[u8; MOUTH_CROP_PIXELS]> = (0..45).map(|i| make_patch(4000 + i as u64)).collect();
+        let mut mixed = Vec::new();
+        let mut p_idx = 0usize;
+        // 6 frames starting after flush -> StartedNewSegment + 5 Appended (4 settled before gap).
+        for i in 0..6usize {
+            mixed.push(MouthFrame {
+                track_id: 1,
+                timestamp_s: 2.00 + (i as f64 + 0.5) / 25.0,
+                mouth_width_px: 52.0,
+                gray_88x88: &mixed_patches[p_idx],
+            });
+            p_idx += 1;
+        }
+        // Gap (+0.50s > 0.25s) -> ResetGap, followed by 4 appended frames (3 settled).
+        for i in 0..5usize {
+            mixed.push(MouthFrame {
+                track_id: 1,
+                timestamp_s: 2.75 + (i as f64 + 0.5) / 25.0,
+                mouth_width_px: 52.0,
+                gray_88x88: &mixed_patches[p_idx],
+            });
+            p_idx += 1;
+        }
+        // Equal timestamp -> ResetOverlap.
+        let prev_ts = mixed.last().unwrap().timestamp_s;
+        mixed.push(MouthFrame {
+            track_id: 1,
+            timestamp_s: prev_ts,
+            mouth_width_px: 52.0,
+            gray_88x88: &mixed_patches[p_idx],
+        });
+        p_idx += 1;
+        // Backward timestamp -> ResetOverlap.
+        mixed.push(MouthFrame {
+            track_id: 1,
+            timestamp_s: prev_ts - 0.04,
+            mouth_width_px: 52.0,
+            gray_88x88: &mixed_patches[p_idx],
+        });
+        p_idx += 1;
+        // Switch to track 2 for 3 frames.
+        for i in 0..3usize {
+            mixed.push(MouthFrame {
+                track_id: 2,
+                timestamp_s: 3.00 + (i as f64 + 0.5) / 25.0,
+                mouth_width_px: 48.0,
+                gray_88x88: &mixed_patches[p_idx],
+            });
+            p_idx += 1;
+        }
+        // Resume track 1 with 26 frames starting after the backward-overlap frame (fresh gap reset + 25 appended).
+        for i in 0..26usize {
+            mixed.push(MouthFrame {
+                track_id: 1,
+                timestamp_s: 4.00 + (i as f64 + 0.5) / 25.0,
+                mouth_width_px: 52.0,
+                gray_88x88: &mixed_patches[p_idx],
+            });
+            p_idx += 1;
+        }
+        assert!(p_idx <= mixed_patches.len());
+
+        let batched_mixed = batched.push_mouth_frames(&mixed).unwrap();
+        let seq_mixed: Vec<_> = mixed.iter().map(|&f| seq.push_mouth_frame(f).unwrap()).collect();
+        assert_eq!(batched_mixed, seq_mixed);
+        assert!(matches!(batched_mixed[0].action, IngestAction::StartedNewSegment));
+        assert_eq!(batched_mixed[5].newly_settled, 1);
+        assert_eq!(batched_mixed[5].cached_frames, 4);
+        assert!(matches!(batched_mixed[6].action, IngestAction::ResetGap { .. }));
+        assert_eq!(batched_mixed[6].cached_frames, 0);
+        assert!(matches!(batched_mixed[11].action, IngestAction::ResetOverlap { .. }));
+        assert!(matches!(batched_mixed[12].action, IngestAction::ResetOverlap { .. }));
+
+        let b_post = batched
+            .score_candidates(
+                1,
+                5.04,
+                1.0,
+                0.0,
+                &pcm,
+                &[cand],
+                Some(VideoShift::DelayFrames(10)),
+                EdgeMode::WindowZeroPadded,
+                false,
+            )
+            .unwrap();
+        let s_post = seq
+            .score_candidates(
+                1,
+                5.04,
+                1.0,
+                0.0,
+                &pcm,
+                &[cand],
+                Some(VideoShift::DelayFrames(10)),
+                EdgeMode::WindowZeroPadded,
+                false,
+            )
+            .unwrap();
+        assert_eq!(b_post.diagnostics, s_post.diagnostics);
+        for (a, b) in b_post.comparisons[0]
+            .aligned
+            .token_logprobs
+            .iter()
+            .zip(s_post.comparisons[0].aligned.token_logprobs.iter())
+        {
+            assert!((a - b).abs() < 1e-4, "post-reset aligned mismatch: {a} vs {b}");
+        }
+
+        // 3. Invalid frame mid-batch must be rejected before advancing settlement or mutating any track.
+        let cached_before_1 = batched.tracks().cached_feature_count(1);
+        let tail_before_1 = batched.tracks().pending_tail_count(1);
+        let stored_before_1 = batched.tracks().stored_frame_count(1);
+        let active_before = batched.tracks().active_tracks();
+
+        let valid_next_ts = 4.00 + (26.0 + 0.5) / 25.0;
+        let bad_nan_batch = [
+            MouthFrame {
+                track_id: 1,
+                timestamp_s: valid_next_ts,
+                mouth_width_px: 52.0,
+                gray_88x88: &mixed_patches[0],
+            },
+            MouthFrame {
+                track_id: 1,
+                timestamp_s: valid_next_ts + 0.04,
+                mouth_width_px: 52.0,
+                gray_88x88: &mixed_patches[1],
+            },
+            MouthFrame {
+                track_id: 1,
+                timestamp_s: f64::NAN,
+                mouth_width_px: 52.0,
+                gray_88x88: &mixed_patches[2],
+            },
+            MouthFrame {
+                track_id: 99,
+                timestamp_s: 5.50,
+                mouth_width_px: 52.0,
+                gray_88x88: &mixed_patches[3],
+            },
+        ];
+        assert!(matches!(
+            batched.push_mouth_frames(&bad_nan_batch),
+            Err(Error::Input(_))
+        ));
+
+        let bad_width_batch = [
+            MouthFrame {
+                track_id: 1,
+                timestamp_s: valid_next_ts,
+                mouth_width_px: 52.0,
+                gray_88x88: &mixed_patches[0],
+            },
+            MouthFrame {
+                track_id: 1,
+                timestamp_s: valid_next_ts + 0.04,
+                mouth_width_px: -1.0,
+                gray_88x88: &mixed_patches[1],
+            },
+        ];
+        assert!(matches!(
+            batched.push_mouth_frames(&bad_width_batch),
+            Err(Error::Input(_))
+        ));
+
+        assert_eq!(batched.tracks().cached_feature_count(1), cached_before_1);
+        assert_eq!(batched.tracks().pending_tail_count(1), tail_before_1);
+        assert_eq!(batched.tracks().stored_frame_count(1), stored_before_1);
+        assert_eq!(batched.tracks().active_tracks(), active_before);
+        assert_eq!(batched.tracks().stored_frame_count(99), 0);
+
+        // Confirm subsequent valid frame continues cleanly from the unmutated state and matches seq.
+        let follow = MouthFrame {
+            track_id: 1,
+            timestamp_s: valid_next_ts,
+            mouth_width_px: 52.0,
+            gray_88x88: &mixed_patches[0],
+        };
+        assert_eq!(
+            batched.push_mouth_frame(follow).unwrap(),
+            seq.push_mouth_frame(follow).unwrap()
+        );
+    }
 }

@@ -193,10 +193,8 @@ impl TrackManager {
         st
     }
 
-    /// Ingest one mouth frame and return `(IngestAction, newly_ready_patches)` whose 2-frame
-    /// lookahead is now complete. Call [`Self::commit_settled_features`] with the evaluated
-    /// vectors to populate the cache.
-    pub fn ingest_frame(&mut self, frame: MouthFrame<'_>) -> Result<(IngestAction, Vec<PendingPatch>)> {
+    /// Validate frame scalar fields before mutating any track state.
+    pub fn validate_frame(frame: MouthFrame<'_>) -> Result<()> {
         if !frame.timestamp_s.is_finite() {
             return Err(Error::Input("mouth frame timestamp_s must be finite".into()));
         }
@@ -205,6 +203,14 @@ impl TrackManager {
                 "mouth frame mouth_width_px must be non-negative and finite".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// Ingest one mouth frame and return `(IngestAction, newly_ready_patches)` whose 2-frame
+    /// lookahead is now complete. Call [`Self::commit_settled_features`] with the evaluated
+    /// vectors to populate the cache.
+    pub fn ingest_frame(&mut self, frame: MouthFrame<'_>) -> Result<(IngestAction, Vec<PendingPatch>)> {
+        Self::validate_frame(frame)?;
 
         let norm_pixels = normalize_mouth_patch(frame.gray_88x88, self.pixel_mean, self.pixel_std);
         let max_gap = self.window.max_frame_gap_s;

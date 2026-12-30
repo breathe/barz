@@ -997,7 +997,10 @@ log-probability scores only and never authorizes commands.
   pass across `aligned`, `audio_only` (zeroed visual projection), `shifted_video` (explicit
   `VideoShift::DelayFrames` / `AdvanceFrames`), and optional `video_only` (zeroed audio
   projection). `score_candidates_offline` provides a stateless fresh-window baseline for
-  parity and benchmarking. No checkpoint is bundled; `examples/avspeech_bench.rs` benchmarks
+  parity and benchmarking. `push_mouth_frames` validates every frame before mutating track
+  state and evaluates settled visual patches in bounded sub-batches (at most 32 patches per
+  MLX call) so per-frame `IngestResult`s match repeated `push_mouth_frame` calls across
+  resets and track switches. No checkpoint is bundled; `examples/avspeech_bench.rs` benchmarks
   synthetic full-scale models with zero external files.
 
 ### Momentum Human Rig (MHR) evaluation
