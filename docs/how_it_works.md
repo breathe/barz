@@ -22,6 +22,8 @@ barz-agent      transcript, history policy, tools, the agent loop; the assistant
                 application opens, and its events
 barz-track      boxes followed between images by a local feature model's matches, and
                 the model itself run on images
+barz-whisper    Whisper speech transcription: pure-Rust log-mel front end and byte-level
+                BPE tokenizer, with optional macOS MLX inference
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
 apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
@@ -898,6 +900,23 @@ prefixes and PyTorch vs. MLX convolution layouts). `encode_image`, `encode_text`
 prompt features across video frames. `facebook/sam3` weights are gated under Meta's SAM
 License and are never stored in this repository, packaged in Nix, or required by default
 checks.
+
+### Whisper speech transcription on MLX
+
+`barz-whisper` is a standalone crate with no default runtime dependencies: pure-Rust
+`config.json`, `preprocessor_config.json`, and `generation_config.json` parsing, an exact
+Slaney-scale / Slaney-normalized 128-bin log-mel front end (`mel.rs`, reflect-padded
+periodic-Hann STFT with a mixed-radix FFT, matching `WhisperFeatureExtractor`), and a GPT-2
+byte-level BPE tokenizer (`tokenizer.rs`, matching `WhisperTokenizer` including
+`<|startofprev|>` `initial_prompt` encoding). Single-window inputs are strictly bounded to
+`1..=480,000` finite samples (30 s at 16 kHz); empty, non-finite, or longer inputs are
+refused with `Error::Input` so callers cannot silently lose audio. With the opt-in `mlx`
+feature on macOS (`barz_whisper::mlx::WhisperMlx`, built from Hugging Face `transformers`'
+Apache-2.0 `WhisperForConditionalGeneration`), the two-convolution 32-layer encoder and
+4-layer KV-cached decoder (with precomputed per-clip cross-attention K/V, tied `embed_tokens`
+output projection, and `suppress_tokens` / `begin_suppress_tokens` masking) run in `Float32`,
+`Float16`, or `BFloat16` over user-supplied local safetensors weights. Weights stay local
+and are never stored in Git or required by default checks.
 
 ## How applications use barz
 

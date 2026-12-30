@@ -3622,6 +3622,65 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   done
   ```
 
+## Speech transcription
+
+- **2026-12-29 — Whisper large-v3-turbo in a dedicated `barz-whisper` crate on MLX; recommend
+  `Dtype::Float16` over `BFloat16`.** Implemented as a standalone crate (`crates/barz-whisper`,
+  no default runtime dependencies, opt-in `mlx` feature on macOS, zero `barz-mlx` edits) so
+  Whisper changes do not re-trigger `barz-gen` / `barz-agent` GPU tests. Inputs longer than
+  `480,000` samples (30 s at 16 kHz), empty audio, and non-finite samples are refused
+  explicitly rather than silently truncated.
+  - **Provenance (checked separately):**
+    - Reference code: Hugging Face `transformers 5.22.1` (Apache-2.0: `modeling_whisper.py`,
+      `feature_extraction_whisper.py`, `tokenization_whisper.py`), pinned in Nix and used by
+      `nix/testdata/hf_whisper_reference.py` to generate local CPU float32 comparison tensors.
+    - Checkpoint (local only, never in Git or `provable.builds`):
+      `openai/whisper-large-v3-turbo`, commit `41f01f3fe87f28c78e2fbf8b568835947dd65ed9`,
+      MIT license, `model.safetensors` (`1,617,824,864` bytes, stored in `float16`, SHA-256
+      `542566a422ae4f3fd23f1ba11add198fca01bbf82e66e6a2857b3f608b1eb9d1`).
+    - Evaluation inputs: two real speech WAVs (`andrew_keen.wav` 6.07 s, `jim_stolze.wav`
+      10.73 s), three short spoken stage commands synthesized locally via macOS `say`
+      (`cmd_piano`, `cmd_symmetry`, `cmd_bananas`), and three 3 s non-speech clips (`silence`,
+      440 Hz `tone`, low-level `noise`), each run plain and with
+      `initial_prompt = "Viz, Cosmic Piano, symmetry, bananas, nanotexture."` (`16` runs total).
+  - **Front end and tokenizer parity:** pure-Rust `log_mel_spectrogram` matches PyTorch
+    `WhisperFeatureExtractor` within `0.00e0–1.23e-5` max abs across all 8 clips (`41.4–42.2 ms`
+    on M5 Max CPU). `WhisperTokenizer::encode_prompt` matches `WhisperTokenizer.get_prompt_ids`
+    token-for-token (`17` tokens).
+  - **Precision comparison on M5 Max Metal GPU (warm single readings via
+    `examples/whisper_check.rs`, against PyTorch CPU float32 reference):**
+
+    | dtype | load | active / peak | enc (30 s) | dec (7–37 tok) | enc cos | first-logit cos | exact toks (16 runs) | rep punct |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+    | `f32` (`--no-tf32`) | 104 ms | 3,162 / 4,401 MiB | 209–214 ms | 4.8–94.9 ms | `1.0000000` | `1.0000000` | **16 / 16** | 0 / 16 |
+    | `f16` (native) | 60 ms | 1,619 / 2,305 MiB | 52–61 ms | 2.8–54.0 ms | `0.992–0.996` | `0.999985–0.999997` | **15 / 16** | 0 / 16 |
+    | `bf16` | 114 ms | 1,619 / 2,305 MiB | 53–59 ms | 2.7–54.0 ms | `0.943–0.970` | `0.99966–0.99997` | 13 / 16 | 0 / 16 |
+
+  - **Findings & dtype choice (`Dtype::Float16` recommended):**
+    1. **`initial_prompt` biasing works:** on `cmd_piano`, plain decoding emits `"Vis, Cosmic
+       Piano."` while prompted decoding emits `"Viz, Cosmic Piano."`; on `cmd_symmetry`,
+       prompting fixes `"in nanotexture"` to `"and nanotexture"`; ordinary speech
+       (`andrew_keen`, `jim_stolze`) is unchanged.
+    2. **Float16 beats BFloat16 decisively:** `f16` matches the checkpoint's stored precision,
+       cuts memory in half (`2,305 MiB` peak) and encoder time 3.8× (`~58 ms`, `~110 ms` total
+       for a short command), hits `15/16` exact token matches (the sole difference is title
+       casing on `cmd_symmetry [prompted]`), and shows `0/16` repeated-punctuation runs (unlike
+       PyTorch MPS FP16). By contrast, `bf16` drops `"Viz,"` on `cmd_symmetry [plain]` and
+       hallucinates `"Sous-titrage Société Radio-Canada"` on prompted silence and `"Ssad."` on
+       prompted noise.
+    3. **Silence / non-speech caveat:** because `generation_config.json` includes `eos`
+       (`50257`) in `begin_suppress_tokens`, greedy decoding cannot stop at step 0, so
+       silence/tone/noise emit a short token (`"you"`, `"Thank you."`, `"."`) in both PyTorch
+       and MLX `f32`/`f16`. Live callers should apply energy/VAD silence gating before calling
+       Whisper.
+  Measured at the commit adding this entry (`git log -S 'Whisper large-v3-turbo in a dedicated'
+  -- docs/decisions.md`) on the M5 Max Mac:
+  `python3 nix/testdata/hf_whisper_reference.py --model <whisper-large-v3-turbo> --out-dir
+  <ref> --prompt "Viz, Cosmic Piano, symmetry, bananas, nanotexture." --clip ...`, then
+  `cargo run --release -p barz-whisper --features mlx --example whisper_check -- --model
+  <whisper-large-v3-turbo> --ref-dir <ref> --dtype f32|f16|bf16 --device gpu --warmup` (with
+  `--no-tf32 --check-f32-limits` for `f32`).
+
 ## Model and fixture provenance
 
 - **2026-12-27 — Check each new reference before adopting it.** Two sizes in a

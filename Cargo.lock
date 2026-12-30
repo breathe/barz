@@ -157,6 +157,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "barz-whisper"
+version = "0.0.1"
+dependencies = [
+ "barz-mlx",
+ "barz-testing",
+ "barz-whisper",
+ "serde_json",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

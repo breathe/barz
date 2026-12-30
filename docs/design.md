@@ -49,9 +49,9 @@ frameworks. barz stays the smallest layer that runs the models it supports well.
 
 From the bottom: the runtimes' C interfaces and their safe wrappers (`barz-litert`,
 `barz-mlx`), LiteRT-LM bundles (`barz-litertlm`), pure inference (`barz-infer`), generation
-(`barz-gen`), the agent and the assistant (`barz-agent`), tracking (`barz-track`), the C
-interface (`barz-ffi`), and applications (`apps/`), each its own logic as a crate and its
-platform code. Each layer depends only on those below it. Models that are not language
+(`barz-gen`), the agent and the assistant (`barz-agent`), tracking (`barz-track`), speech
+transcription (`barz-whisper`), the C interface (`barz-ffi`), and applications (`apps/`),
+each its own logic as a crate and its platform code. Each layer depends only on those below it. Models that are not language
 models use `barz-infer` alone. how_it_works.md has the full map.
 
 Ownership needs no lifetimes: one value can own a whole chain of runtime objects, as the
@@ -144,6 +144,9 @@ one application is in barz's libraries.
   phrase. It returns a presence score and zero or more instances, each with a
   confidence, a box and a pixel mask. A caller can map a chosen mask to the fraction
   of each DINOv3 patch it covers on the same frame.
+- **On a Mac**, Whisper on MLX (`barz-whisper`) transcribes up to 30 s of 16 kHz mono
+  float32 audio (refusing longer input so callers cannot silently lose audio) with optional
+  initial-prompt biasing and token suppression.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it

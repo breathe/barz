@@ -12,6 +12,7 @@ members = [
   "crates/barz-cli",
   "crates/barz-testing",
   "crates/barz-track",
+  "crates/barz-whisper",
   "crates/barz-ffi",
   "apps/camera/core",
   "apps/mirror/core",
