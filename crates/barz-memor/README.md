@@ -34,6 +34,10 @@
   `GeometryPrediction::to_memor_coordinate`).
 - `NavigationDecoder` is intentionally skipped.
 
+The tokenizer handles common Latin accents and punctuation with built-in tables.
+Prompts using other Unicode marks or punctuation can tokenize differently from
+the Python reference, which uses the full Unicode database.
+
 ## Local Weights & Usage
 
 Keep all downloaded weights, reference outputs, and fixtures strictly local

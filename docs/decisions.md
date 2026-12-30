@@ -4196,15 +4196,15 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     - Stage 3 weights (`facebook/memor`, pinned revision
       `e931210ded4f88c8f167cb1b530d824f4c61ad8b`, verified against `SHA256SUMS`):
       - `grounding/config.json`: `473` bytes, SHA-256
-        `ba07b29a2f592e2e49f6c3e2667a8ec736426672753257d0710bd7f7e7eb9b6f` (`dim = 4096`,
+        `ba07b29a7ca96d3d9be71c02e7a5ac08074cfdb7362dd905921324ff74446a78` (`dim = 4096`,
         `depth = 4`, `num_heads = 32`, `qk_norm = true`, `camera_encoding =
         "rotation_translation"`, 12-layer ALiBi `text_dim = 768`, `text_num_heads = 12`,
         `text_intermediate_size = 3072`, `text_vocab_size = 30528`).
-      - `grounding/model.safetensors`: `5,594,548,240` bytes (`286` FP32
+      - `grounding/model.safetensors`: `5,595,194,492` bytes (`286` FP32
         `grounding_head.*` tensors, loaded directly with no conversion; embeds
-        `memor.grounding_vocab` WordPiece vocabulary, `228,290` bytes, in header
+        `memor.grounding_vocab` WordPiece vocabulary, `231,589` bytes, in header
         metadata), SHA-256
-        `0ffd4132a60b67d7527c9d434766d323e4be10f1241c475518c2e281d770c4a3`.
+        `0ffd4132e29986601ab52a0bc6cc43e1680a931cba8774a7cb425680d8d20ce8`.
     - **Separate `jinaai/jina-clip-v1` provenance audit (flagged; not downloaded or
       used):** Checking weights and code separately revealed that while
       `jinaai/jina-clip-v1` (pinned HF SHA
@@ -4235,7 +4235,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     - **`BFloat16` (`128×128`, recommended default):**
       - Loaded Stage 1 + 2 + 3 in `1.99 s` (`active = 23,323.5 MiB`, `+2.72 GiB` over
         Stage 1 + 2; `peak = 25,442.7 MiB`).
-      - WordPiece tokenizer IDs & lengths: **exact match** (`27` tokens, `lens = [5, 9, 3]`).
+      - WordPiece tokenizer IDs & lengths: **exact match** (`27` padded positions, `lens = [5, 9, 3]`).
       - `text_encoder` + `text_projection`: `max_abs = 3.13e-2`, `mean_abs = 1.80e-3`,
         `cos = 0.99998942`.
       - 2-view offline (`nocam` / `cam_rt` / `cam_r`): `logits cos = 0.99897 / 0.99899 /
@@ -4255,7 +4255,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       49,371.7 MiB`). The smaller FP32 errors are consistent with BF16 rounding across the
       backbone, 12-layer text encoder, and 4-layer dual-stream VCT grounding head.
 
-  Measured at the commit adding this entry (`git log -S 'zero \`jinaai/*\` code or asset downloads' -- docs/decisions.md`) on the M5 Max Mac:
+  Measured at `a274447` on the M5 Max Mac:
   `PY=$(nix build --no-link --print-out-paths .#litert-torch)/bin/python3`,
   `"$PY" crates/barz-memor/tools/memor_reference.py --memor-src <memor-src> --model-dir <hf-dir> --out-dir <ref-dir> --with-tracking --with-grounding --dtype bf16 --device cpu --height 128 --width 128`,
   `cargo run --release -p barz-memor --features mlx --example memor_check -- --model-dir <hf-dir> --verify <ref-dir>/reference_bf16_128x128.safetensors --with-tracking --with-grounding --dtype bf16 --bench 3`

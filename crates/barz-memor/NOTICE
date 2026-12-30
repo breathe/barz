@@ -47,12 +47,12 @@ Separate provenance & verified hashes:
     `17b1247137eccc71cbf07f087ff03a06cd8f5c84a7d84e3d4843318ccb5ec85f`
     (verified against `SHA256SUMS`, Stage 2 TrackingDecoder).
   - `grounding/config.json` SHA-256
-    `ba07b29a2f592e2e49f6c3e2667a8ec736426672753257d0710bd7f7e7eb9b6f`
+    `ba07b29a7ca96d3d9be71c02e7a5ac08074cfdb7362dd905921324ff74446a78`
     (verified against `SHA256SUMS`, Stage 3 GroundingDecoder).
   - `grounding/model.safetensors` SHA-256
-    `0ffd4132a60b67d7527c9d434766d323e4be10f1241c475518c2e281d770c4a3`
-    (verified against `SHA256SUMS`, 5.59 GB / Stage 3 GroundingDecoder; embeds
-    the fine-tuned ALiBi Jina-BERT text encoder weights and
+    `0ffd4132e29986601ab52a0bc6cc43e1680a931cba8774a7cb425680d8d20ce8`
+    (verified against `SHA256SUMS`, 5,595,194,492 bytes / Stage 3 GroundingDecoder; includes
+    the fine-tuned ALiBi Jina-BERT text encoder as tensors and the
     `memor.grounding_vocab` WordPiece vocabulary directly in safetensors header
     metadata).
 - Separate Jina-CLIP-v1 provenance check (not downloaded or used):
