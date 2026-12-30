@@ -786,7 +786,7 @@ impl WhisperMlx {
 
         let mut generated = Vec::new();
         let mut offset = 0usize;
-        let mut hit_max_tokens = false;
+        let mut hit_max_tokens = max_gen == 0;
 
         let mut logits = self.decode_cached_step(enc, prefix_ids, offset, &mut kv_cache)?;
         offset += prefix_ids.len();
@@ -851,10 +851,10 @@ fn argmax_f32(logits: &[f32]) -> Result<i32> {
         if v.is_nan() {
             return Err(Error::Runtime(format!("NaN logit at vocab index {i}")));
         }
-        if best_idx.is_none() || v > best_val {
+        if v > best_val {
             best_val = v;
             best_idx = Some(i);
         }
     }
-    Ok(best_idx.ok_or_else(|| Error::Runtime("empty logits".into()))? as i32)
+    Ok(best_idx.ok_or_else(|| Error::Runtime("no selectable decoder token".into()))? as i32)
 }

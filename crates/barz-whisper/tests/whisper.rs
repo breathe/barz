@@ -300,6 +300,8 @@ mod mlx_tests {
 
         // Verify KV-cached greedy decoding matches uncached full-sequence decode_logits at every step.
         let prefix = [51, 52, 53, 56];
+        let empty = model.decode_with_prefix(&enc, &prefix, Some(0), true).unwrap();
+        assert!(empty.token_ids.is_empty() && empty.hit_max_tokens);
         let tr = model.decode_with_prefix(&enc, &prefix, Some(6), true).unwrap();
         assert_eq!(tr.prefix_ids, prefix);
         assert!(!tr.token_ids.is_empty());
@@ -336,6 +338,18 @@ mod mlx_tests {
         // Over-limit audio refused at transcribe() entry.
         let too_long = vec![0.0f32; pp.n_samples + 1];
         assert!(model.transcribe(&too_long, &TranscribeOptions::default()).is_err());
+
+        let mut blocked = model.generation_config().clone();
+        blocked.suppress_tokens = (0..cfg.vocab_size as i32).collect();
+        let mut tensors = synthetic_tensors(&cfg, 77);
+        let blocked_model =
+            WhisperMlx::from_tensors(cfg, pp, blocked, None, &mut tensors, Device::Cpu, Dtype::Float32).unwrap();
+        let blocked_enc = blocked_model.encode_audio(&audio).unwrap();
+        assert!(
+            blocked_model
+                .decode_with_prefix(&blocked_enc, &prefix, Some(1), true)
+                .is_err()
+        );
     }
 
     #[test]

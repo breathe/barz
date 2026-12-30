@@ -103,6 +103,7 @@ fn main() {
     }
 
     let clips = manifest["clips"].as_array().expect("clips");
+    assert!(!clips.is_empty(), "reference contains no clips");
     if warmup && let Some(first) = clips.first() {
         let name = first["name"].as_str().unwrap();
         let audio = cpu_s.to_f32(&ref_map[&format!("{name}_audio")]).unwrap();
@@ -156,6 +157,11 @@ fn main() {
         }
 
         let runs = clip["runs"].as_object().expect("runs");
+        assert!(runs.contains_key("plain"), "missing plain run for {name}");
+        assert!(
+            initial_prompt.is_empty() || runs.contains_key("prompted"),
+            "missing prompted run for {name}"
+        );
         for (mode_name, run_val) in runs {
             let want_logits = cpu_s
                 .to_f32(
@@ -182,6 +188,11 @@ fn main() {
                 ..TranscribeOptions::default()
             };
             let prefix = model.build_prefix(&opts).expect("build_prefix");
+            assert_eq!(
+                serde_json::json!(prefix),
+                run_val["prefix_ids"],
+                "prefix mismatch for {name} [{mode_name}]"
+            );
             let dec_all = model.decode_logits(&enc, &prefix).expect("decode_logits");
             let v = model.config().vocab_size;
             let got_first_logits = &dec_all[(prefix.len() - 1) * v..prefix.len() * v];
@@ -198,7 +209,7 @@ fn main() {
                 tr.text,
                 want_text
             );
-            if check_f32_limits && (log_cos < 0.99999 || !exact_toks) {
+            if check_f32_limits && (log_cos < 0.99999 || !exact_toks || tr.text != want_text) {
                 eprintln!("FAIL {name} [{mode_name}]: log_cos={log_cos:.7} exact_toks={exact_toks}");
                 failed = true;
             }
@@ -226,6 +237,7 @@ fn diff_stats(a: &[f32], b: &[f32]) -> (f32, f64) {
         na += x * x;
         nb += y * y;
     }
+    assert!(na > 0.0 && nb > 0.0, "cosine undefined for zero vectors");
     (max_abs, dot / (na.sqrt() * nb.sqrt()))
 }
 

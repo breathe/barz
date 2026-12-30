@@ -916,7 +916,9 @@ Apache-2.0 `WhisperForConditionalGeneration`), the two-convolution 32-layer enco
 4-layer KV-cached decoder (with precomputed per-clip cross-attention K/V, tied `embed_tokens`
 output projection, and `suppress_tokens` / `begin_suppress_tokens` masking) run in `Float32`,
 `Float16`, or `BFloat16` over user-supplied local safetensors weights. Weights stay local
-and are never stored in Git or required by default checks.
+and are never stored in Git or required by default checks. Live callers should detect speech
+before transcribing. The checkpoint suppresses the end token on the first step, so even
+silence can produce words. See the [precision and silence results](decisions.md).
 
 ## How applications use barz
 

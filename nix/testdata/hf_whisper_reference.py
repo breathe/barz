@@ -5,7 +5,7 @@
 Produces a `.safetensors` reference file plus a JSON manifest containing:
   - exact log-mel features (`[3000, 128]` time-major) for each clip,
   - encoder hidden states (`[1500, d_model]`) for each clip,
-  - full-sequence decoder logits over prefix + generated tokens,
+  - first-token decoder logits after each prefix,
   - greedy transcripts and token IDs with and without `initial_prompt`.
 
 Model weights (`openai/whisper-large-v3-turbo`, MIT license) are supplied locally via `--model`
@@ -14,7 +14,6 @@ and never committed to Git.
 
 import argparse
 import json
-import struct
 import wave
 from pathlib import Path
 
@@ -49,9 +48,9 @@ def main() -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    fe = WhisperFeatureExtractor.from_pretrained(args.model)
-    tok = WhisperTokenizer.from_pretrained(args.model)
-    model = WhisperForConditionalGeneration.from_pretrained(args.model, dtype=torch.float32).eval()
+    fe = WhisperFeatureExtractor.from_pretrained(args.model, local_files_only=True)
+    tok = WhisperTokenizer.from_pretrained(args.model, local_files_only=True)
+    model = WhisperForConditionalGeneration.from_pretrained(args.model, dtype=torch.float32, local_files_only=True).eval()
 
     prompt_ids = tok.get_prompt_ids(args.prompt).tolist() if args.prompt.strip() else []
     sot = int(model.generation_config.decoder_start_token_id)
@@ -89,6 +88,8 @@ def main() -> None:
         else:
             audio = load_wav_16k_mono_f32(Path(src))
 
+        if not 0 < audio.size <= 480000:
+            raise ValueError(f"{name}: expected 1 to 480000 audio samples")
         feats = fe(audio, sampling_rate=16000, return_tensors="pt").input_features  # [1, 128, 3000]
         tensors[f"{name}_audio"] = torch.from_numpy(audio.copy()).contiguous()
         tensors[f"{name}_mel_tm"] = feats.squeeze(0).transpose(0, 1).contiguous()  # [3000, 128]

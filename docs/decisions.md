@@ -3673,10 +3673,19 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
        silence/tone/noise emit a short token (`"you"`, `"Thank you."`, `"."`) in both PyTorch
        and MLX `f32`/`f16`. Live callers should apply energy/VAD silence gating before calling
        Whisper.
-  Measured at the commit adding this entry (`git log -S 'Whisper large-v3-turbo in a dedicated'
-  -- docs/decisions.md`) on the M5 Max Mac:
+  The speech WAVs come from `nix/testdata/gemma4-12b-audio-clips.nix` (CC0). For the
+  three commands use the Mac's default voice with `say -o NAME.aiff "TEXT"` then
+  `afconvert -f WAVE -d LEI16@16000 -c 1 NAME.aiff NAME.wav`. The texts in order are
+  “Viz, Cosmic Piano.”, “Viz, enable symmetry and nanotexture.” and “Viz, shower of
+  bananas.” Keep the synthesized audio and derived references local. The voice can
+  vary across machines.
+
+  Measured at `8782fbb` on the M5 Max Mac:
   `python3 nix/testdata/hf_whisper_reference.py --model <whisper-large-v3-turbo> --out-dir
-  <ref> --prompt "Viz, Cosmic Piano, symmetry, bananas, nanotexture." --clip ...`, then
+  <ref> --prompt "Viz, Cosmic Piano, symmetry, bananas, nanotexture."
+  --clip andrew_keen=andrew_keen.wav --clip jim_stolze=jim_stolze.wav
+  --clip cmd_piano=cmd_piano.wav --clip cmd_symmetry=cmd_symmetry.wav
+  --clip cmd_bananas=cmd_bananas.wav --clip silence=silence --clip tone=tone --clip noise=noise`, then
   `cargo run --release -p barz-whisper --features mlx --example whisper_check -- --model
   <whisper-large-v3-turbo> --ref-dir <ref> --dtype f32|f16|bf16 --device gpu --warmup` (with
   `--no-tf32 --check-f32-limits` for `f32`).
