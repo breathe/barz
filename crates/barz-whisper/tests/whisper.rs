@@ -36,6 +36,7 @@ fn tiny_generation_json() -> Vec<u8> {
         "eos_token_id": 50,
         "prev_sot_token_id": 55,
         "no_timestamps_token_id": 56,
+        "no_speech_token_id": 57,
         "max_length": 32,
         "suppress_tokens": [1, 2],
         "begin_suppress_tokens": [3, 50],
@@ -64,7 +65,13 @@ fn config_parses_and_refuses_invalid() {
     assert_eq!(gen_cfg.language_token_id("en").unwrap(), 52);
     assert_eq!(gen_cfg.language_token_id("<|en|>").unwrap(), 52);
     assert_eq!(gen_cfg.task_token_id("transcribe").unwrap(), 53);
+    assert_eq!(gen_cfg.no_speech_token_id, Some(57));
     assert!(gen_cfg.language_token_id("xx").is_err());
+
+    let mut no_ns: serde_json::Value = serde_json::from_slice(&tiny_generation_json()).unwrap();
+    no_ns.as_object_mut().unwrap().remove("no_speech_token_id");
+    let gen_no_ns = GenerationConfig::from_json(&serde_json::to_vec(&no_ns).unwrap(), &cfg).unwrap();
+    assert_eq!(gen_no_ns.no_speech_token_id, None);
 }
 
 #[test]
@@ -124,7 +131,8 @@ mi c
     let added = serde_json::json!({
         "<|startoftranscript|>": 51,
         "<|en|>": 52,
-        "<|startofprev|>": 55
+        "<|startofprev|>": 55,
+        "<|nospeech|>": 57
     });
     let tok = WhisperTokenizer::from_vocab_merges_added(
         &serde_json::to_vec(&vocab).unwrap(),
@@ -132,6 +140,8 @@ mi c
         Some(&serde_json::to_vec(&added).unwrap()),
     )
     .unwrap();
+    assert_eq!(tok.token_id("<|nospeech|>"), Some(57));
+    assert_eq!(tok.token_id("<|missing|>"), None);
 
     // Prompt encoding prepends a single space to trimmed text, then prefixes prev_sot_id.
     let prompt_ids = tok.encode_prompt("  Viz, Cosmic  ", 55, 16).unwrap();
@@ -301,10 +311,15 @@ mod mlx_tests {
         // Verify KV-cached greedy decoding matches uncached full-sequence decode_logits at every step.
         let prefix = [51, 52, 53, 56];
         let empty = model.decode_with_prefix(&enc, &prefix, Some(0), true).unwrap();
-        assert!(empty.token_ids.is_empty() && empty.hit_max_tokens);
+        assert!(empty.token_ids.is_empty() && empty.token_logprobs.is_empty() && empty.hit_max_tokens);
+        assert_eq!(empty.avg_logprob, None);
+        assert!(empty.no_speech_prob.is_some());
+
         let tr = model.decode_with_prefix(&enc, &prefix, Some(6), true).unwrap();
         assert_eq!(tr.prefix_ids, prefix);
         assert!(!tr.token_ids.is_empty());
+        assert_eq!(tr.token_logprobs.len(), tr.token_ids.len());
+        assert!(tr.avg_logprob.is_some());
 
         // Check suppression: no suppressed token (1, 2) anywhere, and no begin-suppressed (3, 50) at step 0.
         assert!(!tr.token_ids.contains(&1));
@@ -312,11 +327,39 @@ mod mlx_tests {
         assert_ne!(tr.token_ids[0], 3);
         assert_ne!(tr.token_ids[0], 50);
 
-        // Full-sequence logits over prefix + generated must predict the exact same token at every position.
+        // Full-sequence logits over prefix + generated must predict the exact same token,
+        // per-token logprob, avg_logprob (including EOS if stopped by EOS), and no_speech_prob.
         let mut full = prefix.to_vec();
         full.extend_from_slice(&tr.token_ids);
         let uncached = model.decode_logits(&enc, &full).unwrap();
         let v = cfg.vocab_size;
+
+        let ref_softmax = |row: &[f32], target: usize| -> (f64, f64) {
+            let max_v = row
+                .iter()
+                .copied()
+                .filter(|x| x.is_finite())
+                .fold(f32::NEG_INFINITY, f32::max) as f64;
+            let sum_e: f64 = row
+                .iter()
+                .copied()
+                .filter(|x| x.is_finite())
+                .map(|x| ((x as f64) - max_v).exp())
+                .sum();
+            let lp = (row[target] as f64) - max_v - sum_e.ln();
+            (lp.exp(), lp)
+        };
+
+        // no_speech_prob uses unsuppressed logits at <|startoftranscript|> (pos 0 here).
+        let (want_ns, _) = ref_softmax(&uncached[0..v], 57);
+        assert!(
+            (tr.no_speech_prob.unwrap() as f64 - want_ns).abs() < 1e-6,
+            "no_speech_prob mismatch: got {:?}, want {want_ns}",
+            tr.no_speech_prob
+        );
+
+        let mut want_sum_lp = 0.0f64;
+        let mut want_steps = 0usize;
         for (step, &got_tok) in tr.token_ids.iter().enumerate() {
             let pos = prefix.len() - 1 + step;
             let mut row = uncached[pos * v..(pos + 1) * v].to_vec();
@@ -333,6 +376,87 @@ mod mlx_tests {
                 got_tok, want_tok,
                 "KV cache diverged from uncached decode at step {step}"
             );
+            let (_, want_lp) = ref_softmax(&row, want_tok as usize);
+            assert!(
+                (tr.token_logprobs[step] as f64 - want_lp).abs() < 1e-5,
+                "token_logprobs[{step}] mismatch: got {}, want {want_lp}",
+                tr.token_logprobs[step]
+            );
+            want_sum_lp += want_lp;
+            want_steps += 1;
+        }
+        if !tr.hit_max_tokens {
+            let eos_pos = prefix.len() - 1 + tr.token_ids.len();
+            let mut row = uncached[eos_pos * v..(eos_pos + 1) * v].to_vec();
+            for &s_id in &[1i32, 2] {
+                row[s_id as usize] = f32::NEG_INFINITY;
+            }
+            let (_, eos_lp) = ref_softmax(&row, 50);
+            want_sum_lp += eos_lp;
+            want_steps += 1;
+        }
+        let want_avg = want_sum_lp / want_steps as f64;
+        assert!(
+            (tr.avg_logprob.unwrap() as f64 - want_avg).abs() < 1e-5,
+            "avg_logprob mismatch: got {:?}, want {want_avg}",
+            tr.avg_logprob
+        );
+
+        // Prompted prefix places <|startoftranscript|> at index 3 (not 0); verify exact match.
+        let prompted_prefix = [55, 12, 4, 51, 52, 53, 56];
+        let tr_prompted = model.decode_with_prefix(&enc, &prompted_prefix, Some(3), true).unwrap();
+        let uncached_prompted = model.decode_logits(&enc, &prompted_prefix).unwrap();
+        let (want_ns_prompted, _) = ref_softmax(&uncached_prompted[3 * v..4 * v], 57);
+        assert!(
+            (tr_prompted.no_speech_prob.unwrap() as f64 - want_ns_prompted).abs() < 1e-6,
+            "prompted no_speech_prob mismatch: got {:?}, want {want_ns_prompted}",
+            tr_prompted.no_speech_prob
+        );
+
+        // 1-token prefix [sot] computes no_speech_prob from the single raw logit row.
+        let tr_single = model.decode_with_prefix(&enc, &[51], Some(1), false).unwrap();
+        let uncached_single = model.decode_logits(&enc, &[51]).unwrap();
+        let (want_ns_single, _) = ref_softmax(&uncached_single[0..v], 57);
+        assert!((tr_single.no_speech_prob.unwrap() as f64 - want_ns_single).abs() < 1e-6);
+
+        // Prefix without decoder_start_token_id reports no_speech_prob = None.
+        let tr_no_sot = model.decode_with_prefix(&enc, &[52, 53, 56], Some(1), true).unwrap();
+        assert_eq!(tr_no_sot.no_speech_prob, None);
+
+        // Verify EOS inclusion in avg_logprob by forcing EOS at step 0 (all other tokens suppressed).
+        let mut eos_only = model.generation_config().clone();
+        eos_only.no_speech_token_id = None;
+        eos_only.begin_suppress_tokens.clear();
+        eos_only.suppress_tokens = (0..cfg.vocab_size as i32).filter(|&t| t != 50 && t != 5).collect();
+        let mut t_eos = synthetic_tensors(&cfg, 77);
+        let eos_model = WhisperMlx::from_tensors(
+            cfg.clone(),
+            pp.clone(),
+            eos_only,
+            None,
+            &mut t_eos,
+            Device::Cpu,
+            Dtype::Float32,
+        )
+        .unwrap();
+        let enc_eos = eos_model.encode_audio(&audio).unwrap();
+        let tr_eos = eos_model.decode_with_prefix(&enc_eos, &prefix, Some(4), true).unwrap();
+        assert_eq!(tr_eos.no_speech_prob, None);
+        if !tr_eos.hit_max_tokens {
+            let mut full_eos = prefix.to_vec();
+            full_eos.extend_from_slice(&tr_eos.token_ids);
+            let unc_eos = eos_model.decode_logits(&enc_eos, &full_eos).unwrap();
+            let eos_pos = prefix.len() - 1 + tr_eos.token_ids.len();
+            let mut row = unc_eos[eos_pos * v..(eos_pos + 1) * v].to_vec();
+            for (t, slot) in row.iter_mut().enumerate() {
+                if t != 50 && t != 5 {
+                    *slot = f32::NEG_INFINITY;
+                }
+            }
+            let (_, eos_lp) = ref_softmax(&row, 50);
+            let total_lp: f64 = tr_eos.token_logprobs.iter().map(|&x| x as f64).sum::<f64>() + eos_lp;
+            let expected_avg = total_lp / (tr_eos.token_ids.len() + 1) as f64;
+            assert!((tr_eos.avg_logprob.unwrap() as f64 - expected_avg).abs() < 1e-5);
         }
 
         // Over-limit audio refused at transcribe() entry.

@@ -341,12 +341,15 @@ impl WhisperMlx {
     pub fn from_tensors(
         config: Config,
         preprocess: PreprocessConfig,
-        generation: GenerationConfig,
+        mut generation: GenerationConfig,
         tokenizer: Option<WhisperTokenizer>,
         tensors: &mut BTreeMap<String, Array>,
         device: Device,
         dt: Dtype,
     ) -> Result<Self> {
+        if generation.no_speech_token_id.is_none() {
+            generation.no_speech_token_id = tokenizer.as_ref().and_then(|t| t.token_id("<|nospeech|>"));
+        }
         if preprocess.feature_size != config.num_mel_bins {
             return Err(Error::Config(format!(
                 "preprocessor feature_size ({}) != config num_mel_bins ({})",
@@ -646,14 +649,16 @@ impl WhisperMlx {
     }
 
     /// Runs one KV-cached decoder forward pass (prefill or single-token step) and returns the
-    /// last-position `[vocab_size]` float32 logits.
+    /// last-position `[vocab_size]` float32 logits plus optional unsuppressed logits at
+    /// `extra_pos` (e.g. `<|startoftranscript|>` for `no_speech_prob`).
     fn decode_cached_step(
         &self,
         enc: &EncoderOutput,
         ids: &[i32],
         offset: usize,
         kv_cache: &mut [(Array, Array)],
-    ) -> Result<Vec<f32>> {
+        extra_pos: Option<usize>,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
         let s = &self.s;
         let seq = ids.len() as i32;
         let d = self.config.d_model as i32;
@@ -711,14 +716,32 @@ impl WhisperMlx {
             h = s.add(&residual, &ff).map_err(runtime)?;
         }
 
-        let last = if seq > 1 {
-            s.slice(&h, &[0, seq - 1, 0], &[1, seq, d]).map_err(runtime)?
-        } else {
-            h
-        };
-        let normed = self.dec_norm.run(s, &last).map_err(runtime)?;
-        let logits = s.matmul(&normed, &self.proj_out_t).map_err(runtime)?;
-        s.to_f32(&logits).map_err(runtime)
+        let seq_usize = ids.len();
+        match extra_pos {
+            Some(pos) if pos + 1 < seq_usize => {
+                let p = pos as i32;
+                let extra_h = s.slice(&h, &[0, p, 0], &[1, p + 1, d]).map_err(runtime)?;
+                let last_h = s.slice(&h, &[0, seq - 1, 0], &[1, seq, d]).map_err(runtime)?;
+                let pair = s.concatenate(&[&extra_h, &last_h], 1).map_err(runtime)?;
+                let normed = self.dec_norm.run(s, &pair).map_err(runtime)?;
+                let logits = s.matmul(&normed, &self.proj_out_t).map_err(runtime)?;
+                let mut all = s.to_f32(&logits).map_err(runtime)?;
+                let last_logits = all.split_off(self.config.vocab_size);
+                Ok((last_logits, Some(all)))
+            }
+            _ => {
+                let last = if seq > 1 {
+                    s.slice(&h, &[0, seq - 1, 0], &[1, seq, d]).map_err(runtime)?
+                } else {
+                    h
+                };
+                let normed = self.dec_norm.run(s, &last).map_err(runtime)?;
+                let logits = s.matmul(&normed, &self.proj_out_t).map_err(runtime)?;
+                let last_logits = s.to_f32(&logits).map_err(runtime)?;
+                let extra = extra_pos.map(|_| last_logits.clone());
+                Ok((last_logits, extra))
+            }
+        }
     }
 
     /// Builds the Whisper decoder prefix tokens for `options`.
@@ -785,11 +808,30 @@ impl WhisperMlx {
         }
 
         let mut generated = Vec::new();
+        let mut token_logprobs = Vec::new();
+        let mut sum_logprobs = 0.0f64;
+        let mut scored_steps = 0usize;
         let mut offset = 0usize;
         let mut hit_max_tokens = max_gen == 0;
 
-        let mut logits = self.decode_cached_step(enc, prefix_ids, offset, &mut kv_cache)?;
+        let valid_no_speech = self
+            .generation
+            .no_speech_token_id
+            .and_then(|id| usize::try_from(id).ok())
+            .filter(|&u| u < self.config.vocab_size);
+        let sot_pos = valid_no_speech.and_then(|_| {
+            prefix_ids
+                .iter()
+                .rposition(|&t| t == self.generation.decoder_start_token_id)
+        });
+
+        let (mut logits, sot_logits) = self.decode_cached_step(enc, prefix_ids, offset, &mut kv_cache, sot_pos)?;
         offset += prefix_ids.len();
+
+        let no_speech_prob = match (valid_no_speech, sot_logits.as_deref()) {
+            (Some(ns_idx), Some(raw_sot)) => Some(softmax_prob_f32(raw_sot, ns_idx)?),
+            _ => None,
+        };
 
         for step in 0..max_gen {
             if apply_suppression {
@@ -806,19 +848,23 @@ impl WhisperMlx {
                     }
                 }
             }
-            let next_id = argmax_f32(&logits)?;
+            let (next_id, lp) = argmax_and_logprob_f32(&logits)?;
+            sum_logprobs += lp;
+            scored_steps += 1;
             if next_id == self.generation.eos_token_id {
                 break;
             }
             generated.push(next_id);
+            token_logprobs.push(lp as f32);
             if generated.len() >= max_gen {
                 hit_max_tokens = true;
                 break;
             }
-            logits = self.decode_cached_step(enc, &[next_id], offset, &mut kv_cache)?;
+            logits = self.decode_cached_step(enc, &[next_id], offset, &mut kv_cache, None)?.0;
             offset += 1;
         }
 
+        let avg_logprob = (scored_steps > 0).then(|| (sum_logprobs / scored_steps as f64) as f32);
         let text = match &self.tokenizer {
             Some(tok) => tok.decode(&generated, true).trim().to_owned(),
             None => String::new(),
@@ -826,6 +872,9 @@ impl WhisperMlx {
         Ok(Transcript {
             text,
             token_ids: generated,
+            token_logprobs,
+            avg_logprob,
+            no_speech_prob,
             prefix_ids: prefix_ids.to_vec(),
             hit_max_tokens,
         })
@@ -844,7 +893,7 @@ impl WhisperMlx {
     }
 }
 
-fn argmax_f32(logits: &[f32]) -> Result<i32> {
+fn argmax_and_logprob_f32(logits: &[f32]) -> Result<(i32, f64)> {
     let mut best_idx = None;
     let mut best_val = f32::NEG_INFINITY;
     for (i, &v) in logits.iter().enumerate() {
@@ -856,5 +905,28 @@ fn argmax_f32(logits: &[f32]) -> Result<i32> {
             best_idx = Some(i);
         }
     }
-    Ok(best_idx.ok_or_else(|| Error::Runtime("no selectable decoder token".into()))? as i32)
+    let idx = best_idx.ok_or_else(|| Error::Runtime("no selectable decoder token".into()))?;
+    if !best_val.is_finite() {
+        return Err(Error::Runtime(format!(
+            "non-finite max logit {best_val} at index {idx}"
+        )));
+    }
+    let max_f64 = f64::from(best_val);
+    let mut sum_exp = 0.0f64;
+    for &v in logits {
+        if v.is_finite() {
+            sum_exp += (f64::from(v) - max_f64).exp();
+        }
+    }
+    let logprob = -sum_exp.ln();
+    Ok((idx as i32, logprob))
+}
+
+fn softmax_prob_f32(logits: &[f32], target_idx: usize) -> Result<f32> {
+    let target = *logits
+        .get(target_idx)
+        .ok_or_else(|| Error::Runtime(format!("softmax target {target_idx} out of bounds")))?;
+    let (best, best_lp) = argmax_and_logprob_f32(logits)?;
+    let delta = f64::from(target) - f64::from(logits[best as usize]);
+    Ok((best_lp + delta).exp() as f32)
 }

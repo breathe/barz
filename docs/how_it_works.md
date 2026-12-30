@@ -915,11 +915,19 @@ refused with `Error::Input` so callers cannot silently lose audio. With the opt-
 feature on macOS (`barz_whisper::mlx::WhisperMlx`, built from Hugging Face `transformers`'
 Apache-2.0 `WhisperForConditionalGeneration`), the two-convolution 32-layer encoder and
 4-layer KV-cached decoder (with precomputed per-clip cross-attention K/V, tied `embed_tokens`
-output projection, and `suppress_tokens` / `begin_suppress_tokens` masking) run in `Float32`,
-`Float16`, or `BFloat16` over user-supplied local safetensors weights. Weights stay local
-and are never stored in Git or required by default checks. Live callers should detect speech
-before transcribing. The checkpoint suppresses the end token on the first step, so even
-silence can produce words. See the [precision and silence results](decisions.md).
+output projection, and token suppression) run in `Float32`, `Float16`, or `BFloat16`.
+Weights stay local and are never stored in Git or required by default checks.
+
+`Transcript.token_logprobs` gives one log-probability per emitted token after suppression.
+`avg_logprob` includes the end token if generated. The decoder also reads the unsuppressed
+`<|nospeech|>` probability at the last `<|startoftranscript|>` in the prefix. It looks up
+the no-speech token in `generation_config.json`, falling back to the tokenizer. If either
+token is unavailable, `no_speech_prob` is `None`.
+
+Live callers should detect speech before transcribing. The checkpoint suppresses the end
+token on the first step, so even silence can produce words. On the silence fixture,
+`openai/whisper-large-v3-turbo` gave near-zero `no_speech_prob`. See the
+[precision and silence results](decisions.md).
 
 ### Momentum Human Rig (MHR) evaluation
 
@@ -1186,7 +1194,10 @@ describer text). `MirrorRenderer` also tracks offscreen GPU completion gaps (`pr
 when missing, requests camera permission only after weights load, records nothing, and
 displays display Hz, model ms/img, overlay age, memory and "Built with DINO" in the HUD.
 Because this is a local demo linking Nix's `libmlxc.dylib`/`libmlx.dylib` (where `libmlx`
-locates `mlx.metallib` beside it) and `libLiteRt.dylib` (where `barz-litert` locates
+locates `mlx.metallib` beside it; standalone downstream macOS `.app` bundles that must
+survive Nix garbage collection should copy `libmlxc.dylib`, `libmlx.dylib`, and
+`mlx.metallib` together into the bundle and rewrite their install names to `@loader_path`)
+and `libLiteRt.dylib` (where `barz-litert` locates
 `libLiteRtMetalAccelerator.dylib` beside it), `nix run .#barz-dev -- mirror build` writes
 `Vendor/mlx.xcconfig` with both local Nix store paths. `nix run .#barz-dev -- mirror selftest` runs
 a camera-free, person-free end-to-end check driving the production `MirrorController` and

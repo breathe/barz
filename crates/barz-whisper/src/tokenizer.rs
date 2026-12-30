@@ -129,6 +129,11 @@ impl WhisperTokenizer {
         Ok(Self::build(encoder, special_ids, bpe_ranks))
     }
 
+    /// Looks up the ID of a token (including special tokens from `added_tokens.json`).
+    pub fn token_id(&self, token: &str) -> Option<i32> {
+        self.encoder.get(token).copied()
+    }
+
     fn build(
         encoder: HashMap<String, i32>,
         special_ids: BTreeSet<i32>,

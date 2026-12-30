@@ -57,6 +57,7 @@ def main() -> None:
     en = int(model.generation_config.lang_to_id["<|en|>"])
     transcribe = int(model.generation_config.task_to_id["transcribe"])
     no_ts = int(model.generation_config.no_timestamps_token_id)
+    no_speech = tok.convert_tokens_to_ids("<|nospeech|>")
     eos = int(model.generation_config.eos_token_id)
     suppress = set(int(x) for x in (model.generation_config.suppress_tokens or []))
     begin_suppress = set(int(x) for x in (model.generation_config.begin_suppress_tokens or []))
@@ -107,6 +108,9 @@ def main() -> None:
             # Greedy decode matching suppress_tokens & begin_suppress_tokens.
             dec_ids = list(prefix)
             gen = []
+            tok_lps = []
+            sum_lp = 0.0
+            scored_steps = 0
             max_gen = min(128, int(model.config.max_target_positions) - len(prefix))
             with torch.no_grad():
                 for step in range(max_gen):
@@ -118,24 +122,43 @@ def main() -> None:
                         for tid in begin_suppress:
                             logits[tid] = float("-inf")
                     nxt = int(torch.argmax(logits).item())
+                    # Accumulate softmax in float64 to avoid ~1.3e-4 f32 tail-sum drift over 51,866 tokens.
+                    lp = float(torch.log_softmax(logits.double(), dim=-1)[nxt].item())
+                    sum_lp += lp
+                    scored_steps += 1
                     if nxt == eos:
                         break
                     gen.append(nxt)
+                    tok_lps.append(lp)
                     dec_ids.append(nxt)
-                # Save full-sequence logits over the prefix (first-token distribution) for exact parity.
-                prefix_logits = model(
+                # Save full-sequence logits over the prefix for exact parity & no_speech_prob.
+                all_prefix_logits = model(
                     encoder_outputs=(enc_out,),
                     decoder_input_ids=torch.tensor([prefix], dtype=torch.long),
-                ).logits[0, -1].contiguous()
+                ).logits[0]
+                prefix_logits = all_prefix_logits[-1].contiguous()
+                sot_idx = len(prefix) - 1 - list(reversed(prefix)).index(sot)
+                no_speech_prob = (
+                    float(torch.softmax(all_prefix_logits[sot_idx].double(), dim=-1)[no_speech].item())
+                    if no_speech is not None and no_speech >= 0
+                    else None
+                )
 
+            avg_logprob = (sum_lp / scored_steps) if scored_steps > 0 else None
             text = tok.decode(gen, skip_special_tokens=True).strip()
             tensors[f"{name}_{mode_name}_first_logits"] = prefix_logits
             clip_entry["runs"][mode_name] = {
                 "prefix_ids": prefix,
                 "token_ids": gen,
+                "token_logprobs": tok_lps,
+                "avg_logprob": avg_logprob,
+                "no_speech_prob": no_speech_prob,
                 "text": text,
             }
-            print(f"{name} [{mode_name}]: {text!r} ({len(gen)} tokens)", flush=True)
+            print(
+                f"{name} [{mode_name}]: {text!r} ({len(gen)} tokens, avg_lp={avg_logprob:.4f}, ns={no_speech_prob:.6f})",
+                flush=True,
+            )
 
         manifest["clips"].append(clip_entry)
 

@@ -146,7 +146,9 @@ one application is in barz's libraries.
   of each DINOv3 patch it covers on the same frame.
 - **On a Mac**, Whisper on MLX (`barz-whisper`) transcribes up to 30 s of 16 kHz mono
   float32 audio (refusing longer input so callers cannot silently lose audio) with optional
-  initial-prompt biasing and token suppression.
+  initial-prompt biasing, token suppression, and per-transcript confidence signals
+  (per-token log-probabilities, average log-probability, and optional `<|nospeech|>`
+  probability at `<|startoftranscript|>`).
 - **Human body rig evaluation** (`barz-body`) evaluates the Apache-2.0 Momentum Human Rig
   (MHR) in pure Rust from user-supplied local per-LOD asset files (`rig.npz` and
   `lod<N>.npz`): given identity shape, model pose/scale parameters, and optional facial

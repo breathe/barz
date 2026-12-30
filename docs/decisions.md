@@ -3689,6 +3689,36 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `cargo run --release -p barz-whisper --features mlx --example whisper_check -- --model
   <whisper-large-v3-turbo> --ref-dir <ref> --dtype f32|f16|bf16 --device gpu --warmup` (with
   `--no-tf32 --check-f32-limits` for `f32`).
+- **2026-12-30 — Expose `token_logprobs`, `avg_logprob`, and `no_speech_prob` on
+  `barz_whisper::Transcript`; do not rely on `no_speech_prob` alone for
+  `whisper-large-v3-turbo`.** Downstream integration with `initial_prompt` biasing fixed
+  domain misrecognitions but needed confidence scores to filter hallucinations on quiet or
+  non-speech clips.
+  - Average the log-probabilities after suppression across all decoded steps, including
+    EOS if generated. Keep individual scores aligned with emitted tokens so that callers
+    can inspect a short transcript without a high-confidence EOS obscuring the first score.
+    Read the unsuppressed no-speech probability at the last start-of-transcript token.
+    Accumulate softmax sums in `f64` to limit rounding error across the vocabulary.
+  - On `openai/whisper-large-v3-turbo` (`41f01f3fe87f28c78e2fbf8b568835947dd65ed9`),
+    CPU float32 matched PyTorch token IDs in all 16 runs and scores within `1e-4`.
+    - `no_speech_prob` rounded to `0.000000` for speech, silence, tone and noise alike.
+      Use a separate voice activity detector for live input.
+    - On this sample, all 5 prompted speech/command runs scored `avg_logprob ∈ [-0.1790, -0.0342]`
+      (`first_p ∈ [0.6612, 0.9730]`; unprompted speech/commands `[-0.4116, -0.1092]`),
+      whereas all 6 non-speech runs (silence, 440 Hz tone, low-level noise, plain and
+      prompted) scored `avg_logprob ∈ [-1.7459, -0.5194]` (`first_p ∈ [0.0365, 0.4165]`).
+  Measured at `11ea603` on the M5 Max Mac (CPU) with the eight-clip reference generation
+  command above, then
+  `cargo run --release -p barz-whisper --features mlx --example whisper_check -- --model
+  <whisper-large-v3-turbo> --ref-dir <ref> --dtype f32 --device cpu --check-f32-limits`.
+
+  On Metal, the first token on prompted silence and tone differed from PyTorch by
+  `0.000118` and `0.000104` in log-probability. Allow `2e-4` for Metal token scores,
+  retaining `1e-4` for CPU token scores and both averages. Compare no-speech probabilities
+  with relative tolerance `1e-3` since an absolute tolerance of `1e-4` would accept zero
+  on every clip. Measured at `11ea603` with the integration changes on the M5 Max Mac
+  using the same reference and `whisper_check` command with `--device gpu --no-tf32`
+  in place of `--device cpu`. All 16 float32 token sequences matched on both devices.
 
 ## Human body rig
 
