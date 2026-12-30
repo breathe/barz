@@ -1,0 +1,27 @@
+[package]
+name = "barz-sam3d-body"
+description = "Opt-in SAM 3D Body (3DB) estimator on macOS MLX, separately licensed under Meta's SAM License"
+version.workspace = true
+edition.workspace = true
+# Separately licensed under Meta's SAM License (see LICENSE and NOTICE in this crate).
+license-file = "LICENSE"
+
+[features]
+# No runtime by default: without features the crate provides pure-Rust configuration parsing,
+# image crop / affine preprocessing, camera ray Fourier encoding, and MHR parameter math.
+mlx = ["dep:barz-mlx"]
+
+[dependencies]
+barz-body = { path = "../barz-body" }
+barz-mlx = { workspace = true, optional = true }
+serde_json = "1"
+
+[dev-dependencies]
+barz-testing.workspace = true
+png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+barz-sam3d-body = { path = ".", features = ["mlx"] }
+
+[lints]
+workspace = true

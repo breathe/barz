@@ -1,3 +1,6 @@
+The following dual license excludes crates/barz-sam3d-body, which is covered
+by the SAM License in crates/barz-sam3d-body/LICENSE. See its NOTICE for details.
+
 barz is dual-licensed under either of:
 
 - MIT License

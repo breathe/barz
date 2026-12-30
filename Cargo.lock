@@ -144,6 +144,18 @@ name = "barz-mlx-sys"
 version = "0.0.1"
 
 [[package]]
+name = "barz-sam3d-body"
+version = "0.0.1"
+dependencies = [
+ "barz-body",
+ "barz-mlx",
+ "barz-sam3d-body",
+ "barz-testing",
+ "png",
+ "serde_json",
+]
+
+[[package]]
 name = "barz-testing"
 version = "0.0.1"
 dependencies = [

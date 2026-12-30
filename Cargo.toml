@@ -15,6 +15,7 @@ members = [
   "crates/barz-vad",
   "crates/barz-whisper",
   "crates/barz-body",
+  "crates/barz-sam3d-body",
   "crates/barz-ffi",
   "apps/camera/core",
   "apps/mirror/core",

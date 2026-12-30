@@ -1,0 +1,20 @@
+NOTICE — barz-sam3d-body
+
+This crate (`crates/barz-sam3d-body`) implements inference for Meta's SAM 3D Body
+(3DB) model in Rust / MLX and is separately licensed under Meta's SAM License
+(Last Updated: November 19, 2025), reproduced in full in `LICENSE` in this
+directory.
+
+Separate provenance & boundaries:
+- `crates/barz-sam3d-body`: derived from the published architecture of
+  `facebookresearch/sam-3d-body` (commit `b5c765a0d89d789985e186d396315e7590887b94`),
+  governed by the SAM License (`LICENSE` in this crate).
+- Model weights (`facebook/sam-3d-body-dinov3`, SAM License) are NOT included in
+  this repository, NOT packaged in Nix, and NOT redistributed. Callers supply
+  their own authorized local weights converted with
+  `crates/barz-sam3d-body/tools/convert_sam3d_body.py`.
+- `crates/barz-body` and the rest of the `barz` workspace remain under
+  `MIT OR BSD-3-Clause` and evaluate official Apache-2.0 `facebookresearch/MHR`
+  (`v1.2.2`) per-LOD rig assets independently.
+- Euler-angle / quaternion conversion helpers follow the standard SciPy / RoMa
+  Tait-Bryan conventions (3-Clause BSD).

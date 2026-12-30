@@ -668,6 +668,124 @@ impl MhrModel {
 
     /// Evaluates the MHR rig for one pose/shape parameter vector.
     pub fn evaluate(&self, params: &MhrParams<'_>) -> Result<PosedMesh> {
+        let (joint_params, joint_states) = self.evaluate_skeleton(params)?;
+
+        // 1. Rest-pose blendshapes: base_shape + sum_n coeffs[n] * shape_vectors[n].
+        let v3 = self.num_vertices * 3;
+        let mut unposed = Vec::with_capacity(v3);
+        for v in &self.base_shape {
+            unposed.extend_from_slice(v);
+        }
+        for (i, &coeff) in params.identity.iter().enumerate() {
+            if coeff != 0.0 {
+                let basis = &self.shape_vectors[i * v3..(i + 1) * v3];
+                axpy_f32(&mut unposed, coeff, basis);
+            }
+        }
+        if let Some(expr) = params.face_expression {
+            for (i, &coeff) in expr.iter().enumerate() {
+                if coeff != 0.0 {
+                    let shape_idx = self.num_identity + i;
+                    let basis = &self.shape_vectors[shape_idx * v3..(shape_idx + 1) * v3];
+                    axpy_f32(&mut unposed, coeff, basis);
+                }
+            }
+        }
+
+        // 2. Optional non-linear pose-dependent corrective blendshapes.
+        if params.apply_correctives
+            && let Some(corr) = &self.correctives
+        {
+            let activations = self.corrective_activations(&joint_params, corr);
+            for (c, &act) in activations.iter().enumerate() {
+                if act > 0.0 {
+                    let basis = &corr.blendshapes[c * v3..(c + 1) * v3];
+                    axpy_f32(&mut unposed, act, basis);
+                }
+            }
+        }
+
+        // 3. Linear blend skinning.
+        let skin_xforms = self.compute_skin_xforms(&joint_states);
+        let mut vertices = Vec::with_capacity(self.num_vertices);
+        for v in 0..self.num_vertices {
+            let p = [unposed[v * 3], unposed[v * 3 + 1], unposed[v * 3 + 2]];
+            vertices.push(self.skin_vertex(v, p, &skin_xforms));
+        }
+
+        Ok(PosedMesh { vertices, joint_states })
+    }
+
+    /// Evaluates all skeleton joint states and only the requested subset of mesh vertex indices.
+    ///
+    /// Output `vertices` has the same length and order as `vertex_indices`, and each vertex
+    /// matches [`Self::evaluate`] identically while skipping unreferenced vertices.
+    pub fn evaluate_subset(&self, params: &MhrParams<'_>, vertex_indices: &[u32]) -> Result<PosedMesh> {
+        for &v in vertex_indices {
+            if (v as usize) >= self.num_vertices {
+                return Err(Error::Input(format!(
+                    "vertex index {v} out of bounds for {} vertices",
+                    self.num_vertices
+                )));
+            }
+        }
+        let (joint_params, joint_states) = self.evaluate_skeleton(params)?;
+        let v3 = self.num_vertices * 3;
+        let mut unposed: Vec<[f32; 3]> = vertex_indices.iter().map(|&v| self.base_shape[v as usize]).collect();
+
+        for (i, &coeff) in params.identity.iter().enumerate() {
+            if coeff != 0.0 {
+                let basis = &self.shape_vectors[i * v3..(i + 1) * v3];
+                for (out, &v) in unposed.iter_mut().zip(vertex_indices.iter()) {
+                    let off = (v as usize) * 3;
+                    out[0] += coeff * basis[off];
+                    out[1] += coeff * basis[off + 1];
+                    out[2] += coeff * basis[off + 2];
+                }
+            }
+        }
+        if let Some(expr) = params.face_expression {
+            for (i, &coeff) in expr.iter().enumerate() {
+                if coeff != 0.0 {
+                    let shape_idx = self.num_identity + i;
+                    let basis = &self.shape_vectors[shape_idx * v3..(shape_idx + 1) * v3];
+                    for (out, &v) in unposed.iter_mut().zip(vertex_indices.iter()) {
+                        let off = (v as usize) * 3;
+                        out[0] += coeff * basis[off];
+                        out[1] += coeff * basis[off + 1];
+                        out[2] += coeff * basis[off + 2];
+                    }
+                }
+            }
+        }
+
+        if params.apply_correctives
+            && let Some(corr) = &self.correctives
+        {
+            let activations = self.corrective_activations(&joint_params, corr);
+            for (c, &act) in activations.iter().enumerate() {
+                if act > 0.0 {
+                    let basis = &corr.blendshapes[c * v3..(c + 1) * v3];
+                    for (out, &v) in unposed.iter_mut().zip(vertex_indices.iter()) {
+                        let off = (v as usize) * 3;
+                        out[0] += act * basis[off];
+                        out[1] += act * basis[off + 1];
+                        out[2] += act * basis[off + 2];
+                    }
+                }
+            }
+        }
+
+        let skin_xforms = self.compute_skin_xforms(&joint_states);
+        let mut vertices = Vec::with_capacity(vertex_indices.len());
+        for (&v, &p) in vertex_indices.iter().zip(unposed.iter()) {
+            vertices.push(self.skin_vertex(v as usize, p, &skin_xforms));
+        }
+
+        Ok(PosedMesh { vertices, joint_states })
+    }
+
+    fn evaluate_skeleton(&self, params: &MhrParams<'_>) -> Result<(Vec<f32>, Vec<[f32; 8]>)> {
         if params.identity.len() != self.num_identity {
             return Err(Error::Input(format!(
                 "expected {} identity coefficients, got {}",
@@ -697,29 +815,6 @@ impl MhrModel {
             ensure_all_finite_input(expr, "face_expression")?;
         }
 
-        // 1. Rest-pose blendshapes: base_shape + sum_n coeffs[n] * shape_vectors[n].
-        let v3 = self.num_vertices * 3;
-        let mut unposed = Vec::with_capacity(v3);
-        for v in &self.base_shape {
-            unposed.extend_from_slice(v);
-        }
-        for (i, &coeff) in params.identity.iter().enumerate() {
-            if coeff != 0.0 {
-                let basis = &self.shape_vectors[i * v3..(i + 1) * v3];
-                axpy_f32(&mut unposed, coeff, basis);
-            }
-        }
-        if let Some(expr) = params.face_expression {
-            for (i, &coeff) in expr.iter().enumerate() {
-                if coeff != 0.0 {
-                    let shape_idx = self.num_identity + i;
-                    let basis = &self.shape_vectors[shape_idx * v3..(shape_idx + 1) * v3];
-                    axpy_f32(&mut unposed, coeff, basis);
-                }
-            }
-        }
-
-        // 2. Model parameters -> local joint parameters [num_joints * 7].
         let num_jp = self.num_joints * PARAMETERS_PER_JOINT;
         let mut joint_params = vec![0.0_f32; num_jp];
         let mp = params.model_parameters;
@@ -733,7 +828,6 @@ impl MhrModel {
             *out_val = sum;
         }
 
-        // 3. Local joint states (f32) -> global skeleton states (f64 FK -> f32).
         let mut fk_state = Vec::with_capacity(self.num_joints);
         for j in 0..self.num_joints {
             let jp = &joint_params[j * PARAMETERS_PER_JOINT..(j + 1) * PARAMETERS_PER_JOINT];
@@ -781,32 +875,27 @@ impl MhrModel {
             })
             .collect();
 
-        // 4. Optional non-linear pose-dependent corrective blendshapes.
-        if params.apply_correctives
-            && let Some(corr) = &self.correctives
-        {
-            let mut pose_feats = vec![0.0_f32; corr.pose_feature_dim];
-            for j in 2..self.num_joints {
-                let jp = &joint_params[j * PARAMETERS_PER_JOINT..(j + 1) * PARAMETERS_PER_JOINT];
-                let mut f6 = batch_6d_from_xyz([jp[3], jp[4], jp[5]]);
-                f6[0] -= 1.0;
-                f6[4] -= 1.0;
-                let dst = (j - 2) * 6;
-                pose_feats[dst..dst + 6].copy_from_slice(&f6);
-            }
-            let mut activations = vec![0.0_f32; corr.num_components];
-            for &(row, col, weight) in &corr.sparse_entries {
-                activations[row as usize] += weight * pose_feats[col as usize];
-            }
-            for (c, &act) in activations.iter().enumerate() {
-                if act > 0.0 {
-                    let basis = &corr.blendshapes[c * v3..(c + 1) * v3];
-                    axpy_f32(&mut unposed, act, basis);
-                }
-            }
-        }
+        Ok((joint_params, joint_states))
+    }
 
-        // 5. Linear blend skinning.
+    fn corrective_activations(&self, joint_params: &[f32], corr: &PoseCorrectives) -> Vec<f32> {
+        let mut pose_feats = vec![0.0_f32; corr.pose_feature_dim];
+        for j in 2..self.num_joints {
+            let jp = &joint_params[j * PARAMETERS_PER_JOINT..(j + 1) * PARAMETERS_PER_JOINT];
+            let mut f6 = batch_6d_from_xyz([jp[3], jp[4], jp[5]]);
+            f6[0] -= 1.0;
+            f6[4] -= 1.0;
+            let dst = (j - 2) * 6;
+            pose_feats[dst..dst + 6].copy_from_slice(&f6);
+        }
+        let mut activations = vec![0.0_f32; corr.num_components];
+        for &(row, col, weight) in &corr.sparse_entries {
+            activations[row as usize] += weight * pose_feats[col as usize];
+        }
+        activations
+    }
+
+    fn compute_skin_xforms(&self, joint_states: &[[f32; 8]]) -> Vec<[f32; 8]> {
         let mut skin_xforms = Vec::with_capacity(self.num_joints);
         for j in 0..self.num_joints {
             let mut st = state_mul_f32(joint_states[j], self.inverse_bind_pose[j]);
@@ -817,25 +906,23 @@ impl MhrModel {
             st[6] = q[3];
             skin_xforms.push(st);
         }
+        skin_xforms
+    }
 
-        let mut vertices = Vec::with_capacity(self.num_vertices);
-        for v in 0..self.num_vertices {
-            let p = [unposed[v * 3], unposed[v * 3 + 1], unposed[v * 3 + 2]];
-            let start = self.skin_offsets[v];
-            let end = self.skin_offsets[v + 1];
-            let mut acc = [0.0_f32; 3];
-            for k in start..end {
-                let st = skin_xforms[self.skin_joints[k] as usize];
-                let w = self.skin_weights[k];
-                let tp = transform_point_unit_q_f32(st, p);
-                acc[0] += w * tp[0];
-                acc[1] += w * tp[1];
-                acc[2] += w * tp[2];
-            }
-            vertices.push(acc);
+    #[inline]
+    fn skin_vertex(&self, v: usize, p: [f32; 3], skin_xforms: &[[f32; 8]]) -> [f32; 3] {
+        let start = self.skin_offsets[v];
+        let end = self.skin_offsets[v + 1];
+        let mut acc = [0.0_f32; 3];
+        for k in start..end {
+            let st = skin_xforms[self.skin_joints[k] as usize];
+            let w = self.skin_weights[k];
+            let tp = transform_point_unit_q_f32(st, p);
+            acc[0] += w * tp[0];
+            acc[1] += w * tp[1];
+            acc[2] += w * tp[2];
         }
-
-        Ok(PosedMesh { vertices, joint_states })
+        acc
     }
 }
 
