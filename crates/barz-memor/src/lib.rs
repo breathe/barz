@@ -978,3 +978,472 @@ pub fn build_pose_prediction(
         },
     })
 }
+
+// ---------------------------------------------------------------------------
+// Stage 2: 4D Point Tracking configuration, coordinate math, and predictions
+// ---------------------------------------------------------------------------
+
+/// Which per-view summary token feeds the 4D track decoder's query conditioning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackFrameToken {
+    Cls,
+    PatchMean,
+    MemoryMean,
+    MemoryCls,
+}
+
+impl TrackFrameToken {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "cls" => Ok(Self::Cls),
+            "patch_mean" => Ok(Self::PatchMean),
+            "memory_mean" => Ok(Self::MemoryMean),
+            "memory_cls" => Ok(Self::MemoryCls),
+            other => Err(Error::Config(format!("unsupported track frame_token {other:?}"))),
+        }
+    }
+}
+
+/// Which frame roles condition the 4D track decoder queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackConditioningFrames {
+    Tgt,
+    SrcTgt,
+    SrcTgtCam,
+}
+
+impl TrackConditioningFrames {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "tgt" => Ok(Self::Tgt),
+            "src_tgt" => Ok(Self::SrcTgt),
+            "src_tgt_cam" => Ok(Self::SrcTgtCam),
+            other => Err(Error::Config(format!(
+                "unsupported track conditioning_frames {other:?}"
+            ))),
+        }
+    }
+
+    pub fn roles(self) -> &'static [&'static str] {
+        match self {
+            Self::Tgt => &["target"],
+            Self::SrcTgt => &["source", "target"],
+            Self::SrcTgtCam => &["source", "target", "cam"],
+        }
+    }
+
+    pub fn uses_cam(self) -> bool {
+        matches!(self, Self::SrcTgtCam)
+    }
+}
+
+/// How conditioning role tokens are combined into a per-query conditioning vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackConditioningCombine {
+    LinearSum,
+    ConcatMlp,
+}
+
+impl TrackConditioningCombine {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "linear_sum" => Ok(Self::LinearSum),
+            "concat_mlp" => Ok(Self::ConcatMlp),
+            other => Err(Error::Config(format!(
+                "unsupported track conditioning_combine {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Whether predicted UV coordinates are offsets from source pixel `(u, v)` or absolute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackUvTarget {
+    Offset,
+    Absolute,
+}
+
+impl TrackUvTarget {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "offset" => Ok(Self::Offset),
+            "absolute" => Ok(Self::Absolute),
+            other => Err(Error::Config(format!("unsupported track uv_target {other:?}"))),
+        }
+    }
+}
+
+/// Architecture configuration for the 4D point-tracking decoder (`tracking/config.json`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackHeadConfig {
+    pub head_channels: usize,
+    pub frame_token: TrackFrameToken,
+    pub conditioning_frames: TrackConditioningFrames,
+    pub conditioning_combine: TrackConditioningCombine,
+    pub uv_target: TrackUvTarget,
+    pub uv_mean: [f32; 2],
+    pub uv_std: [f32; 2],
+    pub displacement_eps: f32,
+    pub depth: Option<usize>,
+}
+
+impl Default for TrackHeadConfig {
+    fn default() -> Self {
+        Self {
+            head_channels: 10,
+            frame_token: TrackFrameToken::PatchMean,
+            conditioning_frames: TrackConditioningFrames::SrcTgtCam,
+            conditioning_combine: TrackConditioningCombine::ConcatMlp,
+            uv_target: TrackUvTarget::Offset,
+            uv_mean: [0.0, 0.0],
+            uv_std: [1.0, 1.0],
+            displacement_eps: 1e-4,
+            depth: None,
+        }
+    }
+}
+
+impl TrackHeadConfig {
+    pub fn from_json_str(json: &str) -> Result<Self> {
+        let v: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| Error::Config(format!("invalid tracking config.json: {e}")))?;
+        let root = v
+            .as_object()
+            .ok_or_else(|| Error::Config("tracking config.json root must be an object".into()))?;
+        let obj = match root.get("track_head").and_then(|x| x.as_object()) {
+            Some(inner) => inner,
+            None => root,
+        };
+        let def = Self::default();
+        let get_str = |key: &str| -> Result<Option<&str>> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(val) => val
+                    .as_str()
+                    .map(Some)
+                    .ok_or_else(|| Error::Config(format!("{key} must be a string"))),
+            }
+        };
+        let get_pair = |key: &str, fallback: [f32; 2]| -> Result<[f32; 2]> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(fallback),
+                Some(val) => {
+                    let arr = val
+                        .as_array()
+                        .ok_or_else(|| Error::Config(format!("{key} must be a 2-element array")))?;
+                    if arr.len() != 2 {
+                        return Err(Error::Config(format!("{key} must have length 2")));
+                    }
+                    let mut out = [0.0f32; 2];
+                    for (dst, item) in out.iter_mut().zip(arr.iter()) {
+                        let n = item
+                            .as_f64()
+                            .map(|x| x as f32)
+                            .filter(|x| x.is_finite())
+                            .ok_or_else(|| Error::Config(format!("{key} elements must be finite")))?;
+                        *dst = n;
+                    }
+                    Ok(out)
+                }
+            }
+        };
+
+        let head_channels = match obj.get("head_channels") {
+            None | Some(serde_json::Value::Null) => def.head_channels,
+            Some(val) => val
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::Config("head_channels must be a non-negative integer".into()))?,
+        };
+        let depth = match obj.get("depth") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(val) => Some(
+                val.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| Error::Config("depth must be a positive integer or null".into()))?,
+            ),
+        };
+        let displacement_eps = match obj.get("displacement_eps") {
+            None | Some(serde_json::Value::Null) => def.displacement_eps,
+            Some(val) => val
+                .as_f64()
+                .map(|x| x as f32)
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| Error::Config("displacement_eps must be finite".into()))?,
+        };
+
+        let cfg = Self {
+            head_channels,
+            frame_token: match get_str("frame_token")? {
+                Some(s) => TrackFrameToken::parse(s)?,
+                None => def.frame_token,
+            },
+            conditioning_frames: match get_str("conditioning_frames")? {
+                Some(s) => TrackConditioningFrames::parse(s)?,
+                None => def.conditioning_frames,
+            },
+            conditioning_combine: match get_str("conditioning_combine")? {
+                Some(s) => TrackConditioningCombine::parse(s)?,
+                None => def.conditioning_combine,
+            },
+            uv_target: match get_str("uv_target")? {
+                Some(s) => TrackUvTarget::parse(s)?,
+                None => def.uv_target,
+            },
+            uv_mean: get_pair("uv_mean", def.uv_mean)?,
+            uv_std: get_pair("uv_std", def.uv_std)?,
+            displacement_eps,
+            depth,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn from_json_file(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::Io(format!("read {}: {e}", path.display())))?;
+        Self::from_json_str(&text)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.head_channels != 4 && self.head_channels != 10 {
+            return Err(Error::Config(format!(
+                "TrackHeadConfig.head_channels must be 4 or 10, got {}",
+                self.head_channels
+            )));
+        }
+        if !self.displacement_eps.is_finite() || self.displacement_eps <= 0.0 {
+            return Err(Error::Config(format!(
+                "displacement_eps must be finite and positive, got {}",
+                self.displacement_eps
+            )));
+        }
+        if let Some(d) = self.depth
+            && d == 0
+        {
+            return Err(Error::Config("TrackHeadConfig.depth must be positive".into()));
+        }
+        for &v in self.uv_mean.iter().chain(self.uv_std.iter()) {
+            if !v.is_finite() {
+                return Err(Error::Config("uv_mean and uv_std must be finite".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn has_auxiliary_outputs(&self) -> bool {
+        self.head_channels == 10
+    }
+
+    pub fn resolved_depth(&self, model_cfg: &MemorConfig) -> usize {
+        self.depth.unwrap_or(model_cfg.vct_depth)
+    }
+}
+
+/// Camera coordinate frame selector for 4D point tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackCameraFrame {
+    Source,
+    Target,
+    View(usize),
+}
+
+/// One sparse pixel query `(source_view, u, v)` in pixel coordinates (`u` along width, `v` along height).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackQuery {
+    pub source_view: usize,
+    pub u: f32,
+    pub v: f32,
+}
+
+/// Options controlling `TrackingDecoder` decoding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackDecodeOptions {
+    /// Target view indices to decode (`None` decodes all views `0..num_views`).
+    pub target_views: Option<Vec<usize>>,
+    /// Camera coordinate frame for `src_tgt_cam` heads (default `Source`).
+    pub camera_view: TrackCameraFrame,
+    /// Scale 3D points and 3D displacements to metric meters.
+    pub metric: bool,
+    /// Optional explicit metric scale override; when `None` and `metric == true`, uses
+    /// `GeometryDecoderMlx::decode_scale(memory)`.
+    pub scale: Option<f32>,
+}
+
+impl Default for TrackDecodeOptions {
+    fn default() -> Self {
+        Self {
+            target_views: None,
+            camera_view: TrackCameraFrame::Source,
+            metric: true,
+            scale: None,
+        }
+    }
+}
+
+/// Invert the 4D track head's radial-log 3D displacement into Euclidean 3D space:
+/// `rho(d) = (d / ||d||) * log1p(||d|| / eps)` -> `d = (rho / ||rho||) * eps * expm1(||rho||)`.
+pub fn invert_radial_log_displacement(rho: [f32; 3], eps: f32) -> [f32; 3] {
+    let radius = (rho[0] * rho[0] + rho[1] * rho[1] + rho[2] * rho[2]).sqrt();
+    let scale = if radius < 1e-4 {
+        eps
+    } else {
+        let clamped = radius.min(20.0);
+        eps * clamped.exp_m1() / clamped
+    };
+    [rho[0] * scale, rho[1] * scale, rho[2] * scale]
+}
+
+fn sigmoid_f32(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// Unpacked physical outputs from a raw 4-channel or 10-channel track head tensor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnpackedTracks {
+    pub points: Vec<f32>,
+    pub visibility: Vec<f32>,
+    pub confidence: Option<Vec<f32>>,
+    pub uv: Option<Vec<f32>>,
+    pub displacement: Option<Vec<f32>>,
+}
+
+/// Unpack raw FP32 `[T, N, head_channels]` track head predictions into physical quantities,
+/// refusing any non-finite input or output value.
+pub fn unpack_track_channels(
+    raw: &[f32],
+    num_targets: usize,
+    source_uv_per_slot: &[[f32; 2]],
+    width: usize,
+    height: usize,
+    cfg: &TrackHeadConfig,
+    effective_scale: Option<f32>,
+) -> Result<UnpackedTracks> {
+    let ch = cfg.head_channels;
+    let slots = source_uv_per_slot.len();
+    let total_entries = num_targets
+        .checked_mul(slots)
+        .ok_or_else(|| Error::Input("track output size overflow".into()))?;
+    let expected = total_entries
+        .checked_mul(ch)
+        .ok_or_else(|| Error::Input("track raw channel count overflow".into()))?;
+    if raw.len() != expected {
+        return Err(Error::Input(format!(
+            "raw track buffer len {} != expected {expected} (T={num_targets}, N={slots}, C={ch})",
+            raw.len()
+        )));
+    }
+    if let Some(s) = effective_scale
+        && !s.is_finite()
+    {
+        return Err(Error::Runtime(format!("non-finite metric scale: {s}")));
+    }
+    let scale_mul = effective_scale.unwrap_or(1.0);
+    let w_f = width as f32;
+    let h_f = height as f32;
+    let aux = cfg.has_auxiliary_outputs();
+
+    let mut points = Vec::with_capacity(total_entries * 3);
+    let mut visibility = Vec::with_capacity(total_entries);
+    let mut confidence = aux.then(|| Vec::with_capacity(total_entries));
+    let mut uv = aux.then(|| Vec::with_capacity(total_entries * 2));
+    let mut displacement = aux.then(|| Vec::with_capacity(total_entries * 3));
+
+    for idx in 0..total_entries {
+        let row = &raw[idx * ch..(idx + 1) * ch];
+        for &val in row {
+            if !val.is_finite() {
+                return Err(Error::Runtime(format!(
+                    "non-finite raw track output at entry {idx}: {val}"
+                )));
+            }
+        }
+        let px = row[0] * scale_mul;
+        let py = row[1] * scale_mul;
+        let pz = row[2] * scale_mul;
+        if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+            return Err(Error::Runtime(format!("non-finite scaled track point at entry {idx}")));
+        }
+        points.push(px);
+        points.push(py);
+        points.push(pz);
+
+        if aux {
+            confidence.as_mut().unwrap().push(sigmoid_f32(row[3]));
+            let mut u = (row[4] * cfg.uv_std[0] + cfg.uv_mean[0]) * w_f;
+            let mut v = (row[5] * cfg.uv_std[1] + cfg.uv_mean[1]) * h_f;
+            if cfg.uv_target == TrackUvTarget::Offset {
+                let src = source_uv_per_slot[idx % slots];
+                u += src[0];
+                v += src[1];
+            }
+            if !u.is_finite() || !v.is_finite() {
+                return Err(Error::Runtime(format!("non-finite track UV at entry {idx}")));
+            }
+            let uv_out = uv.as_mut().unwrap();
+            uv_out.push(u);
+            uv_out.push(v);
+
+            visibility.push(sigmoid_f32(row[6]));
+
+            let disp = invert_radial_log_displacement([row[7], row[8], row[9]], cfg.displacement_eps);
+            let dx = disp[0] * scale_mul;
+            let dy = disp[1] * scale_mul;
+            let dz = disp[2] * scale_mul;
+            if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+                return Err(Error::Runtime(format!("non-finite track displacement at entry {idx}")));
+            }
+            let disp_out = displacement.as_mut().unwrap();
+            disp_out.push(dx);
+            disp_out.push(dy);
+            disp_out.push(dz);
+        } else {
+            visibility.push(sigmoid_f32(row[3]));
+        }
+    }
+
+    Ok(UnpackedTracks {
+        points,
+        visibility,
+        confidence,
+        uv,
+        displacement,
+    })
+}
+
+/// Decoded 4D point tracks: sparse `(T, K, ...)` or dense `(T, H, W, ...)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackPrediction {
+    pub num_target_views: usize,
+    pub height: usize,
+    pub width: usize,
+    /// `Some(K)` for sparse queries; `None` for dense `(T, H, W, ...)` predictions.
+    pub num_queries: Option<usize>,
+    /// Row-major `[T, K, 3]` (sparse) or `[T, H, W, 3]` (dense) 3D points.
+    pub points: Vec<f32>,
+    /// Row-major `[T, K]` or `[T, H, W]` sigmoid visibility probabilities in `[0, 1]`.
+    pub visibility: Vec<f32>,
+    /// Optional sigmoid confidence probabilities (present for 10-channel heads).
+    pub confidence: Option<Vec<f32>>,
+    /// Optional pixel-space `[..., 2]` `(u, v)` coordinates (present for 10-channel heads).
+    pub uv: Option<Vec<f32>>,
+    /// Optional radial-log-inverted Euclidean `[..., 3]` 3D displacements (10-channel heads).
+    pub displacement: Option<Vec<f32>>,
+    pub target_views: Vec<usize>,
+    pub camera_view: TrackCameraFrame,
+    pub source_view: Option<usize>,
+    pub query_views: Option<Vec<usize>>,
+    pub query_uv: Option<Vec<[f32; 2]>>,
+    pub scale: Option<f32>,
+    pub metric: bool,
+}
+
+impl TrackPrediction {
+    pub fn is_dense(&self) -> bool {
+        self.num_queries.is_none()
+    }
+
+    /// Boolean visibility mask (`visibility > 0.5`).
+    pub fn visible_mask(&self) -> Vec<bool> {
+        self.visibility.iter().map(|&p| p > 0.5).collect()
+    }
+}

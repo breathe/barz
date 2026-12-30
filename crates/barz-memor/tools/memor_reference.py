@@ -67,10 +67,13 @@ def main() -> None:
     parser.add_argument("--height", type=int, default=128)
     parser.add_argument("--width", type=int, default=128)
     parser.add_argument("--seed", type=int, default=20261230)
+    parser.add_argument("--with-tracking", action="store_true", help="Also generate Stage 2 TrackingDecoder references")
+    parser.add_argument("--tracking-dir", type=Path, default=None, help="Local tracking/ dir (default: <model-dir>/tracking)")
     args = parser.parse_args()
 
     sys.path.insert(0, str(args.memor_src.resolve()))
     from memor.decoders.geometry import GeometryDecoder
+    from memor.decoders.tracking import TrackingDecoder
     from memor.models.memor import Memor
 
     compute_dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32
@@ -110,12 +113,72 @@ def main() -> None:
         store_weights_in_compute_dtype=(compute_dtype == torch.bfloat16),
     )
 
+    tracker = None
+    if args.with_tracking:
+        tracking_dir = (args.tracking_dir or (model_dir / "tracking")).resolve()
+        print(f"Loading TrackingDecoder from {tracking_dir}...", flush=True)
+        tracker = TrackingDecoder.from_checkpoint(
+            tracking_dir,
+            model_config=model.config,
+            device=device,
+            backend="exact_eager",
+            compute_dtype=compute_dtype,
+            fold_weights=False,
+            store_weights_in_compute_dtype=(compute_dtype == torch.bfloat16),
+        )
+
     images_4 = make_synthetic_views(4, args.height, args.width, args.seed)
     images_2 = images_4[:2].clone()
 
+    # Deterministic sparse queries covering multiple source views AND two points inside the
+    # same patch (tests deduplication + round-half-to-even + multi-source conditioning).
+    sparse_queries = torch.tensor(
+        [
+            [0.0, 5.0, 7.0],
+            [0.0, 10.0, 11.0],  # same patch (0, 0) as query 0 when patch_size=16
+            [0.0, float(args.width - 9), float(args.height - 13)],
+            [1.0, float(args.width // 2), float(args.height // 2)],
+        ],
+        dtype=torch.float32,
+    )
+
     tensors: dict[str, torch.Tensor] = {
         "images_4": images_4.contiguous().cpu().float(),
+        "track_sparse_queries": sparse_queries.contiguous().cpu().float(),
     }
+
+    def record_tracks(prefix: str, mem, scale_t: torch.Tensor) -> None:
+        if tracker is None:
+            return
+        with geom_dpt.vct_kv_session(mem, category="tracks") as kv_read:
+            sp = tracker.decode(
+                mem,
+                sparse_queries,
+                target_views=None,
+                camera_view="source",
+                metric=True,
+                scale=scale_t,
+                kv_read=kv_read,
+            )
+            dn = tracker.decode(
+                mem,
+                None,
+                source_view=0,
+                target_views=None,
+                camera_view="source",
+                metric=True,
+                scale=scale_t,
+                kv_read=kv_read,
+            )
+        for tag, pred in (("sp", sp), ("dn", dn)):
+            tensors[f"{prefix}_trk_{tag}_points"] = pred.points.cpu().float().contiguous()
+            tensors[f"{prefix}_trk_{tag}_vis"] = pred.visibility.cpu().float().contiguous()
+            if pred.confidence is not None:
+                tensors[f"{prefix}_trk_{tag}_conf"] = pred.confidence.cpu().float().contiguous()
+            if pred.uv is not None:
+                tensors[f"{prefix}_trk_{tag}_uv"] = pred.uv.cpu().float().contiguous()
+            if pred.displacement is not None:
+                tensors[f"{prefix}_trk_{tag}_disp"] = pred.displacement.cpu().float().contiguous()
 
     with torch.no_grad():
         # 1. Encoder standalone check on 2 views.
@@ -142,6 +205,7 @@ def main() -> None:
             tensors["v2_off_dpt_world"] = dpt2.points.cpu().float().contiguous()
             tensors["v2_off_lin_local"] = lin2.local_points.cpu().float().contiguous()
             tensors["v2_off_lin_world"] = lin2.points.cpu().float().contiguous()
+            record_tracks("v2_off", mem2, dpt2.scale)
 
             # 3. 4-view ONLINE causal extension: extend mem2 with views [2:4]!
             print("Running 4-view online exact_eager (build 2 + extend 2)...", flush=True)
@@ -156,6 +220,7 @@ def main() -> None:
             tensors["v4_on_dpt_world"] = dpt4_on.points.cpu().float().contiguous()
             tensors["v4_on_lin_local"] = lin4_on.local_points.cpu().float().contiguous()
             tensors["v4_on_lin_world"] = lin4_on.points.cpu().float().contiguous()
+            record_tracks("v4_on", mem2, dpt4_on.scale)
 
         # 4. 4-view OFFLINE bidirectional SceneMemory + DPT & Linear geometry.
         print("Running 4-view offline exact_eager...", flush=True)
@@ -175,6 +240,7 @@ def main() -> None:
             tensors["v4_off_dpt_world"] = dpt4_off.points.cpu().float().contiguous()
             tensors["v4_off_lin_local"] = lin4_off.local_points.cpu().float().contiguous()
             tensors["v4_off_lin_world"] = lin4_off.points.cpu().float().contiguous()
+            record_tracks("v4_off", mem4, dpt4_off.scale)
 
     for name, t in tensors.items():
         check_finite(name, t)

@@ -11,8 +11,10 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use barz_memor::mlx::{Dtype, GeometryDecoderMlx, load_stage1};
-    use barz_memor::{DecodeOptions, GeometryPrediction, PointmapHeadKind};
+    use barz_memor::mlx::{Dtype, GeometryDecoderMlx, TrackingDecoderMlx, load_stage1};
+    use barz_memor::{
+        DecodeOptions, GeometryPrediction, PointmapHeadKind, TrackDecodeOptions, TrackPrediction, TrackQuery,
+    };
     use std::path::PathBuf;
     use std::time::Instant;
 
@@ -106,8 +108,39 @@ mod mac {
         Ok(())
     }
 
+    type RefResult = Result<(Vec<i32>, Vec<f32>), Box<dyn std::error::Error>>;
+
+    fn check_track_pred(
+        prefix: &str,
+        pred: &TrackPrediction,
+        get_ref: &dyn Fn(&str) -> RefResult,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        compare(
+            &format!("{prefix}_points"),
+            &pred.points,
+            &get_ref(&format!("{prefix}_points"))?.1,
+        )?;
+        compare(
+            &format!("{prefix}_vis"),
+            &pred.visibility,
+            &get_ref(&format!("{prefix}_vis"))?.1,
+        )?;
+        if let Some(conf) = &pred.confidence {
+            compare(&format!("{prefix}_conf"), conf, &get_ref(&format!("{prefix}_conf"))?.1)?;
+        }
+        if let Some(uv) = &pred.uv {
+            compare(&format!("{prefix}_uv"), uv, &get_ref(&format!("{prefix}_uv"))?.1)?;
+        }
+        if let Some(disp) = &pred.displacement {
+            compare(&format!("{prefix}_disp"), disp, &get_ref(&format!("{prefix}_disp"))?.1)?;
+        }
+        Ok(())
+    }
+
     pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut model_dir: Option<PathBuf> = None;
+        let mut tracking_dir: Option<PathBuf> = None;
+        let mut with_tracking = false;
         let mut verify_file: Option<PathBuf> = None;
         let mut dtype = Dtype::BFloat16;
         let mut bench_iters: usize = 0;
@@ -116,6 +149,11 @@ mod mac {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--model-dir" => model_dir = Some(PathBuf::from(args.next().ok_or("--model-dir needs path")?)),
+                "--tracking-dir" => {
+                    tracking_dir = Some(PathBuf::from(args.next().ok_or("--tracking-dir needs path")?));
+                    with_tracking = true;
+                }
+                "--with-tracking" => with_tracking = true,
                 "--verify" => verify_file = Some(PathBuf::from(args.next().ok_or("--verify needs path")?)),
                 "--dtype" => {
                     dtype = match args.next().ok_or("--dtype needs value")?.as_str() {
@@ -138,8 +176,15 @@ mod mac {
         let t_load = Instant::now();
         let (memor, mut geom_dpt) = load_stage1(&model_dir, Some(PointmapHeadKind::Dpt), dtype)?;
         let mut geom_lin = GeometryDecoderMlx::load(&model_dir, Some(PointmapHeadKind::Linear), dtype)?;
+        let tracker = if with_tracking {
+            let tdir = tracking_dir.unwrap_or_else(|| model_dir.join("tracking"));
+            Some(TrackingDecoderMlx::load(&tdir, memor.config().clone(), dtype)?)
+        } else {
+            None
+        };
         println!(
-            "Loaded Memor Stage 1 ({}) in {:.2}s (active={:.1} MiB, peak={:.1} MiB)",
+            "Loaded Memor Stage 1{} ({}) in {:.2}s (active={:.1} MiB, peak={:.1} MiB)",
+            if tracker.is_some() { "+2 (Tracking)" } else { "" },
             dtype.as_str(),
             t_load.elapsed().as_secs_f64(),
             barz_mlx::active_memory() as f64 / (1024.0 * 1024.0),
@@ -161,6 +206,22 @@ mod mac {
         let per_view = 3 * h * w;
         let images_2 = &images_4[..2 * per_view];
         let images_tail2 = &images_4[2 * per_view..];
+        let sparse_queries: Vec<TrackQuery> = if tracker.is_some() {
+            let (_, q_flat) = get_ref("track_sparse_queries")?;
+            q_flat
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|r| TrackQuery {
+                    source_view: r[0] as usize,
+                    u: r[1],
+                    v: r[2],
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let trk_opts = TrackDecodeOptions::default();
 
         println!("\n=== Parity vs exact_eager ({}x{}, {}) ===", h, w, dtype.as_str());
 
@@ -200,6 +261,12 @@ mod mac {
             &get_ref("v2_off_lin_local")?.1,
             &get_ref("v2_off_lin_world")?.1,
         )?;
+        if let Some(trk) = &tracker {
+            let sp = trk.decode_sparse(&mem2, &mut geom_dpt, &sparse_queries, &trk_opts)?;
+            let dn = trk.decode_dense(&mem2, &mut geom_dpt, 0, &trk_opts)?;
+            check_track_pred("v2_off_trk_sp", &sp, &get_ref)?;
+            check_track_pred("v2_off_trk_dn", &dn, &get_ref)?;
+        }
 
         // 3. 4-view online causal extension (build 2 + extend 2).
         let t_ext = Instant::now();
@@ -226,6 +293,12 @@ mod mac {
             &get_ref("v4_on_lin_local")?.1,
             &get_ref("v4_on_lin_world")?.1,
         )?;
+        if let Some(trk) = &tracker {
+            let sp = trk.decode_sparse(&mem2, &mut geom_dpt, &sparse_queries, &trk_opts)?;
+            let dn = trk.decode_dense(&mem2, &mut geom_dpt, 0, &trk_opts)?;
+            check_track_pred("v4_on_trk_sp", &sp, &get_ref)?;
+            check_track_pred("v4_on_trk_dn", &dn, &get_ref)?;
+        }
 
         // 4. 4-view offline bidirectional.
         let t_v4_off = Instant::now();
@@ -252,6 +325,12 @@ mod mac {
             &get_ref("v4_off_lin_local")?.1,
             &get_ref("v4_off_lin_world")?.1,
         )?;
+        if let Some(trk) = &tracker {
+            let sp = trk.decode_sparse(&mem4, &mut geom_dpt, &sparse_queries, &trk_opts)?;
+            let dn = trk.decode_dense(&mem4, &mut geom_dpt, 0, &trk_opts)?;
+            check_track_pred("v4_off_trk_sp", &sp, &get_ref)?;
+            check_track_pred("v4_off_trk_dn", &dn, &get_ref)?;
+        }
 
         println!(
             "\nCold single-run timings ({}x{}, {}): v2_build={:.1}ms, v2_dpt={:.1}ms, v2_lin={:.1}ms, v4_extend(+2)={:.1}ms, v4_on_dpt={:.1}ms, v4_off_build={:.1}ms, v4_off_dpt={:.1}ms",
@@ -277,6 +356,8 @@ mod mac {
             let mut build_ms = Vec::with_capacity(bench_iters);
             let mut dpt_ms = Vec::with_capacity(bench_iters);
             let mut lin_ms = Vec::with_capacity(bench_iters);
+            let mut trk_sp_ms = Vec::with_capacity(bench_iters);
+            let mut trk_dn_ms = Vec::with_capacity(bench_iters);
             for _ in 0..bench_iters {
                 let t0 = Instant::now();
                 let mem = memor.build_memory_f32_nchw(images_2, 2, h, w)?;
@@ -289,12 +370,22 @@ mod mac {
                 let t2 = Instant::now();
                 let _ = geom_lin.decode(&mem, DecodeOptions::default())?;
                 lin_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+
+                if let Some(trk) = &tracker {
+                    let t3 = Instant::now();
+                    let _ = trk.decode_sparse(&mem, &mut geom_dpt, &sparse_queries, &trk_opts)?;
+                    trk_sp_ms.push(t3.elapsed().as_secs_f64() * 1000.0);
+
+                    let t4 = Instant::now();
+                    let _ = trk.decode_dense(&mem, &mut geom_dpt, 0, &trk_opts)?;
+                    trk_dn_ms.push(t4.elapsed().as_secs_f64() * 1000.0);
+                }
             }
             build_ms.sort_by(f64::total_cmp);
             dpt_ms.sort_by(f64::total_cmp);
             lin_ms.sort_by(f64::total_cmp);
             let mid = bench_iters / 2;
-            println!(
+            print!(
                 "Warm 2-view median (n={bench_iters}, {}x{}, {}): build_memory={:.1}ms, decode_dpt={:.1}ms, decode_lin={:.1}ms",
                 h,
                 w,
@@ -303,6 +394,15 @@ mod mac {
                 dpt_ms[mid],
                 lin_ms[mid]
             );
+            if tracker.is_some() {
+                trk_sp_ms.sort_by(f64::total_cmp);
+                trk_dn_ms.sort_by(f64::total_cmp);
+                print!(
+                    ", track_sparse(4q)={:.1}ms, track_dense={:.1}ms",
+                    trk_sp_ms[mid], trk_dn_ms[mid]
+                );
+            }
+            println!();
         }
 
         Ok(())

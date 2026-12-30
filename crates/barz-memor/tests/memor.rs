@@ -1,8 +1,10 @@
 use barz_memor::{
-    DecodeOptions, Error, MAX_DENSE_VIEWS, MemorConfig, PointmapHeadKind, Rgb8, build_pose_prediction,
-    closed_form_pose_inverse, make_rope_periods, mat4_mul, normalize_f32_nchw_to_nhwc, normalize_pose_7d_f64,
-    normalized_view_plane_uv, pose_7d_to_matrix, preprocess_rgb8_nhwc, quaternion_to_rotation_matrix, rope_tables_2d,
-    rotation_matrix_to_quaternion, transform_points_se3, uniform_grid_indices, valid_pointmap_mask,
+    DecodeOptions, Error, MAX_DENSE_VIEWS, MemorConfig, PointmapHeadKind, Rgb8, TrackConditioningCombine,
+    TrackConditioningFrames, TrackFrameToken, TrackHeadConfig, TrackUvTarget, build_pose_prediction,
+    closed_form_pose_inverse, invert_radial_log_displacement, make_rope_periods, mat4_mul, normalize_f32_nchw_to_nhwc,
+    normalize_pose_7d_f64, normalized_view_plane_uv, pose_7d_to_matrix, preprocess_rgb8_nhwc,
+    quaternion_to_rotation_matrix, rope_tables_2d, rotation_matrix_to_quaternion, transform_points_se3,
+    uniform_grid_indices, unpack_track_channels, valid_pointmap_mask,
 };
 
 fn hf_config_json() -> &'static str {
@@ -199,11 +201,96 @@ fn preprocessing_rope_uv_and_se3_math() {
     assert_eq!(mask, vec![true, false, true, false]);
 }
 
+#[test]
+fn track_head_config_radial_log_and_channel_unpacking() {
+    let hf_track_json = r#"{
+      "conditioning_combine": "concat_mlp",
+      "conditioning_frames": "src_tgt",
+      "depth": null,
+      "displacement_eps": 0.0001,
+      "frame_token": "memory_mean",
+      "head_channels": 10,
+      "uv_mean": [0.0, 0.0],
+      "uv_std": [1.0, 1.0],
+      "uv_target": "offset"
+    }"#;
+    let tcfg = TrackHeadConfig::from_json_str(hf_track_json).expect("valid HF tracking config");
+    assert_eq!(tcfg.head_channels, 10);
+    assert_eq!(tcfg.frame_token, TrackFrameToken::MemoryMean);
+    assert_eq!(tcfg.conditioning_frames, TrackConditioningFrames::SrcTgt);
+    assert_eq!(tcfg.conditioning_combine, TrackConditioningCombine::ConcatMlp);
+    assert_eq!(tcfg.uv_target, TrackUvTarget::Offset);
+    assert!(tcfg.has_auxiliary_outputs());
+
+    // Invalid configs fail explicitly.
+    let bad_ch = hf_track_json.replace("\"head_channels\": 10", "\"head_channels\": 6");
+    assert!(matches!(TrackHeadConfig::from_json_str(&bad_ch), Err(Error::Config(_))));
+    let bad_ft = hf_track_json.replace("\"memory_mean\"", "\"unknown\"");
+    assert!(matches!(TrackHeadConfig::from_json_str(&bad_ft), Err(Error::Config(_))));
+
+    // Radial-log displacement exact forward/inverse round-trip (near-zero and large).
+    let eps = 1e-4f32;
+    let tiny = invert_radial_log_displacement([1e-6, -2e-6, 0.0], eps);
+    assert!((tiny[0] - 1e-10).abs() < 1e-14);
+    assert!((tiny[1] + 2e-10).abs() < 1e-14);
+
+    let d = [0.25f32, -0.5, 0.75];
+    let norm = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let factor = (norm / eps).ln_1p() / norm;
+    let rho = [d[0] * factor, d[1] * factor, d[2] * factor];
+    let recovered = invert_radial_log_displacement(rho, eps);
+    for (a, b) in d.iter().zip(recovered.iter()) {
+        assert!((a - b).abs() < 1e-5, "radial-log inverse mismatch: {a} vs {b}");
+    }
+
+    // 10-channel unpacking with metric scale + offset UV + finite guard.
+    let raw_10 = [
+        1.0, 2.0, 3.0, // xyz
+        0.0, // conf logit -> 0.5
+        0.1, -0.2, // uv norm offset
+        2.0,  // vis logit -> sigmoid(2)
+        rho[0], rho[1], rho[2],
+    ];
+    let unpacked = unpack_track_channels(&raw_10, 1, &[[10.0, 20.0]], 100, 50, &tcfg, Some(2.0)).unwrap();
+    assert_eq!(unpacked.points, vec![2.0, 4.0, 6.0]);
+    assert!((unpacked.confidence.as_ref().unwrap()[0] - 0.5).abs() < 1e-6);
+    assert!((unpacked.uv.as_ref().unwrap()[0] - 20.0).abs() < 1e-5);
+    assert!((unpacked.uv.as_ref().unwrap()[1] - 10.0).abs() < 1e-5);
+    assert!((unpacked.visibility[0] - (1.0 / (1.0 + (-2.0f32).exp()))).abs() < 1e-6);
+    for (a, b) in d.iter().zip(unpacked.displacement.as_ref().unwrap().iter()) {
+        assert!((2.0 * a - b).abs() < 2e-5);
+    }
+
+    // Non-finite raw value rejected.
+    let mut bad_raw = raw_10;
+    bad_raw[5] = f32::NAN;
+    assert!(matches!(
+        unpack_track_channels(&bad_raw, 1, &[[10.0, 20.0]], 100, 50, &tcfg, Some(1.0)),
+        Err(Error::Runtime(_))
+    ));
+
+    // 4-channel head produces no auxiliary outputs.
+    let tcfg_4 = TrackHeadConfig {
+        head_channels: 4,
+        ..TrackHeadConfig::default()
+    };
+    let u4 = unpack_track_channels(&[1.0, 2.0, 3.0, 0.0], 1, &[[0.0, 0.0]], 16, 16, &tcfg_4, None).unwrap();
+    assert_eq!(u4.points, vec![1.0, 2.0, 3.0]);
+    assert!((u4.visibility[0] - 0.5).abs() < 1e-6);
+    assert!(u4.confidence.is_none() && u4.uv.is_none() && u4.displacement.is_none());
+}
+
 #[cfg(all(feature = "mlx", target_os = "macos"))]
 mod mlx_gpu_tests {
     use super::make_rgb;
-    use barz_memor::mlx::{Dtype, GeometryDecoderMlx, MemorMlx, SceneMemoryMlx, synthetic_tensors};
-    use barz_memor::{DecodeOptions, Error, MemorConfig, PointmapHeadKind, Rgb8};
+    use barz_memor::mlx::{
+        Dtype, GeometryDecoderMlx, MemorMlx, SceneMemoryMlx, TrackingDecoderMlx, synthetic_tensors,
+        synthetic_tracking_tensors,
+    };
+    use barz_memor::{
+        DecodeOptions, Error, MemorConfig, PointmapHeadKind, Rgb8, TrackCameraFrame, TrackConditioningCombine,
+        TrackConditioningFrames, TrackDecodeOptions, TrackFrameToken, TrackHeadConfig, TrackQuery,
+    };
 
     fn tiny_cfg(head: PointmapHeadKind) -> MemorConfig {
         MemorConfig {
@@ -453,5 +540,202 @@ mod mlx_gpu_tests {
         assert_eq!(inc_4.scale, fresh_4.scale);
         assert_eq!(inc_4.local_points, fresh_4.local_points);
         assert_eq!(inc_4.camera_to_world, fresh_4.camera_to_world);
+    }
+
+    #[test]
+    fn memor_stage2_gpu_tracking_sparse_dense_parity_and_online_reset() {
+        let cfg = tiny_cfg(PointmapHeadKind::Linear);
+        let mut base = synthetic_tensors(&cfg, 77);
+        let memor = MemorMlx::from_tensors(cfg.clone(), &mut base, Dtype::Float32, barz_mlx::Device::Gpu).unwrap();
+        let mut geom = GeometryDecoderMlx::from_tensors(
+            cfg.clone(),
+            &mut base,
+            Some(PointmapHeadKind::Linear),
+            Dtype::Float32,
+            barz_mlx::Device::Gpu,
+        )
+        .unwrap();
+
+        // Real HF layout: 10-channel, memory_mean, src_tgt, concat_mlp, offset UV.
+        let tcfg = TrackHeadConfig {
+            head_channels: 10,
+            frame_token: TrackFrameToken::MemoryMean,
+            conditioning_frames: TrackConditioningFrames::SrcTgt,
+            conditioning_combine: TrackConditioningCombine::ConcatMlp,
+            ..TrackHeadConfig::default()
+        };
+        let mut trk_tensors = synthetic_tracking_tensors(&cfg, &tcfg, 123);
+        let tracker = TrackingDecoderMlx::from_tensors(
+            cfg.clone(),
+            tcfg,
+            &mut trk_tensors,
+            Dtype::Float32,
+            barz_mlx::Device::Gpu,
+        )
+        .unwrap();
+
+        // Also test a 4-channel linear_sum src_tgt_cam + patch_mean variant.
+        let tcfg_cam = TrackHeadConfig {
+            head_channels: 4,
+            frame_token: TrackFrameToken::PatchMean,
+            conditioning_frames: TrackConditioningFrames::SrcTgtCam,
+            conditioning_combine: TrackConditioningCombine::LinearSum,
+            ..TrackHeadConfig::default()
+        };
+        let mut trk_cam_tensors = synthetic_tracking_tensors(&cfg, &tcfg_cam, 456);
+        let tracker_cam = TrackingDecoderMlx::from_tensors(
+            cfg.clone(),
+            tcfg_cam,
+            &mut trk_cam_tensors,
+            Dtype::BFloat16,
+            barz_mlx::Device::Gpu,
+        )
+        .unwrap();
+
+        let bufs = make_views(4, 8, 8, 300);
+        let views = as_rgb8(&bufs, 8, 8);
+        let mut mem = memor.build_memory_rgb8(&views[..2]).unwrap();
+        let opts = TrackDecodeOptions::default();
+
+        // 1. Dense vs sparse exact pixel-level parity (including two queries inside the same patch).
+        let dense = tracker.decode_dense(&mem, &mut geom, 0, &opts).unwrap();
+        assert!(dense.is_dense());
+        assert_eq!((dense.num_target_views, dense.height, dense.width), (2, 8, 8));
+        assert!(dense.points.iter().all(|x| x.is_finite()));
+        assert!(
+            dense
+                .visibility
+                .iter()
+                .all(|&x| x.is_finite() && (0.0..=1.0).contains(&x))
+        );
+        assert!(
+            dense
+                .confidence
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|&x| (0.0..=1.0).contains(&x))
+        );
+
+        let queries = [
+            TrackQuery {
+                source_view: 0,
+                u: 1.0,
+                v: 2.0,
+            },
+            TrackQuery {
+                source_view: 0,
+                u: 2.0,
+                v: 3.0,
+            }, // same 4x4 patch (0,0) as query 0
+            TrackQuery {
+                source_view: 0,
+                u: 6.0,
+                v: 5.0,
+            },
+        ];
+        let sparse = tracker.decode_sparse(&mem, &mut geom, &queries, &opts).unwrap();
+        assert!(!sparse.is_dense());
+        assert_eq!(sparse.num_queries, Some(3));
+        assert_eq!(sparse.scale, dense.scale);
+
+        for t in 0..2 {
+            for (k, q) in queries.iter().enumerate() {
+                let x = q.u as usize;
+                let y = q.v as usize;
+                let d_idx = (t * 8 + y) * 8 + x;
+                let s_idx = t * queries.len() + k;
+                for c in 0..3 {
+                    let dp = dense.points[d_idx * 3 + c];
+                    let sp = sparse.points[s_idx * 3 + c];
+                    assert!(
+                        (dp - sp).abs() < 2e-5,
+                        "dense vs sparse point mismatch at t={t}, k={k}, c={c}: {dp} vs {sp}"
+                    );
+                }
+                assert!((dense.visibility[d_idx] - sparse.visibility[s_idx]).abs() < 2e-5);
+                for c in 0..2 {
+                    let du = dense.uv.as_ref().unwrap()[d_idx * 2 + c];
+                    let su = sparse.uv.as_ref().unwrap()[s_idx * 2 + c];
+                    assert!((du - su).abs() < 2e-4);
+                }
+            }
+        }
+
+        // 2. Multi-source sparse queries across views 0 and 1 + online extend to 4 views.
+        mem.extend_rgb8(&memor, &views[2..4]).unwrap();
+        let multi_q = [
+            TrackQuery {
+                source_view: 0,
+                u: 1.0,
+                v: 1.0,
+            },
+            TrackQuery {
+                source_view: 1,
+                u: 5.0,
+                v: 6.0,
+            },
+            TrackQuery {
+                source_view: 3,
+                u: 7.0,
+                v: 2.0,
+            },
+        ];
+        let sp_on = tracker.decode_sparse(&mem, &mut geom, &multi_q, &opts).unwrap();
+        assert_eq!(sp_on.num_target_views, 4);
+        assert_eq!(sp_on.source_view, None);
+        assert!(sp_on.points.iter().all(|x| x.is_finite()));
+        assert!(sp_on.displacement.as_ref().unwrap().iter().all(|x| x.is_finite()));
+
+        // 3. src_tgt_cam LinearSum 4-ch variant with explicit Target and View(2) camera frames.
+        for cam in [
+            TrackCameraFrame::Source,
+            TrackCameraFrame::Target,
+            TrackCameraFrame::View(2),
+        ] {
+            let cam_opts = TrackDecodeOptions {
+                target_views: Some(vec![0, 2, 3]),
+                camera_view: cam,
+                metric: false,
+                scale: None,
+            };
+            let p_cam = tracker_cam.decode_sparse(&mem, &mut geom, &multi_q, &cam_opts).unwrap();
+            assert_eq!(p_cam.num_target_views, 3);
+            assert!(p_cam.scale.is_none());
+            assert!(p_cam.confidence.is_none());
+            assert!(p_cam.points.iter().all(|x| x.is_finite()));
+        }
+
+        // 4. Out-of-range query/target/camera_view and empty memory after reset fail cleanly.
+        assert!(matches!(
+            tracker.decode_sparse(
+                &mem,
+                &mut geom,
+                &[TrackQuery {
+                    source_view: 4,
+                    u: 0.0,
+                    v: 0.0
+                }],
+                &opts
+            ),
+            Err(Error::Input(_))
+        ));
+        assert!(matches!(
+            tracker.decode_dense(
+                &mem,
+                &mut geom,
+                0,
+                &TrackDecodeOptions {
+                    camera_view: TrackCameraFrame::View(4),
+                    ..TrackDecodeOptions::default()
+                }
+            ),
+            Err(Error::Input(_))
+        ));
+        mem.reset();
+        assert!(matches!(
+            tracker.decode_dense(&mem, &mut geom, 0, &opts),
+            Err(Error::Input(_))
+        ));
     }
 }

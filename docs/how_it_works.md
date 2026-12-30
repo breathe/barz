@@ -33,9 +33,10 @@ barz-sam3d-body opt-in SAM 3D Body (3DB) estimator on macOS MLX (separately lice
                 under Meta's SAM License), driving barz-body with local user weights
 barz-dinotxt    opt-in DINOv3 dino.txt vision-language alignment on macOS MLX (separately
                 licensed under Meta's DINOv3 License), with decoupled frame/prompt caching
-barz-memor      opt-in Memor SceneMemory + GeometryDecoder on macOS MLX (separately
-                licensed for noncommercial research only under FAIR Noncommercial Research
-                License v1 + FAIR AUP; excluded from apps and permissive crates)
+barz-memor      opt-in Memor SceneMemory, GeometryDecoder, and TrackingDecoder on macOS MLX
+                (separately licensed for noncommercial research only under FAIR
+                Noncommercial Research License v1 + FAIR AUP; excluded from apps and
+                permissive crates)
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
 apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
@@ -1123,19 +1124,21 @@ verifies tokenization, backbone, head, text tower, `logit_scale`, global logits,
 cosine parity against `crates/barz-dinotxt/tools/dinotxt_reference.py` and runs
 synchronized cold/warm GPU benchmarks and storage estimates.
 
-### Memor 3D scene memory and geometry (`barz-memor`, Stage 1)
+### Memor 3D scene memory, geometry, and 4D tracking (`barz-memor`, Stages 1–2)
 
 `barz-memor` is a standalone, opt-in workspace crate separately licensed for noncommercial
 research only under Meta's FAIR Noncommercial Research License v1 and FAIR Acceptable Use
 Policy (`crates/barz-memor/LICENSE` and `NOTICE`), kept strictly out of all application and
 permissive crate dependency graphs, with zero `barz-litert` dependency and zero edits to
 `barz-mlx` or `barz-mlx-sys`. Without features it provides pure-Rust configuration
-validation (`MemorConfig`), ImageNet RGB8 preprocessing (`preprocess_rgb8`), 2D axial RoPE
-tables (`rope_tables_2d`, both special-first and patch-first), uniform bin-center query
-subsampling (`uniform_grid_indices`), MoGe v2 normalized UV plane grids
-(`normalized_view_plane_uv`), and OpenCV camera SE(3) / FP64-normalized XYZW quaternion /
-pointmap coordinate math (`pose_7d_to_matrix`, `closed_form_pose_inverse`,
-`rotation_matrix_to_quaternion`, `transform_points`).
+validation (`MemorConfig`, `TrackHeadConfig`), ImageNet RGB8 preprocessing
+(`preprocess_rgb8_nhwc`), 2D axial RoPE tables (`rope_tables_2d`, both special-first and
+patch-first), uniform bin-center query subsampling (`uniform_grid_indices`), MoGe v2
+normalized UV plane grids (`normalized_view_plane_uv`), OpenCV camera SE(3) /
+FP64-normalized XYZW quaternion / pointmap coordinate math (`pose_7d_to_matrix`,
+`closed_form_pose_inverse`, `rotation_matrix_to_quaternion`, `transform_points_se3`), and
+4D track radial-log displacement inversion (`invert_radial_log_displacement`) and channel
+unpacking (`unpack_track_channels`).
 
 With `--features mlx` on macOS, `MemorMlx` + `GeometryDecoderMlx` load user-supplied local
 `facebook/memor` safetensors (`config.json` + `model.safetensors`, no weight conversion
@@ -1172,11 +1175,23 @@ required) in `BFloat16` (default, matching upstream `torch.bfloat16`) or `Float3
      `conv_transpose2d` + bilinear 2× upsampling) or the bundled `linear` pixel-shuffle head,
      producing camera-frame `local_points`, world-frame `points`, and a finite positive-depth
      validity `mask`.
+4. **4D tracking decoder (`TrackingDecoderMlx`):** loads `tracking/config.json` +
+   `tracking/model.safetensors` (no weight conversion required) and shares
+   `GeometryDecoderMlx`'s projected VCT KV bank directly (zero duplicate VCT KV projection or
+   VRAM). Computes query-frame / target-frame / camera-frame (`source`, `target`, or explicit
+   view index) conditioning from per-view frame tokens (`patch_mean`, `cls`, `memory_mean`, or
+   `memory_cls`) via `concat_mlp` (FP32 `LayerNorm` + GELU MLP) or `linear_sum`, runs 4
+   CA-only `VCTBlock`s and an FP32 linear pixel-shuffle head (`4` or `10` channels), and
+   unpacks metric-scaled 3D points, sigmoid visibility, optional sigmoid confidence,
+   pixel-space UV (`offset` or `absolute`), and radial-log-inverted 3D displacement. Both
+   dense `(T, H, W, ...)` and sparse `(T, K, ...)` queries are supported; sparse mode
+   deduplicates unique `(source_view, patch_y, patch_x)` slots and matches dense mode
+   identically at queried pixels.
 
 All weights, reference outputs, and fixtures stay strictly local and are never committed to
 Git, packaged in Nix, or pushed to `provable.builds`. `crates/barz-memor/tools/memor_reference.py`
 and `examples/memor_check.rs` verify finite outputs and offline/online parity at 2 and 4
-views against upstream `facebookresearch/memor` `exact_eager`.
+views against upstream `facebookresearch/memor` `exact_eager` (geometry and 4D tracking).
 
 ## How applications use barz
 

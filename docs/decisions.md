@@ -4112,6 +4112,73 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `cargo run --release -p barz-memor --features mlx --example memor_check -- --model-dir <hf-dir> --verify <ref-dir>/reference_bf16_128x128.safetensors --dtype bf16 --bench 3`
   (and `--dtype f32 --height 64 --width 64` with `MLX_ENABLE_TF32=0`).
 
+- **2026-12-30 — Memor Stage 2 (`TrackingDecoder`: sparse and dense 4D point tracking) in
+  `crates/barz-memor` sharing `GeometryDecoder`'s projected VCT KV bank.**
+  - **Isolation, licensing, and verified Stage 2 provenance (noncommercial research only,
+    including outputs and results):** Extends the separately licensed `crates/barz-memor`
+    crate (FAIR Noncommercial Research License v1, updated December 22, 2025, + FAIR AUP)
+    with zero reverse dependents in the workspace (`cargo tree -i barz-memor`), zero
+    `barz-litert` dependencies, and zero edits to `barz-mlx` or `barz-mlx-sys`. All Stage 2
+    weights and generated reference files remain strictly local outside Git, Nix, and
+    shared caches (recorded in local `LOCAL_INVENTORY.txt`):
+    - Reference source: `facebookresearch/memor` commit
+      `035ac7397d6cd176cde1a9ffd467f276973e620d` (`memor/decoders/tracking.py`,
+      `memor/models/decoders.py::TrackDecoder`, `LICENSE` SHA-256
+      `a079f6ea2a67840ce141d9abba0a4b83484da830d3a646162d56c4477fe53256`).
+    - Stage 2 weights (`facebook/memor`, pinned revision
+      `e931210ded4f88c8f167cb1b530d824f4c61ad8b`, verified against `SHA256SUMS`):
+      - `tracking/config.json`: `279` bytes, SHA-256
+        `5b5cbc5c0714f4a7a940d42b0c12628a128e0a56d781565c9af75a3157fa11cb` (`head_channels =
+        10`, `frame_token = "memory_mean"`, `conditioning_frames = "src_tgt"`,
+        `conditioning_combine = "concat_mlp"`, `uv_target = "offset"`, `displacement_eps =
+        1e-4`).
+      - `tracking/model.safetensors`: `2,391,657,584` bytes (`66` FP32 `track_decoder.*`
+        tensors, loaded directly with no conversion), SHA-256
+        `17b1247137eccc71cbf07f087ff03a06cd8f5c84a7d84e3d4843318ccb5ec85f`.
+  - **Shared VCT KV bank & sparse/dense equivalence:** `TrackingDecoderMlx` borrows
+    `GeometryDecoderMlx`'s synced VCT KV bank directly (zero duplicate VCT KV projection or
+    VRAM), adding `~1.16 GiB` active memory in `BFloat16`. Sparse mode deduplicates unique
+    `(source_view, patch_y, patch_x)` slots using `round_ties_even` (matching PyTorch
+    `torch.round`) and matches dense mode at queried pixels (verified synthetically across
+    multi-query same-patch deduplication, multi-source queries, `concat_mlp`/`linear_sum`,
+    `4`- and `10`-channel heads, `Source`/`Target`/`View` camera frames, online `extend()`,
+    and `reset()`).
+  - **Real-checkpoint parity vs upstream `facebookresearch/memor` `exact_eager` (PyTorch
+    2.15.0 CPU, 4 multi-source sparse queries with same-patch deduplication + full dense
+    field, 2 and 4 views, offline bidirectional and online `build(2) + extend(2)`; 100%
+    finite outputs):**
+    - **`BFloat16` (`128×128`, recommended default):**
+      - Loaded Stage 1 + 2 in `1.70 s` (`active = 20,604.9 MiB`, `peak = 21,461.6 MiB`).
+      - 2-view offline sparse / dense: `points cos = 0.99999314 / 0.99999642` (`mean_abs =
+        1.14e-2`), `vis cos = 0.99999998 / 0.99999995`, `conf cos = 1.00000000`, `uv cos =
+        0.99999768 / 0.99999654` (`mean_abs = 0.09–0.15 px`), `disp max_abs = 1.10e-7 /
+        2.07e-7` (`cos = 0.989 / 0.987`).
+      - 4-view online (`build(2) + extend(2)`) sparse / dense: `points cos = 0.99999426 /
+        0.99999581` (`mean_abs = 1.97e-3 / 2.07e-3`), `vis cos = 0.99999981 / 0.99999984`,
+        `conf cos = 1.00000000`, `uv cos = 0.99999388 / 0.99999483` (`mean_abs = 0.16 px`),
+        `disp max_abs = 5.57e-7 / 1.54e-6` (`cos = 0.995 / 0.992`).
+      - 4-view offline sparse / dense: `points cos = 0.99998980 / 0.99998880` (`mean_abs =
+        7.23e-3 / 7.36e-3`), `vis cos = 0.99999891 / 0.99999548`, `conf cos = 1.00000000`,
+        `uv cos = 0.99985953 / 0.99977027` (`mean_abs = 0.72 / 1.09 px`), `disp max_abs =
+        8.31e-7 / 2.13e-6` (near-zero displacement on static synthetic inputs gives `cos =
+        0.908` at `1e-6` magnitude).
+      - Warm 2-view M5 Max GPU median (`n = 3`, `128×128`, `bf16`): `build_memory = 76.4
+        ms`, `decode_dpt = 18.4 ms`, `decode_lin = 15.0 ms`, `track_sparse(4q) = 3.0 ms`,
+        `track_dense = 5.7 ms`.
+    - **`Float32` (`MLX_ENABLE_TF32=0`, `64×64`, 2 and 4 views, offline + online):**
+      Every sparse and dense tracking tensor matched to **`cos = 1.00000000`**:
+      `points max_abs <= 1.43e-5`, `vis <= 8.34e-7`, `conf <= 1.19e-7` (`0.0` sparse),
+      `uv <= 5.05e-5 px`, `disp <= 1.05e-10` (`active = 41,102.0 MiB`, `peak = 41,315.1
+      MiB`). The smaller FP32 errors are consistent with BF16 rounding across the upstream
+      backbone and 4-layer VCT track head.
+
+  Measured at the commit adding this entry (`git log -S 'Memor Stage 2 (TrackingDecoder)' --
+  docs/decisions.md`) on the M5 Max Mac:
+  `PY=$(nix build --no-link --print-out-paths .#litert-torch)/bin/python3`,
+  `"$PY" crates/barz-memor/tools/memor_reference.py --memor-src <memor-src> --model-dir <hf-dir> --out-dir <ref-dir> --with-tracking --dtype bf16 --device cpu --height 128 --width 128`,
+  `cargo run --release -p barz-memor --features mlx --example memor_check -- --model-dir <hf-dir> --verify <ref-dir>/reference_bf16_128x128.safetensors --with-tracking --dtype bf16 --bench 3`
+  (and `--dtype f32 --height 64 --width 64 --with-tracking` with `MLX_ENABLE_TF32=0`).
+
 ## Model and fixture provenance
 
 - **2026-12-27 — Check each new reference before adopting it.** Two sizes in a

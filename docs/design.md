@@ -191,14 +191,16 @@ one application is in barz's libraries.
   Noncommercial Research License v1 and FAIR Acceptable Use Policy, for noncommercial
   research only — including outputs and results — and kept out of application and permissive
   crate dependency graphs) builds multi-view `SceneMemory` (20-layer DINOv3 ViT-7B/16
-  encoder + 16-layer alternating local/global consolidator) and decodes metric 3D camera
+  encoder + 16-layer alternating local/global consolidator), decodes metric 3D camera
   poses, per-scene metric scale, and camera/world pointmaps (`GeometryDecoder`, supporting
-  both DPT/`mogev2_conv` and linear pointmap heads) from user-supplied local weights.
-  Stage 1 supports both offline bidirectional consolidation (`build_memory`) and online
-  causal group extension (`extend`) under exact dense attention for strictly fewer than 32
-  cumulative views, refusing cumulative `>= 32` views before mutating state, with explicit
-  `reset()` to clear memory and decoder caches. Tracking and grounding decoders are deferred
-  to later stages.
+  both DPT/`mogev2_conv` and linear pointmap heads), and decodes sparse or dense 4D point
+  tracks (`TrackingDecoder`, sharing `GeometryDecoder`'s projected VCT KV bank with
+  query-frame/target-frame/camera-frame conditioning, 3D points, visibility, confidence,
+  image-plane UV, and radial-log-inverted 3D displacement) from user-supplied local weights.
+  Dense attention routing supports both offline bidirectional consolidation (`build_memory`)
+  and online causal group extension (`extend`) for strictly fewer than 32 cumulative views,
+  refusing cumulative `>= 32` views before mutating state, with explicit `reset()` to clear
+  memory and decoder caches. Grounding decoding is deferred to a later stage.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it

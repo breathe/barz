@@ -1,8 +1,9 @@
 NOTICE — barz-memor
 
 This crate (`crates/barz-memor`) implements native Rust / MLX inference for
-Stage 1 of Memor (SceneMemory encoder + consolidator and GeometryDecoder: pose,
-scale, and DPT/linear pointmap heads) and is separately licensed for
+Stages 1–2 of Memor (SceneMemory encoder + consolidator, GeometryDecoder: pose,
+scale, and DPT/linear pointmap heads, and TrackingDecoder: sparse/dense 4D point
+tracking) and is separately licensed for
 **noncommercial research only** under Meta's FAIR Noncommercial Research
 License v1 (updated December 22, 2025) and the FAIR Acceptable Use Policy, reproduced
 in full in `LICENSE` in this directory.
@@ -38,6 +39,12 @@ Separate provenance & verified hashes:
   - `model.safetensors` SHA-256
     `0c3fbe218172980f4334abe66d70f62418779fbee0a420760e8ba7ed38b727e4`
     (verified against `SHA256SUMS`, 33.02 GB / Stage 1 backbone + GeometryDecoder).
+  - `tracking/config.json` SHA-256
+    `5b5cbc5c0714f4a7a940d42b0c12628a128e0a56d781565c9af75a3157fa11cb`
+    (verified against `SHA256SUMS`).
+  - `tracking/model.safetensors` SHA-256
+    `17b1247137eccc71cbf07f087ff03a06cd8f5c84a7d84e3d4843318ccb5ec85f`
+    (verified against `SHA256SUMS`, Stage 2 TrackingDecoder).
 - Model weights, local reference outputs, and fixtures are NOT included in this
   repository, NOT packaged in Nix, and NOT pushed to any shared binary cache.
   Callers supply their own authorized local download of `facebook/memor`.

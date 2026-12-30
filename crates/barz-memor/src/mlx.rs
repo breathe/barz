@@ -1,4 +1,5 @@
-//! Native macOS MLX inference for Memor Stage 1 (`SceneMemory` + `GeometryDecoder`).
+//! Native macOS MLX inference for Memor Stages 1–2 (`SceneMemory`, `GeometryDecoder`,
+//! and `TrackingDecoder`).
 //!
 //! Separately licensed for **noncommercial research only** (including outputs and results)
 //! under Meta's FAIR Noncommercial Research License v1 and FAIR Acceptable Use Policy
@@ -8,8 +9,10 @@
 
 use crate::{
     DecodeOptions, Error, GeometryPrediction, MemorConfig, PointmapHeadKind, PosePrediction, Result, Rgb8,
-    build_pose_prediction, normalize_f32_nchw_to_nhwc, normalize_pose_7d_f64, normalized_view_plane_uv,
-    preprocess_rgb8_nhwc, rope_tables_2d, transform_points_se3, uniform_grid_indices, valid_pointmap_mask,
+    TrackCameraFrame, TrackConditioningCombine, TrackDecodeOptions, TrackFrameToken, TrackHeadConfig, TrackPrediction,
+    TrackQuery, build_pose_prediction, normalize_f32_nchw_to_nhwc, normalize_pose_7d_f64, normalized_view_plane_uv,
+    preprocess_rgb8_nhwc, rope_tables_2d, transform_points_se3, uniform_grid_indices, unpack_track_channels,
+    valid_pointmap_mask,
 };
 use barz_mlx as mlx;
 use std::collections::BTreeMap;
@@ -2513,6 +2516,736 @@ impl GeometryDecoderMlx {
             first_view_to_memor: poses.first_view_to_memor,
         })
     }
+
+    /// Sync and return borrowed references to this decoder's projected shared VCT KV bank
+    /// (`[1, H, N_mem, D]`), allowing `TrackingDecoderMlx` to share it with zero duplicate VRAM.
+    fn sync_and_borrow_vct_kv(&mut self, memory: &SceneMemoryMlx) -> Result<(&mlx::Array, &mlx::Array)> {
+        self.sync_vct_bank(memory)?;
+        let bank = self.cache.as_ref().unwrap();
+        Ok((&bank.vct_k_bhd, &bank.vct_v_bhd))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: TrackingDecoderMlx (4D point tracking sharing GeometryDecoder's VCT KV bank)
+// ---------------------------------------------------------------------------
+
+const MAX_TRACK_DECODE_TOKENS_PER_CHUNK: usize = 16_384;
+
+fn gelu_exact(stream: &mlx::Stream, x: &mlx::Array) -> Result<mlx::Array> {
+    let orig_dtype = x.dtype();
+    let xf = if orig_dtype == mlx::dtype::MLX_FLOAT32 {
+        x.clone()
+    } else {
+        stream.astype(x, mlx::dtype::MLX_FLOAT32).map_err(map_mlx)?
+    };
+    let inv_sqrt2 = mlx::Array::scalar(std::f32::consts::FRAC_1_SQRT_2);
+    let half = mlx::Array::scalar(0.5);
+    let one = mlx::Array::scalar(1.0);
+    let scaled = stream.multiply(&xf, &inv_sqrt2).map_err(map_mlx)?;
+    let erf_val = stream.erf(&scaled).map_err(map_mlx)?;
+    let one_plus = stream.add(&one, &erf_val).map_err(map_mlx)?;
+    let half_x = stream.multiply(&xf, &half).map_err(map_mlx)?;
+    let out = stream.multiply(&half_x, &one_plus).map_err(map_mlx)?;
+    if orig_dtype == mlx::dtype::MLX_FLOAT32 {
+        Ok(out)
+    } else {
+        stream.astype(&out, orig_dtype).map_err(map_mlx)
+    }
+}
+
+enum TrackConditioning {
+    ConcatMlp {
+        norm: LayerNorm,
+        mlp_in: Linear,
+        mlp_out: Linear,
+    },
+    LinearSum {
+        /// Ordered to match `TrackConditioningFrames::roles()`.
+        projections: Vec<(&'static str, Linear)>,
+    },
+}
+
+/// Decoupled 4D point-tracking decoder (`TrackingDecoder`) on macOS MLX.
+///
+/// Shares `GeometryDecoderMlx`'s projected VCT KV bank directly (zero duplicate VCT KV
+/// projection or GPU memory), supporting both dense `(T, H, W, ...)` and sparse `(T, K, ...)`
+/// queries with exact slot deduplication.
+pub struct TrackingDecoderMlx {
+    model_config: MemorConfig,
+    track_config: TrackHeadConfig,
+    dtype: Dtype,
+    stream: mlx::Stream,
+    conditioning: TrackConditioning,
+    blocks: Vec<VctBlock>,
+    norm: LayerNorm,
+    head: Linear,
+}
+
+impl fmt::Debug for TrackingDecoderMlx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrackingDecoderMlx")
+            .field("dtype", &self.dtype)
+            .field("head_channels", &self.track_config.head_channels)
+            .field("frame_token", &self.track_config.frame_token)
+            .field("conditioning_frames", &self.track_config.conditioning_frames)
+            .field("conditioning_combine", &self.track_config.conditioning_combine)
+            .field("depth", &self.blocks.len())
+            .finish()
+    }
+}
+
+impl TrackingDecoderMlx {
+    pub fn model_config(&self) -> &MemorConfig {
+        &self.model_config
+    }
+
+    pub fn track_config(&self) -> &TrackHeadConfig {
+        &self.track_config
+    }
+
+    pub fn dtype(&self) -> Dtype {
+        self.dtype
+    }
+
+    /// Load `tracking/config.json` and `tracking/model.safetensors` from a local
+    /// `facebook/memor/tracking` directory (accepting either `track_decoder.*` prefixed
+    /// or unprefixed keys).
+    pub fn load(tracking_dir: &Path, model_config: MemorConfig, dtype: Dtype) -> Result<Self> {
+        let track_cfg_path = if tracking_dir.join("config.json").is_file() {
+            tracking_dir.join("config.json")
+        } else {
+            tracking_dir.join("track_head_config.json")
+        };
+        let track_config = TrackHeadConfig::from_json_file(&track_cfg_path)?;
+        let weights_path = if tracking_dir.join("model.safetensors").is_file() {
+            tracking_dir.join("model.safetensors")
+        } else {
+            tracking_dir.join("track_head.safetensors")
+        };
+        let stream = mlx::Stream::new(mlx::Device::Gpu);
+        let mut tensors = stream.load_safetensors(&weights_path).map_err(map_mlx)?;
+        Self::from_tensors(model_config, track_config, &mut tensors, dtype, mlx::Device::Gpu)
+    }
+
+    /// Construct from an in-memory tensor map (draining consumed `track_decoder.*` or
+    /// unprefixed track keys).
+    pub fn from_tensors(
+        model_config: MemorConfig,
+        track_config: TrackHeadConfig,
+        tensors: &mut BTreeMap<String, mlx::Array>,
+        dtype: Dtype,
+        device: mlx::Device,
+    ) -> Result<Self> {
+        model_config.validate()?;
+        track_config.validate()?;
+        let stream = mlx::Stream::new(device);
+
+        let has_prefix = tensors.keys().any(|k| k.starts_with("track_decoder."));
+        let pfx = if has_prefix { "track_decoder." } else { "" };
+
+        let depth = track_config.resolved_depth(&model_config);
+        let mut blocks = Vec::with_capacity(depth);
+        for i in 0..depth {
+            blocks.push(VctBlock::from_tensors(
+                &stream,
+                tensors,
+                &format!("{pfx}blocks.{i}"),
+                &model_config,
+                false,
+                dtype,
+            )?);
+        }
+        let norm = LayerNorm::from_tensors(&stream, tensors, &format!("{pfx}norm"), model_config.norm_eps)?;
+        let head = Linear::from_tensors(&stream, tensors, &format!("{pfx}head"), mlx::dtype::MLX_FLOAT32, true)?;
+
+        let conditioning = match track_config.conditioning_combine {
+            TrackConditioningCombine::ConcatMlp => {
+                let cond_norm = LayerNorm::from_tensors(
+                    &stream,
+                    tensors,
+                    &format!("{pfx}conditioning_norm"),
+                    model_config.norm_eps,
+                )?;
+                let mlp_in = Linear::from_tensors(
+                    &stream,
+                    tensors,
+                    &format!("{pfx}conditioning_mlp.0"),
+                    dtype.as_mlx(),
+                    true,
+                )?;
+                let mlp_out = Linear::from_tensors(
+                    &stream,
+                    tensors,
+                    &format!("{pfx}conditioning_mlp.2"),
+                    dtype.as_mlx(),
+                    true,
+                )?;
+                TrackConditioning::ConcatMlp {
+                    norm: cond_norm,
+                    mlp_in,
+                    mlp_out,
+                }
+            }
+            TrackConditioningCombine::LinearSum => {
+                let mut projections = Vec::new();
+                for &role in track_config.conditioning_frames.roles() {
+                    let proj = Linear::from_tensors(
+                        &stream,
+                        tensors,
+                        &format!("{pfx}{role}_time_projection"),
+                        dtype.as_mlx(),
+                        true,
+                    )?;
+                    projections.push((role, proj));
+                }
+                TrackConditioning::LinearSum { projections }
+            }
+        };
+
+        Ok(Self {
+            model_config,
+            track_config,
+            dtype,
+            stream,
+            conditioning,
+            blocks,
+            norm,
+            head,
+        })
+    }
+
+    fn resolve_frame_tokens(&self, memory: &SceneMemoryMlx) -> Result<mlx::Array> {
+        let num_views = memory.num_views as i32;
+        let c = self.model_config.embed_dim as i32;
+        match self.track_config.frame_token {
+            TrackFrameToken::PatchMean => {
+                let q = memory
+                    .query_features_nhwc
+                    .as_ref()
+                    .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+                let m1 = self.stream.mean_axis(q, 1, false).map_err(map_mlx)?;
+                self.stream.mean_axis(&m1, 1, false).map_err(map_mlx)
+            }
+            TrackFrameToken::Cls => memory
+                .cls_tokens_f32
+                .clone()
+                .ok_or_else(|| Error::Input("SceneMemory missing encoder CLS tokens".into())),
+            TrackFrameToken::MemoryMean => {
+                let emb = memory
+                    .embeddings_f32
+                    .as_ref()
+                    .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+                let tpv = memory.tokens_per_view as i32;
+                let per_view = self.stream.reshape(emb, &[num_views, tpv, c]).map_err(map_mlx)?;
+                let patches = self
+                    .stream
+                    .slice(&per_view, &[0, 0, 0], &[num_views, tpv - 1, c])
+                    .map_err(map_mlx)?;
+                self.stream.mean_axis(&patches, 1, false).map_err(map_mlx)
+            }
+            TrackFrameToken::MemoryCls => {
+                let emb = memory
+                    .embeddings_f32
+                    .as_ref()
+                    .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+                let tpv = memory.tokens_per_view as i32;
+                let per_view = self.stream.reshape(emb, &[num_views, tpv, c]).map_err(map_mlx)?;
+                let cls = self
+                    .stream
+                    .slice(&per_view, &[0, tpv - 1, 0], &[num_views, tpv, c])
+                    .map_err(map_mlx)?;
+                self.stream.reshape(&cls, &[num_views, c]).map_err(map_mlx)
+            }
+        }
+    }
+
+    fn resolve_target_views(&self, memory: &SceneMemoryMlx, target_views: Option<&[usize]>) -> Result<Vec<usize>> {
+        if memory.num_views == 0 {
+            return Err(Error::Input("SceneMemory is empty".into()));
+        }
+        match target_views {
+            None => Ok((0..memory.num_views).collect()),
+            Some(list) => {
+                if list.is_empty() {
+                    return Err(Error::Input("target_views must contain at least one index".into()));
+                }
+                for &v in list {
+                    if v >= memory.num_views {
+                        return Err(Error::Input(format!(
+                            "target view index {v} out of range for SceneMemory with {} views",
+                            memory.num_views
+                        )));
+                    }
+                }
+                Ok(list.to_vec())
+            }
+        }
+    }
+
+    fn resolve_scale(
+        &self,
+        memory: &SceneMemoryMlx,
+        geometry: &mut GeometryDecoderMlx,
+        options: &TrackDecodeOptions,
+    ) -> Result<Option<f32>> {
+        if !options.metric {
+            return Ok(None);
+        }
+        if let Some(s) = options.scale {
+            if !s.is_finite() || s <= 0.0 {
+                return Err(Error::Input(format!(
+                    "metric scale must be finite and positive, got {s}"
+                )));
+            }
+            return Ok(Some(s));
+        }
+        Ok(Some(geometry.decode_scale(memory)?))
+    }
+
+    /// Compute `[R, Q, C]` conditioning tensor in compute dtype from `[V, C]` FP32 `frame_tokens`.
+    /// `src_ids`, `tgt_ids`, and `cam_ids` are each broadcastable to `(rows, cols)`.
+    fn compute_conditioning(
+        &self,
+        frame_tokens_f32: &mlx::Array,
+        rows: i32,
+        cols: i32,
+        src_ids: (&[i32], [i32; 2]),
+        tgt_ids: (&[i32], [i32; 2]),
+        cam_ids: (&[i32], [i32; 2]),
+    ) -> Result<mlx::Array> {
+        let c = self.model_config.embed_dim as i32;
+        let gather_role = |tokens: &mlx::Array, ids: (&[i32], [i32; 2])| -> Result<mlx::Array> {
+            let idx_arr = mlx::Array::from_i32(ids.0, &[ids.0.len() as i32]);
+            let gathered = self.stream.take(tokens, &idx_arr, 0).map_err(map_mlx)?;
+            let reshaped = self
+                .stream
+                .reshape(&gathered, &[ids.1[0], ids.1[1], c])
+                .map_err(map_mlx)?;
+            if ids.1[0] == rows && ids.1[1] == cols {
+                Ok(reshaped)
+            } else {
+                self.stream.broadcast_to(&reshaped, &[rows, cols, c]).map_err(map_mlx)
+            }
+        };
+
+        let role_ids = |role: &str| match role {
+            "source" => src_ids,
+            "target" => tgt_ids,
+            "cam" => cam_ids,
+            _ => unreachable!("invalid conditioning role"),
+        };
+
+        match &self.conditioning {
+            TrackConditioning::ConcatMlp { norm, mlp_in, mlp_out } => {
+                let normed = norm.forward_f32(&self.stream, frame_tokens_f32)?;
+                let normed_cast = if self.dtype == Dtype::Float32 {
+                    normed
+                } else {
+                    self.stream.astype(&normed, self.dtype.as_mlx()).map_err(map_mlx)?
+                };
+                let roles = self.track_config.conditioning_frames.roles();
+                let mut parts = Vec::with_capacity(roles.len());
+                for &role in roles {
+                    parts.push(gather_role(&normed_cast, role_ids(role))?);
+                }
+                let refs: Vec<&mlx::Array> = parts.iter().collect();
+                let concat = self.stream.concatenate(&refs, 2).map_err(map_mlx)?;
+                let h = mlp_in.forward(&self.stream, &concat)?;
+                let h = gelu_exact(&self.stream, &h)?;
+                mlp_out.forward(&self.stream, &h)
+            }
+            TrackConditioning::LinearSum { projections } => {
+                let tokens_cast = if self.dtype == Dtype::Float32 {
+                    frame_tokens_f32.clone()
+                } else {
+                    self.stream
+                        .astype(frame_tokens_f32, self.dtype.as_mlx())
+                        .map_err(map_mlx)?
+                };
+                let mut total: Option<mlx::Array> = None;
+                for (role, proj) in projections {
+                    let part = gather_role(&tokens_cast, role_ids(role))?;
+                    let term = proj.forward(&self.stream, &part)?;
+                    total = Some(match total {
+                        None => term,
+                        Some(acc) => self.stream.add(&acc, &term).map_err(map_mlx)?,
+                    });
+                }
+                total.ok_or_else(|| Error::Runtime("empty tracking conditioning roles".into()))
+            }
+        }
+    }
+
+    /// Forward `[R, Q, C]` source patches + `[R, Q, C]` conditioning -> `[R, Q, P, P, ch]` FP32.
+    fn forward_blocks(
+        &self,
+        source_patches: &mlx::Array,
+        conditioning: &mlx::Array,
+        vct_k_bhd: &mlx::Array,
+        vct_v_bhd: &mlx::Array,
+    ) -> Result<mlx::Array> {
+        let sh = source_patches.shape();
+        let (r, q) = (sh[0], sh[1]);
+        let src_cast = self
+            .stream
+            .astype(source_patches, self.dtype.as_mlx())
+            .map_err(map_mlx)?;
+        let cond_cast = self.stream.astype(conditioning, self.dtype.as_mlx()).map_err(map_mlx)?;
+        let mut tokens = self.stream.add(&src_cast, &cond_cast).map_err(map_mlx)?;
+        for block in &self.blocks {
+            tokens = block.forward(&self.stream, &tokens, vct_k_bhd, vct_v_bhd)?;
+        }
+        let normed = self.norm.forward_f32(&self.stream, &tokens)?;
+        let raw = self.head.forward(&self.stream, &normed)?;
+        let ch = self.track_config.head_channels as i32;
+        let p = self.model_config.patch_size as i32;
+        let reshaped = self.stream.reshape(&raw, &[r, q, ch, p, p]).map_err(map_mlx)?;
+        self.stream.transpose(&reshaped, &[0, 1, 3, 4, 2]).map_err(map_mlx)
+    }
+
+    /// Decode dense 4D tracks `(T, H, W, ...)` for every pixel of `source_view` across
+    /// `options.target_views`, reusing `geometry`'s shared VCT KV bank.
+    pub fn decode_dense(
+        &self,
+        memory: &SceneMemoryMlx,
+        geometry: &mut GeometryDecoderMlx,
+        source_view: usize,
+        options: &TrackDecodeOptions,
+    ) -> Result<TrackPrediction> {
+        let target_views = self.resolve_target_views(memory, options.target_views.as_deref())?;
+        if source_view >= memory.num_views {
+            return Err(Error::Input(format!(
+                "source_view={source_view} out of range for SceneMemory with {} views",
+                memory.num_views
+            )));
+        }
+        if let TrackCameraFrame::View(cv) = options.camera_view
+            && cv >= memory.num_views
+        {
+            return Err(Error::Input(format!(
+                "camera_view={cv} out of range for SceneMemory with {} views",
+                memory.num_views
+            )));
+        }
+
+        let (height, width) = memory
+            .image_hw
+            .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+        let (hp, wp) = memory
+            .patch_grid_hw
+            .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+        let num_patches = hp * wp;
+        let p = self.model_config.patch_size as i32;
+        let c = self.model_config.embed_dim as i32;
+        let ch = self.track_config.head_channels;
+
+        let effective_scale = self.resolve_scale(memory, geometry, options)?;
+        let frame_tokens = self.resolve_frame_tokens(memory)?;
+        let (vct_k_ref, vct_v_ref) = geometry.sync_and_borrow_vct_kv(memory)?;
+        let vct_k = vct_k_ref.clone();
+        let vct_v = vct_v_ref.clone();
+
+        let q_all = memory
+            .query_features_nhwc
+            .as_ref()
+            .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+        let src_feat = self
+            .stream
+            .slice(
+                q_all,
+                &[source_view as i32, 0, 0, 0],
+                &[(source_view + 1) as i32, hp as i32, wp as i32, c],
+            )
+            .map_err(map_mlx)?;
+        let src_patches = self
+            .stream
+            .reshape(&src_feat, &[1, num_patches as i32, c])
+            .map_err(map_mlx)?;
+
+        let step = (MAX_TRACK_DECODE_TOKENS_PER_CHUNK / num_patches.max(1)).max(1);
+        let mut raw_all = Vec::with_capacity(target_views.len() * height * width * ch);
+
+        for chunk in target_views.chunks(step) {
+            let t_cnt = chunk.len() as i32;
+            let src_id = [source_view as i32];
+            let tgt_ids: Vec<i32> = chunk.iter().map(|&v| v as i32).collect();
+            let cam_single: [i32; 1];
+            let cam_spec: (&[i32], [i32; 2]) = match options.camera_view {
+                TrackCameraFrame::Source => (&src_id, [1, 1]),
+                TrackCameraFrame::Target => (&tgt_ids, [t_cnt, 1]),
+                TrackCameraFrame::View(cv) => {
+                    cam_single = [cv as i32];
+                    (&cam_single, [1, 1])
+                }
+            };
+            let cond_t1 = self.compute_conditioning(
+                &frame_tokens,
+                t_cnt,
+                1,
+                (&src_id, [1, 1]),
+                (&tgt_ids, [t_cnt, 1]),
+                cam_spec,
+            )?;
+            let cond = self
+                .stream
+                .broadcast_to(&cond_t1, &[t_cnt, num_patches as i32, c])
+                .map_err(map_mlx)?;
+            let src_b = self
+                .stream
+                .broadcast_to(&src_patches, &[t_cnt, num_patches as i32, c])
+                .map_err(map_mlx)?;
+            let blocks = self.forward_blocks(&src_b, &cond, &vct_k, &vct_v)?;
+            let img = self
+                .stream
+                .reshape(&blocks, &[t_cnt, hp as i32, wp as i32, p, p, ch as i32])
+                .map_err(map_mlx)?;
+            let img = self.stream.transpose(&img, &[0, 1, 3, 2, 4, 5]).map_err(map_mlx)?;
+            let img = self
+                .stream
+                .reshape(&img, &[t_cnt, height as i32, width as i32, ch as i32])
+                .map_err(map_mlx)?;
+            let chunk_f32 = self.stream.to_f32(&img).map_err(map_mlx)?;
+            raw_all.extend_from_slice(&chunk_f32);
+        }
+
+        let mut dense_source_uv = Vec::with_capacity(height * width);
+        for y in 0..height {
+            for x in 0..width {
+                dense_source_uv.push([x as f32, y as f32]);
+            }
+        }
+        let unpacked = unpack_track_channels(
+            &raw_all,
+            target_views.len(),
+            &dense_source_uv,
+            width,
+            height,
+            &self.track_config,
+            effective_scale,
+        )?;
+
+        Ok(TrackPrediction {
+            num_target_views: target_views.len(),
+            height,
+            width,
+            num_queries: None,
+            points: unpacked.points,
+            visibility: unpacked.visibility,
+            confidence: unpacked.confidence,
+            uv: unpacked.uv,
+            displacement: unpacked.displacement,
+            target_views,
+            camera_view: options.camera_view,
+            source_view: Some(source_view),
+            query_views: None,
+            query_uv: None,
+            scale: effective_scale,
+            metric: options.metric,
+        })
+    }
+
+    /// Decode sparse 4D tracks `(T, K, ...)` for queried pixels across one or multiple
+    /// source views, deduplicating unique `(source_view, patch_y, patch_x)` slots and
+    /// reusing `geometry`'s shared VCT KV bank.
+    pub fn decode_sparse(
+        &self,
+        memory: &SceneMemoryMlx,
+        geometry: &mut GeometryDecoderMlx,
+        queries: &[TrackQuery],
+        options: &TrackDecodeOptions,
+    ) -> Result<TrackPrediction> {
+        if queries.is_empty() {
+            return Err(Error::Input("queries must contain at least one TrackQuery".into()));
+        }
+        let target_views = self.resolve_target_views(memory, options.target_views.as_deref())?;
+        if let TrackCameraFrame::View(cv) = options.camera_view
+            && cv >= memory.num_views
+        {
+            return Err(Error::Input(format!(
+                "camera_view={cv} out of range for SceneMemory with {} views",
+                memory.num_views
+            )));
+        }
+
+        let (height, width) = memory
+            .image_hw
+            .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+        let (hp, wp) = memory
+            .patch_grid_hw
+            .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+        let p = self.model_config.patch_size;
+        let num_patches = hp * wp;
+        let c = self.model_config.embed_dim as i32;
+        let ch = self.track_config.head_channels;
+
+        let mut query_views = Vec::with_capacity(queries.len());
+        let mut query_uv = Vec::with_capacity(queries.len());
+        let mut source_pixel_uv = Vec::with_capacity(queries.len());
+        let mut patch_keys = Vec::with_capacity(queries.len());
+        let mut sub_vu = Vec::with_capacity(queries.len());
+        let mut first_src = None;
+        let mut all_same_src = true;
+
+        for (i, q) in queries.iter().enumerate() {
+            if q.source_view >= memory.num_views {
+                return Err(Error::Input(format!(
+                    "query[{i}].source_view={} out of range for SceneMemory with {} views",
+                    q.source_view, memory.num_views
+                )));
+            }
+            if !q.u.is_finite() || !q.v.is_finite() {
+                return Err(Error::Input(format!(
+                    "query[{i}] has non-finite coordinates ({}, {})",
+                    q.u, q.v
+                )));
+            }
+            match first_src {
+                None => first_src = Some(q.source_view),
+                Some(s) if s != q.source_view => all_same_src = false,
+                _ => {}
+            }
+            // Match PyTorch torch.round (round half to even), clamped to valid pixel bounds.
+            let px_u = (q.u.round_ties_even() as isize).clamp(0, (width - 1) as isize) as usize;
+            let px_v = (q.v.round_ties_even() as isize).clamp(0, (height - 1) as isize) as usize;
+            let py = px_v / p;
+            let px = px_u / p;
+            patch_keys.push(q.source_view * num_patches + py * wp + px);
+            sub_vu.push((px_v % p, px_u % p));
+            query_views.push(q.source_view);
+            query_uv.push([q.u, q.v]);
+            source_pixel_uv.push([px_u as f32, px_v as f32]);
+        }
+
+        // Deduplicate unique (source_view, patch_y, patch_x) keys in ascending order.
+        let mut key_to_slot: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut unique_keys_i32: Vec<i32> = Vec::new();
+        let mut slot_src_views_i32: Vec<i32> = Vec::new();
+        for &key in &patch_keys {
+            key_to_slot.entry(key).or_insert(0);
+        }
+        for (slot_idx, (&key, slot_val)) in key_to_slot.iter_mut().enumerate() {
+            *slot_val = slot_idx;
+            unique_keys_i32.push(key as i32);
+            slot_src_views_i32.push((key / num_patches) as i32);
+        }
+        let inverse_slots: Vec<usize> = patch_keys.iter().map(|k| key_to_slot[k]).collect();
+        let num_unique = unique_keys_i32.len();
+
+        let effective_scale = self.resolve_scale(memory, geometry, options)?;
+        let frame_tokens = self.resolve_frame_tokens(memory)?;
+        let (vct_k_ref, vct_v_ref) = geometry.sync_and_borrow_vct_kv(memory)?;
+        let vct_k = vct_k_ref.clone();
+        let vct_v = vct_v_ref.clone();
+
+        let q_all = memory
+            .query_features_nhwc
+            .as_ref()
+            .ok_or_else(|| Error::Input("SceneMemory is empty".into()))?;
+        let flat_q = self
+            .stream
+            .reshape(q_all, &[(memory.num_views * num_patches) as i32, c])
+            .map_err(map_mlx)?;
+        let unique_idx_arr = mlx::Array::from_i32(&unique_keys_i32, &[num_unique as i32]);
+        let gathered_u = self.stream.take(&flat_q, &unique_idx_arr, 0).map_err(map_mlx)?;
+        let unique_patches = self
+            .stream
+            .reshape(&gathered_u, &[1, num_unique as i32, c])
+            .map_err(map_mlx)?;
+
+        let single_source_view = if all_same_src { first_src } else { None };
+        let single_src_arr = [single_source_view.unwrap_or(0) as i32];
+        let cond_cols: i32 = if single_source_view.is_some() {
+            1
+        } else {
+            num_unique as i32
+        };
+        let src_spec: (&[i32], [i32; 2]) = if single_source_view.is_some() {
+            (&single_src_arr, [1, 1])
+        } else {
+            (&slot_src_views_i32, [1, num_unique as i32])
+        };
+
+        let step = (MAX_TRACK_DECODE_TOKENS_PER_CHUNK / num_unique.max(1)).max(1);
+        let mut raw_sparse = Vec::with_capacity(target_views.len() * queries.len() * ch);
+
+        for chunk in target_views.chunks(step) {
+            let t_cnt = chunk.len() as i32;
+            let tgt_ids: Vec<i32> = chunk.iter().map(|&v| v as i32).collect();
+            let cam_single: [i32; 1];
+            let cam_spec: (&[i32], [i32; 2]) = match options.camera_view {
+                TrackCameraFrame::Source => src_spec,
+                TrackCameraFrame::Target => (&tgt_ids, [t_cnt, 1]),
+                TrackCameraFrame::View(cv) => {
+                    cam_single = [cv as i32];
+                    (&cam_single, [1, 1])
+                }
+            };
+            let cond_raw = self.compute_conditioning(
+                &frame_tokens,
+                t_cnt,
+                cond_cols,
+                src_spec,
+                (&tgt_ids, [t_cnt, 1]),
+                cam_spec,
+            )?;
+            let cond = if cond_cols == num_unique as i32 {
+                cond_raw
+            } else {
+                self.stream
+                    .broadcast_to(&cond_raw, &[t_cnt, num_unique as i32, c])
+                    .map_err(map_mlx)?
+            };
+            let src_b = self
+                .stream
+                .broadcast_to(&unique_patches, &[t_cnt, num_unique as i32, c])
+                .map_err(map_mlx)?;
+            let blocks = self.forward_blocks(&src_b, &cond, &vct_k, &vct_v)?;
+            let host = self.stream.to_f32(&blocks).map_err(map_mlx)?;
+            // host layout: [t_cnt, num_unique, p, p, ch]
+            let stride_p = ch;
+            let stride_y = p * stride_p;
+            let stride_slot = p * stride_y;
+            let stride_t = num_unique * stride_slot;
+            for t_local in 0..chunk.len() {
+                let t_base = t_local * stride_t;
+                for (q_idx, &slot) in inverse_slots.iter().enumerate() {
+                    let (sv, su) = sub_vu[q_idx];
+                    let off = t_base + slot * stride_slot + sv * stride_y + su * stride_p;
+                    raw_sparse.extend_from_slice(&host[off..off + ch]);
+                }
+            }
+        }
+
+        let unpacked = unpack_track_channels(
+            &raw_sparse,
+            target_views.len(),
+            &source_pixel_uv,
+            width,
+            height,
+            &self.track_config,
+            effective_scale,
+        )?;
+
+        Ok(TrackPrediction {
+            num_target_views: target_views.len(),
+            height,
+            width,
+            num_queries: Some(queries.len()),
+            points: unpacked.points,
+            visibility: unpacked.visibility,
+            confidence: unpacked.confidence,
+            uv: unpacked.uv,
+            displacement: unpacked.displacement,
+            target_views,
+            camera_view: options.camera_view,
+            source_view: single_source_view,
+            query_views: Some(query_views),
+            query_uv: Some(query_uv),
+            scale: effective_scale,
+            metric: options.metric,
+        })
+    }
 }
 
 /// Convenience loader reading `model.safetensors` once to construct both `MemorMlx` and
@@ -2792,6 +3525,50 @@ pub fn synthetic_tensors(cfg: &MemorConfig, seed: u64) -> BTreeMap<String, mlx::
     let dims = [1024i32, 256, 128, 64, 32];
     b.put_conv_stack("pointmap_decoder.head.neck", [c + 2, 2, 2, 2, 2], [0, 2, 2, 2, 0], None);
     b.put_conv_stack("pointmap_decoder.head.sub_heads.points", dims, [0, 1, 1, 1, 0], Some(3));
+
+    b.map
+}
+
+/// Build deterministic synthetic weights for `TrackingDecoderMlx` matching `tracking/model.safetensors`.
+pub fn synthetic_tracking_tensors(
+    cfg: &MemorConfig,
+    track_cfg: &TrackHeadConfig,
+    seed: u64,
+) -> BTreeMap<String, mlx::Array> {
+    let mut b = SynthBuilder::new(seed);
+    let c = cfg.embed_dim as i32;
+    let p = cfg.patch_size as i32;
+    let depth = track_cfg.resolved_depth(cfg);
+    for i in 0..depth {
+        b.put_vct_block(&format!("track_decoder.blocks.{i}"), cfg, false);
+    }
+    b.put_const("track_decoder.norm.weight", &[c], 1.0);
+    b.put_const("track_decoder.norm.bias", &[c], 0.0);
+    let out_rows = (track_cfg.head_channels as i32) * p * p;
+    b.put("track_decoder.head.weight", &[out_rows, c], 0.04);
+    b.put("track_decoder.head.bias", &[out_rows], 0.01);
+
+    let roles = track_cfg.conditioning_frames.roles();
+    match track_cfg.conditioning_combine {
+        TrackConditioningCombine::ConcatMlp => {
+            b.put_const("track_decoder.conditioning_norm.weight", &[c], 1.0);
+            b.put_const("track_decoder.conditioning_norm.bias", &[c], 0.0);
+            b.put(
+                "track_decoder.conditioning_mlp.0.weight",
+                &[c, (roles.len() as i32) * c],
+                0.04,
+            );
+            b.put("track_decoder.conditioning_mlp.0.bias", &[c], 0.01);
+            b.put("track_decoder.conditioning_mlp.2.weight", &[c, c], 0.04);
+            b.put("track_decoder.conditioning_mlp.2.bias", &[c], 0.01);
+        }
+        TrackConditioningCombine::LinearSum => {
+            for &role in roles {
+                b.put(format!("track_decoder.{role}_time_projection.weight"), &[c, c], 0.04);
+                b.put(format!("track_decoder.{role}_time_projection.bias"), &[c], 0.01);
+            }
+        }
+    }
 
     b.map
 }

@@ -1,4 +1,4 @@
-# Memor on Apple silicon (Stage 1: SceneMemory + GeometryDecoder)
+# Memor on Apple silicon (Stages 1–2: SceneMemory, GeometryDecoder, TrackingDecoder)
 
 > **Noncommercial research only.** This crate (`crates/barz-memor`), the
 > `facebook/memor` checkpoint, and **any outputs or results produced by running
@@ -7,7 +7,7 @@
 > `barz-memor` is opt-in and must stay out of all application and permissive
 > (`MIT OR BSD-3-Clause`) crate dependency graphs.
 
-## Scope (Stage 1)
+## Scope (Stages 1–2)
 
 - `SceneMemory` builder (`DINOv3Encoder` 20-layer ViT-7B/16 + `SparseAAT`
   16-layer alternating local/global consolidator) with:
@@ -20,7 +20,11 @@
 - `GeometryDecoder` (`VCTKVExporter` + `PoseDecoder`, `ScaleDecoder`, and
   `PointmapDecoder` supporting both bundled `dpt`/`mogev2_conv` and `linear`
   heads) on macOS MLX (`BFloat16` default, plus `Float32`).
-- `TrackingDecoder` and `GroundingDecoder` are deferred to later stages.
+- `TrackingDecoder` (sparse `(T, K, ...)` and dense `(T, H, W, ...)` 4D point
+  tracking sharing `GeometryDecoder`'s projected VCT KV bank, with `source`,
+  `target`, or explicit-view camera frames, 3D points, visibility, confidence,
+  pixel-space UV, and radial-log-inverted 3D displacement).
+- `GroundingDecoder` is deferred to Stage 3.
 
 ## Local Weights & Usage
 
@@ -33,18 +37,20 @@ loads `config.json` and `model.safetensors` directly from your local
 Run from the Barz repository root in the development shell:
 
 ```sh
-# 1. Generate local exact_eager reference tensors (2 and 4 views, offline + online):
+# 1. Generate local exact_eager reference tensors (2 and 4 views, offline + online; add --with-tracking for Stage 2):
 PY=$(nix build --no-link --print-out-paths .#litert-torch)/bin/python3
 "$PY" crates/barz-memor/tools/memor_reference.py \
   --memor-src "$MEMOR_SRC" \
   --model-dir "$MEMOR_HF_DIR" \
   --out-dir "$MEMOR_REF_DIR" \
+  --with-tracking \
   --dtype bf16
 
 # 2. Check finiteness and report numerical differences in Rust/MLX:
 cargo run --release -p barz-memor --features mlx --example memor_check -- \
   --model-dir "$MEMOR_HF_DIR" \
   --verify "$MEMOR_REF_DIR/reference_bf16_128x128.safetensors" \
+  --with-tracking \
   --dtype bf16
 ```
 
