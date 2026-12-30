@@ -3690,6 +3690,70 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   <whisper-large-v3-turbo> --ref-dir <ref> --dtype f32|f16|bf16 --device gpu --warmup` (with
   `--no-tf32 --check-f32-limits` for `f32`).
 
+## Human body rig
+
+- **2026-12-29 — Check the CRC of each rig array on load.** A flipped bit in a
+  coefficient can leave a valid float and silently change the pose. Use `crc32fast`,
+  already in the workspace lock, to check the stored payloads once outside the frame loop.
+
+- **2026-12-29 — Pure-Rust Apache-2.0 MHR evaluator in a standalone `barz-body` crate
+  (Stage 1), verified on LOD 3 against `facebookresearch/MHR` `v1.2.2`.** Implemented in
+  `crates/barz-body` with a Rust reader for official uncompressed `rig.npz` and
+  `lod<N>.npz` archives so body-rig changes stay
+  independent of `barz-mlx` and `barz-gen` GPU tests. SAM 3D Body weights (SAM License) and
+  TorchScript (`assets/mhr_model.pt`) are kept completely out of Stage 1; any Stage 2
+  image-to-MHR estimator waits for a separate provenance review of documented interfaces and
+  checkpoint conversion.
+  - **Provenance (checked separately):**
+    - Reference code: `facebookresearch/MHR` release `v1.2.2`
+      (`https://github.com/facebookresearch/MHR/archive/refs/tags/v1.2.2.tar.gz`,
+      Apache-2.0, SHA-256 `d56ffb7d302fb0924fe3f357a1c0d5ac9a218c83024d7256ee88b3be2836f53a`),
+      pure-PyTorch `mhr._model.MHR.from_files` (no PyMomentum or TorchScript), invoked by
+      `nix/testdata/mhr_reference.py` to produce local comparison arrays.
+    - Official per-LOD rig assets (local only, never in Git, Nix, or `provable.builds`):
+      Apache-2.0 (`LICENSE.txt` inside every asset zip, SHA-256
+      `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30`, and Meta
+      confirmation at `https://github.com/facebookresearch/MHR/issues/62`):
+      - `mhr-assets-v1.json`: SHA-256
+        `b937a5e5b5b0ba3775fd82b844b06fe317bdd9e8238a29b6cab05bd35cdfa22a`
+      - `mhr-assets-v1-common.zip`: SHA-256
+        `e8fa874ccdaa12a87ee830d5aac84581c68bde6dceb919836d75c39671c05724` (contains `rig.npz`,
+        SHA-256 `58edb549bda280c0f42a991b5d7f623cf5193c95afc524b252bf0c546de276b7`)
+      - `mhr-assets-v1-lod3.zip`: SHA-256
+        `69c5af01a245d4a9399a83b287f1fd66b6253c070607474d331023543865233c` (contains
+        `lod3.npz`, SHA-256
+        `9a30b3d9039cc23d19af6b87ba641430e7ed9c5fa437bdd7034e0305c6a82974`)
+  - **LOD 3 parity against official PyTorch `MHR.from_files` (`4,899` vertices, `9,794`
+    faces, `127` joints, `204` model parameters, `45` identity + `72` facial expression
+    blendshapes, `3,000` pose corrective components; seeded deterministic non-neutral
+    inputs, exact triangle face match `9,794 / 9,794`):**
+
+    | case | `v_max_abs` (cm) | `v_rel_rms` | `jt_max` (cm) | `jq_max` | `js_max` |
+    | --- | ---: | ---: | ---: | ---: | ---: |
+    | `neutral_corr` | `5.34e-5` | `6.16e-8` | `5.68e-14` | `2.22e-16` | `0.00e0` |
+    | `neutral_nocorr` | `5.34e-5` | `6.16e-8` | `5.68e-14` | `2.22e-16` | `0.00e0` |
+    | `body_pose` | `1.22e-4` | `9.63e-8` | `1.53e-5` | `5.96e-8` | `0.00e0` |
+    | `hand_and_scale` | `4.58e-5` | `1.11e-7` | `1.91e-6` | `5.96e-8` | `0.00e0` |
+    | `identity_and_face` | `1.07e-4` | `1.58e-7` | `5.68e-14` | `2.22e-16` | `0.00e0` |
+    | `full_non_neutral_corr` | `1.37e-4` | `1.18e-7` | `3.05e-5` | `6.71e-8` | `0.00e0` |
+    | `full_non_neutral_nocorr` | `1.22e-4` | `1.02e-7` | `3.05e-5` | `6.71e-8` | `0.00e0` |
+
+    Pose correctives shifted vertices by up to `4.9891 cm` (`full_non_neutral_corr` vs
+    `full_non_neutral_nocorr`) while staying within `1.37e-4 cm` of PyTorch.
+  - **Single-thread CPU latency on M5 Max (LOD 3, `20` warmup / `200` timed iterations,
+    load time `58.5 ms`):**
+    - `MhrModel::evaluate` (`apply_correctives = true`): **`2.161 ms` median / `2.540 ms` p95**
+    - `MhrModel::evaluate` (`apply_correctives = false`): **`0.198 ms` median / `0.231 ms` p95**
+    - `PosedMesh::compute_vertex_normals`: **`0.027 ms` median / `0.034 ms` p95**
+  - These timings cover rig evaluation alone. End-to-end latency also depends on the
+    image encoder, body decoder, camera and pose heads, and any hand refinement crops.
+
+  Measured at `914c627` on the M5 Max Mac:
+  `python3 nix/testdata/mhr_reference.py --mhr-src <MHR-1.2.2> --assets <mhr-assets> --lod 3
+  --out <ref_lod3.npz>`, then
+  `cargo run --release -p barz-body --example mhr_check -- --assets <mhr-assets> --ref
+  <ref_lod3.npz> --lod 3 --warmup 20 --iters 200`.
+
 ## Model and fixture provenance
 
 - **2026-12-27 — Check each new reference before adopting it.** Two sizes in a

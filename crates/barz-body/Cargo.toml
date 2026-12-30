@@ -1,0 +1,12 @@
+[package]
+name = "barz-body"
+description = "Pure-Rust Momentum Human Rig (MHR) parametric 3D human body evaluator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crc32fast = "1"
+
+[lints]
+workspace = true
