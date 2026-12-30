@@ -1,0 +1,45 @@
+NOTICE — barz-memor
+
+This crate (`crates/barz-memor`) implements native Rust / MLX inference for
+Stage 1 of Memor (SceneMemory encoder + consolidator and GeometryDecoder: pose,
+scale, and DPT/linear pointmap heads) and is separately licensed for
+**noncommercial research only** under Meta's FAIR Noncommercial Research
+License v1 (dated May 29, 2024) and the FAIR Acceptable Use Policy, reproduced
+in full in `LICENSE` in this directory.
+
+Copyright (c) Meta Platforms, Inc. and affiliates and Carnegie Mellon University.
+All rights reserved (upstream Memor research architecture, reference source, and
+model weights).
+
+Noncommercial research restrictions (including outputs and results):
+- Use of this crate, the upstream Memor software, the `facebook/memor` weights,
+  and any **outputs or results** produced by them is restricted strictly to
+  noncommercial research in accordance with the FAIR Noncommercial Research
+  License v1 and FAIR Acceptable Use Policy in `LICENSE`.
+- This crate is intentionally kept out of all `barz` application dependency
+  graphs (`apps/`) and out of all permissive (`MIT OR BSD-3-Clause`) crates in
+  the workspace.
+
+Separate provenance & verified hashes:
+- Reference source: `facebookresearch/memor`, immutable commit
+  `035ac7397d6cd176cde1a9ffd467f276973e620d`, `LICENSE` SHA-256
+  `a079f6ea2a67840ce141d9abba0a4b83484da830d3a646162d56c4477fe53256`
+  (FAIR Noncommercial Research License v1 + FAIR Acceptable Use Policy).
+- Model weights: `facebook/memor` Hugging Face repository, pinned revision
+  `e931210ded4f88c8f167cb1b530d824f4c61ad8b`:
+  - `LICENSE` SHA-256
+    `a079f6ea2a67840ce141d9abba0a4b83484da830d3a646162d56c4477fe53256`
+    (byte-identical to pinned source `LICENSE`).
+  - `SHA256SUMS` SHA-256
+    `fcbd5f75f9c59b2ab96c1822dd96efe0bfa4e66f74d025d18c926abfa8629b1e`.
+  - `config.json` SHA-256
+    `d4789d5d4493d0a2e3ec36860b35851eee1aca7f31382a6801307200819a8b96`
+    (verified against `SHA256SUMS`).
+  - `model.safetensors` SHA-256
+    `0c3fbe218172980f4334abe66d70f62418779fbee0a420760e8ba7ed38b727e4`
+    (verified against `SHA256SUMS`, 33.02 GB / Stage 1 backbone + GeometryDecoder).
+- Model weights, local reference outputs, and fixtures are NOT included in this
+  repository, NOT packaged in Nix, and NOT pushed to any shared binary cache.
+  Callers supply their own authorized local download of `facebook/memor`.
+- The rest of the `barz` workspace (except other explicitly excluded crates
+  listed in the root `LICENSE`) remains under `MIT OR BSD-3-Clause`.

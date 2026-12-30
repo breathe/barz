@@ -1,0 +1,29 @@
+[package]
+name = "barz-memor"
+description = "Opt-in Memor 3D scene memory and geometry decoder (Stage 1) on macOS MLX, separately licensed for noncommercial research only under Meta's FAIR Noncommercial Research License v1 and FAIR Acceptable Use Policy"
+version.workspace = true
+edition.workspace = true
+# Separately licensed under the FAIR Noncommercial Research License v1 + FAIR Acceptable
+# Use Policy (see LICENSE and NOTICE in this crate). Noncommercial research only, including
+# outputs and results; kept strictly out of application and permissive crate dependency graphs.
+license-file = "LICENSE"
+
+[features]
+# No runtime by default: pure-Rust configuration validation, ImageNet preprocessing,
+# 2D axial RoPE math, uniform query subsampling, MoGe v2 UV grids, and OpenCV SE(3) /
+# quaternion / pointmap math compile on every platform.
+mlx = ["dep:barz-mlx"]
+
+[dependencies]
+barz-mlx = { workspace = true, optional = true }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+barz-memor = { path = ".", features = ["mlx"] }
+
+[[example]]
+name = "memor_check"
+required-features = ["mlx"]
+
+[lints]
+workspace = true

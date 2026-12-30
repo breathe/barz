@@ -4022,6 +4022,96 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   `cargo run --release -p barz-dinotxt --features mlx --example dinotxt_check -- --model-dir <converted> --verify <ref> --dtype bf16`, and
   `cargo run --release -p barz-dinotxt --features mlx --example dinotxt_check -- --model-dir <converted> --dtype bf16 --bench 20` (and `--dtype f32 --bench 10`).
 
+- **2026-12-30 — Opt-in Memor Stage 1 (`SceneMemory` + `GeometryDecoder`) in
+  `crates/barz-memor` (FAIR Noncommercial Research License v1 + FAIR AUP) on macOS MLX.**
+  - **User exception, noncommercial research scope & strict isolation:** At the user's
+    explicit confirmation for noncommercial research, `crates/barz-memor` is structured as
+    a standalone opt-in workspace crate excluded from the root dual license in `LICENSE`,
+    carrying the full FAIR Noncommercial Research License v1 and FAIR Acceptable Use Policy
+    in `crates/barz-memor/LICENSE`, `NOTICE`, and `README.md` (explicitly documenting
+    restrictions on **outputs and results** as well as local inventory and removal steps).
+    `barz-memor` is kept strictly out of all application (`apps/`) and permissive
+    (`MIT OR BSD-3-Clause`) crate dependency graphs (`cargo tree -i barz-memor` shows zero
+    reverse dependents), adds zero `barz-litert` dependencies, requires zero edits to
+    `barz-mlx` or `barz-mlx-sys`, and isolates its reference script under
+    `crates/barz-memor/tools/memor_reference.py`. All weights, reference outputs, and
+    fixtures remain strictly local outside Git, Nix, and `provable.builds`.
+  - **Separate provenance & verified hashes (no credentials or signed URLs stored):**
+    - Reference source: `facebookresearch/memor`, immutable commit
+      `035ac7397d6cd176cde1a9ffd467f276973e620d`, `LICENSE` SHA-256
+      `a079f6ea2a67840ce141d9abba0a4b83484da830d3a646162d56c4477fe53256` (FAIR Noncommercial
+      Research License v1 + FAIR Acceptable Use Policy).
+    - Model weights: `facebook/memor` Hugging Face repository, pinned revision
+      `e931210ded4f88c8f167cb1b530d824f4c61ad8b`:
+      - `LICENSE` SHA-256 `a079f6ea2a67840ce141d9abba0a4b83484da830d3a646162d56c4477fe53256`
+        (byte-identical to pinned source).
+      - `SHA256SUMS` SHA-256
+        `fcbd5f75f9c59b2ab96c1822dd96efe0bfa4e66f74d025d18c926abfa8629b1e`.
+      - `config.json` SHA-256
+        `d4789d5d4493d0a2e3ec36860b35851eee1aca7f31382a6801307200819a8b96` (matches
+        `SHA256SUMS`).
+      - `model.safetensors` (`33,017,714,952` bytes, `821` FP32 tensors covering Stage 1
+        backbone + `GeometryDecoder` with both bundled `mogev2_conv`/DPT and `linear`
+        pointmap heads): SHA-256
+        `0c3fbe218172980f4334abe66d70f62418779fbee0a420760e8ba7ed38b727e4` (matches
+        `SHA256SUMS`). Loaded directly with no weight conversion step.
+  - **Stage 1 scope & semantics:**
+    - Supports strictly `< 32` cumulative views (`MAX_DENSE_VIEWS = 31`, matching upstream
+      `sparse_dense_below_views = 32` exact dense attention routing). Any `build_memory` or
+      `extend` call that would reach `>= 32` cumulative views (or pass empty or
+      mismatched-resolution inputs) is rejected **before any encoding or state mutation**
+      (verified synthetically at the 31/32 boundary alongside explicit `reset()` in
+      `crates/barz-memor/tests/memor.rs`).
+    - **Offline vs online semantics:** `build_memory` runs single-pass bidirectional
+      consolidation across all input views without eagerly running `PackedKVExporter`;
+      `extend` lazily promotes the 8-site `PackedKVExporter` KV cache from retained initial
+      FP32 embeddings and consolidates incoming views causally over `[historical; current]`,
+      leaving committed prefix embeddings invariant while intentionally differing from
+      full-sequence bidirectional offline consolidation.
+    - `TrackingDecoder` and `GroundingDecoder` remain deferred to later stages;
+      `NavigationDecoder` is skipped.
+  - **Real-checkpoint parity vs upstream `facebookresearch/memor` `exact_eager` (PyTorch
+    2.15.0 CPU, 2 and 4 views, offline bidirectional and online `build(2) + extend(2)`,
+    both DPT/`mogev2_conv` and `linear` pointmap heads; 100% finite outputs and
+    `100%` valid positive-depth pixels on every run):**
+    - **`BFloat16` (`128×128`, 2 and 4 views, recommended default):**
+      - Loaded in `2.03 s` (`active = 19,444.6 MiB`, `peak = 20,297.1 MiB` with both DPT
+        and linear decoders resident simultaneously for dual-head verification).
+      - Encoder (2 views): `patches cos = 0.99998937` (`mean_abs = 1.12e-2`),
+        `cls cos = 0.99999828` (`mean_abs = 5.26e-3`).
+      - 2-view offline: `embeddings cos = 0.99798350`, `scale max_abs = 7.00e-4` (ref
+        `0.1597`), `c2w max_abs = 2.93e-4` (`cos = 0.99999999`), `dpt local/world cos =
+        0.99996913 / 0.99996934` (`mean_abs = 1.12e-2`), `linear local/world cos =
+        0.99996773 / 0.99996795`.
+      - 4-view online (`build(2) + extend(2)`): `embeddings cos = 0.99858210`, `scale
+        max_abs = 2.24e-3` (ref `0.1943`), `c2w max_abs = 2.21e-3` (`cos = 0.99999931`),
+        `dpt local/world cos = 0.99999594 / 0.99999551` (`mean_abs = 3.30e-3`), `linear
+        local/world cos = 0.99999531 / 0.99999485`.
+      - 4-view offline: `embeddings cos = 0.99856848`, `scale max_abs = 1.05e-3` (ref
+        `0.1521`), `c2w max_abs = 2.57e-3` (`cos = 0.99999897`), `dpt local/world cos =
+        0.99992265 / 0.99992042` (`mean_abs = 9.37e-3`), `linear local/world cos =
+        0.99991986 / 0.99991767`.
+      - Warm 2-view M5 Max GPU median (`n = 3`, `128×128`, `bf16`): `build_memory = 117.9
+        ms`, `decode_dpt = 32.5 ms`, `decode_lin = 18.3 ms` (cold `v2_build = 135.3 ms`,
+        `v2_dpt = 1,032.2 ms`, `v4_extend(+2) = 225.2 ms`, `v4_off_build = 197.0 ms`,
+        `v4_off_dpt = 38.6 ms`).
+    - **`Float32` (`MLX_ENABLE_TF32=0`, `64×64`, 2 and 4 views, arithmetic parity check):**
+      Every tensor across encoder, 2-view offline, 4-view online, and 4-view offline matched
+      to **`cos = 1.00000000`**: `v2_enc_patches max_abs = 2.75e-4`, `v2_off_embeddings
+      1.19e-3` (`mean_abs = 2.33e-5`), `v2_off_scale 4.62e-7`, `v2_off_c2w 3.58e-7`,
+      `v2_off_dpt 7.75e-6`, `v2_off_lin 1.17e-5`; `v4_on_embeddings 1.43e-3`, `v4_on_scale
+      1.79e-7`, `v4_on_c2w 7.75e-7`, `v4_on_dpt 5.84e-6`, `v4_on_lin 9.78e-6`;
+      `v4_off_embeddings 2.29e-3`, `v4_off_scale 4.47e-7`, `v4_off_c2w 5.02e-7`,
+      `v4_off_dpt 6.56e-6`, `v4_off_lin 1.08e-5` (`active = 38,819.7 MiB`, `peak = 39,033.3
+      MiB`), confirming the small `bf16` delta is strictly BF16 rounding across 36 deep
+      ViT-7B/AAT layers rather than any implementation discrepancy.
+
+  Measured on `implement/barz-memor` (branched from `3661b9f`) on the M5 Max Mac:
+  `PY=$(nix build --no-link --print-out-paths .#litert-torch)/bin/python3`,
+  `"$PY" crates/barz-memor/tools/memor_reference.py --memor-src <memor-src> --model-dir <hf-dir> --out-dir <ref-dir> --dtype bf16 --device cpu --height 128 --width 128`,
+  `cargo run --release -p barz-memor --features mlx --example memor_check -- --model-dir <hf-dir> --verify <ref-dir>/reference_bf16_128x128.safetensors --dtype bf16 --bench 3`
+  (and `--dtype f32 --height 64 --width 64` with `MLX_ENABLE_TF32=0`).
+
 ## Model and fixture provenance
 
 - **2026-12-27 — Check each new reference before adopting it.** Two sizes in a

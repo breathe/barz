@@ -141,6 +141,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "barz-memor"
+version = "0.0.1"
+dependencies = [
+ "barz-memor",
+ "barz-mlx",
+ "serde_json",
+]
+
+[[package]]
 name = "barz-mirror"
 version = "0.0.1"
 dependencies = [

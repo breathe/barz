@@ -1,7 +1,8 @@
 The following dual license excludes crates/barz-sam3d-body (covered by the SAM
-License in crates/barz-sam3d-body/LICENSE) and crates/barz-dinotxt (covered by
-the DINOv3 License in crates/barz-dinotxt/LICENSE). See each crate's NOTICE for
-details.
+License in crates/barz-sam3d-body/LICENSE), crates/barz-dinotxt (covered by
+the DINOv3 License in crates/barz-dinotxt/LICENSE), and crates/barz-memor
+(covered by the FAIR Noncommercial Research License v1 and FAIR Acceptable Use
+Policy in crates/barz-memor/LICENSE). See each crate's NOTICE for details.
 
 barz is dual-licensed under either of:
 

@@ -33,6 +33,9 @@ barz-sam3d-body opt-in SAM 3D Body (3DB) estimator on macOS MLX (separately lice
                 under Meta's SAM License), driving barz-body with local user weights
 barz-dinotxt    opt-in DINOv3 dino.txt vision-language alignment on macOS MLX (separately
                 licensed under Meta's DINOv3 License), with decoupled frame/prompt caching
+barz-memor      opt-in Memor SceneMemory + GeometryDecoder on macOS MLX (separately
+                licensed for noncommercial research only under FAIR Noncommercial Research
+                License v1 + FAIR AUP; excluded from apps and permissive crates)
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
 apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
@@ -1119,6 +1122,61 @@ to Git, packaged in Nix, or pushed to `provable.builds`. `examples/dinotxt_check
 verifies tokenization, backbone, head, text tower, `logit_scale`, global logits, and patch
 cosine parity against `crates/barz-dinotxt/tools/dinotxt_reference.py` and runs
 synchronized cold/warm GPU benchmarks and storage estimates.
+
+### Memor 3D scene memory and geometry (`barz-memor`, Stage 1)
+
+`barz-memor` is a standalone, opt-in workspace crate separately licensed for noncommercial
+research only under Meta's FAIR Noncommercial Research License v1 and FAIR Acceptable Use
+Policy (`crates/barz-memor/LICENSE` and `NOTICE`), kept strictly out of all application and
+permissive crate dependency graphs, with zero `barz-litert` dependency and zero edits to
+`barz-mlx` or `barz-mlx-sys`. Without features it provides pure-Rust configuration
+validation (`MemorConfig`), ImageNet RGB8 preprocessing (`preprocess_rgb8`), 2D axial RoPE
+tables (`rope_tables_2d`, both special-first and patch-first), uniform bin-center query
+subsampling (`uniform_grid_indices`), MoGe v2 normalized UV plane grids
+(`normalized_view_plane_uv`), and OpenCV camera SE(3) / FP64-normalized XYZW quaternion /
+pointmap coordinate math (`pose_7d_to_matrix`, `closed_form_pose_inverse`,
+`rotation_matrix_to_quaternion`, `transform_points`).
+
+With `--features mlx` on macOS, `MemorMlx` + `GeometryDecoderMlx` load user-supplied local
+`facebook/memor` safetensors (`config.json` + `model.safetensors`, no weight conversion
+required) in `BFloat16` (default, matching upstream `torch.bfloat16`) or `Float32`:
+
+1. **Image encoder (`DINOv3Encoder`):** 20-layer DINOv3 ViT-7B/16 (`embed_dim = 4096`, `32`
+   heads, `SwiGLU 8192`, `4` storage tokens, special-first 2D axial RoPE, LayerScale, FP32
+   residual stream, no final LayerNorm), returning spatial patch features and CLS tokens.
+2. **Consolidator (`SparseAAT`) and `SceneMemoryMlx`:** 16 alternating local (even) /
+   global (odd) layers over patch-first `[H_p*W_p patches, 1 cls]` tokens with FP32
+   residual stream and patch-first 2D axial RoPE. Stage 1 runs exact dense attention for
+   strictly `< 32` cumulative views (`MAX_DENSE_VIEWS = 31`), refusing cumulative `>= 32`
+   views (and empty or mismatched-resolution inputs) before mutating state:
+   - **Offline (`build_memory`):** single-pass bidirectional consolidation across all views;
+     retains raw FP32 AAT embeddings and archived encoder patch features without eagerly
+     running the causal exporter.
+   - **Online (`extend`):** lazily exports the 8 global-layer KV sites from the retained
+     initial FP32 embeddings via `PackedKVExporter` (per-site LayerNorm + patch-first 2D
+     RoPE on `K`), consolidates incoming views as one causal group attending to
+     `[historical; current]` KV, and appends new embeddings and KV.
+   - **`reset()`:** clears all stored views, embeddings, causal KV sites, and cached
+     decoder projections.
+3. **Geometry decoder (`GeometryDecoderMlx`):** owns `VCTKVExporter` (`norm_y`, `projk`,
+   `projv`, FP32 `ZeroCenteredHeadwiseRMSNorm` with `1 + weight` gain) lazily synced across
+   `extend()` calls, driving three 4-layer VCT decoders (cross-attention first with FP32
+   residual stream and QK-norm):
+   - **`ScaleDecoder`:** learnable scale token + 4 CA-only VCT blocks + FP32 `ScaleMLPHead`
+     (`proj` without ReLU -> 2× `Linear + ReLU` -> `output_proj` -> `exp().max(0)`).
+   - **`PoseDecoder`:** 4× uniform bin-center patch subsampling + 4 CA-then-SA VCT blocks +
+     FP32 `CameraHead` with FP64 unit quaternion normalization, optional metric scaling, and
+     optional view-0 anchoring (`relative_to_first_view`).
+   - **`PointmapDecoder`:** 4 CA-only VCT blocks + FP32 head selecting either the bundled
+     `mogev2_conv` DPT pyramid (`ConvStack` neck + `sub_heads.points`, replicate padding,
+     `conv_transpose2d` + bilinear 2× upsampling) or the bundled `linear` pixel-shuffle head,
+     producing camera-frame `local_points`, world-frame `points`, and a finite positive-depth
+     validity `mask`.
+
+All weights, reference outputs, and fixtures stay strictly local and are never committed to
+Git, packaged in Nix, or pushed to `provable.builds`. `crates/barz-memor/tools/memor_reference.py`
+and `examples/memor_check.rs` verify finite outputs and offline/online parity at 2 and 4
+views against upstream `facebookresearch/memor` `exact_eager`.
 
 ## How applications use barz
 

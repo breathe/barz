@@ -1,0 +1,315 @@
+//! Local real-checkpoint verifier and synchronized GPU benchmark for `barz-memor` Stage 1.
+//!
+//! Compares Rust/MLX `SceneMemory` + `GeometryDecoder` (DPT and Linear heads, offline and
+//! online causal extension at 2 and 4 views) against `tools/memor_reference.py` (`exact_eager`),
+//! checking strict finiteness on every output element.
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("memor_check requires macOS MLX");
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use barz_memor::mlx::{Dtype, GeometryDecoderMlx, load_stage1};
+    use barz_memor::{DecodeOptions, GeometryPrediction, PointmapHeadKind};
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    struct Stats {
+        max_abs: f32,
+        mean_abs: f32,
+        cos: f64,
+    }
+
+    fn compare(label: &str, got: &[f32], want: &[f32]) -> Result<Stats, String> {
+        if got.len() != want.len() {
+            return Err(format!(
+                "{label}: length mismatch got {} vs want {}",
+                got.len(),
+                want.len()
+            ));
+        }
+        let mut max_abs = 0.0f32;
+        let mut sum_abs = 0.0f64;
+        let mut dot = 0.0f64;
+        let mut ng = 0.0f64;
+        let mut nw = 0.0f64;
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            if !g.is_finite() || !w.is_finite() {
+                return Err(format!("{label}: non-finite value at index {i} (got={g}, want={w})"));
+            }
+            let d = (g - w).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            sum_abs += d as f64;
+            let gf = g as f64;
+            let wf = w as f64;
+            dot += gf * wf;
+            ng += gf * gf;
+            nw += wf * wf;
+        }
+        let cos = if ng > 0.0 && nw > 0.0 {
+            dot / (ng.sqrt() * nw.sqrt())
+        } else {
+            1.0
+        };
+        let stats = Stats {
+            max_abs,
+            mean_abs: (sum_abs / (got.len().max(1) as f64)) as f32,
+            cos,
+        };
+        println!(
+            "  {label:<24} max_abs={:.6e}  mean_abs={:.6e}  cos={:.8}",
+            stats.max_abs, stats.mean_abs, stats.cos
+        );
+        Ok(stats)
+    }
+
+    fn flatten_c2w(mats: &[[[f32; 4]; 4]]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(mats.len() * 16);
+        for m in mats {
+            for row in m {
+                out.extend_from_slice(row);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_geom_pair(
+        prefix: &str,
+        dpt: &GeometryPrediction,
+        lin: &GeometryPrediction,
+        ref_scale: &[f32],
+        ref_c2w: &[f32],
+        ref_dpt_local: &[f32],
+        ref_dpt_world: &[f32],
+        ref_lin_local: &[f32],
+        ref_lin_world: &[f32],
+    ) -> Result<(), String> {
+        let got_scale = [dpt.scale.ok_or("missing scale")?];
+        compare(&format!("{prefix}_scale"), &got_scale, ref_scale)?;
+        compare(&format!("{prefix}_c2w"), &flatten_c2w(&dpt.camera_to_world), ref_c2w)?;
+        compare(&format!("{prefix}_dpt_local"), &dpt.local_points, ref_dpt_local)?;
+        compare(&format!("{prefix}_dpt_world"), &dpt.points, ref_dpt_world)?;
+        compare(&format!("{prefix}_lin_local"), &lin.local_points, ref_lin_local)?;
+        compare(&format!("{prefix}_lin_world"), &lin.points, ref_lin_world)?;
+        let dpt_valid = dpt.mask.iter().filter(|&&m| m).count();
+        let lin_valid = lin.mask.iter().filter(|&&m| m).count();
+        println!(
+            "  {prefix}_valid_mask        dpt={dpt_valid}/{}  lin={lin_valid}/{}",
+            dpt.mask.len(),
+            lin.mask.len()
+        );
+        Ok(())
+    }
+
+    pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+        let mut model_dir: Option<PathBuf> = None;
+        let mut verify_file: Option<PathBuf> = None;
+        let mut dtype = Dtype::BFloat16;
+        let mut bench_iters: usize = 0;
+
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--model-dir" => model_dir = Some(PathBuf::from(args.next().ok_or("--model-dir needs path")?)),
+                "--verify" => verify_file = Some(PathBuf::from(args.next().ok_or("--verify needs path")?)),
+                "--dtype" => {
+                    dtype = match args.next().ok_or("--dtype needs value")?.as_str() {
+                        "bf16" => Dtype::BFloat16,
+                        "f32" => Dtype::Float32,
+                        other => return Err(format!("unsupported dtype {other:?}").into()),
+                    };
+                }
+                "--bench" => {
+                    bench_iters = args.next().ok_or("--bench needs count")?.parse()?;
+                }
+                other => return Err(format!("unknown flag {other}").into()),
+            }
+        }
+
+        let model_dir = model_dir.ok_or("missing --model-dir")?;
+        let verify_file = verify_file.ok_or("missing --verify <reference.safetensors>")?;
+
+        barz_mlx::reset_peak_memory();
+        let t_load = Instant::now();
+        let (memor, mut geom_dpt) = load_stage1(&model_dir, Some(PointmapHeadKind::Dpt), dtype)?;
+        let mut geom_lin = GeometryDecoderMlx::load(&model_dir, Some(PointmapHeadKind::Linear), dtype)?;
+        println!(
+            "Loaded Memor Stage 1 ({}) in {:.2}s (active={:.1} MiB, peak={:.1} MiB)",
+            dtype.as_str(),
+            t_load.elapsed().as_secs_f64(),
+            barz_mlx::active_memory() as f64 / (1024.0 * 1024.0),
+            barz_mlx::peak_memory() as f64 / (1024.0 * 1024.0),
+        );
+
+        let cpu_stream = barz_mlx::Stream::new(barz_mlx::Device::Cpu);
+        let ref_map = cpu_stream.load_safetensors(&verify_file)?;
+        let get_ref = |k: &str| -> Result<(Vec<i32>, Vec<f32>), Box<dyn std::error::Error>> {
+            let arr = ref_map.get(k).ok_or_else(|| format!("missing reference tensor {k}"))?;
+            let sh = arr.shape();
+            let data = cpu_stream.to_f32(arr)?;
+            Ok((sh, data))
+        };
+
+        let (img_sh, images_4) = get_ref("images_4")?;
+        let (v_total, h, w) = (img_sh[0] as usize, img_sh[2] as usize, img_sh[3] as usize);
+        assert_eq!(v_total, 4);
+        let per_view = 3 * h * w;
+        let images_2 = &images_4[..2 * per_view];
+        let images_tail2 = &images_4[2 * per_view..];
+
+        println!("\n=== Parity vs exact_eager ({}x{}, {}) ===", h, w, dtype.as_str());
+
+        // 1. Encoder standalone (2 views).
+        let (p2, c2) = memor.encode_f32_nchw(images_2, 2, h, w)?;
+        compare(
+            "v2_enc_patches",
+            &memor.to_f32(&p2)?,
+            &get_ref("v2_enc_patches_nhwc")?.1,
+        )?;
+        compare("v2_enc_cls", &memor.to_f32(&c2)?, &get_ref("v2_enc_cls")?.1)?;
+
+        // 2. 2-view offline bidirectional.
+        let t_v2 = Instant::now();
+        let mut mem2 = memor.build_memory_f32_nchw(images_2, 2, h, w)?;
+        let dt_v2_mem = t_v2.elapsed().as_secs_f64() * 1000.0;
+        let t_v2_dpt = Instant::now();
+        let dpt2 = geom_dpt.decode(&mem2, DecodeOptions::default())?;
+        let dt_v2_dpt = t_v2_dpt.elapsed().as_secs_f64() * 1000.0;
+        let t_v2_lin = Instant::now();
+        let lin2 = geom_lin.decode(&mem2, DecodeOptions::default())?;
+        let dt_v2_lin = t_v2_lin.elapsed().as_secs_f64() * 1000.0;
+
+        compare(
+            "v2_off_embeddings",
+            &memor.read_memory_embeddings_f32(&mem2)?,
+            &get_ref("v2_off_embeddings")?.1,
+        )?;
+        check_geom_pair(
+            "v2_off",
+            &dpt2,
+            &lin2,
+            &get_ref("v2_off_scale")?.1,
+            &get_ref("v2_off_c2w")?.1,
+            &get_ref("v2_off_dpt_local")?.1,
+            &get_ref("v2_off_dpt_world")?.1,
+            &get_ref("v2_off_lin_local")?.1,
+            &get_ref("v2_off_lin_world")?.1,
+        )?;
+
+        // 3. 4-view online causal extension (build 2 + extend 2).
+        let t_ext = Instant::now();
+        mem2.extend_f32_nchw(&memor, images_tail2, 2, h, w)?;
+        let dt_v4_ext = t_ext.elapsed().as_secs_f64() * 1000.0;
+        let t_v4_on_dpt = Instant::now();
+        let dpt4_on = geom_dpt.decode(&mem2, DecodeOptions::default())?;
+        let dt_v4_on_dpt = t_v4_on_dpt.elapsed().as_secs_f64() * 1000.0;
+        let lin4_on = geom_lin.decode(&mem2, DecodeOptions::default())?;
+
+        compare(
+            "v4_on_embeddings",
+            &memor.read_memory_embeddings_f32(&mem2)?,
+            &get_ref("v4_on_embeddings")?.1,
+        )?;
+        check_geom_pair(
+            "v4_on",
+            &dpt4_on,
+            &lin4_on,
+            &get_ref("v4_on_scale")?.1,
+            &get_ref("v4_on_c2w")?.1,
+            &get_ref("v4_on_dpt_local")?.1,
+            &get_ref("v4_on_dpt_world")?.1,
+            &get_ref("v4_on_lin_local")?.1,
+            &get_ref("v4_on_lin_world")?.1,
+        )?;
+
+        // 4. 4-view offline bidirectional.
+        let t_v4_off = Instant::now();
+        let mem4 = memor.build_memory_f32_nchw(&images_4, 4, h, w)?;
+        let dt_v4_off = t_v4_off.elapsed().as_secs_f64() * 1000.0;
+        let t_v4_off_dpt = Instant::now();
+        let dpt4_off = geom_dpt.decode(&mem4, DecodeOptions::default())?;
+        let dt_v4_off_dpt = t_v4_off_dpt.elapsed().as_secs_f64() * 1000.0;
+        let lin4_off = geom_lin.decode(&mem4, DecodeOptions::default())?;
+
+        compare(
+            "v4_off_embeddings",
+            &memor.read_memory_embeddings_f32(&mem4)?,
+            &get_ref("v4_off_embeddings")?.1,
+        )?;
+        check_geom_pair(
+            "v4_off",
+            &dpt4_off,
+            &lin4_off,
+            &get_ref("v4_off_scale")?.1,
+            &get_ref("v4_off_c2w")?.1,
+            &get_ref("v4_off_dpt_local")?.1,
+            &get_ref("v4_off_dpt_world")?.1,
+            &get_ref("v4_off_lin_local")?.1,
+            &get_ref("v4_off_lin_world")?.1,
+        )?;
+
+        println!(
+            "\nCold single-run timings ({}x{}, {}): v2_build={:.1}ms, v2_dpt={:.1}ms, v2_lin={:.1}ms, v4_extend(+2)={:.1}ms, v4_on_dpt={:.1}ms, v4_off_build={:.1}ms, v4_off_dpt={:.1}ms",
+            h,
+            w,
+            dtype.as_str(),
+            dt_v2_mem,
+            dt_v2_dpt,
+            dt_v2_lin,
+            dt_v4_ext,
+            dt_v4_on_dpt,
+            dt_v4_off,
+            dt_v4_off_dpt
+        );
+        println!(
+            "MLX memory: active={:.1} MiB, peak={:.1} MiB, kept={:.1} MiB",
+            barz_mlx::active_memory() as f64 / (1024.0 * 1024.0),
+            barz_mlx::peak_memory() as f64 / (1024.0 * 1024.0),
+            barz_mlx::kept_memory() as f64 / (1024.0 * 1024.0),
+        );
+
+        if bench_iters > 0 {
+            let mut build_ms = Vec::with_capacity(bench_iters);
+            let mut dpt_ms = Vec::with_capacity(bench_iters);
+            let mut lin_ms = Vec::with_capacity(bench_iters);
+            for _ in 0..bench_iters {
+                let t0 = Instant::now();
+                let mem = memor.build_memory_f32_nchw(images_2, 2, h, w)?;
+                build_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = Instant::now();
+                let _ = geom_dpt.decode(&mem, DecodeOptions::default())?;
+                dpt_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+                let t2 = Instant::now();
+                let _ = geom_lin.decode(&mem, DecodeOptions::default())?;
+                lin_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+            }
+            build_ms.sort_by(f64::total_cmp);
+            dpt_ms.sort_by(f64::total_cmp);
+            lin_ms.sort_by(f64::total_cmp);
+            let mid = bench_iters / 2;
+            println!(
+                "Warm 2-view median (n={bench_iters}, {}x{}, {}): build_memory={:.1}ms, decode_dpt={:.1}ms, decode_lin={:.1}ms",
+                h,
+                w,
+                dtype.as_str(),
+                build_ms[mid],
+                dpt_ms[mid],
+                lin_ms[mid]
+            );
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    mac::run()
+}

@@ -54,7 +54,10 @@ transcription (`barz-whisper`), incremental audiovisual speech primitives (`barz
 human body rig evaluation (`barz-body`), SAM 3D Body
 estimation (`barz-sam3d-body`, opt-in, separately licensed under Meta's SAM License),
 DINOv3 `dino.txt` vision-language alignment (`barz-dinotxt`, opt-in, separately licensed
-under Meta's DINOv3 License), the C interface (`barz-ffi`), and applications (`apps/`),
+under Meta's DINOv3 License), Memor 3D scene memory and geometry (`barz-memor`, opt-in,
+separately licensed for noncommercial research only under Meta's FAIR Noncommercial Research
+License v1 and FAIR Acceptable Use Policy, kept strictly out of application and permissive
+crate dependency graphs), the C interface (`barz-ffi`), and applications (`apps/`),
 each its own logic as a crate and its platform code. Each layer depends only on those below it. Models that are not language
 models use `barz-infer` alone. how_it_works.md has the full map.
 
@@ -184,6 +187,18 @@ one application is in barz's libraries.
   Frame and prompt encoding are decoupled so callers can cache aligned patch embeddings and
   score new prompts without repeating the vision pass, keeping scaled global image–text
   logits explicitly separate from derived unscaled dense patch cosine similarity maps.
+- **On a Mac**, Memor (`barz-memor`, a cleanly separated opt-in crate under Meta's FAIR
+  Noncommercial Research License v1 and FAIR Acceptable Use Policy, for noncommercial
+  research only — including outputs and results — and kept out of application and permissive
+  crate dependency graphs) builds multi-view `SceneMemory` (20-layer DINOv3 ViT-7B/16
+  encoder + 16-layer alternating local/global consolidator) and decodes metric 3D camera
+  poses, per-scene metric scale, and camera/world pointmaps (`GeometryDecoder`, supporting
+  both DPT/`mogev2_conv` and linear pointmap heads) from user-supplied local weights.
+  Stage 1 supports both offline bidirectional consolidation (`build_memory`) and online
+  causal group extension (`extend`) under exact dense attention for strictly fewer than 32
+  cumulative views, refusing cumulative `>= 32` views before mutating state, with explicit
+  `reset()` to clear memory and decoder caches. Tracking and grounding decoders are deferred
+  to later stages.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it
