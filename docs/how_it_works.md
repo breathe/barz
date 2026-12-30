@@ -873,6 +873,27 @@ Meta DINOv3 License; gated weights pinned via `requireFile` in `packages.dinov3-
 with `LICENSE.md` linked beside them and kept out of the repository and default gate
 closure). Built with DINO.
 
+### SAM 3 text-prompted concept segmentation on MLX
+
+`barz_track::sam3` implements SAM 3's image detector (Promptable Concept Segmentation for
+short text noun phrases) from Hugging Face `transformers`' Apache-2.0 `Sam3Model`,
+`Sam3ImageProcessor`, and `CLIPTextModelWithProjection`: pure-Rust `config.json` and
+`processor_config.json` parsing (handling both standalone `sam3` and `sam3_video`
+`detector_config` checkpoints), OpenAI CLIP byte-level BPE tokenization (`ClipTokenizer`,
+honoring `tokenizer_config.json`'s `pad_token`), bilinear `align_corners = false` image
+preprocessing to `1008×1008`, axial 2D RoPE and sine position/box encodings, and
+presence-gated instance postprocessing (`sigmoid(pred_logits) * sigmoid(presence_logit)`).
+With the opt-in `mlx` feature on macOS (`barz_track::sam3::mlx::Sam3Mlx`), the CLIP text
+encoder, 32-layer windowed/global ViT backbone with tiled position embeddings, 3-level FPN
+neck, 6-layer DETR encoder, 6-layer DETR decoder with log-scale BoxRPB and presence token,
+dot-product scoring, and FPN pixel/mask decoder run in `Float32`, `BFloat16`, or `Float16`
+over user-supplied local safetensors weights (auto-detecting optional `detector_model.`
+prefixes and PyTorch vs. MLX convolution layouts). `encode_image`, `encode_text`, and
+`segment_features` are separate so callers can cache frame features across prompts or
+prompt features across video frames. `facebook/sam3` weights are gated under Meta's SAM
+License and are never stored in this repository, packaged in Nix, or required by default
+checks.
+
 ## How applications use barz
 
 ### The C interface
