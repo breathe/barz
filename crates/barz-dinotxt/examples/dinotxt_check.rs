@@ -134,9 +134,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             prompts.len()
         );
 
+        if ![
+            ls_err,
+            ls_exp_err,
+            text_raw_err,
+            text_norm_err,
+            text_half_err,
+            text_norm_cos,
+            text_half_cos,
+        ]
+        .iter()
+        .all(|x| x.is_finite())
+            || ls_err > 1e-5
+            || ls_exp_err > 1e-3
+            || text_norm_cos < 0.998
+            || text_half_cos < 0.998
+        {
+            return Err("text tower or logit scale parity failure".into());
+        }
+
         // 3. Verify square (224x224) and non-square (224x336) images: backbone, head, global logits,
         //    and derived patch cosine maps separately.
-        for case in meta["cases"].as_array().ok_or("missing cases")? {
+        for case in meta["cases"]
+            .as_array()
+            .filter(|c| !c.is_empty())
+            .ok_or("missing cases")?
+        {
             let name = case["name"].as_str().unwrap();
             let h = case["height"].as_u64().unwrap() as usize;
             let w = case["width"].as_u64().unwrap() as usize;
@@ -195,7 +218,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && img_pat_mean_cos.is_finite()
                 && img_pat_min_cos.is_finite()
                 && logits_err.is_finite()
-                && patch_cos_err.is_finite();
+                && patch_cos_err.is_finite()
+                && gpu_vs_cpu_logits.is_finite()
+                && gpu_vs_cpu_patch.is_finite();
             if !all_finite
                 || img_glob_cos < min_glob_cos
                 || img_pat_mean_cos < min_pat_mean_cos

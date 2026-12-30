@@ -76,9 +76,7 @@ version = "0.0.1"
 dependencies = [
  "barz-dinotxt",
  "barz-mlx",
- "barz-testing",
  "flate2",
- "png",
  "serde_json",
 ]
 

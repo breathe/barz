@@ -432,9 +432,12 @@ pub struct PatchSimilarityMaps {
 impl PatchSimilarityMaps {
     /// Slice of `[grid_h * grid_w]` patch cosine similarities for prompt `prompt_idx`.
     pub fn prompt_map(&self, prompt_idx: usize) -> Option<&[f32]> {
-        let n = self.grid_h * self.grid_w;
+        if prompt_idx >= self.num_prompts {
+            return None;
+        }
+        let n = self.grid_h.checked_mul(self.grid_w)?;
         let start = prompt_idx.checked_mul(n)?;
-        self.cosines.get(start..start + n)
+        self.cosines.get(start..start.checked_add(n)?)
     }
 }
 
@@ -448,10 +451,27 @@ pub fn score_frame_cpu(frame: &AlignedFrame, text: &TextEmbeddings) -> Result<(G
         )));
     }
     let n_prompts = text.num_prompts;
-    let n_patches = frame.grid_h * frame.grid_w;
+    let n_patches = frame
+        .grid_h
+        .checked_mul(frame.grid_w)
+        .ok_or_else(|| Error::Input("patch grid overflow".into()))?;
     let ed = frame.embed_dim;
     let pd = frame.patch_dim;
 
+    if ed == 0
+        || pd == 0
+        || n_patches == 0
+        || n_prompts == 0
+        || frame.global_norm.len() != ed
+        || n_patches.checked_mul(pd) != Some(frame.patches_norm.len())
+        || n_prompts.checked_mul(ed) != Some(text.global_norm.len())
+        || n_prompts.checked_mul(pd) != Some(text.patch_half_norm.len())
+    {
+        return Err(Error::Input("invalid cached embedding shape".into()));
+    }
+    let map_len = n_prompts
+        .checked_mul(n_patches)
+        .ok_or_else(|| Error::Input("prompt map size overflow".into()))?;
     let mut cosines = Vec::with_capacity(n_prompts);
     let mut logits = Vec::with_capacity(n_prompts);
     for p in 0..n_prompts {
@@ -465,7 +485,7 @@ pub fn score_frame_cpu(frame: &AlignedFrame, text: &TextEmbeddings) -> Result<(G
         logits.push((dot * text.logit_scale_exp as f64) as f32);
     }
 
-    let mut patch_cosines = vec![0.0f32; n_prompts * n_patches];
+    let mut patch_cosines = vec![0.0f32; map_len];
     for p in 0..n_prompts {
         let t_half = &text.patch_half_norm[p * pd..(p + 1) * pd];
         let dst_prompt = &mut patch_cosines[p * n_patches..(p + 1) * n_patches];
@@ -639,7 +659,10 @@ pub fn preprocess(rgb: Rgb8<'_>, height: usize, width: usize, cfg: &PreprocessCo
     }
 
     let in_pixels = rgb.width * rgb.height;
-    let out_pixels = width * height;
+    let out_pixels = width
+        .checked_mul(height)
+        .filter(|&n| n <= isize::MAX as usize / 12)
+        .ok_or_else(|| Error::Input("target dimensions overflow".into()))?;
     let mut nchw = Vec::with_capacity(3 * out_pixels);
     let mut plane = vec![0.0f32; in_pixels];
 
@@ -687,7 +710,10 @@ pub fn pack_patches(nchw: &[f32], height: usize, width: usize, patch_size: usize
             "target {height}x{width} must be non-zero multiples of patch_size {patch_size}"
         )));
     }
-    let expected = 3 * height * width;
+    let expected = height
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| Error::Input("patch dimensions overflow".into()))?;
     if nchw.len() != expected {
         return Err(Error::Input(format!(
             "expected {expected} NCHW floats for 3x{height}x{width}, got {}",

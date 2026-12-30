@@ -18,10 +18,6 @@ barz-mlx = { workspace = true, optional = true }
 flate2 = "1.1"
 serde_json = "1"
 
-[dev-dependencies]
-barz-testing.workspace = true
-png = "0.18"
-
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 barz-dinotxt = { path = ".", features = ["mlx"] }
 

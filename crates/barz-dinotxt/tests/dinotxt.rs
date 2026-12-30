@@ -202,6 +202,13 @@ fn preprocess_rope_and_patch_vs_global_scoring_distinction() {
     let m = patch_maps.prompt_map(0).unwrap();
     assert!((m[0] - 0.0).abs() < 1e-6);
     assert!((m[1] - 1.0).abs() < 1e-6);
+    assert!(patch_maps.prompt_map(usize::MAX).is_none());
+    let mut broken = frame;
+    broken.patches_norm.pop();
+    assert!(score_frame_cpu(&broken, &text).is_err());
+    broken.grid_h = usize::MAX;
+    assert!(score_frame_cpu(&broken, &text).is_err());
+    assert!(pack_patches(&[], usize::MAX, 2, 1).is_err());
 }
 
 #[cfg(all(feature = "mlx", target_os = "macos"))]

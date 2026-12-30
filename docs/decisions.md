@@ -3971,7 +3971,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     HTML `&amp;`, whitespace, and `>77` truncation; square `224×224` and non-square
     `224×336` grids):**
     - CLIP BPE tokenizer: **`5/5` prompts bit-exact** (note: `ftfy` was absent in the local
-      Python env, so reference used NFC fallback; valid UTF-8 inputs match identically).
+      Python env, so the reference used NFC fallback). The Rust tokenizer does not normalize
+      decomposed Unicode or perform full HTML entity decoding.
     - `logit_scale` and `logit_scale.exp()` (`100.000008`): **`0.000e0`** error.
     - **`Float32` (`MLX_ENABLE_TF32=0`, GPU):** text `global_norm` `7.15e-7` (`min_cos =
       1.000000`), text `patch_half_norm` `8.64e-7` (`min_cos = 1.000000`); `sq224` global
@@ -3995,8 +3996,8 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       misses the `5 ms` target (`6.7 ms` warm), while batching amortizes below `2.5 ms/prompt`.
     - **Cached prompt scoring (reusing `CachedFrameMlx`, no vision pass):** **`0.21–0.24 ms`**
       median per frame across all four resolutions (`224×224` to `512×512`) and for both 1
-      and 16 prompts. Retargeting a 1-minute 24 fps shot (`1,440` cached frames) to a new
-      prompt takes **`~310–348 ms`** total (one text encode + `1,440` cached dot products).
+      and 16 prompts. Estimated compute time to retarget a 1-minute 24 fps shot (`1,440` cached frames)
+      to a new prompt, excluding I/O, is **`~310–348 ms`** total (one text encode + `1,440` cached dot products).
     - **Frame encoding & offline storage (`BFloat16` GPU, `f16` aligned patch embeddings vs
       `f16` similarity maps for `K = 16` known prompts):**
 
@@ -4014,7 +4015,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
       needed, and note that `dino.txt` is released only for `ViT-L/16` (cannot share a live
       `ViT-S/16` pass) and yields coarse patch heatmaps rather than SAM 3 instance masks.
 
-  Measured on `implement/barz-dinotxt` (branched from `22cb012c`) on the M5 Max Mac:
+  Measured at `fc60305` on the M5 Max Mac:
   `python3 crates/barz-dinotxt/tools/convert_dinotxt.py --backbone-dir <vitl16> --dinotxt-pth <dinotxt.pth> --vocab <bpe_simple_vocab_16e6.txt.gz> --out-dir <converted>`,
   `python3 crates/barz-dinotxt/tools/dinotxt_reference.py --dinov3-src <dinov3-src> --backbone-dir <vitl16> --dinotxt-pth <dinotxt.pth> --vocab <bpe_simple_vocab_16e6.txt.gz> --out-dir <ref>`,
   `MLX_ENABLE_TF32=0 cargo run --release -p barz-dinotxt --features mlx --example dinotxt_check -- --model-dir <converted> --verify <ref> --dtype f32`,
