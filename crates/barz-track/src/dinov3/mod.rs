@@ -506,6 +506,48 @@ pub struct Features {
     pub patches: Vec<f32>,
 }
 
+/// Fraction of each patch covered by a full-frame instance mask, in row-major
+/// patch order. Nonzero bytes are foreground. The mask and grid must describe
+/// the same crop and orientation, with at least one pixel per patch per axis.
+pub fn mask_coverage(
+    mask: &[u8],
+    width: usize,
+    height: usize,
+    width_patches: usize,
+    height_patches: usize,
+) -> Result<Vec<f32>> {
+    let (cols, rows) = (width_patches, height_patches);
+    if width.checked_mul(height) != Some(mask.len())
+        || !(1..=width).contains(&cols)
+        || !(1..=height).contains(&rows)
+        || width.checked_mul(cols).is_none()
+        || height.checked_mul(rows).is_none()
+    {
+        return Err(Error::Input("invalid mask dimensions, length or patch grid".into()));
+    }
+    // In units of 1/cols by 1/rows pixels, patch edges are integers and
+    // every patch has area width * height, even for a non-divisible resize.
+    let mut coverage = Vec::with_capacity(cols * rows);
+    for py in 0..rows {
+        let (top, bottom) = (py * height, (py + 1) * height);
+        for px in 0..cols {
+            let (left, right) = (px * width, (px + 1) * width);
+            let mut area = 0;
+            for y in top / rows..bottom.div_ceil(rows) {
+                let dy = bottom.min((y + 1) * rows) - top.max(y * rows);
+                for x in left / cols..right.div_ceil(cols) {
+                    if mask[y * width + x] != 0 {
+                        let dx = right.min((x + 1) * cols) - left.max(x * cols);
+                        area += dx * dy;
+                    }
+                }
+            }
+            coverage.push(area as f32 / mask.len() as f32);
+        }
+    }
+    Ok(coverage)
+}
+
 impl Features {
     pub fn num_patches(&self) -> usize {
         self.height_patches * self.width_patches
@@ -815,6 +857,32 @@ pub fn compare_tokens(got: &[f32], expected: &[f32], width: usize) -> Result<Tok
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_coverage_splits_pixels_across_patch_edges() {
+        let mut mask = [0; 15];
+        mask[7] = 255; // The centre pixel of 5x3 straddles four patches.
+        mask[14] = 1; // Bottom right, wholly inside the last patch.
+        assert_eq!(
+            mask_coverage(&mask, 5, 3, 2, 2).unwrap(),
+            [1.0 / 15.0, 1.0 / 15.0, 1.0 / 15.0, 5.0 / 15.0]
+        );
+        assert_eq!(mask_coverage(&[1; 35], 7, 5, 3, 2).unwrap(), [1.0; 6]);
+        assert_eq!(mask_coverage(&[0, 1, 0, 0], 2, 2, 2, 2).unwrap(), [0., 1., 0., 0.]);
+    }
+
+    #[test]
+    fn mask_coverage_rejects_invalid_shapes() {
+        for (w, h, cols, rows) in [
+            (0, 0, 0, 0),
+            (2, 3, 1, 1),
+            (2, 2, 0, 1),
+            (2, 2, 1, 3),
+            (usize::MAX, 2, 1, 1),
+        ] {
+            assert!(mask_coverage(&[0; 4], w, h, cols, rows).is_err());
+        }
+    }
 
     fn vits16_config_json() -> &'static str {
         r#"{

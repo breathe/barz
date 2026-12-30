@@ -23,6 +23,8 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Models and backends
 
+- **SAM 3 on MLX**: inference from an image and a noun phrase and comparison with
+  the reference model are pending.
 - **Qwen4 on MLX runs from the published weights alone.**
 
 ## Applications and the C interface

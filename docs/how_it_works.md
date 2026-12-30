@@ -856,6 +856,11 @@ diagonal into LiftFeat's wide one, so an upright phone frame fills it. It needs 
 
 ### DINOv3 ViT dense patch features on MLX
 
+`dinov3::mask_coverage` maps a binary instance mask to the patch grid of the same
+full frame. It divides pixels that cross patch boundaries by area, so even a thin
+object between two patch centres contributes to both. The caller chooses which
+coverage values to use as foreground or background.
+
 `barz_track::dinov3` provides dense patch features from DINOv3 ViT models: pure-Rust
 configuration validation, preprocessing (`DINOv3ViTImageProcessor`'s overridden order:
 rescale in float32, antialiased bilinear resize, ImageNet mean/std normalize), 2D RoPE

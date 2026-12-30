@@ -140,6 +140,10 @@ one application is in barz's libraries.
   logic: Swift and Kotlin wrap it.
 - **The tracker** is an object of its own, needing no assistant: a reference image, and
   where boxes drawn on it are in later frames.
+- **On a Mac**, SAM 3 on MLX finds objects in an RGB frame from a short noun
+  phrase. It returns a presence score and zero or more instances, each with a
+  confidence, a box and a pixel mask. A caller can map a chosen mask to the fraction
+  of each DINOv3 patch it covers on the same frame.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it

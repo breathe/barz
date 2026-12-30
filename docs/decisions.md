@@ -3601,6 +3601,17 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
 Undecided; each becomes a design change (and a status entry while unbuilt) once decided, or
 is dropped. None is a gap in status.md until then.
 
+- **When should tracking ask SAM 3 again?** Measure time to the first usable mask
+  and tracking quality after occlusion. Discard late results from a different shot
+  or prompt. Include absent objects and multiple matches in the comparison.
+- **After SAM 3, would [dino.txt](https://github.com/facebookresearch/dinov3#pretrained-heads---zero-shot-tasks-with-dinotxt)
+  help with fast cuts?** Check the ViT-L/16 backbone, alignment head and text encoder,
+  vocabulary and reference code separately under the [provenance decision](#model-and-fixture-provenance).
+  Compare live and offline processing of the same frames. Can we reuse aligned patch
+  embeddings to score new prompts without repeating the vision pass? Measure first
+  prompt encoding (5 ms target), cached scoring and frame encoding separately. For
+  offline use, compare storing embeddings with storing maps for known prompts, including
+  bytes per minute and time to retarget a shot.
 - **Which history strategies barz should offer.** Shortening old tool results is the one worth
   having, if the model can be kept from answering without the result (2026-12-21 and
   2026-12-22, above). Qwen4 does while it thinks (`ShortenResults`, its default then); Gemma 4
