@@ -1,0 +1,62 @@
+NOTICE — barz-dinotxt
+
+This crate (`crates/barz-dinotxt`) implements native Rust / MLX inference for
+Meta's DINOv3 `dino.txt` vision-language alignment model
+(`dinov3_vitl16_dinotxt_tet1280d20h24l`) and is separately licensed under Meta's
+DINOv3 License (Last Updated: August 19, 2025), reproduced in full in `LICENSE`
+in this directory.
+
+Built with DINO.
+
+Separate provenance & boundaries:
+- `crates/barz-dinotxt`: derived from the published architecture and reference
+  code of `facebookresearch/dinov3` (immutable commit
+  `6876159a11b4df116f30f667f8c9888617df0751`, `LICENSE.md` SHA-256
+  `25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e`), governed
+  by the DINOv3 License (`LICENSE` in this crate).
+- Model weights (`facebook/dinov3-vitl16-pretrain-lvd1689m` revision
+  `ea8dc2863c51be0a264bab82070e3e8836b02d51`, `LICENSE.md` SHA-256
+  `25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e`,
+  `model.safetensors` SHA-256
+  `dcb2e45127cccbf1601e5f42fef165eea275c8e5213197e8dcf3f48822718179`; and
+  `dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth`, SHA-256
+  `a442d8f52a3a7ad715bf6b7d8117fb3a84d54249389b0a13f6956cd0d2eca4f0`, DINOv3
+  License) are NOT included in this repository, NOT packaged in Nix, and NOT
+  redistributed. Callers supply their own authorized local weights converted
+  with `crates/barz-dinotxt/tools/convert_dinotxt.py`.
+- The rest of the `barz` workspace (except other explicitly excluded crates
+  listed in the root `LICENSE`) remains under `MIT OR BSD-3-Clause`.
+
+-------------------------------------------------------------------------------
+Third-party notice — OpenAI CLIP BPE tokenizer & vocabulary
+-------------------------------------------------------------------------------
+
+The CLIP byte-level BPE tokenizer algorithm in `src/tokenizer.rs` follows
+OpenAI's CLIP `SimpleTokenizer`, and callers supply the companion vocabulary
+file `bpe_simple_vocab_16e6.txt.gz` (SHA-256
+`924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a`; not
+bundled in this repository), distributed under the MIT License
+(`vocab_LICENSE` SHA-256
+`893951b3bf94db8df1b13e05da5cdeb499400960e4d44a3962a8b33ed0b4f28e`):
+
+MIT License
+
+Copyright (c) 2021 OpenAI
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -17,6 +17,7 @@ members = [
   "crates/barz-avspeech",
   "crates/barz-body",
   "crates/barz-sam3d-body",
+  "crates/barz-dinotxt",
   "crates/barz-ffi",
   "apps/camera/core",
   "apps/mirror/core",

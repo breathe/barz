@@ -3925,6 +3925,102 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   Measured on `implement/barz-avspeech` (branched from `8b0b7e0`) on the M5 Max Mac:
   `cargo run --release -p barz-avspeech --features mlx --example avspeech_bench -- --dtype f32 --window-frames 25 --warmup 5 --iters 20` (repeated for `--dtype f16` and `--window-frames 150`).
 
+- **2026-12-30 — Opt-in DINOv3 `dino.txt` vision-language alignment in `crates/barz-dinotxt`
+  (Meta DINOv3 License) on macOS MLX, closing the `dino.txt` open question.**
+  - **User exception & separable boundary:** At the user's explicit request, `barz-dinotxt`
+    is structured as a standalone opt-in workspace crate (`crates/barz-dinotxt`, excluded
+    from the root dual license in `LICENSE`) carrying Meta's full DINOv3 License in
+    `crates/barz-dinotxt/LICENSE`, `NOTICE` ("Built with DINO" plus the separate OpenAI CLIP
+    BPE MIT notice), and all DINO-specific conversion/reference tools under
+    `crates/barz-dinotxt/tools/`. Zero checkpoints, vocabularies, or derived fixtures enter
+    Git, Nix, or `provable.builds`; zero `barz-mlx`, `barz-mlx-sys`, or `barz-litert`
+    changes are required.
+  - **Separate provenance & verified hashes (no signed URLs stored):**
+    - Reference source: `facebookresearch/dinov3` commit
+      `6876159a11b4df116f30f667f8c9888617df0751`, `LICENSE.md` SHA-256
+      `25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e` (Meta DINOv3
+      License, Last Updated: August 19, 2025).
+    - Vision backbone checkpoint (`facebook/dinov3-vitl16-pretrain-lvd1689m`, revision
+      `ea8dc2863c51be0a264bab82070e3e8836b02d51`): `LICENSE.md` SHA-256
+      `25d122eb8f5b880fd23c736fb6ea8018ee45c12237e00b8a86d14c653904999e` (byte-identical to
+      pinned source), `model.safetensors` SHA-256
+      `dcb2e45127cccbf1601e5f42fef165eea275c8e5213197e8dcf3f48822718179`, `config.json`
+      SHA-256 `135ecd23e34a70b6fbed8b083fdecb319b7e3a54e3d849258bbe4ddcf1783bb5`,
+      `preprocessor_config.json` SHA-256
+      `960c41d1f3a7778b936365769a2d90550b318a6c0a53a0296957adacfe5e0dd7`.
+    - Alignment head & text encoder checkpoint
+      (`dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth`, Hub entry
+      `dinov3_vitl16_dinotxt_tet1280d20h24l`, Meta DINOv3 License via Meta's direct
+      downloads form): SHA-256
+      `a442d8f52a3a7ad715bf6b7d8117fb3a84d54249389b0a13f6956cd0d2eca4f0` (converted merged
+      bundle: `716` tensors, `866,586,113` parameters).
+    - CLIP BPE vocabulary (`bpe_simple_vocab_16e6.txt.gz`): SHA-256
+      `924691ac288e54409236115652ad4aa250f48203de50a9e4722a6ecd48d6804a`; MIT License
+      (`vocab_LICENSE` SHA-256
+      `893951b3bf94db8df1b13e05da5cdeb499400960e4d44a3962a8b33ed0b4f28e`, Copyright (c) 2021
+      OpenAI).
+  - **Precision decision (`BFloat16` recommended; `Float16` dropped due to `NaN` overflow):**
+    Real `ViT-L/16` vision backbone activations exceed `float16`'s `65,504` range and
+    overflow to `NaN` on MLX GPU (the text tower alone remained finite at `min_cos =
+    0.999997`), so `Float16` was removed from `Dtype`. `BFloat16` (matching upstream
+    `torch.bfloat16`) is 100% finite, halves active GPU memory (`1,653–1,954 MiB` active /
+    `2,864 MiB` peak vs `3,306 MiB` active / `5,279 MiB` peak in `Float32`), and runs faster
+    while maintaining close parity.
+  - **Real-checkpoint parity vs upstream FP32 CPU reference (`facebookresearch/dinov3`
+    `6876159a`, 5 prompts covering ASCII, Unicode `café naïve résumé — 東京 🌵`, contractions,
+    HTML `&amp;`, whitespace, and `>77` truncation; square `224×224` and non-square
+    `224×336` grids):**
+    - CLIP BPE tokenizer: **`5/5` prompts bit-exact** (note: `ftfy` was absent in the local
+      Python env, so reference used NFC fallback; valid UTF-8 inputs match identically).
+    - `logit_scale` and `logit_scale.exp()` (`100.000008`): **`0.000e0`** error.
+    - **`Float32` (`MLX_ENABLE_TF32=0`, GPU):** text `global_norm` `7.15e-7` (`min_cos =
+      1.000000`), text `patch_half_norm` `8.64e-7` (`min_cos = 1.000000`); `sq224` global
+      logits `3.05e-5`, derived patch cosine `4.48e-6`; `rect224x336` global logits
+      `3.62e-5`, derived patch cosine `5.25e-6`.
+    - **`Float32` (default M5 TF32, GPU):** text `min_cos = 0.999997`; `sq224` global cos
+      `0.999986`, patch min cos `0.999756`, global logits `2.65e-2`, patch cosine `2.16e-3`;
+      `rect224x336` global cos `0.999984`, patch min cos `0.999146`, global logits `2.58e-2`,
+      patch cosine `4.10e-3`.
+    - **`BFloat16` (GPU, recommended):** text `min_cos = 0.999897` (global) / `0.999879`
+      (patch half); `sq224` global cos `0.999804`, patch mean cos `0.998879` (min
+      `0.978843`), global logits `1.20e-1`, patch cosine `2.51e-2`; `rect224x336` global cos
+      `0.999810`, patch mean cos `0.998230` (min `0.948050`), global logits `1.86e-1`, patch
+      cosine `2.19e-2`.
+  - **Synchronized M5 Max GPU timings & offline storage answers (`BFloat16` vs `Float32`,
+    `20` iters `bf16` / `10` iters `f32`):**
+    - **First prompt encoding (vs `5 ms` target):** `BFloat16` `10.47 ms` cold / `6.72 ms`
+      warm med (`11.20 ms` p95) for 1 prompt (`35.52 ms` for 16 prompts = `2.22 ms/prompt`);
+      `Float32` `31.07 ms` cold / `10.70 ms` warm med (`87.96 ms` for 16 prompts = `5.50
+      ms/prompt`). A single prompt through the 24-layer `1280`-d (~540M-param) text tower
+      misses the `5 ms` target (`6.7 ms` warm), while batching amortizes below `2.5 ms/prompt`.
+    - **Cached prompt scoring (reusing `CachedFrameMlx`, no vision pass):** **`0.21–0.24 ms`**
+      median per frame across all four resolutions (`224×224` to `512×512`) and for both 1
+      and 16 prompts. Retargeting a 1-minute 24 fps shot (`1,440` cached frames) to a new
+      prompt takes **`~310–348 ms`** total (one text encode + `1,440` cached dot products).
+    - **Frame encoding & offline storage (`BFloat16` GPU, `f16` aligned patch embeddings vs
+      `f16` similarity maps for `K = 16` known prompts):**
+
+      | Frame size (patch grid) | Live 1-frame cold / warm med (`bf16`) | Offline batch=8 per-frame (`bf16`) | Cached score 1p / 16p (`bf16`) | `f16` emb vs 16-map @ 2 fps | `f16` emb vs 16-map @ 24 fps | `f16` emb vs 16-map @ 30 fps |
+      | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+      | `224×224` (`14×14`, 196) | `9.06 / 8.15 ms` | `5.53 ms` | `0.224 / 0.225 ms` | `45.9 vs 0.72 MiB/min` | `551.2 vs 8.61 MiB/min` | `689.1 vs 10.77 MiB/min` |
+      | `224×336` (`14×21`, 294) | `11.83 / 10.93 ms` | `8.22 ms` | `0.237 / 0.239 ms` | `68.9 vs 1.08 MiB/min` | `826.9 vs 12.92 MiB/min` | `1,033.6 vs 16.15 MiB/min` |
+      | `384×512` (`24×32`, 768) | `74.47 / 23.69 ms` | `22.87 ms` | `0.210 / 0.226 ms` | `180.0 vs 2.81 MiB/min` | `2,160.0 vs 33.75 MiB/min` | `2,700.0 vs 42.19 MiB/min` |
+      | `512×512` (`32×32`, 1024) | `29.40 / 29.37 ms` | `34.11 ms` | `0.231 / 0.239 ms` | `240.0 vs 3.75 MiB/min` | `2,880.0 vs 45.00 MiB/min` | `3,600.0 vs 56.25 MiB/min` |
+
+      In `Float32`, warm live 1-frame encode is `23.14 / 16.74 / 75.21 / 46.36 ms` across the
+      same four sizes. Storing `16`-prompt maps is `64×` smaller than storing `1024`-d `f16`
+      aligned patch embeddings; keep aligned embeddings only at keyframe rates (`2 fps`:
+      `46–240 MiB/min`) or short editable shots where `< 0.35 s` new-prompt retargeting is
+      needed, and note that `dino.txt` is released only for `ViT-L/16` (cannot share a live
+      `ViT-S/16` pass) and yields coarse patch heatmaps rather than SAM 3 instance masks.
+
+  Measured on `implement/barz-dinotxt` (branched from `22cb012c`) on the M5 Max Mac:
+  `python3 crates/barz-dinotxt/tools/convert_dinotxt.py --backbone-dir <vitl16> --dinotxt-pth <dinotxt.pth> --vocab <bpe_simple_vocab_16e6.txt.gz> --out-dir <converted>`,
+  `python3 crates/barz-dinotxt/tools/dinotxt_reference.py --dinov3-src <dinov3-src> --backbone-dir <vitl16> --dinotxt-pth <dinotxt.pth> --vocab <bpe_simple_vocab_16e6.txt.gz> --out-dir <ref>`,
+  `MLX_ENABLE_TF32=0 cargo run --release -p barz-dinotxt --features mlx --example dinotxt_check -- --model-dir <converted> --verify <ref> --dtype f32`,
+  `cargo run --release -p barz-dinotxt --features mlx --example dinotxt_check -- --model-dir <converted> --verify <ref> --dtype bf16`, and
+  `cargo run --release -p barz-dinotxt --features mlx --example dinotxt_check -- --model-dir <converted> --dtype bf16 --bench 20` (and `--dtype f32 --bench 10`).
+
 ## Model and fixture provenance
 
 - **2026-12-27 — Check each new reference before adopting it.** Two sizes in a
@@ -3963,14 +4059,6 @@ is dropped. None is a gap in status.md until then.
   (normalization order, positional encoding, activations, vocabulary), and verify it against
   its reference implementation before claiming real-model compatibility or wiring real AVSR
   weights into a live application.
-- **After SAM 3, would [dino.txt](https://github.com/facebookresearch/dinov3#pretrained-heads---zero-shot-tasks-with-dinotxt)
-  help with fast cuts?** Check the ViT-L/16 backbone, alignment head and text encoder,
-  vocabulary and reference code separately under the [provenance decision](#model-and-fixture-provenance).
-  Compare live and offline processing of the same frames. Can we reuse aligned patch
-  embeddings to score new prompts without repeating the vision pass? Measure first
-  prompt encoding (5 ms target), cached scoring and frame encoding separately. For
-  offline use, compare storing embeddings with storing maps for known prompts, including
-  bytes per minute and time to retarget a shot.
 - **Which history strategies barz should offer.** Shortening old tool results is the one worth
   having, if the model can be kept from answering without the result (2026-12-21 and
   2026-12-22, above). Qwen4 does while it thinks (`ShortenResults`, its default then); Gemma 4

@@ -31,6 +31,8 @@ barz-avspeech   incremental audiovisual speech primitives: timestamped per-track
 barz-body       pure-Rust Momentum Human Rig (MHR) parametric 3D human body evaluator
 barz-sam3d-body opt-in SAM 3D Body (3DB) estimator on macOS MLX (separately licensed
                 under Meta's SAM License), driving barz-body with local user weights
+barz-dinotxt    opt-in DINOv3 dino.txt vision-language alignment on macOS MLX (separately
+                licensed under Meta's DINOv3 License), with decoupled frame/prompt caching
 barz-ffi        the C interface: an assistant, an application's tools, the tracker
 apps/           applications: each one's own logic as a crate (apps/camera/core, apps/mirror/core) and its
                 platform code (apps/ios)
@@ -1070,6 +1072,53 @@ Checkpoints, converted safetensors, and reference outputs stay strictly local an
 committed to Git, packaged in Nix, or pushed to `provable.builds`. `examples/sam3d_body_check.rs`
 provides both local parity/latency verification (`--verify`) against
 `crates/barz-sam3d-body/tools/sam3d_body_reference.py` and end-to-end `.obj` mesh export (`--out-obj`).
+
+### DINOv3 `dino.txt` (`barz-dinotxt`)
+
+`barz-dinotxt` is a standalone, opt-in workspace crate separately licensed under Meta's
+DINOv3 License (`crates/barz-dinotxt/LICENSE` and `NOTICE`, including the MIT notice for
+OpenAI's CLIP BPE vocabulary), with no `barz-litert` dependency and zero edits to
+`barz-mlx` or `barz-mlx-sys`. Without features it provides pure-Rust configuration
+validation (`Config`), an OpenAI CLIP byte-level BPE tokenizer (`tokenizer::ClipTokenizer`,
+reading gzip-compressed `bpe_simple_vocab_16e6.txt.gz` via `flate2` with HTML unescaping,
+Unicode letter/digit pretokenization, and 77-token truncation preserving `<|endoftext|>` at
+index 76), antialiased bilinear image preprocessing (`preprocess`), 2D RoPE tables
+(`rope_tables_2d`), CPU scoring on cached embeddings (`score_frame_cpu`), and offline
+storage sizing (`estimate_offline_storage`).
+
+With `--features mlx` on macOS, `DinoTxtMlx` runs the locally converted
+`dinov3_vitl16_dinotxt_tet1280d20h24l` bundle (`config.json` + `model.safetensors`, built
+offline by `crates/barz-dinotxt/tools/convert_dinotxt.py` from user-supplied local
+`facebook/dinov3-vitl16-pretrain-lvd1689m` and
+`dinov3_vitl16_dinotxt_vision_head_and_text_encoder-a442d8f5.pth`) in `BFloat16`
+(recommended, matching upstream `torch.bfloat16`; `Float16` overflows `ViT-L/16` to `NaN`)
+or `Float32`:
+
+1. **Vision tower:** 24-block DINOv3 ViT-L/16 (`hidden_size = 1024`, `16` heads, `4`
+   register tokens, 2D RoPE on patch tokens only, bounded `(grid_h, grid_w)` RoPE cache)
+   followed by the 2-block SwiGLU alignment head (`VisionHead`, no RoPE, `swiglu_hidden_size
+   = 2752`, `ln_final`). Produces `CachedFrameMlx` / `AlignedFrame` containing both the
+   `2048`-d global embedding (`[cls_head || mean(patches_head)]`) and dense `[grid_h, grid_w,
+   1024]` L2-normalized aligned patch embeddings across square or non-square grids, plus
+   `encode_images_batch` for offline batched encoding.
+2. **Text tower:** 24-layer causal `TextTransformer` (`hidden_size = 1280`, `20` heads,
+   `ffn_dim = 5120`, GELU, learned `77 × 1280` positional embeddings, `ln_final`), pooled at
+   each sequence's `argmax` EOT position and projected to `2048`-d (`Linear(1280 -> 2048,
+   bias=False)`). Produces `CachedTextMlx` / `TextEmbeddings` storing both the L2-normalized
+   full `2048`-d embedding and the separately L2-normalized patch-aligned second half
+   (`[:, 1024..2048]`).
+3. **Decoupled scoring (`score_cached` / `score_frame_cpu`):** scores cached frame embeddings
+   against cached text embeddings with two small matmuls (never repeating the vision pass),
+   returning `GlobalLogits` (`logit_scale.exp() * dot(img_global_norm, text_global_norm)`,
+   matching upstream `DINOTxt.get_logits`) explicitly separated from derived
+   `PatchSimilarityMaps` (unscaled `dot(img_patches_norm, text_patch_half_norm)`, matching
+   upstream `dinotxt_segmentation_inference.ipynb::predict_whole`).
+
+All weights, vocabulary files, and reference tensors remain local and are never committed
+to Git, packaged in Nix, or pushed to `provable.builds`. `examples/dinotxt_check.rs`
+verifies tokenization, backbone, head, text tower, `logit_scale`, global logits, and patch
+cosine parity against `crates/barz-dinotxt/tools/dinotxt_reference.py` and runs
+synchronized cold/warm GPU benchmarks and storage estimates.
 
 ## How applications use barz
 

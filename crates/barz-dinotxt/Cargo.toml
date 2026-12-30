@@ -1,0 +1,29 @@
+[package]
+name = "barz-dinotxt"
+description = "Opt-in DINOv3 dino.txt vision-language alignment (ViT-L/16 + alignment head + causal text encoder) on macOS MLX, separately licensed under Meta's DINOv3 License"
+version.workspace = true
+edition.workspace = true
+# Separately licensed under Meta's DINOv3 License (see LICENSE and NOTICE in this crate;
+# companion CLIP BPE tokenizer notice is MIT in NOTICE).
+license-file = "LICENSE"
+
+[features]
+# No runtime by default: pure-Rust configuration, CLIP BPE tokenizer, image preprocessing,
+# 2D RoPE math, CPU similarity/map scoring on cached embeddings, and offline storage sizing
+# compile on every platform.
+mlx = ["dep:barz-mlx"]
+
+[dependencies]
+barz-mlx = { workspace = true, optional = true }
+flate2 = "1.1"
+serde_json = "1"
+
+[dev-dependencies]
+barz-testing.workspace = true
+png = "0.18"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+barz-dinotxt = { path = ".", features = ["mlx"] }
+
+[lints]
+workspace = true

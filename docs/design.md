@@ -52,7 +52,9 @@ From the bottom: the runtimes' C interfaces and their safe wrappers (`barz-liter
 (`barz-gen`), the agent and the assistant (`barz-agent`), tracking (`barz-track`), speech
 transcription (`barz-whisper`), incremental audiovisual speech primitives (`barz-avspeech`),
 human body rig evaluation (`barz-body`), SAM 3D Body
-estimation (`barz-sam3d-body`, opt-in, separately licensed under Meta's SAM License), the C interface (`barz-ffi`), and applications (`apps/`),
+estimation (`barz-sam3d-body`, opt-in, separately licensed under Meta's SAM License),
+DINOv3 `dino.txt` vision-language alignment (`barz-dinotxt`, opt-in, separately licensed
+under Meta's DINOv3 License), the C interface (`barz-ffi`), and applications (`apps/`),
 each its own logic as a crate and its platform code. Each layer depends only on those below it. Models that are not language
 models use `barz-infer` alone. how_it_works.md has the full map.
 
@@ -175,6 +177,13 @@ one application is in barz's libraries.
   body + hand-refinement modes) using user-supplied local converted weights, evaluating the
   3D mesh directly through `barz-body` on official Apache-2.0 MHR per-LOD `.npz` assets
   with zero Python or TorchScript at runtime.
+- **On a Mac**, DINOv3 `dino.txt` on MLX (`barz-dinotxt`, a cleanly separated opt-in crate
+  under Meta's DINOv3 License) encodes RGB frames on square or non-square patch grids
+  (`ViT-L/16` + 2-block SwiGLU alignment head) and CLIP-tokenized text prompts (24-layer
+  causal text transformer) using user-supplied local converted weights and vocabulary.
+  Frame and prompt encoding are decoupled so callers can cache aligned patch embeddings and
+  score new prompts without repeating the vision pass, keeping scaled global image–text
+  logits explicitly separate from derived unscaled dense patch cosine similarity maps.
 - **The camera app** is barz's first application, on a phone: take a photo, ask the model
   about it, have it box what it finds, and have it follow the boxes in live video. Its logic
   is Rust, so its platform code only draws. The photo is sharper than the video frames it
