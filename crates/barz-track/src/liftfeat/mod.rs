@@ -1,16 +1,30 @@
-//! LiftFeat itself, run on images (the `litert` feature): the converted network on LiteRT,
-//! an image made into its input, and [`ImageTracker`], which follows boxes drawn on one image
-//! into later images of the same scene.
+//! LiftFeat itself, run on images: on LiteRT (the `litert` feature) and natively on macOS
+//! MLX (the `mlx` feature), plus image preprocessing (`Lie`, `net_input`, `pool_heatmap_8x8`)
+//! and [`ImageTracker`], which follows boxes drawn on one image into later images of the same
+//! scene.
 //!
 //! Positions here are fractions of an image, 0 at its left and top, 1 at its right and
 //! bottom, so they hold whatever size an image is shown or handed over at.
 
+#[cfg(all(feature = "mlx", target_os = "macos"))]
+pub mod mlx;
+
+#[cfg(all(feature = "mlx", target_os = "macos"))]
+pub use mlx::{Dtype as LiftFeatDtype, LiftFeatMlx};
+
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 use crate::dense::{DenseTemplate, prepare_centered_grid};
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 use crate::{Features, Followed, Point, Rect, Settings, Tracker};
+#[cfg(feature = "litert")]
 use barz_infer::litert::LiteRt;
+#[cfg(feature = "litert")]
 use barz_infer::{LoadedModel, Runtime, Tensor};
+#[cfg(feature = "litert")]
 use barz_litert::{Accelerators, CompileOptions, GpuOptions, GpuPrecision};
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 use std::path::Path;
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 use std::time::Instant;
 
 /// The size LiftFeat was converted for, and its descriptors' width.
@@ -82,27 +96,81 @@ pub fn net_input(rgb: &[u8], width: usize, height: usize, lie: Lie) -> Vec<f32> 
     out
 }
 
+/// `rgb` (`height` rows of `width` pixels, a byte a channel) resampled bilinearly directly to
+/// grayscale `[NET_HEIGHT, NET_WIDTH]` in `0..1` (`(R + G + B) / (3 * 255)`), matching
+/// `net_input(...).mean(dim=1)` while allocating 3× less host memory.
+pub fn gray_input(rgb: &[u8], width: usize, height: usize, lie: Lie) -> Vec<f32> {
+    let mut out = vec![0f32; NET_HEIGHT * NET_WIDTH];
+    let inv = 1.0f32 / (3.0 * 255.0);
+    if !lie.transposed && width == NET_WIDTH && height == NET_HEIGHT {
+        for (dst, px) in out.iter_mut().zip(rgb.as_chunks::<3>().0) {
+            *dst = (px[0] as f32 + px[1] as f32 + px[2] as f32) * inv;
+        }
+        return out;
+    }
+    let (along_x, along_y) = if lie.transposed {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let at_gray = |a: usize, b: usize| {
+        let (x, y) = if lie.transposed { (b, a) } else { (a, b) };
+        let off = (y * width + x) * 3;
+        rgb[off] as f32 + rgb[off + 1] as f32 + rgb[off + 2] as f32
+    };
+    let source = |i: usize, n: usize, from: usize| {
+        let s = ((i as f32 + 0.5) * from as f32 / n as f32 - 0.5).clamp(0.0, (from - 1) as f32);
+        let low = s.floor() as usize;
+        (low, (low + 1).min(from - 1), s - low as f32)
+    };
+    for y in 0..NET_HEIGHT {
+        let (y0, y1, fy) = source(y, NET_HEIGHT, along_y);
+        for x in 0..NET_WIDTH {
+            let (x0, x1, fx) = source(x, NET_WIDTH, along_x);
+            let top = at_gray(x0, y0) * (1.0 - fx) + at_gray(x1, y0) * fx;
+            let bottom = at_gray(x0, y1) * (1.0 - fx) + at_gray(x1, y1) * fx;
+            out[y * NET_WIDTH + x] = (top * (1.0 - fy) + bottom * fy) * inv;
+        }
+    }
+    out
+}
+
 /// Whether `rgb` is `height` rows of `width` RGB pixels, and there are some.
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 fn sized(rgb: &[u8], width: usize, height: usize) -> bool {
     width > 0 && height > 0 && Some(rgb.len()) == width.checked_mul(height).and_then(|n| n.checked_mul(3))
 }
 
-/// LiftFeat, loaded.
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
+enum Backend {
+    #[cfg(feature = "litert")]
+    LiteRt {
+        model: Box<dyn LoadedModel>,
+        descriptors_at: usize,
+        heatmap_at: usize,
+    },
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    Mlx(Box<LiftFeatMlx>),
+}
+
+/// LiftFeat, loaded (LiteRT or macOS MLX).
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 pub struct LiftFeat {
-    model: Box<dyn LoadedModel>,
-    descriptors_at: usize,
-    heatmap_at: usize,
+    backend: Backend,
     settings: Settings,
 }
 
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 impl std::fmt::Debug for LiftFeat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LiftFeat").field("settings", &self.settings).finish()
     }
 }
 
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 impl LiftFeat {
-    /// The converted model at `path`, on the GPU or the CPU.
+    /// The converted LiteRT model at `path`, on the GPU or the CPU.
+    #[cfg(feature = "litert")]
     pub fn load(path: &Path, on_gpu: bool) -> Result<LiftFeat, String> {
         let runtime = LiteRt::new().map_err(|e| e.to_string())?;
         let model = if on_gpu {
@@ -138,11 +206,31 @@ impl LiftFeat {
                 .ok_or(format!("the tracker's model has no output of shape {shape:?}"))
         };
         Ok(LiftFeat {
-            descriptors_at: output([1, NET_CHANNELS, NET_HEIGHT / 8, NET_WIDTH / 8])?,
-            heatmap_at: output([1, 1, NET_HEIGHT, NET_WIDTH])?,
-            model,
+            backend: Backend::LiteRt {
+                descriptors_at: output([1, NET_CHANNELS, NET_HEIGHT / 8, NET_WIDTH / 8])?,
+                heatmap_at: output([1, 1, NET_HEIGHT, NET_WIDTH])?,
+                model,
+            },
             settings: Settings::default(),
         })
+    }
+
+    /// Native macOS MLX LiftFeat from `liftfeat.safetensors` (file or directory) on the GPU.
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    pub fn load_mlx(path: &Path, dtype: LiftFeatDtype) -> Result<LiftFeat, String> {
+        Ok(LiftFeat {
+            backend: Backend::Mlx(Box::new(LiftFeatMlx::load(path, dtype)?)),
+            settings: Settings::default(),
+        })
+    }
+
+    /// Wrap an already-constructed [`LiftFeatMlx`] (e.g. for explicit device selection or tests).
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    pub fn from_mlx(model: LiftFeatMlx) -> LiftFeat {
+        LiftFeat {
+            backend: Backend::Mlx(Box::new(model)),
+            settings: Settings::default(),
+        }
     }
 
     fn extract(
@@ -154,24 +242,42 @@ impl LiftFeat {
         want_grid: bool,
         want_heatmap: bool,
     ) -> Result<Extracted, String> {
-        let input = Tensor::new(vec![1, 3, NET_HEIGHT, NET_WIDTH], net_input(rgb, width, height, lie))
-            .map_err(|e| e.to_string())?;
-        let start = Instant::now();
-        let out = self.model.run(0, &[input]).map_err(|e| e.to_string())?;
-        let ms = start.elapsed().as_secs_f64() * 1e3;
-        let grid = out[self.descriptors_at]
-            .as_slice::<f32>()
-            .ok_or("descriptors are not float32")?;
-        let heat = out[self.heatmap_at]
-            .as_slice::<f32>()
-            .ok_or("the heatmap is not float32")?;
-        let features = Features::of(heat, grid, NET_CHANNELS, NET_HEIGHT, NET_WIDTH, &self.settings);
-        Ok(Extracted {
-            features,
-            grid: want_grid.then(|| grid.to_vec()),
-            heatmap: want_heatmap.then(|| heat.to_vec()),
-            ms,
-        })
+        match &mut self.backend {
+            #[cfg(feature = "litert")]
+            Backend::LiteRt {
+                model,
+                descriptors_at,
+                heatmap_at,
+            } => {
+                let input = Tensor::new(vec![1, 3, NET_HEIGHT, NET_WIDTH], net_input(rgb, width, height, lie))
+                    .map_err(|e| e.to_string())?;
+                let start = Instant::now();
+                let out = model.run(0, &[input]).map_err(|e| e.to_string())?;
+                let ms = start.elapsed().as_secs_f64() * 1e3;
+                let grid = out[*descriptors_at]
+                    .as_slice::<f32>()
+                    .ok_or("descriptors are not float32")?;
+                let heat = out[*heatmap_at].as_slice::<f32>().ok_or("the heatmap is not float32")?;
+                let features = Features::of(heat, grid, NET_CHANNELS, NET_HEIGHT, NET_WIDTH, &self.settings);
+                Ok(Extracted {
+                    features,
+                    grid: want_grid.then(|| grid.to_vec()),
+                    heatmap: want_heatmap.then(|| heat.to_vec()),
+                    ms,
+                })
+            }
+            #[cfg(all(feature = "mlx", target_os = "macos"))]
+            Backend::Mlx(mlx) => {
+                let (grid, heat, ms) = mlx.forward_rgb(rgb, width, height, lie)?;
+                let features = Features::of(&heat, &grid, NET_CHANNELS, NET_HEIGHT, NET_WIDTH, &self.settings);
+                Ok(Extracted {
+                    features,
+                    grid: want_grid.then_some(grid),
+                    heatmap: want_heatmap.then_some(heat),
+                    ms,
+                })
+            }
+        }
     }
 
     /// An image's keypoints, descriptors, and raw descriptor grid (`[channels, NET_HEIGHT/8,
@@ -209,7 +315,8 @@ impl LiftFeat {
     /// Runs the network and average-pools the keypoint heatmap `8×8` in place into source-image
     /// orientation (`80×60` landscape, `60×80` portrait when `lie.transposed`), skipping keypoint
     /// NMS and descriptor extraction (`Features::of`) and avoiding copying the full `480×640`
-    /// heatmap. Returns `(pooled, field_w, field_h, network_ms)`.
+    /// heatmap. On MLX, also skips the descriptor head, depth head, and FeatureBooster.
+    /// Returns `(pooled, field_w, field_h, network_ms)`.
     pub fn pooled_heatmap(
         &mut self,
         rgb: &[u8],
@@ -241,28 +348,54 @@ impl LiftFeat {
                 rgb.len()
             ));
         }
-        let input = Tensor::new(vec![1, 3, NET_HEIGHT, NET_WIDTH], net_input(rgb, width, height, lie))
-            .map_err(|e| e.to_string())?;
-        let start = Instant::now();
-        let out = self.model.run(0, &[input]).map_err(|e| e.to_string())?;
-        let network_ms = start.elapsed().as_secs_f64() * 1e3;
-        let heat = out[self.heatmap_at]
-            .as_slice::<f32>()
-            .ok_or("the heatmap is not float32")?;
-        let pooled_heatmap = want_pooled_heatmap.then(|| pool_heatmap_8x8(heat, lie));
-        let raw_for_features = if want_raw_for_features {
-            let grid = out[self.descriptors_at]
-                .as_slice::<f32>()
-                .ok_or("descriptors are not float32")?;
-            Some((heat.to_vec(), grid.to_vec()))
-        } else {
-            None
-        };
-        Ok(MirrorLiftFeatRaw {
-            pooled_heatmap,
-            raw_for_features,
-            network_ms,
-        })
+        match &mut self.backend {
+            #[cfg(feature = "litert")]
+            Backend::LiteRt {
+                model,
+                descriptors_at,
+                heatmap_at,
+            } => {
+                let input = Tensor::new(vec![1, 3, NET_HEIGHT, NET_WIDTH], net_input(rgb, width, height, lie))
+                    .map_err(|e| e.to_string())?;
+                let start = Instant::now();
+                let out = model.run(0, &[input]).map_err(|e| e.to_string())?;
+                let network_ms = start.elapsed().as_secs_f64() * 1e3;
+                let heat = out[*heatmap_at].as_slice::<f32>().ok_or("the heatmap is not float32")?;
+                let pooled_heatmap = want_pooled_heatmap.then(|| pool_heatmap_8x8(heat, lie));
+                let raw_for_features = if want_raw_for_features {
+                    let grid = out[*descriptors_at]
+                        .as_slice::<f32>()
+                        .ok_or("descriptors are not float32")?;
+                    Some((heat.to_vec(), grid.to_vec()))
+                } else {
+                    None
+                };
+                Ok(MirrorLiftFeatRaw {
+                    pooled_heatmap,
+                    raw_for_features,
+                    network_ms,
+                })
+            }
+            #[cfg(all(feature = "mlx", target_os = "macos"))]
+            Backend::Mlx(mlx) => {
+                if want_pooled_heatmap && !want_raw_for_features {
+                    let (pooled, fw, fh, network_ms) = mlx.forward_pooled_heatmap_rgb(rgb, width, height, lie)?;
+                    return Ok(MirrorLiftFeatRaw {
+                        pooled_heatmap: Some((pooled, fw, fh)),
+                        raw_for_features: None,
+                        network_ms,
+                    });
+                }
+                let (grid, heat, network_ms) = mlx.forward_rgb(rgb, width, height, lie)?;
+                let pooled_heatmap = want_pooled_heatmap.then(|| pool_heatmap_8x8(&heat, lie));
+                let raw_for_features = want_raw_for_features.then_some((heat, grid));
+                Ok(MirrorLiftFeatRaw {
+                    pooled_heatmap,
+                    raw_for_features,
+                    network_ms,
+                })
+            }
+        }
     }
 
     /// Extracts LiftFeat keypoints and descriptors from raw `(heat, grid)` tensors previously
@@ -317,6 +450,7 @@ pub fn pool_heatmap_8x8(heat: &[f32], lie: Lie) -> (Vec<f32>, usize, usize) {
     (out, fw, fh)
 }
 
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 struct Extracted {
     features: Features,
     grid: Option<Vec<f32>>,
@@ -333,6 +467,7 @@ pub struct Reference {
 }
 
 /// A later image followed ([`ImageTracker::follow`]).
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame {
     pub keypoints: usize,
@@ -343,11 +478,13 @@ pub struct Frame {
     pub boxes: Vec<Option<Followed>>,
 }
 
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 #[inline]
 fn rect_cache_key(r: Rect) -> [u64; 4] {
     [r.x0.to_bits(), r.y0.to_bits(), r.x1.to_bits(), r.y1.to_bits()]
 }
 
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 #[derive(Debug)]
 struct ReferenceState {
     tracker: Tracker,
@@ -359,6 +496,7 @@ struct ReferenceState {
     templates: Vec<([u64; 4], DenseTemplate)>,
 }
 
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 impl ReferenceState {
     /// Returns dense templates aligned with `rects`, reusing cached entries only when their
     /// exact net-pixel `Rect` matches, and building fresh templates for any new/changed box.
@@ -393,18 +531,30 @@ impl ReferenceState {
 /// descriptor template (`DescCentered` full-frame, [`crate::By::Dense`], estimated) and
 /// dropped (`None`) when the dense match fails its gate. Scene-only `By::Whole` projections
 /// are never emitted.
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 #[derive(Debug)]
 pub struct ImageTracker {
     model: LiftFeat,
     following: Option<ReferenceState>,
 }
 
+#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 impl ImageTracker {
-    /// With the converted model at `path`, on the GPU or the CPU. Nothing is followed until
+    /// With the converted LiteRT model at `path`, on the GPU or the CPU. Nothing is followed until
     /// a reference is taken.
+    #[cfg(feature = "litert")]
     pub fn load(path: &Path, on_gpu: bool) -> Result<ImageTracker, String> {
         Ok(ImageTracker {
             model: LiftFeat::load(path, on_gpu)?,
+            following: None,
+        })
+    }
+
+    /// With native macOS MLX LiftFeat (`liftfeat.safetensors`) on the GPU.
+    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    pub fn load_mlx(path: &Path, dtype: LiftFeatDtype) -> Result<ImageTracker, String> {
+        Ok(ImageTracker {
+            model: LiftFeat::load_mlx(path, dtype)?,
             following: None,
         })
     }
@@ -593,6 +743,7 @@ mod tests {
         assert_eq!(port[10 * 60 + 60], 0.0);
     }
 
+    #[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
     #[test]
     fn template_cache_clears_on_new_reference_and_updates_when_one_box_changes() {
         use crate::dense::{DENSE_CHANNELS, DENSE_GRID_CELLS, DENSE_GRID_H, DENSE_GRID_W};

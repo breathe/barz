@@ -2529,6 +2529,78 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   <liftfeat-litert> --photo-stress <liftfeat_480x640.tflite> <sharper-photo-manifest.json>
   <sharper-photo-dir>`, and `presence_eval --moving-oracle <holdout_a.bin>`
   (built with `cargo build --release -p barz-track --features litert --example presence_eval`).
+- **2027-01-02 — Native macOS MLX LiftFeat (`barz_track::liftfeat::mlx`, `.#liftfeat-mlx`)
+  beats LiteRT GPU FP32 on Mac without linking LiteRT; default to `LiftFeatDtype::Float32`.**
+  - **Provenance:** reuses the already-pinned source in `models/sources/liftfeat.nix`
+    (`lyp-deeplearning/LiftFeat` commit `ec73fa69b1b5a32d0153ef883c9613a9de1eaa5c`,
+    `weights/LiftFeat.pth` SHA-256
+    `0da33b2216bde964989f3d13e9b9c9cbdd65c98fb05fb4d4771b7d2f3a807c8b`; its `README.md` states
+    Apache-2.0 with no separate `LICENSE` file and is copied into the output).
+    `models/converters/liftfeat/export_safetensors.py` (`models/converters/liftfeat/mlx.nix`,
+    built as `.#liftfeat-mlx`, marked uncompressed in `provable.binaryCache.uncompressed`)
+    exports the 155 active FP32 inference tensors (dropping unused `fine_matcher.*` and
+    `*.num_batches_tracked`) to `liftfeat.safetensors` (`4.3 MiB`, SHA-256
+    `b02d8b6213c661addd36b40abfcd43c75de05353533c023bdb5e0f5b666afab4`).
+  - **Architecture & portability:** `barz_track::liftfeat` is now always compiled, with
+    `LiftFeat::load_mlx` / `ImageTracker::load_mlx` behind `feature = "mlx"` (macOS) and
+    `LiftFeat::load` / `ImageTracker::load` preserved behind `feature = "litert"`.
+    `cargo build --release -p barz-track --features mlx` has zero `barz-litert` / `barz-infer`
+    dependencies. `LiftFeatMlx` folds all Conv2d+BatchNorm2d pairs and the 4-layer
+    activationless linear `NormalEncoder` in FP64 at load time, zero-pads the 24-channel
+    backbone stages (`conv1a`, `conv1b`, `conv2a`, `conv2b`, `conv3a`) to 32 channels (exact
+    zero padding, ~1 ms speedup by hitting MLX's simdgroup implicit-GEMM conv kernel instead
+    of the unaligned fallback), and uses gated Metal custom kernels (`conv1a_relu`,
+    `max_pool2x2`, `bilinear_2x`, `up_dc_lrelu`, `dep_c_l2_unshuffle`, `kp_softmax_shuffle`)
+    with a verified portable MLX fallback (`LiftFeatMlx::load_portable`) for CPU and future
+    non-Metal MLX targets (ROCm). `pooled_heatmap` / `run_for_mirror(..., true, false)` skips
+    the descriptor head, depth head, and `FeatureBooster`.
+  - **Numerical parity against PyTorch (`BARZ_LIFTFEAT_TESTDATA`, `ref` and `live`):**
+    - **`Float32` with `MLX_ENABLE_TF32=0`:** `ref desc max_abs = 7.20e-6 (cos = 1.00000000)`,
+      `ref heat max_abs = 1.70e-5 (cos = 1.00000000)`, `live desc = 3.60e-6`,
+      `live heat = 1.16e-5`, `279/279` mutual matches, `0.000 px` error on boxes 0 & 1.
+    - **`Float32` with default M5 TF32:** `ref desc max_abs = 1.19e-3 (cos = 0.99999775)`,
+      `ref heat max_abs = 1.70e-5 (cos = 1.00000000)`, `live desc = 1.39e-3`,
+      `live heat = 1.16e-5`, `279/279` mutual matches, `0.000 px` error on boxes 0 & 1,
+      absent box 2 dropped by `ImageTracker::load_mlx`.
+    - **`Float16` (convs/linears FP16; `InstanceNorm2d`, softmax, L2 norms, and AFT softmax +
+      accumulation FP32):** `ref desc max_abs = 8.26e-4 (cos = 0.99999931)`,
+      `ref heat max_abs = 8.94e-3 (cos = 0.99999243)` (14× tighter than LiteRT Metal FP16's
+      `0.13`), `live desc = 2.14e-3`, `live heat = 8.40e-3`, `278/279` mutual matches, boxes
+      0 & 1 within `1.50 / 0.63 px`, absent box 2 dropped.
+    - **Portable MLX vs Metal kernels (real weights, GPU FP32):** matches within `< 5e-4`
+      descriptors and `< 5e-5` heatmap (and `< 1e-4` on synthetic tensors).
+  - **Side-by-side warm `640 × 480` latency on M5 Max Mac (`n = 30`, including host readback,
+    run back-to-back under shared background GPU activity which raised `p95` equally across
+    backends):**
+    - **MLX GPU FP32:** load `6.8 ms`, `forward_rgb+readback min 4.29 / p50 4.75 / p95 12.88 ms`,
+      `features_with_grid min 5.13 / p50 5.57 / p95 16.30 ms`,
+      `pooled_heatmap min 2.58 / p50 2.77 / p95 6.98 ms`, active `4.4 MiB`, peak `263.5 MiB`.
+    - **MLX GPU FP16:** load `13.5 ms`, `forward_rgb+readback min 4.57 / p50 5.11 / p95 13.40 ms`,
+      `features_with_grid min 5.47 / p50 7.16 / p95 16.33 ms`,
+      `pooled_heatmap min 2.69 / p50 3.25 / p95 10.66 ms`, active `2.4 MiB`, peak `151.6 MiB`.
+    - **LiteRT GPU FP32:** load `117.8 ms`, `net_run min 4.27 / p50 4.82 / p95 13.80 ms`,
+      `features_with_grid min 5.77 / p50 6.40 / p95 21.23 ms`,
+      `pooled_heatmap min 5.80 / p50 6.41 / p95 14.33 ms`, Metal residency set `12 MiB`.
+    - **LiteRT CPU FP32:** load `11.4 ms`, `net_run p50 51.47 ms`, `features_with_grid p50 58.46 ms`,
+      `pooled_heatmap p50 55.07 ms`.
+    - **Recommendation:** use `LiftFeatDtype::Float32` by default on Mac MLX—it is both faster
+      and more accurate than `Float16` here (`5.57 ms` vs `7.16 ms` `features_with_grid`,
+      `0.000 px` vs `1.50 px` box error) and beats LiteRT GPU FP32 (`6.40 ms`, `pooled_heatmap`
+      `2.77 ms` vs `6.41 ms`, load `6.8 ms` vs `117.8 ms`). `LiftFeatDtype::Float16` remains
+      available when cutting peak MLX memory (`151.6 MiB` vs `263.5 MiB`) matters.
+  - **What was tried and dropped:** whole-graph `Function::compile(..., shapeless = true)` alone
+    peaked at `474–720 MiB` (`10.29 ms` FP32) because `take`-based pooling/upsampling allocated
+    full `480 × 640` copies and `shapeless = true` rejects `Slice` and `CustomKernel`.
+    Replacing those hotspots with small compiled `bias_relu` / `bias_lrelu` epilogues,
+    32-channel backbone padding, and 6 gated Metal kernels cut FP32 latency by more than `2×`
+    while keeping `barz-mlx` untouched.
+  Measured at the commit adding this entry (`git log -S 'Native macOS MLX LiftFeat' --
+  docs/decisions.md`) on the M5 Max Mac:
+  `BARZ_LIFTFEAT_MLX=$(nix build --no-link --print-out-paths .#liftfeat-mlx)
+  BARZ_LIFTFEAT_TESTDATA=$(nix build --no-link --print-out-paths .#liftfeat-litert)
+  cargo nextest run -p barz-track --features litert,mlx --test liftfeat_mlx --no-capture`
+  (and with `MLX_ENABLE_TF32=0`) and
+  `cargo run --release -p barz-track --features litert,mlx --example liftfeat_mlx_bench`.
 - **2026-12-29 — SAM 3 image detector on Barz MLX (`barz_track::sam3`) matches Hugging Face
   `transformers` `Sam3Model` (`5.22.1`) without changing `barz-mlx`.** Implemented in
   `barz-track` (gated behind the opt-in `mlx` feature on macOS, pure-Rust config/tokenizer/

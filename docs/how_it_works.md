@@ -826,11 +826,32 @@ only grows and a cache that cannot be cut back is only ever appended to.
 For keeping a box on a thing while the camera moves: the captured image is the reference,
 and each later frame is matched against it.
 
-LiftFeat (arXiv 2505.03422) is converted to LiteRT at a fixed size, 480 x 640
-(`models/converters/liftfeat/`): `float32[1, 3, 480, 640]` in 0..1 to a 64-value
-descriptor per 8 x 8 pixels and a keypoint probability per pixel. Another size is another
-conversion. Its one rewrite (a window unfold as a pixel unshuffle) is asserted equal to the
-published network in PyTorch. It runs on the GPU in full precision.
+LiftFeat (arXiv 2505.03422) runs at a fixed size, `480 × 640`, on two backends sharing the
+same pure-Rust preprocessing (`Lie`, `net_input`, `gray_input`, `pool_heatmap_8x8`) and
+tracking stack:
+
+- **LiteRT (`litert` feature, cross-platform):** converted at `480 × 640`
+  (`models/converters/liftfeat/`): `float32[1, 3, 480, 640]` in `0..1` to a 64-value
+  descriptor per `8 × 8` pixels and a keypoint probability per pixel. Its one rewrite (a
+  window unfold as a pixel unshuffle) is asserted equal to the published network in PyTorch.
+  It runs on the GPU in full precision.
+- **Native macOS MLX (`mlx` feature, zero LiteRT dependency):**
+  `models/converters/liftfeat/export_safetensors.py` (Nix package `.#liftfeat-mlx`) exports
+  the 155 active inference tensors from the pinned checkpoint to `liftfeat.safetensors`
+  (`4.3 MiB`). `barz_track::liftfeat::mlx::LiftFeatMlx` (wrapped by `LiftFeat::load_mlx` and
+  `ImageTracker::load_mlx`, supporting `LiftFeatDtype::Float32` and `LiftFeatDtype::Float16`)
+  folds all Conv2d+BatchNorm2d pairs and the 4-layer activationless linear `NormalEncoder` in
+  float64 at load time, zero-pads the 24-channel backbone stages (`conv1..conv2`, `conv3a`)
+  to 32 channels so MLX dispatches its simdgroup implicit-GEMM conv kernel, runs grayscale
+  conversion + `InstanceNorm2d` in place on CPU (`gray_input`), and executes gated Metal
+  custom kernels (`conv1a_relu`, `max_pool2x2`, `bilinear_2x`, `up_dc_lrelu`,
+  `dep_c_l2_unshuffle`, `kp_softmax_shuffle`) with a verified portable MLX fallback
+  (`LiftFeatMlx::load_portable`) for CPU / non-Metal MLX targets. In `Float16`,
+  convolutions and linear layers run in float16 while `InstanceNorm2d`, keypoint softmax,
+  normal/descriptor L2 normalization, and `AFTAttention` softmax + accumulation stay in
+  float32. `LiftFeat::pooled_heatmap` / `run_for_mirror(..., true, false)` runs a
+  backbone+fusion+keypoint-only fast path on MLX, skipping the descriptor head, depth head,
+  and `FeatureBooster`.
 
 `barz-track` is what comes after the network, with no dependencies:
 
@@ -860,10 +881,10 @@ The arithmetic in `Tracker` is double precision and every tie is fixed, so `Trac
 matches the reference (`track.py`), not close to it. A thing that itself moves is not
 followed, only a scene the camera moves through.
 
-**The tracker is an object of its own** (`barz_track::liftfeat::ImageTracker`, the `litert`
-feature; in C `barz_tracker_open`, `_reference`, `_follow`, `_stop`, `_close`): LiftFeat on
-LiteRT, a reference image, and where boxes drawn on it are in later frames, in fractions of
-the image. `ImageTracker::follow` returns `By::Own` (confirmed) when local in-box keypoints
+**The tracker is an object of its own** (`barz_track::liftfeat::ImageTracker`, available with
+`litert` via `ImageTracker::load` or macOS `mlx` via `ImageTracker::load_mlx`; in C
+`barz_tracker_open`, `_reference`, `_follow`, `_stop`, `_close`): LiftFeat on LiteRT or MLX,
+a reference image, and where boxes drawn on it are in later frames, in fractions of the image. `ImageTracker::follow` returns `By::Own` (confirmed) when local in-box keypoints
 agree, falls back to `By::Dense` (`agreed = 0`, estimated; templates cached per box slice and
 cleared on a new reference photo or stop) when `By::Own` does not fire, and returns `None`
 otherwise—never emitting scene-only `By::Whole` projections. A tall frame is turned over its

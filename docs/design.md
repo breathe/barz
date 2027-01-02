@@ -237,7 +237,10 @@ On a Mac, a single RGB frame can be mapped to relative inverse depth, with large
 
 For keeping a box on a thing while the camera moves: the captured image is the reference,
 and each later frame is matched against it, by a local feature model run on the GPU and
-matching that is exactly the reference implementation's (every tie fixed). A box is drawn
+matching that is exactly the reference implementation's (every tie fixed). On a Mac, LiftFeat
+runs natively on MLX (in float32 or float16, with no LiteRT dependency required when only the
+`mlx` feature is enabled) alongside the existing LiteRT backend, exposing the same keypoints,
+descriptors, dense descriptor grid, pooled heatmap, and box-tracking interface. A box is drawn
 only on evidence from the thing itself, strong evidence marked apart from weak, and nothing
 is drawn otherwise. Matching keeps up with the camera's frames on the phone: a small part of
 a frame, not the larger.

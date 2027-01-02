@@ -103,6 +103,12 @@
             inherit litert-torch;
             liftfeat-source = pkgs.callPackage ./models/sources/liftfeat.nix { };
           };
+          # LiftFeat inference weights exported to safetensors (~2.2 MB) for native macOS MLX
+          # inference without requiring LiteRT.
+          liftfeat-mlx = pkgs.callPackage ./models/converters/liftfeat/mlx.nix {
+            inherit litert-torch;
+            liftfeat-source = pkgs.callPackage ./models/sources/liftfeat.nix { };
+          };
         };
       # What every shell carries: light, so the development shell, loaded before each command,
       # is quick to realise.
@@ -145,6 +151,7 @@
             inherit (self.packages.${system pkgs}) silero-vad;
           };
           BARZ_LIFTFEAT_TESTDATA = (converters pkgs).liftfeat-litert;
+          BARZ_LIFTFEAT_MLX = (converters pkgs).liftfeat-mlx;
           BARZ_DA2_SMALL = self.packages.${system pkgs}.da2-small;
           BARZ_DA2_REFERENCE = self.packages.${system pkgs}.da2-reference;
           # Gemma 4's tokenizer, and Hugging Face's encodings of the tokenizer's test inputs.
@@ -442,6 +449,10 @@
               "barz-vad.stream" = [ "BARZ_SILERO_TESTDATA" ];
               "barz-track" = [ "BARZ_LIFTFEAT_TESTDATA" ];
               "barz-track.liftfeat" = [ "BARZ_LIFTFEAT_TESTDATA" ];
+              "barz-track.liftfeat_mlx" = mac [
+                "BARZ_LIFTFEAT_MLX"
+                "BARZ_LIFTFEAT_TESTDATA"
+              ];
               "barz-track.da2" = mac [
                 "BARZ_DA2_SMALL"
                 "BARZ_DA2_REFERENCE"
@@ -1135,6 +1146,7 @@
           "qwen4-35b-a3b-hf"
           "qwen4-35b-a3b-litertlm-google"
           "liftfeat-litert"
+          "liftfeat-mlx"
         ];
       };
 

@@ -10,7 +10,7 @@ license.workspace = true
 # DINOv3 preprocessing/RoPE/projection) and depends on no runtime.
 # LiftFeat itself on LiteRT, following boxes from image to image (barz_track::liftfeat).
 litert = ["dep:barz-infer", "dep:barz-litert"]
-# DINOv3 on MLX, on macOS (barz_track::dinov3::mlx); compiles to nothing off macOS.
+# DINOv3, Depth Anything V2, and LiftFeat on MLX, on macOS; compiles to nothing off macOS.
 mlx = ["dep:barz-mlx"]
 
 [dependencies]
