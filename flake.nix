@@ -459,7 +459,7 @@
               "barz-vad.stream" = [ "BARZ_SILERO_TESTDATA" ];
               "barz-track" = [ "BARZ_LIFTFEAT_TESTDATA" ];
               "barz-track.liftfeat" = [ "BARZ_LIFTFEAT_TESTDATA" ];
-              "barz-track.liftfeat_mlx" = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+              "barz-track.liftfeat_mlx" = withMlx [
                 "BARZ_LIFTFEAT_MLX"
                 "BARZ_LIFTFEAT_TESTDATA"
               ];

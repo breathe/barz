@@ -3372,6 +3372,21 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     stay macOS-only while all 4-bit (~19 GiB) and 8-bit (~36 GiB) Qwen4 text, vision, long,
     agent, and FFI suites plus float32 vision-tower embeddings run on `x86_64-linux`.
   - **Cross-runtime PyTorch float32 parity on `max-framework` (AMD Radeon 8060S `gfx1151`):**
+    - LiftFeat (`barz-track::liftfeat_mlx`, `liftfeat_mlx_bench`): 3/3 GPU parity tests pass
+      using the portable MLX graph (`cfg!(target_os = "macos")` gates Metal custom kernels).
+      - **MLX ROCm FP32:** `ref desc max_abs = 6.52e-7 (mean 9.34e-8, cos = 1.00000000)`,
+        `ref heat max_abs = 9.30e-6 (cos = 1.00000000)`, `live desc = 2.47e-6`,
+        `live heat = 8.05e-6`, `279/279` mutual matches, `box_errs_px = [0.000, 0.000, 0.000]`.
+        Warm `640 × 480` (`n = 30`): `forward_rgb+readback min 112.74 / p50 174.10 ms`,
+        `pooled_heatmap min 51.52 / p50 63.12 ms`, peak `1548.2 MiB` (portable MLX `conv2d`
+        without fused HIP kernels; LiteRT WebGPU FP32 is `net_run p50 8.20 ms`,
+        `features_with_grid p50 16.98 ms`, `pooled_heatmap p50 15.34 ms`, `279/279` matches,
+        and remains the latency recommendation on Linux).
+      - **MLX ROCm FP16:** `ref desc max_abs = 8.55e-4 (cos = 0.99999925)`,
+        `ref heat max_abs = 3.16e-2 (mean 4.92e-5, cos = 0.99998456)`, `live desc = 2.02e-3`,
+        `live heat = 1.88e-2`, `278/279` mutual matches, `box_errs_px = [0.879, 1.211, 0.614]`;
+        warm `forward_rgb+readback min 101.42 / p50 111.93 ms`, `pooled_heatmap p50 54.99 ms`,
+        peak `1027.0 MiB`. Linux FP16 heatmap bound is set to `4e-2` (macOS stays `2e-2`).
     - DA2 Small (`barz-track::da2`): 4/4 passed; F32 Pearson `>= 0.999999` (`2.85 s`).
     - Gemma 4 E2B text (`gemma4_mlx`, 3,090 tok): F32 top-1 `1.000`, KL `0.0000` (`173.5 s`);
       4-bit QAT top-1 `0.852`, KL `0.2256` (`52.6 s`); 4-bit top-1 `0.750`, KL `0.5982` (`46.4 s`).

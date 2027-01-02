@@ -12,8 +12,8 @@
 //!   image, by the similarity (scale, turn and shift) most matches inside the box agree on.
 //!
 //! No model runs in these and they depend on no runtime: the inputs are the model's two
-//! outputs as slices. (With the `litert` feature or macOS `mlx` feature, [`liftfeat`] runs
-//! the model itself on images.) The arithmetic is double precision and every choice is fixed (ties in
+//! outputs as slices. (With the `litert` feature or `mlx` feature on macOS / `x86_64-linux`,
+//! [`liftfeat`] runs the model itself on images.) The arithmetic is double precision and every choice is fixed (ties in
 //! a fixed order, a seeded generator for the pairs tried), so the same inputs give the same
 //! boxes on every machine; the reference it is checked against is
 //! `models/converters/liftfeat/track.py`.

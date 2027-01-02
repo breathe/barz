@@ -5,12 +5,18 @@
 //!   BARZ_LIFTFEAT_TESTDATA=$(nix build --no-link --print-out-paths .#liftfeat-litert) \
 //!   cargo run --release -p barz-track --features litert,mlx --example liftfeat_mlx_bench
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
-    eprintln!("liftfeat_mlx_bench requires macOS with --features mlx");
+    eprintln!("liftfeat_mlx_bench requires macOS or x86_64-linux with --features mlx");
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mac {
     use barz_track::liftfeat::{Lie, LiftFeat, LiftFeatDtype, LiftFeatMlx, NET_CHANNELS, NET_HEIGHT, NET_WIDTH};
     use barz_track::{Features, Rect, Settings, Tracker, matches};
@@ -256,7 +262,10 @@ mod mac {
     }
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     mac::run();
 }

@@ -847,7 +847,7 @@ tracking stack:
   descriptor per `8 × 8` pixels and a keypoint probability per pixel. Its one rewrite (a
   window unfold as a pixel unshuffle) is asserted equal to the published network in PyTorch.
   It runs on the GPU in full precision.
-- **Native macOS MLX (`mlx` feature, zero LiteRT dependency):**
+- **Native MLX (`mlx` feature on macOS and `x86_64-linux`, zero LiteRT dependency):**
   `models/converters/liftfeat/export_safetensors.py` (Nix package `.#liftfeat-mlx`) exports
   the 155 active inference tensors from the pinned checkpoint to `liftfeat.safetensors`
   (`4.3 MiB`) with a single sorted JSON provenance record for deterministic export.
@@ -896,7 +896,8 @@ matches the reference (`track.py`), not close to it. A thing that itself moves i
 followed, only a scene the camera moves through.
 
 **The tracker is an object of its own** (`barz_track::liftfeat::ImageTracker`, available with
-`litert` via `ImageTracker::load` or macOS `mlx` via `ImageTracker::load_mlx`; in C
+`litert` via `ImageTracker::load` or `mlx` on macOS / `x86_64-linux` via
+`ImageTracker::load_mlx`; in C
 `barz_tracker_open`, `_reference`, `_follow`, `_stop`, `_close`): LiftFeat on LiteRT or MLX,
 a reference image, and where boxes drawn on it are in later frames, in fractions of the image. `ImageTracker::follow` returns `By::Own` (confirmed) when local in-box keypoints
 agree, falls back to `By::Dense` (`agreed = 0`, estimated; templates cached per box slice and
