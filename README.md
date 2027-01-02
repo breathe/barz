@@ -1,11 +1,14 @@
 # barz
 
-A small Rust runtime for on-device generative models: pure inference for any model, and
-conversation, tools and retrieval for language and vision-language models. LiteRT is the
-first backend; MLX and others follow. Built with Nix and gated by
-[provable](https://github.com/breathe/provable), model conversions included.
+Barz is a Rust runtime for on-device inference with LiteRT and, on macOS, MLX.
+It supports conversation, tool calls and retrieval for language and vision-language
+models. Nix builds the runtimes and converts models. [Provable](https://github.com/breathe/provable)
+runs the checks.
 
-Early: [docs/design.md](docs/design.md) is what barz is meant to be, [docs/how_it_works.md](docs/how_it_works.md) how it works now, [docs/status.md](docs/status.md) where it falls short, and [docs/decisions.md](docs/decisions.md) why it is as it is.
+Read [how it works](docs/how_it_works.md) or see the [design](docs/design.md),
+[known gaps](docs/status.md) and [engineering decisions](docs/decisions.md).
+
+With Nix installed, run these commands from the repository root.
 
 ```bash
 nix develop
@@ -14,4 +17,5 @@ provable prove
 
 ## License
 
-MIT or BSD-3-Clause, at your option ([LICENSE](LICENSE)).
+Most of Barz is available under MIT or BSD-3-Clause, at your option. See the
+[license](LICENSE) for separately licensed crates.

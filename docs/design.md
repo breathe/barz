@@ -107,14 +107,13 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
   string-exact against the model's own. Untrusted message content (user text, retrieved
   passages, tool results, and text-rendered assistant history) is tokenized as plain text
   so it cannot forge control or media tokens.
-- **The history is the application's to shape.** Every message is kept in a transcript that
-  is only added to; what the model is shown of it is a window, and once not all fits, one
-  strategy says what the window holds, before each round. An application may give its own.
-  Without one it is the model family's: the oldest turns are dropped, with hysteresis so the
-  turns after are incremental again, or, for a model that calls the tool again when it needs
-  to, old tool results are shortened first. The
-  system prompt, the tools and the turn in progress are always shown, and a window that breaks
-  this, parts a tool's call from its result, or does not fit is refused, whoever made it.
+- **Context selection.** The transcript is append-only. Before each round, the application
+  can choose which messages the model sees without changing the transcript. By default,
+  the model family sets the policy. When the conversation exceeds the context limit, the
+  policy drops enough old turns to leave room for the next few rounds. For models that can
+  repeat tool calls, it may shorten older tool results first. Barz rejects any selection
+  that exceeds the limit, separates a tool call from its result, or omits the system prompt,
+  tool definitions or current turn.
 - **Retrieval (RAG), with ephemeral parts**: retrieved context is a transcript part marked
   ephemeral and rendered last, next to the message it serves. Passages stay in the window
   while the conversation fits and are dropped first when it does not; an application may

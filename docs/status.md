@@ -1,12 +1,6 @@
 # barz: status
 
-[design.md](design.md) is the target. This page lists only the gaps between it and the
-code, grouped by the design's sections, and only for behaviour design.md states: an
-undecided idea is an open question in [decisions.md](decisions.md), not a gap. Remove an
-item in the commit that closes it, once design.md states what it named, and add one in the
-commit that opens or finds it; this file is meant to shrink to nothing. The reasons and
-measurements behind an item are in decisions.md; how the code works today is
-[how_it_works.md](how_it_works.md).
+These are the remaining gaps in the [design](design.md).
 
 ## Principles
 
@@ -23,7 +17,8 @@ measurements behind an item are in decisions.md; how the code works today is
 
 ## Models and backends
 
-- **Qwen4 on MLX runs from the published weights alone.**
+- **Qwen4 on MLX** requires the original weights even for 4-bit and 8-bit inference.
+  It quantizes them at load time and cannot load a pre-quantized checkpoint.
 
 ## Applications and the C interface
 

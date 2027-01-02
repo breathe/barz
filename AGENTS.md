@@ -1,5 +1,10 @@
 # Agent instructions
 
+Before changing documentation, run `provable guide docs` and follow it.
+
+Barz keeps open questions with the decision history so the evidence stays together.
+The status page lists only gaps in the design.
+
 - `docs/design.md` is the target: the shape barz is meant to have, short, written so that
   work can move toward it without being told each step. It does not say what is built. A
   change to what barz should do changes the design first, deliberately.
