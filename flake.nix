@@ -1175,6 +1175,9 @@
       # none is collected and fetched or converted again.
       provable.builds = forSystems (
         pkgs:
+        let
+          env = testEnv pkgs;
+        in
         {
           inherit (self.packages.${system pkgs})
             litert
@@ -1183,20 +1186,36 @@
             gemma-4-e2b-it-litertlm-google
             qwen4-35b-a3b-litertlm-google
             ;
+          # PyTorch float32 reference testdata: tiny outputs (~40-75 MB) that take 15-45 min
+          # of CPU PyTorch to compute; kept here so they are GC-rooted, cached, and rebuilt
+          # only when their reference derivation inputs or scripts change.
+          gemma4-reference = env.BARZ_GEMMA4_REFERENCE_TESTDATA;
+          gemma4-long-reference = env.BARZ_GEMMA4_LONG_REFERENCE_TESTDATA;
+          gemma4-vision-reference = env.BARZ_GEMMA4_VISION_REFERENCE_TESTDATA;
         }
         // converters pkgs
         // android pkgs
-        # MLX models and converted weights, rooted on macOS and x86_64-linux alike so GC does
-        # not collect and re-fetch/re-convert them between builds.
+        # MLX models, converted weights, and PyTorch float32 references, rooted on macOS and
+        # x86_64-linux alike so GC does not collect and re-fetch/re-compute them between builds.
         // pkgs.lib.optionalAttrs (hasMlx pkgs) {
           inherit (self.packages.${system pkgs})
             da2-small
+            da2-reference
             gemma-4-e2b-it-mlx-4bit
             gemma-4-e2b-it-qat-mlx-4bit
             gemma-4-12b-it-hf
             gemma-4-12b-it-mlx-8bit
+            gemma4-12b-audio-reference
+            gemma4-e2b-audio-reference
             qwen4-35b-a3b-hf
             ;
+          gemma4-qat-reference = env.BARZ_GEMMA4_QAT_REFERENCE_TESTDATA;
+          gemma4-12b-reference = env.BARZ_GEMMA4_12B_REFERENCE_TESTDATA;
+          gemma4-12b-sliding-reference = env.BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA;
+          gemma4-12b-vision-reference = env.BARZ_GEMMA4_12B_VISION_REFERENCE_TESTDATA;
+          qwen4-reference = env.BARZ_QWEN4_REFERENCE_TESTDATA;
+          qwen4-long-reference = env.BARZ_QWEN4_LONG_REFERENCE_TESTDATA;
+          qwen4-vision-reference = env.BARZ_QWEN4_VISION_REFERENCE_TESTDATA;
         }
         // pkgs.lib.optionalAttrs (system pkgs == "x86_64-linux") {
           inherit (self.packages.${system pkgs})
