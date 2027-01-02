@@ -211,7 +211,10 @@ fn preprocess_rope_and_patch_vs_global_scoring_distinction() {
     assert!(pack_patches(&[], usize::MAX, 2, 1).is_err());
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mlx_tests {
     use super::{make_rgb, synthetic_merges, tiny_config_json};
     use barz_dinotxt::mlx::{DinoTxtMlx, Dtype, synthetic_tensors};

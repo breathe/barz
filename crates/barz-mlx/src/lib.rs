@@ -12,7 +12,7 @@
 //! Only what a model family here needs is wrapped; a new need adds its function to
 //! `barz-mlx-sys/scripts/functions.txt` and a method here.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 
 use barz_mlx_sys as sys;
 use std::cell::RefCell;
@@ -382,15 +382,24 @@ pub struct Quantized {
     pub bits: i32,
 }
 
-/// A kernel of barz's own for the GPU, in Metal's language: the body of a function MLX
-/// writes the signature of, from the names of its inputs and outputs and from what the body
-/// uses of what Metal gives a thread (`thread_position_in_grid`, say). Compiled when first
-/// applied, for each set of template arguments.
+/// A kernel of barz's own for the GPU (Metal on macOS, HIP on x86_64-linux): the body of a
+/// function MLX writes the signature of, from the names of its inputs and outputs. Compiled
+/// when first applied, for each set of template arguments.
+#[cfg(target_os = "macos")]
 pub struct Kernel(sys::mlx_fast_metal_kernel);
+#[cfg(not(target_os = "macos"))]
+pub struct Kernel(sys::mlx_fast_cuda_kernel);
 
 impl Drop for Kernel {
     fn drop(&mut self) {
-        unsafe { sys::mlx_fast_metal_kernel_free(self.0) };
+        #[cfg(target_os = "macos")]
+        unsafe {
+            sys::mlx_fast_metal_kernel_free(self.0)
+        };
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            sys::mlx_fast_cuda_kernel_free(self.0)
+        };
     }
 }
 
@@ -428,11 +437,21 @@ impl Drop for Strings {
 }
 
 /// How a [`Kernel`] is applied: mlx-c's configuration of it.
+#[cfg(target_os = "macos")]
 struct KernelConfig(sys::mlx_fast_metal_kernel_config);
+#[cfg(not(target_os = "macos"))]
+struct KernelConfig(sys::mlx_fast_cuda_kernel_config);
 
 impl Drop for KernelConfig {
     fn drop(&mut self) {
-        unsafe { sys::mlx_fast_metal_kernel_config_free(self.0) };
+        #[cfg(target_os = "macos")]
+        unsafe {
+            sys::mlx_fast_metal_kernel_config_free(self.0)
+        };
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            sys::mlx_fast_cuda_kernel_config_free(self.0)
+        };
     }
 }
 
@@ -444,6 +463,7 @@ impl Kernel {
         let c = |text: &str| CString::new(text).map_err(|_| Error(format!("{name}: text with a NUL")));
         let (name, source, header) = (c(name)?, c(source)?, c("")?);
         let (inputs, outputs) = (Strings::of(inputs)?, Strings::of(outputs)?);
+        #[cfg(target_os = "macos")]
         let kernel = unsafe {
             sys::mlx_fast_metal_kernel_new(
                 name.as_ptr(),
@@ -453,6 +473,18 @@ impl Kernel {
                 header.as_ptr(),
                 true,
                 false,
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let kernel = unsafe {
+            sys::mlx_fast_cuda_kernel_new(
+                name.as_ptr(),
+                inputs.0,
+                outputs.0,
+                source.as_ptr(),
+                header.as_ptr(),
+                true,
+                0,
             )
         };
         if kernel.ctx.is_null() {
@@ -473,29 +505,62 @@ impl Kernel {
         outputs: &[(&[i32], Dtype)],
     ) -> Result<Vec<Array>> {
         set_up();
-        let config = KernelConfig(unsafe { sys::mlx_fast_metal_kernel_config_new() });
-        for (shape, dtype) in outputs {
+        #[cfg(target_os = "macos")]
+        {
+            let config = KernelConfig(unsafe { sys::mlx_fast_metal_kernel_config_new() });
+            for (shape, dtype) in outputs {
+                check(unsafe {
+                    sys::mlx_fast_metal_kernel_config_add_output_arg(config.0, shape.as_ptr(), shape.len(), *dtype)
+                })?;
+            }
+            check(unsafe { sys::mlx_fast_metal_kernel_config_set_grid(config.0, grid[0], grid[1], grid[2]) })?;
             check(unsafe {
-                sys::mlx_fast_metal_kernel_config_add_output_arg(config.0, shape.as_ptr(), shape.len(), *dtype)
+                sys::mlx_fast_metal_kernel_config_set_thread_group(config.0, group[0], group[1], group[2])
             })?;
+            for (name, value) in templates {
+                let name = CString::new(*name).map_err(|_| Error(format!("{name:?}: a name with a NUL")))?;
+                check(match value {
+                    Template::Type(dtype) => unsafe {
+                        sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(config.0, name.as_ptr(), *dtype)
+                    },
+                    Template::Int(value) => unsafe {
+                        sys::mlx_fast_metal_kernel_config_add_template_arg_int(config.0, name.as_ptr(), *value)
+                    },
+                })?;
+            }
+            let inputs = List::of(inputs);
+            let mut results = List(unsafe { sys::mlx_vector_array_new() });
+            check(unsafe { sys::mlx_fast_metal_kernel_apply(&mut results.0, self.0, inputs.0, config.0, stream.0) })?;
+            results.arrays()
         }
-        check(unsafe { sys::mlx_fast_metal_kernel_config_set_grid(config.0, grid[0], grid[1], grid[2]) })?;
-        check(unsafe { sys::mlx_fast_metal_kernel_config_set_thread_group(config.0, group[0], group[1], group[2]) })?;
-        for (name, value) in templates {
-            let name = CString::new(*name).map_err(|_| Error(format!("{name:?}: a name with a NUL")))?;
-            check(match value {
-                Template::Type(dtype) => unsafe {
-                    sys::mlx_fast_metal_kernel_config_add_template_arg_dtype(config.0, name.as_ptr(), *dtype)
-                },
-                Template::Int(value) => unsafe {
-                    sys::mlx_fast_metal_kernel_config_add_template_arg_int(config.0, name.as_ptr(), *value)
-                },
+        #[cfg(not(target_os = "macos"))]
+        {
+            let config = KernelConfig(unsafe { sys::mlx_fast_cuda_kernel_config_new() });
+            for (shape, dtype) in outputs {
+                check(unsafe {
+                    sys::mlx_fast_cuda_kernel_config_add_output_arg(config.0, shape.as_ptr(), shape.len(), *dtype)
+                })?;
+            }
+            check(unsafe { sys::mlx_fast_cuda_kernel_config_set_grid(config.0, grid[0], grid[1], grid[2]) })?;
+            check(unsafe {
+                sys::mlx_fast_cuda_kernel_config_set_thread_group(config.0, group[0], group[1], group[2])
             })?;
+            for (name, value) in templates {
+                let name = CString::new(*name).map_err(|_| Error(format!("{name:?}: a name with a NUL")))?;
+                check(match value {
+                    Template::Type(dtype) => unsafe {
+                        sys::mlx_fast_cuda_kernel_config_add_template_arg_dtype(config.0, name.as_ptr(), *dtype)
+                    },
+                    Template::Int(value) => unsafe {
+                        sys::mlx_fast_cuda_kernel_config_add_template_arg_int(config.0, name.as_ptr(), *value)
+                    },
+                })?;
+            }
+            let inputs = List::of(inputs);
+            let mut results = List(unsafe { sys::mlx_vector_array_new() });
+            check(unsafe { sys::mlx_fast_cuda_kernel_apply(&mut results.0, self.0, inputs.0, config.0, stream.0) })?;
+            results.arrays()
         }
-        let inputs = List::of(inputs);
-        let mut results = List(unsafe { sys::mlx_vector_array_new() });
-        check(unsafe { sys::mlx_fast_metal_kernel_apply(&mut results.0, self.0, inputs.0, config.0, stream.0) })?;
-        results.arrays()
     }
 }
 

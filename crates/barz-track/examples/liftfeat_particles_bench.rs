@@ -20,18 +20,30 @@
 //!   <liftfeat_480x640.tflite> <dinov3_dir> <clips_dir> <still_png>
 //! ```
 
-#[cfg(not(all(feature = "litert", feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("liftfeat_particles_bench requires macOS with --features \"litert mlx\"");
     std::process::exit(1);
 }
 
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     app::run();
 }
 
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod app {
     use barz_mlx::Device;
     use barz_track::dinov3::mlx::{Dinov3Mlx, Dtype};

@@ -18,7 +18,10 @@ use std::path::Path;
 
 pub mod tokenizer;
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 pub mod mlx;
 
 /// Errors returned by `barz-dinotxt`.

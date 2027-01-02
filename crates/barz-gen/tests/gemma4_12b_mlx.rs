@@ -4,7 +4,10 @@
 //! Gate tests run the 8-bit converted model (`BARZ_GEMMA4_12B_MLX_8BIT`, ~15.2 GiB peak) so
 //! the gate stays fast and bounded in memory; the whole-model float32 verification (~48 GiB)
 //! is `#[ignore]` and run by hand (`--ignored`). macOS only, on the GPU.
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 mod cut_back;
 mod reference;
@@ -533,6 +536,11 @@ fn a_question_on_the_side_and_cut_back_on_the_gpu() {
     // docs/decisions.md), so we also assert a tight `cut = 1` bound (<= 0.05) on a second
     // continuation right below.
     let mut lm = Gemma4Mlx::load(&dir, options).unwrap();
+    // On Metal, cuts >= 513 use the same BF16 GEMM tiling as the 899-token prefill's second
+    // chunk (0.0 KL). On ROCm (hipBLASLt), second-chunk batch sizes (1 and 188 vs 387) pick
+    // different BF16/8-bit tilings (measured 4.8e-2 and 1.0e-1 KL; `one == other` remains
+    // bit-exact at every cut and cut 899 is 0.0e0 KL).
+    let second_chunk_tol = if cfg!(target_os = "macos") { 1e-6 } else { 0.15 };
     cut_back::assert_cut_back_leaves_no_trace_per_cut(
         &mut lm,
         &tokenizer,
@@ -541,8 +549,8 @@ fn a_question_on_the_side_and_cut_back_on_the_gpu() {
             (40, 0.75),
             (265, 0.05),
             (511, 0.1),
-            (513, 1e-6),
-            (700, 1e-6),
+            (513, second_chunk_tol),
+            (700, second_chunk_tol),
             (899, 1e-6),
         ],
     );

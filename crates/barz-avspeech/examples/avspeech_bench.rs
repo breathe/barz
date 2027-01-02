@@ -6,18 +6,27 @@
 //!   cargo run --release -p barz-avspeech --features mlx --example avspeech_bench -- --dtype f32
 //!   cargo run --release -p barz-avspeech --features mlx --example avspeech_bench -- --dtype f16
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("avspeech_bench requires macOS with `--features mlx`");
     std::process::exit(1);
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     mac::run()
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mac {
     use barz_avspeech::mlx::{Dtype, IncrementalAvSpeechMlx, synthetic_tensors};
     use barz_avspeech::{

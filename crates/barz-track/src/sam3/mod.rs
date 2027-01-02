@@ -9,7 +9,10 @@
 //! Weights for Meta's `facebook/sam3` are gated under the SAM License and are never included
 //! in this repository or required by default checks.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 pub mod mlx;
 
 use crate::dinov3::Rgb8;

@@ -7,7 +7,10 @@
 //! macOS only, on the GPU: its recurrence is a Metal kernel. Each test puts the whole model
 //! on the GPU, 70 GB in 16-bit floats. The data is the checks' only; a plain `cargo test`
 //! skips this. `--nocapture` prints the tables.
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 mod reference;
 
@@ -16,6 +19,7 @@ use barz_gen::models::qwen4::mlx::{Options, Qwen4Mlx, Weights};
 use barz_gen::tokenizer::Tokenizer;
 use barz_mlx::Device;
 use reference::{Measured, absent, assert_paths, measure, reference};
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
 fn load(weights: Weights) -> Option<(Qwen4Mlx, Tokenizer, std::path::PathBuf)> {
@@ -50,6 +54,7 @@ fn load(weights: Weights) -> Option<(Qwen4Mlx, Tokenizer, std::path::PathBuf)> {
 
 /// The reference's residual streams after each layer, for its first text's first tokens:
 /// the text's name, the tokens and, per layer, the streams.
+#[cfg(target_os = "macos")]
 fn reference_layers(dir: &Path) -> (String, usize, Vec<Vec<f32>>) {
     let index: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("index.json")).unwrap()).unwrap();
     let layers = &index["layers"];
@@ -72,6 +77,7 @@ fn reference_layers(dir: &Path) -> (String, usize, Vec<Vec<f32>>) {
 
 /// How far `ours` is from `theirs`: the norm of the difference over theirs, and the worst
 /// position's cosine, for positions of `width`.
+#[cfg(target_os = "macos")]
 fn apart(ours: &[f32], theirs: &[f32], width: usize) -> (f64, f64) {
     assert_eq!(ours.len(), theirs.len());
     assert!(
@@ -92,6 +98,8 @@ fn apart(ours: &[f32], theirs: &[f32], width: usize) -> (f64, f64) {
     (relative, worst)
 }
 
+// Whole-model float32 (~140 GB) exceeds Linux gfx1151's 62.5 GiB GPU pool.
+#[cfg(target_os = "macos")]
 #[test]
 fn residual_streams_in_float32_on_the_gpu_are_the_references() {
     let Some((lm, tokenizer, dir)) = load(Weights::Float32) else {
@@ -126,7 +134,8 @@ fn measured(weights: Weights) -> Option<Measured> {
 // Prefixed with `qwen4_` so `flake.nix`'s `test(=...)` filter selects only Qwen4's slow
 // float32 test (`gemma4_mlx` and `gemma4_12b_mlx` have the unprefixed name, and
 // `provable.lib.cargo` runs nextest against single-binary metadata where `binary_id(...)`
-// fails on every other binary).
+// fails on every other binary). Whole-model float32 (~140 GB) is macOS-only.
+#[cfg(target_os = "macos")]
 #[test]
 fn qwen4_next_token_distributions_in_float32_on_the_gpu_are_the_references() {
     let Some(measured) = measured(Weights::Float32) else {
@@ -152,6 +161,8 @@ fn assert_follows(weights: Weights, top1: f64, mean_kl: f64) {
     assert_paths(&measured.paths, 0.89, 0.04, 0.3);
 }
 
+// Whole-model BF16 (~70 GB) exceeds Linux gfx1151's 62.5 GiB GPU pool.
+#[cfg(target_os = "macos")]
 #[test]
 fn next_token_distributions_in_the_published_floats_on_the_gpu_follow_the_references() {
     assert_follows(Weights::Stored, 0.92, 0.04);
@@ -189,7 +200,20 @@ fn kl(theirs: &[f32], ours: &[f32]) -> f64 {
 /// question saved around, and the context filled to its end.
 #[test]
 fn a_cache_carried_on_put_back_and_filled_on_the_gpu_is_one_filled_at_once() {
-    let Some((mut lm, _, dir)) = load(Weights::Float32) else {
+    let (weights, max_kl) = if cfg!(target_os = "macos") {
+        (Weights::Float32, 1e-3)
+    } else {
+        // Whole-model float32 (~140 GB) exceeds Linux gfx1151's 62.5 GiB GPU pool; 8-bit
+        // (~36 GB) exercises save/restore, side-question isolation, and ContextFull on ROCm.
+        (
+            Weights::Quantized {
+                bits: 8,
+                group_size: 64,
+            },
+            0.05,
+        )
+    };
+    let Some((mut lm, _, dir)) = load(weights) else {
         return;
     };
     let texts = reference(&dir);
@@ -234,7 +258,7 @@ fn a_cache_carried_on_put_back_and_filled_on_the_gpu_is_one_filled_at_once() {
     for (what, ours, theirs) in [("one token on", &next, &whole[0]), ("a prefill on", &first, &whole[1])] {
         let kl = kl(theirs, ours);
         eprintln!("{what}: KL {kl:.2e} from the same tokens run at once");
-        assert!(kl.abs() < 1e-3, "{what}: KL {kl:.2e}");
+        assert!(kl.abs() < max_kl, "{what}: KL {kl:.2e} >= {max_kl:.2e}");
     }
 
     // To the last position, and no further.

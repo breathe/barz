@@ -6,13 +6,19 @@
 //!     --verify <ref-dir> \
 //!     --dtype bf16 --bench 20
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("dinotxt_check requires macOS with --features mlx");
     std::process::exit(1);
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use barz_dinotxt::mlx::{DinoTxtMlx, Dtype};
     use barz_dinotxt::{Rgb8, estimate_offline_storage, score_frame_cpu};
@@ -359,7 +365,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn max_abs(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "slice length mismatch {} vs {}", a.len(), b.len());
     let mut best = 0.0f32;
@@ -375,12 +384,18 @@ fn max_abs(a: &[f32], b: &[f32]) -> f32 {
     best
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn min_row_cos(a: &[f32], b: &[f32], dim: usize) -> f32 {
     cos_stats(a, b, dim).0
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn cos_stats(a: &[f32], b: &[f32], dim: usize) -> (f32, f32) {
     assert_eq!(a.len(), b.len());
     let mut min_c = 1.0f64;
@@ -411,14 +426,20 @@ fn cos_stats(a: &[f32], b: &[f32], dim: usize) -> (f32, f32) {
     (min_c as f32, (sum_c / count.max(1) as f64) as f32)
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn median(xs: &[f64]) -> f64 {
     let mut v = xs.to_vec();
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn p95(xs: &[f64]) -> f64 {
     let mut v = xs.to_vec();
     v.sort_by(|a, b| a.total_cmp(b));

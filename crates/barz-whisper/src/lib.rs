@@ -9,7 +9,10 @@
 //! never stored in this repository.
 
 pub mod mel;
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 pub mod mlx;
 pub mod tokenizer;
 

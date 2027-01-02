@@ -34,7 +34,11 @@
 //! pre-passage checkpoints (`Within::can_checkpoint` returns false) for paired comparisons.
 //! macOS only.
 
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_agent::assistant::Family;
     use barz_agent::gemma4::Gemma4;
@@ -1142,7 +1146,11 @@ fn main() {
     }
 }
 
-#[cfg(not(all(feature = "litert", feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("history_bench runs a model on LiteRT or MLX, on macOS");
 }

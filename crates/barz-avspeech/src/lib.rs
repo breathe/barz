@@ -22,7 +22,10 @@ pub mod audio;
 pub mod stream;
 pub mod vocab;
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 pub mod mlx;
 
 /// Expected mouth crop width and height in pixels.

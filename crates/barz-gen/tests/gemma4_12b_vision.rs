@@ -5,7 +5,10 @@
 //! Gate tests run the 8-bit converted model (`BARZ_GEMMA4_12B_MLX_8BIT`, ~12-15 GiB peak) so
 //! the gate stays fast and bounded in memory; the whole-model float32 (~48 GiB) and stored
 //! BF16 (~24 GiB) checks are `#[ignore]` and run by hand (`--ignored --nocapture`).
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 use barz_gen::causal_lm::{CausalLm, Error as LmError, Input};
 use barz_gen::chat::{Content, Conversation, Message, Part, Role};

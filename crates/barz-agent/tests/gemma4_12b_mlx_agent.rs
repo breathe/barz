@@ -1,7 +1,10 @@
 //! End-to-end `Agent` test on Gemma 4 12B 8-bit on MLX (macOS GPU): verifies `ToolGrammar`
 //! with an image present, multi-round tool call reusing the cached image prefix, follow-up
 //! turn reusing the cached image prefix, and explicit refusal of unsupported media (video).
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 use barz_agent::gemma4::Gemma4;
 use barz_agent::{Agent, AgentOptions, Audio, Error as AgentError, Image, Media, Video};

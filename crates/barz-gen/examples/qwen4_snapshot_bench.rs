@@ -20,7 +20,10 @@
 //! 4. MLX active/kept memory and process footprint across every phase (including `Session::aside`
 //!    with both live cache and checkpoint saved). macOS only.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_gen::causal_lm::{CausalLm, Error, Input};
     use barz_gen::chat::{Content, Conversation, Message, Part, Role};
@@ -731,7 +734,10 @@ fn main() {
     }
 }
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("qwen4_snapshot_bench runs Qwen4 on MLX, on macOS");
 }

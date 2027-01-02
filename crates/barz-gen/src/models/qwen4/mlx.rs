@@ -392,6 +392,7 @@ fn mapped(path: &Path) -> Result<Mapped> {
 /// head's rows of 32 values: each of its 32 threads keeps `Dk / 32` of the row's state and
 /// runs every position in turn. After `mlx-lm`'s `gated_delta.py` (MIT, Apple): the state is
 /// `[heads, Dv, Dk]`, and `g` the decay as a factor, not its logarithm.
+#[cfg(target_os = "macos")]
 const DELTA_RULE: &str = r#"
     auto head = thread_position_in_grid.z;
     auto key_head = head / (Hv / Hk);
@@ -431,6 +432,71 @@ const DELTA_RULE: &str = r#"
       }
       out = simd_sum(out);
       if (thread_index_in_simdgroup == 0) {
+        y_[dv] = static_cast<InT>(out);
+      }
+      q_ += Hk * Dk;
+      k_ += Hk * Dk;
+      v_ += Hv * Dv;
+      y_ += Hv * Dv;
+      g_ += Hv;
+      beta_ += Hv;
+    }
+    for (int i = 0; i < per_thread; ++i) {
+      out_state[per_thread * dk + i] = state[i];
+    }
+"#;
+
+/// HIP equivalent of [`DELTA_RULE`] for AMD ROCm GPUs (32-lane sub-group shuffle reduction,
+/// matching Metal's wave32 `simd_sum` on both wave32 and wave64 wavefronts).
+#[cfg(not(target_os = "macos"))]
+const DELTA_RULE: &str = r#"
+    int head = blockIdx.z * blockDim.z + threadIdx.z;
+    int dv = blockIdx.y * blockDim.y + threadIdx.y;
+    if (head >= Hv || dv >= Dv) return;
+    int key_head = head / (Hv / Hk);
+    constexpr int per_thread = Dk / 32;
+    int dk = threadIdx.x;
+    const int steps = T[0];
+
+    auto q_ = q + key_head * Dk;
+    auto k_ = k + key_head * Dk;
+    auto v_ = v + head * Dv;
+    auto y_ = y + head * Dv;
+    auto in_state = state_in + (head * Dv + dv) * Dk;
+    auto out_state = state_out + (head * Dv + dv) * Dk;
+
+    float state[per_thread];
+    for (int i = 0; i < per_thread; ++i) {
+      state[i] = static_cast<float>(in_state[per_thread * dk + i]);
+    }
+    auto g_ = g;
+    auto beta_ = beta;
+    for (int t = 0; t < steps; ++t) {
+      float decay = static_cast<float>(g_[head]);
+      float remembered = 0.0f;
+      for (int i = 0; i < per_thread; ++i) {
+        int at = per_thread * dk + i;
+        state[i] = state[i] * decay;
+        remembered += state[i] * static_cast<float>(k_[at]);
+      }
+      remembered += __shfl_xor(remembered, 16, 32);
+      remembered += __shfl_xor(remembered, 8, 32);
+      remembered += __shfl_xor(remembered, 4, 32);
+      remembered += __shfl_xor(remembered, 2, 32);
+      remembered += __shfl_xor(remembered, 1, 32);
+      float delta = (static_cast<float>(v_[dv]) - remembered) * static_cast<float>(beta_[head]);
+      float out = 0.0f;
+      for (int i = 0; i < per_thread; ++i) {
+        int at = per_thread * dk + i;
+        state[i] = state[i] + static_cast<float>(k_[at]) * delta;
+        out += state[i] * static_cast<float>(q_[at]);
+      }
+      out += __shfl_xor(out, 16, 32);
+      out += __shfl_xor(out, 8, 32);
+      out += __shfl_xor(out, 4, 32);
+      out += __shfl_xor(out, 2, 32);
+      out += __shfl_xor(out, 1, 32);
+      if (dk == 0) {
         y_[dv] = static_cast<InT>(out);
       }
       q_ += Hk * Dk;
@@ -1728,5 +1794,113 @@ fn standing(input: &Input) -> Option<TokenId> {
         Input::Token(token) => Some(*token),
         Input::Embedding(_, place) => place.map(|p| p.token),
         Input::CausalEmbedding(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delta_rule_kernel_matches_scalar_reference_on_the_gpu() {
+        let s = Stream::new(Device::Gpu);
+        let kernel = Kernel::new(
+            "barz_qwen4_delta_rule",
+            &["q", "k", "v", "g", "beta", "state_in", "T"],
+            &["y", "state_out"],
+            DELTA_RULE,
+        )
+        .unwrap();
+
+        let (count, hk, hv, dk, dv) = (16usize, 4usize, 8usize, 128usize, 128usize);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f32 = |scale: f32| -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((seed >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+            u * scale
+        };
+
+        let q_vec: Vec<f32> = (0..count * hk * dk).map(|_| next_f32(0.2)).collect();
+        let k_vec: Vec<f32> = (0..count * hk * dk).map(|_| next_f32(0.2)).collect();
+        let v_vec: Vec<f32> = (0..count * hv * dv).map(|_| next_f32(0.5)).collect();
+        let g_vec: Vec<f32> = (0..count * hv).map(|_| 0.8 + next_f32(0.15)).collect();
+        let b_vec: Vec<f32> = (0..count * hv).map(|_| 0.5 + next_f32(0.3)).collect();
+        let s0_vec: Vec<f32> = (0..hv * dv * dk).map(|_| next_f32(0.1)).collect();
+
+        // Pure-Rust f64 reference.
+        let mut state_ref: Vec<f64> = s0_vec.iter().map(|&x| x as f64).collect();
+        let mut y_ref = vec![0.0f64; count * hv * dv];
+        for t in 0..count {
+            for h in 0..hv {
+                let kh = h / (hv / hk);
+                let g = g_vec[t * hv + h] as f64;
+                let beta = b_vec[t * hv + h] as f64;
+                for row in 0..dv {
+                    let st_off = (h * dv + row) * dk;
+                    let mut remembered = 0.0f64;
+                    for col in 0..dk {
+                        state_ref[st_off + col] *= g;
+                        remembered += state_ref[st_off + col] * k_vec[(t * hk + kh) * dk + col] as f64;
+                    }
+                    let delta = (v_vec[(t * hv + h) * dv + row] as f64 - remembered) * beta;
+                    let mut out = 0.0f64;
+                    for col in 0..dk {
+                        state_ref[st_off + col] += k_vec[(t * hk + kh) * dk + col] as f64 * delta;
+                        out += state_ref[st_off + col] * q_vec[(t * hk + kh) * dk + col] as f64;
+                    }
+                    y_ref[(t * hv + h) * dv + row] = out;
+                }
+            }
+        }
+
+        let q = Array::from_f32(&q_vec, &[1, count as i32, hk as i32, dk as i32]);
+        let k = Array::from_f32(&k_vec, &[1, count as i32, hk as i32, dk as i32]);
+        let v = Array::from_f32(&v_vec, &[1, count as i32, hv as i32, dv as i32]);
+        let g = Array::from_f32(&g_vec, &[1, count as i32, hv as i32]);
+        let beta = Array::from_f32(&b_vec, &[1, count as i32, hv as i32]);
+        let state = Array::from_f32(&s0_vec, &[1, hv as i32, dv as i32, dk as i32]);
+
+        for (dt, tol_y, tol_s) in [
+            (dtype::MLX_FLOAT32, 2e-5f64, 2e-5f64),
+            (dtype::MLX_BFLOAT16, 2e-2, 2e-2),
+        ] {
+            let q_d = s.astype(&q, dt).unwrap();
+            let k_d = s.astype(&k, dt).unwrap();
+            let v_d = s.astype(&v, dt).unwrap();
+            let b_d = s.astype(&beta, dt).unwrap();
+            let ran = kernel
+                .apply(
+                    &s,
+                    &[&q_d, &k_d, &v_d, &g, &b_d, &state, &Array::scalar_i32(count as i32)],
+                    &[
+                        ("InT", Template::Type(dt)),
+                        ("Dk", Template::Int(dk as i32)),
+                        ("Dv", Template::Int(dv as i32)),
+                        ("Hk", Template::Int(hk as i32)),
+                        ("Hv", Template::Int(hv as i32)),
+                    ],
+                    [32, dv as i32, hv as i32],
+                    [32, 4, 1],
+                    &[
+                        (&[1, count as i32, hv as i32, dv as i32], dt),
+                        (&[1, hv as i32, dv as i32, dk as i32], dtype::MLX_FLOAT32),
+                    ],
+                )
+                .unwrap();
+            let y_got = s.to_f32(&ran[0]).unwrap();
+            let s_got = s.to_f32(&ran[1]).unwrap();
+            let max_y = y_got
+                .iter()
+                .zip(&y_ref)
+                .map(|(&a, &b)| (a as f64 - b).abs())
+                .fold(0.0f64, f64::max);
+            let max_s = s_got
+                .iter()
+                .zip(&state_ref)
+                .map(|(&a, &b)| (a as f64 - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(max_y < tol_y, "dtype {dt}: y max_err {max_y:.3e} >= {tol_y:.3e}");
+            assert!(max_s < tol_s, "dtype {dt}: state max_err {max_s:.3e} >= {tol_s:.3e}");
+        }
     }
 }

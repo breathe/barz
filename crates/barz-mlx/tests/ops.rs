@@ -1,9 +1,9 @@
 //! The wrapper's operations against values worked out by hand, on the CPU and the GPU, and
 //! a failure of MLX's as an error and not the end of the process.
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 
-use barz_mlx::{Array, Device, Function, Mask, Stream};
+use barz_mlx::{Array, Device, Function, Kernel, Mask, Stream, Template, dtype};
 
 fn close(got: &[f32], want: &[f32], within: f32) {
     assert_eq!(got.len(), want.len());
@@ -382,4 +382,63 @@ fn transpose_convolution_on_the_cpu() {
 #[test]
 fn transpose_convolution_on_the_gpu() {
     transpose_convolution(Device::Gpu)
+}
+
+#[test]
+fn gather_mm_on_the_gpu() {
+    let s = Stream::new(Device::Gpu);
+    let a = Array::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 1, 3]);
+    let b = Array::from_f32(
+        &[
+            1.0, 0.0, 0.0, 1.0, 1.0, 1.0, // expert 0: [3, 2]
+            2.0, 0.0, 0.0, 2.0, 0.0, 0.0, // expert 1: [3, 2]
+        ],
+        &[2, 3, 2],
+    );
+    let idx = Array::from_i32(&[0, 1], &[2]);
+    let out = s.gather_mm(&a, &b, &idx, false).unwrap();
+    close(&s.to_f32(&out).unwrap(), &[4.0, 5.0, 8.0, 10.0], 1e-4);
+
+    // Also test a larger prefill-sized batch with 8 experts/token and transposed weights like Qwen4 MoE.
+    let big_a = Array::from_f32(&vec![0.01f32; 303 * 128], &[303, 1, 1, 128]);
+    let big_b = Array::from_f32(&vec![0.01f32; 16 * 64 * 128], &[16, 64, 128]);
+    let big_bt = s.transpose(&big_b, &[0, 2, 1]).unwrap();
+    let big_idx = Array::from_i32(&(0..303 * 8).map(|i| i % 16).collect::<Vec<_>>(), &[303, 8]);
+    let big_out = s.gather_mm(&big_a, &big_bt, &big_idx, false).unwrap();
+    let got = s.to_f32(&big_out).unwrap();
+    assert_eq!(got.len(), 303 * 8 * 64);
+    close(&got[..4], &[0.0128; 4], 1e-4);
+}
+
+#[test]
+fn custom_kernel_runs_on_the_gpu() {
+    let s = Stream::new(Device::Gpu);
+    #[cfg(target_os = "macos")]
+    let source = r#"
+        uint i = thread_position_in_grid.x;
+        if (i < N) {
+            out[i] = static_cast<InT>(static_cast<float>(x[i]) * static_cast<float>(scale[0]) + 1.0f);
+        }
+    "#;
+    #[cfg(not(target_os = "macos"))]
+    let source = r#"
+        int i = blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < N) {
+            out[i] = static_cast<InT>(static_cast<float>(x[i]) * static_cast<float>(scale[0]) + 1.0f);
+        }
+    "#;
+    let kernel = Kernel::new("barz_test_scale_add", &["x", "scale"], &["out"], source).unwrap();
+    let x = Array::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4]);
+    let scale = Array::scalar(2.5);
+    let outs = kernel
+        .apply(
+            &s,
+            &[&x, &scale],
+            &[("InT", Template::Type(dtype::MLX_FLOAT32)), ("N", Template::Int(4))],
+            [4, 1, 1],
+            [4, 1, 1],
+            &[(&[4], dtype::MLX_FLOAT32)],
+        )
+        .unwrap();
+    close(&s.to_f32(&outs[0]).unwrap(), &[3.5, 6.0, 8.5, 11.0], 1e-5);
 }

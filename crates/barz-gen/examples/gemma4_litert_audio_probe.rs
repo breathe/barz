@@ -563,7 +563,10 @@ mod probe {
         );
     }
 
-    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    #[cfg(all(
+        feature = "mlx",
+        any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+    ))]
     fn run_mlx_mode(mode: &str, on_gpu: bool, mlx_dir: &Path, bundle_path: &Path, ref_dir: &Path) {
         use barz_gen::models::gemma4::mlx::Weights;
         use barz_gen::models::gemma4::mlx::audio::Gemma4MlxAudio;
@@ -683,7 +686,10 @@ mod probe {
         }
     }
 
-    #[cfg(not(all(feature = "mlx", target_os = "macos")))]
+    #[cfg(not(all(
+        feature = "mlx",
+        any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+    )))]
     fn run_mlx_mode(mode: &str, _on_gpu: bool, _mlx_dir: &Path, _bundle_path: &Path, _ref_dir: &Path) {
         eprintln!("{mode} requires --features mlx");
         std::process::exit(1);

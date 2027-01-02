@@ -91,8 +91,9 @@ shipped with the model (read from its files). The loop lives once, in `Session`.
   alike, each self-contained with its own tokenizer, on the CPU and every platform's GPU.
   A bundle's weights are mapped, never copied, and only what runs is mapped.
 - **MLX runs a family's architecture written in Rust** over MLX's operations, from the
-  weights published or converted, on a Mac's GPU. MLX stays beside LiteRT, and runs every
-  family LiteRT does: Gemma 4 with its images and audio, and Qwen4.
+  weights published or converted, on a Mac's GPU (Metal) and on `x86_64-linux` AMD GPUs
+  (ROCm). MLX stays beside LiteRT, and runs every family LiteRT does: Gemma 4 with its
+  images and audio, and Qwen4.
 - **Each runtime is built from pinned source**, its bindings generated and committed, with
   what only the machine has (Xcode's Metal compiler, the iOS SDK) used only by the version
   the recipe names.
@@ -147,20 +148,21 @@ one application is in barz's libraries.
   logic: Swift and Kotlin wrap it.
 - **The tracker** is an object of its own, needing no assistant: a reference image, and
   where boxes drawn on it are in later frames.
-- **On a Mac**, SAM 3 on MLX finds objects in an RGB frame from a short noun
-  phrase. It returns a presence score and zero or more instances, each with a
+- **On macOS and `x86_64-linux`**, SAM 3 on MLX finds objects in an RGB frame from a short
+  noun phrase. It returns a presence score and zero or more instances, each with a
   confidence, a box and a pixel mask. A caller can map a chosen mask to the fraction
   of each DINOv3 patch it covers on the same frame.
 - **Voice activity detection** (`barz-vad`) runs Silero in pure Rust on the CPU. It
   scores a live 16 kHz mono stream and segments it into utterances with pre-roll
   and trailing silence for transcription. Independent streams share weights.
-- **On a Mac**, Whisper on MLX (`barz-whisper`) transcribes up to 30 s of 16 kHz mono
-  float32 audio (refusing longer input so callers cannot silently lose audio) with optional
-  initial-prompt biasing, token suppression, and per-transcript confidence signals
-  (per-token log-probabilities, average log-probability, and optional `<|nospeech|>`
+- **On macOS and `x86_64-linux`**, Whisper on MLX (`barz-whisper`) transcribes up to 30 s of
+  16 kHz mono float32 audio (refusing longer input so callers cannot silently lose audio)
+  with optional initial-prompt biasing, token suppression, and per-transcript confidence
+  signals (per-token log-probabilities, average log-probability, and optional `<|nospeech|>`
   probability at `<|startoftranscript|>`).
 - **Incremental audiovisual speech primitives** (`barz-avspeech`, pure-Rust streaming and
-  audio-visual alignment on all platforms with optional macOS MLX inference) ingest
+  audio-visual alignment on all platforms with optional MLX inference on macOS and
+  `x86_64-linux`) ingest
   timestamped per-track 88×88 grayscale mouth frames at 25 Hz and aligned 16 kHz mono audio
   with bounded per-track memory, explicit resets on timestamp gaps, overlaps, and track
   switches, a defined two-frame lookahead flush with no double-emission, distinct-frame
@@ -174,27 +176,28 @@ one application is in barz's libraries.
   `lod<N>.npz`): given identity shape, model pose/scale parameters, and optional facial
   expression coefficients, it returns posed mesh vertices, 3D joint states, triangle faces,
   and per-vertex normals, with optional pose-dependent corrective blendshapes.
-- **On a Mac**, SAM 3D Body on MLX (`barz-sam3d-body`, a cleanly separated opt-in crate
-  under Meta's SAM License) estimates full-body MHR pose, shape, hand, and perspective
-  camera parameters from an RGB frame and person bounding box (`BodyOnly` 1-crop or `Full`
-  body + hand-refinement modes) using user-supplied local converted weights, evaluating the
-  3D mesh directly through `barz-body` on official Apache-2.0 MHR per-LOD `.npz` assets
-  with zero Python or TorchScript at runtime.
-- **On a Mac**, DINOv3 `dino.txt` on MLX (`barz-dinotxt`, a cleanly separated opt-in crate
-  under Meta's DINOv3 License) encodes RGB frames on square or non-square patch grids
-  (`ViT-L/16` + 2-block SwiGLU alignment head) and CLIP-tokenized text prompts (24-layer
-  causal text transformer) using user-supplied local converted weights and vocabulary.
-  Frame and prompt encoding are decoupled so callers can cache aligned patch embeddings and
-  score new prompts without repeating the vision pass, keeping scaled global image–text
-  logits explicitly separate from derived unscaled dense patch cosine similarity maps.
-- **On a Mac**, Memor (`barz-memor`, a cleanly separated opt-in crate under Meta's FAIR
-  Noncommercial Research License v1 and FAIR Acceptable Use Policy, for noncommercial
-  research only — including outputs and results — and kept out of application and permissive
-  crate dependency graphs) builds multi-view `SceneMemory` (20-layer DINOv3 ViT-7B/16
-  encoder + 16-layer alternating local/global consolidator), decodes metric 3D camera
-  poses, per-scene metric scale, and camera/world pointmaps (`GeometryDecoder`, supporting
-  both DPT/`mogev2_conv` and linear pointmap heads), decodes sparse or dense 4D point
-  tracks (`TrackingDecoder`, sharing `GeometryDecoder`'s projected VCT KV bank with
+- **On macOS and `x86_64-linux`**, SAM 3D Body on MLX (`barz-sam3d-body`, a cleanly separated
+  opt-in crate under Meta's SAM License) estimates full-body MHR pose, shape, hand, and
+  perspective camera parameters from an RGB frame and person bounding box (`BodyOnly` 1-crop
+  or `Full` body + hand-refinement modes) using user-supplied local converted weights,
+  evaluating the 3D mesh directly through `barz-body` on official Apache-2.0 MHR per-LOD
+  `.npz` assets with zero Python or TorchScript at runtime.
+- **On macOS and `x86_64-linux`**, DINOv3 `dino.txt` on MLX (`barz-dinotxt`, a cleanly
+  separated opt-in crate under Meta's DINOv3 License) encodes RGB frames on square or
+  non-square patch grids (`ViT-L/16` + 2-block SwiGLU alignment head) and CLIP-tokenized text
+  prompts (24-layer causal text transformer) using user-supplied local converted weights and
+  vocabulary. Frame and prompt encoding are decoupled so callers can cache aligned patch
+  embeddings and score new prompts without repeating the vision pass, keeping scaled global
+  image–text logits explicitly separate from derived unscaled dense patch cosine similarity
+  maps.
+- **On macOS and `x86_64-linux`**, Memor (`barz-memor`, a cleanly separated opt-in crate under
+  Meta's FAIR Noncommercial Research License v1 and FAIR Acceptable Use Policy, for
+  noncommercial research only — including outputs and results — and kept out of application
+  and permissive crate dependency graphs) builds multi-view `SceneMemory` (20-layer DINOv3
+  ViT-7B/16 encoder + 16-layer alternating local/global consolidator), decodes metric 3D
+  camera poses, per-scene metric scale, and camera/world pointmaps (`GeometryDecoder`,
+  supporting both DPT/`mogev2_conv` and linear pointmap heads), decodes sparse or dense 4D
+  point tracks (`TrackingDecoder`, sharing `GeometryDecoder`'s projected VCT KV bank with
   query-frame/target-frame/camera-frame conditioning, 3D points, visibility, confidence,
   image-plane UV, and radial-log-inverted 3D displacement), and scores 3D referring
   language prompts against 3D points in Memor's internal metric coordinates
@@ -233,7 +236,7 @@ one application is in barz's libraries.
 
 ## Local features and tracking
 
-On a Mac, a single RGB frame can be mapped to relative inverse depth, with larger values nearer.
+On macOS and `x86_64-linux`, a single RGB frame can be mapped to relative inverse depth, with larger values nearer.
 
 For keeping a box on a thing while the camera moves: the captured image is the reference,
 and each later frame is matched against it, by a local feature model run on the GPU and
@@ -275,8 +278,8 @@ hide where it came from.
 
 ## Platforms
 
-- **macOS and Linux**: the libraries, the tests and the GPU on each (Metal; Vulkan through
-  WebGPU).
+- **macOS and Linux**: the libraries, the tests and the GPU on each (Metal on macOS; Vulkan
+  through WebGPU for LiteRT and AMD ROCm for MLX on `x86_64-linux`).
 - **iOS**: barz built for a device and the simulator as XCFrameworks an Xcode project links,
   Rust tests run on a phone and BarzCamera's event tests in the simulator. Keep phone data to what the
   tests read and package applications for the App Store (LiteRT's libraries as

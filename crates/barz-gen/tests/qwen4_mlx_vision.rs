@@ -4,7 +4,10 @@
 //!
 //! macOS only, on the GPU. The data is the checks' only; a plain `cargo test` skips this.
 //! `--nocapture` prints the tables.
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 mod reference;
 
@@ -316,6 +319,8 @@ fn measured(lm: &mut Qwen4Mlx, dir: &Path, all: &[Shown], embeddings: &[Vec<Arc<
     rows
 }
 
+// Whole-model float32 (~140 GB) exceeds Linux gfx1151's 62.5 GiB GPU pool.
+#[cfg(target_os = "macos")]
 #[test]
 fn distributions_with_images_in_float32_on_the_gpu_are_the_references() {
     let Some((model, dir)) = data() else {

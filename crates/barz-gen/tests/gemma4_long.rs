@@ -135,7 +135,10 @@ mod litert {
     }
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mlx {
     use super::*;
     use barz_gen::models::gemma4::mlx::{Gemma4Mlx, Options, Weights};

@@ -20,7 +20,10 @@
 //! Optional `CASES` arguments filter to specific `CONV:CASE` pairs (e.g. `6:updated-neutral-1
 //! 8:withdrawn-2`) for targeted `f32` (`MLX_ENABLE_TF32=0`) matching-split checks. macOS only.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_gen::causal_lm::{CausalLm, Choice, Input};
     use barz_gen::chat::{Content, Conversation, Message, Part, Role};
@@ -738,7 +741,10 @@ fn main() {
     }
 }
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("split_control runs on MLX, on macOS");
 }

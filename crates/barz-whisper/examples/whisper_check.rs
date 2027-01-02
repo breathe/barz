@@ -10,7 +10,10 @@
 //!   --model /path/to/whisper-large-v3-turbo --ref-dir /path/to/ref --dtype f32 --no-tf32
 //! ```
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_mlx::{Device, Stream, active_memory, peak_memory, reset_peak_memory};
     use barz_whisper::mlx::{Dtype, WhisperMlx};
@@ -262,7 +265,10 @@ fn main() {
     }
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn diff_stats(a: &[f32], b: &[f32]) -> (f32, f64) {
     assert_eq!(a.len(), b.len());
     let mut max_abs = 0.0f32;
@@ -279,7 +285,10 @@ fn diff_stats(a: &[f32], b: &[f32]) -> (f32, f64) {
     (max_abs, dot / (na.sqrt() * nb.sqrt()))
 }
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("whisper_check requires macOS and --features mlx");
     std::process::exit(1);

@@ -14,6 +14,8 @@ pub type mlx_vector_array = mlx_vector_array_;
 pub type mlx_closure = mlx_closure_;
 pub type mlx_error_handler_func =
     ::core::option::Option<unsafe extern "C" fn(msg: *const ::core::ffi::c_char, data: *mut ::core::ffi::c_void)>;
+pub type mlx_fast_cuda_kernel_config = mlx_fast_cuda_kernel_config_;
+pub type mlx_fast_cuda_kernel = mlx_fast_cuda_kernel_;
 pub type mlx_fast_metal_kernel_config = mlx_fast_metal_kernel_config_;
 pub type mlx_fast_metal_kernel = mlx_fast_metal_kernel_;
 #[repr(C)]
@@ -73,6 +75,16 @@ pub struct mlx_vector_string_ {
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct mlx_closure_ {
+    pub ctx: *mut ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct mlx_fast_cuda_kernel_config_ {
+    pub ctx: *mut ::core::ffi::c_void,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct mlx_fast_cuda_kernel_ {
     pub ctx: *mut ::core::ffi::c_void,
 }
 #[repr(C)]
@@ -161,6 +173,19 @@ const _: () = {
     ["Size of mlx_closure_"][::core::mem::size_of::<mlx_closure_>() - 8usize];
     ["Alignment of mlx_closure_"][::core::mem::align_of::<mlx_closure_>() - 8usize];
     ["Offset of field: mlx_closure_::ctx"][::core::mem::offset_of!(mlx_closure_, ctx) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of mlx_fast_cuda_kernel_config_"][::core::mem::size_of::<mlx_fast_cuda_kernel_config_>() - 8usize];
+    ["Alignment of mlx_fast_cuda_kernel_config_"][::core::mem::align_of::<mlx_fast_cuda_kernel_config_>() - 8usize];
+    ["Offset of field: mlx_fast_cuda_kernel_config_::ctx"]
+        [::core::mem::offset_of!(mlx_fast_cuda_kernel_config_, ctx) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of mlx_fast_cuda_kernel_"][::core::mem::size_of::<mlx_fast_cuda_kernel_>() - 8usize];
+    ["Alignment of mlx_fast_cuda_kernel_"][::core::mem::align_of::<mlx_fast_cuda_kernel_>() - 8usize];
+    ["Offset of field: mlx_fast_cuda_kernel_::ctx"][::core::mem::offset_of!(mlx_fast_cuda_kernel_, ctx) - 0usize];
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -267,6 +292,53 @@ unsafe extern "C" {
         data: *mut ::core::ffi::c_void,
         dtor: ::core::option::Option<unsafe extern "C" fn(arg1: *mut ::core::ffi::c_void)>,
     );
+    pub fn mlx_fast_cuda_kernel_config_new() -> mlx_fast_cuda_kernel_config;
+    pub fn mlx_fast_cuda_kernel_config_free(cls: mlx_fast_cuda_kernel_config);
+    pub fn mlx_fast_cuda_kernel_config_add_output_arg(
+        cls: mlx_fast_cuda_kernel_config,
+        shape: *const ::core::ffi::c_int,
+        size: usize,
+        dtype: mlx_dtype,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_cuda_kernel_config_set_grid(
+        cls: mlx_fast_cuda_kernel_config,
+        grid1: ::core::ffi::c_int,
+        grid2: ::core::ffi::c_int,
+        grid3: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_cuda_kernel_config_set_thread_group(
+        cls: mlx_fast_cuda_kernel_config,
+        thread1: ::core::ffi::c_int,
+        thread2: ::core::ffi::c_int,
+        thread3: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_cuda_kernel_config_add_template_arg_dtype(
+        cls: mlx_fast_cuda_kernel_config,
+        name: *const ::core::ffi::c_char,
+        dtype: mlx_dtype,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_cuda_kernel_config_add_template_arg_int(
+        cls: mlx_fast_cuda_kernel_config,
+        name: *const ::core::ffi::c_char,
+        value: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+    pub fn mlx_fast_cuda_kernel_new(
+        name: *const ::core::ffi::c_char,
+        input_names: mlx_vector_string,
+        output_names: mlx_vector_string,
+        source: *const ::core::ffi::c_char,
+        header: *const ::core::ffi::c_char,
+        ensure_row_contiguous: bool,
+        shared_memory: ::core::ffi::c_int,
+    ) -> mlx_fast_cuda_kernel;
+    pub fn mlx_fast_cuda_kernel_free(cls: mlx_fast_cuda_kernel);
+    pub fn mlx_fast_cuda_kernel_apply(
+        outputs: *mut mlx_vector_array,
+        cls: mlx_fast_cuda_kernel,
+        inputs: mlx_vector_array,
+        config: mlx_fast_cuda_kernel_config,
+        stream: mlx_stream,
+    ) -> ::core::ffi::c_int;
     pub fn mlx_fast_layer_norm(
         res: *mut mlx_array,
         x: mlx_array,

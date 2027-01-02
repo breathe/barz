@@ -146,25 +146,37 @@ must come from the same source as the runtime.
 
 ### MLX, built from source
 
-- **MLX and its C interface** (`packages.mlx`, `nix/mlx`): mlx-c and the MLX it names,
-  built from source in Nix with the GPU. The Metal kernels (`mlx.metallib`), which only
-  Xcode's `metal` compiles, are a derivation of their own, built outside Nix's sandbox by
-  the machine's Xcode and only by the one the recipe names (by its build and its `metal`'s
-  version); another is refused, saying which is wanted. So kernels can be changed or added.
-  The library is built inside the sandbox: what else its build asks `metal` (its language
-  version; the order of a kernel's headers) `nix/mlx/xcrun.sh` answers without Xcode, and
-  the kernel sources it makes are byte for byte those Xcode makes. Apple's compiled kernels
-  of the same release are kept to measure against (`mlx.withAppleKernels`).
+- **MLX and its C interface**:
+  - On macOS (`packages.mlx`, `nix/mlx/default.nix`): mlx-c and the MLX it names, built from
+    source in Nix with Metal. The Metal kernels (`mlx.metallib`), which only Xcode's `metal`
+    compiles, are a derivation of their own, built outside Nix's sandbox by the machine's
+    Xcode and only by the one the recipe names (by its build and its `metal`'s version);
+    another is refused, saying which is wanted. So kernels can be changed or added. The
+    library is built inside the sandbox: what else its build asks `metal` (its language
+    version; the order of a kernel's headers) `nix/mlx/xcrun.sh` answers without Xcode, and
+    the kernel sources it makes are byte for byte those Xcode makes. Apple's compiled kernels
+    of the same release are kept to measure against (`mlx.withAppleKernels`).
+  - On `x86_64-linux` (`packages.mlx-rocm`, `nix/mlx/rocm.nix`, `nix/rocm/default.nix`):
+    upstream `ml-explore/mlx` with the MIT-licensed ROCm backend overlay from `lablup/mlxcel`
+    (`src/lib/mlxcelverse/overlays/rocm/`), compiled for `gfx1151` against AMD's pinned
+    TheRock ROCm 10.2.0 toolchain (`packages.rocm-therock`, preserving `.hip_fatbin` shared
+    libraries around `autoPatchelf`), linked by `ml-explore/mlx-c` `v0.8.0` via a minimal
+    compatibility patch (`nix/mlx/mlxc-v0.33-compat.patch`) that preserves the exact `v0.8.0`
+    C ABI and routes `mlx_fast_cuda_kernel_new` to `mlx::core::fast::hip_kernel`.
 - **`barz-mlx-sys`**: bindgen's declarations of the functions barz calls
-  (`scripts/functions.txt`), committed, as `barz-litert-sys` has LiteRT's. Empty off macOS.
+  (`scripts/functions.txt`), committed, as `barz-litert-sys` has LiteRT's. Enabled on macOS
+  and `x86_64-linux`; empty elsewhere (iOS, Android, `aarch64-linux`).
 - **`barz-mlx`**: arrays and the operations a model needs, safe. MLX is lazy (an operation
   names a computation; evaluating an array runs it), and its own handler ends the process
   on a failure: barz's keeps the message for the call that failed. Runs of small
-  operations can be compiled into one kernel (`barz_mlx::Function`).
+  operations can be compiled into one kernel (`barz_mlx::Function`), and custom GPU kernels
+  (`barz_mlx::Kernel`, such as Qwen4's gated delta rule) compile via Metal on macOS and
+  `hipRTC` (`mlx::core::fast::hip_kernel`) on `x86_64-linux`.
   Both 2D convolution and transposed convolution take channels last. The latter scatters
   each input into an output neighborhood with weights in output-channel, row, column, input-channel order.
 
-With the `mlx` feature on macOS, `barz_track::da2::Da2` fits upright RGB8 into 640 by
+With the `mlx` feature on macOS and `x86_64-linux`, `barz_track::da2::Da2` fits upright RGB8
+into 640 by
 480, rounding each side down to a whole number of 14-pixel patches (at least one).
 Loading rejects metric heads and checks the names and dimensions of all required tensors.
 It uses the same antialiased resampling and normalization as DINOv3. DINOv2 interpolates
@@ -244,7 +256,7 @@ for all).
 
 ### Gemma 4 on MLX
 
-`barz_gen::models::gemma4::mlx` (barz-gen's `mlx` feature, macOS only) is Gemma 4's text
+`barz_gen::models::gemma4::mlx` (barz-gen's `mlx` feature, macOS and `x86_64-linux`) is Gemma 4's text
 decoder, the architecture in Rust, after `mlx-lm`'s `gemma4_text.py` and transformers'
 `Gemma4TextModel`, as a `CausalLm` like any other, its weights read from safetensors. MLX has no file of a compiled graph as LiteRT has; a model is its weights and
 code. It reads both per-layer-input / KV-sharing models (E2B, E4B) and unified models without

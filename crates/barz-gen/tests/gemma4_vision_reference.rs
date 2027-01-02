@@ -858,7 +858,10 @@ fn describes_an_image_through_a_session() {
 }
 
 /// Gemma 4 on MLX over the same images and image prompts, its vision models and its decoder.
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mlx {
     use super::*;
     use barz_gen::models::gemma4::mlx::vision::{self, Gemma4MlxVision};

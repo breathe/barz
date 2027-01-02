@@ -28,7 +28,10 @@ pub mod grammar;
 pub mod image;
 #[cfg(feature = "litert")]
 pub mod litert;
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 pub mod mlx;
 
 pub use grammar::ToolGrammar;

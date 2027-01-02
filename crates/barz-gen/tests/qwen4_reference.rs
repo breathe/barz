@@ -11,7 +11,10 @@
 //! macOS only: `BARZ_QWEN4_REFERENCE_TESTDATA` is built on macOS beside the 114 GB float
 //! weights. GPU runs in the gate (`tests-gpu`); CPU takes ~13 min and is `#[ignore]` so it
 //! can be reproduced by hand (`--ignored --nocapture`). `--nocapture` prints the tables.
-#![cfg(all(feature = "litert", target_os = "macos"))]
+#![cfg(all(
+    feature = "litert",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 mod reference;
 

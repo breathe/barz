@@ -8,7 +8,10 @@
 //! LVD-1689M (`facebook/dinov3-vits16-pretrain-lvd1689m`, licensed under the Meta DINOv3
 //! License; weights are gated and never included in this repository). Built with DINO.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 pub mod mlx;
 
 use std::fmt;

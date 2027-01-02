@@ -13,7 +13,10 @@
 //! a longer prompt and 256 tokens after it: what MLX holds after each, in arrays and in freed
 //! memory kept to use again. `KEPT_GIB` limits the latter. macOS only.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_gen::causal_lm::CausalLm;
     use barz_gen::chat::{Conversation, Message, Role};
@@ -237,7 +240,10 @@ fn main() {
     }
 }
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("qwen4_mlx_bench runs on macOS, with barz-gen's mlx feature");
 }

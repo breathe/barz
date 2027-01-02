@@ -7,7 +7,10 @@
 //! Kept in its own test binary apart from `qwen4_long.rs` so `provable` does not couple
 //! `BARZ_QWEN4_BUNDLE` with `BARZ_QWEN4_HF`. macOS only (where the reference test data is
 //! built), on the GPU (`tests-gpu`). `--nocapture` prints the tables.
-#![cfg(all(feature = "litert", target_os = "macos"))]
+#![cfg(all(
+    feature = "litert",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 mod reference;
 

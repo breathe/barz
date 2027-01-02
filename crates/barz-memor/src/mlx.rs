@@ -5,7 +5,10 @@
 //! under Meta's FAIR Noncommercial Research License v1 and FAIR Acceptable Use Policy
 //! (see `LICENSE` and `NOTICE` in this crate).
 
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 use crate::{
     BertWordPieceTokenizer, CameraEncodingType, DecodeOptions, Error, GeometryPrediction, GroundingConfig,

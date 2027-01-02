@@ -1,4 +1,7 @@
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 use barz_mlx::{Device, Stream, dtype};
 use barz_track::da2::{Da2, fit_size};
 use std::path::Path;

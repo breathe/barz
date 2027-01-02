@@ -313,7 +313,10 @@ fn resize_bilinear_preserves_constant_plane() {
     assert!(resized.iter().all(|&v| (v - 0.37).abs() < 1e-6));
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mlx_tests {
     use super::*;
     use barz_mlx::Array;

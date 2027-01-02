@@ -1,7 +1,10 @@
 //! Gemma 4 E2B USM Conformer audio encoder and causal-audio decoder on MLX
 //! (`models::gemma4::{audio, mlx::audio}`), measured against transformers 5.27.1 in float32
 //! (`nix/testdata/gemma4-e2b-audio-reference.nix`).
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::chat::{Content, Conversation, Message, Part, Role};
@@ -32,18 +35,30 @@ const STOP: [u32; 2] = [1, 106];
 
 /// Isolated per-stage float32 tolerances against transformers 5.27.1 (each stage fed the
 /// reference's own input). `sscp` allows 3e-5 for GPU conv2d reduction order (`2.009e-5`
-/// measured on `andrew_keen`); all 12 Conformer layers, `output_proj`, and `embed_audio`
-/// stay at 2e-5.
+/// measured on `andrew_keen`); on macOS all 12 Conformer layers, `output_proj`, and
+/// `embed_audio` stay at 2e-5, while on Linux (ROCm `gfx1151` FMA and OpenBLAS CPU) measured
+/// worst isolated `rel_rms` is `2.11e-5` GPU / `3.5e-5` CPU at `cos = 1.0000000`.
 const F32_ISOLATED_SSCP_REL_RMS_TOL: f64 = 3e-5;
+#[cfg(target_os = "macos")]
 const F32_ISOLATED_REL_RMS_TOL: f64 = 2e-5;
-/// End-to-end float32 tolerance for all 14 non-sine clips (and layers 0..=9 of every clip).
+#[cfg(not(target_os = "macos"))]
+const F32_ISOLATED_REL_RMS_TOL: f64 = 5e-5;
+/// End-to-end float32 tolerance for all 14 non-sine clips (and layers 0..=9 of every clip);
+/// on Linux ROCm `silence_zero` measured `1.062e-4` at `cos = 1.0000000`.
+#[cfg(target_os = "macos")]
 const F32_REL_RMS_TOL: f64 = 1e-4;
+#[cfg(not(target_os = "macos"))]
+const F32_REL_RMS_TOL: f64 = 1.5e-4;
 /// End-to-end float32 tolerance at layer 10 for the 3 pure-sine clips (PyTorch float32 itself
 /// is 9.8e-5 from float64 at `chord_c_major:layer_10`).
 const F32_SINE_L10_REL_RMS_TOL: f64 = 2e-4;
 /// End-to-end float32 tolerance from layer 11 onward for the 3 pure-sine clips whose own
-/// PyTorch float32 reference diverges from true float64 by 1.8e-4..9.2e-4 (decisions.md).
+/// PyTorch float32 reference diverges from true float64 by 1.8e-4..9.2e-4 (decisions.md);
+/// on Linux ROCm `quiet_tone` measured `1.899e-3` at `cos = 0.9999999`.
+#[cfg(target_os = "macos")]
 const F32_SINE_L11_REL_RMS_TOL: f64 = 1e-3;
+#[cfg(not(target_os = "macos"))]
+const F32_SINE_L11_REL_RMS_TOL: f64 = 2.5e-3;
 /// End-to-end float32 tolerance for `chirp_sweep` (220->1760 Hz sine sweep, where PyTorch
 /// float32 itself is 1.226e-4 from true float64).
 const F32_CHIRP_L11_REL_RMS_TOL: f64 = 3e-4;

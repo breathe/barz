@@ -1344,18 +1344,18 @@ pub fn synthetic_tensors(config: &Config, seed: u64) -> BTreeMap<String, Array> 
             let pfx = format!("visual.stage{stage_idx}.block{blk_idx}");
             t.insert(
                 format!("{pfx}.conv1.weight"),
-                det(&[out_ch as i32, in_ch as i32, 3, 3], 0.05),
+                det(&[out_ch as i32, in_ch as i32, 3, 3], 0.25),
             );
             t.insert(format!("{pfx}.conv1.bias"), zeros(out_ch));
             t.insert(
                 format!("{pfx}.conv2.weight"),
-                det(&[out_ch as i32, out_ch as i32, 3, 3], 0.05),
+                det(&[out_ch as i32, out_ch as i32, 3, 3], 0.25),
             );
             t.insert(format!("{pfx}.conv2.bias"), zeros(out_ch));
             if stride != 1 || in_ch != out_ch {
                 t.insert(
                     format!("{pfx}.shortcut.weight"),
-                    det(&[out_ch as i32, in_ch as i32, 1, 1], 0.05),
+                    det(&[out_ch as i32, in_ch as i32, 1, 1], 0.25),
                 );
                 t.insert(format!("{pfx}.shortcut.bias"), zeros(out_ch));
             }

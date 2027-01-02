@@ -4,12 +4,12 @@
 //! online causal extension at 2 and 4 views) against `tools/memor_reference.py` (`exact_eager`),
 //! checking strict finiteness on every output element.
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))))]
 fn main() {
     eprintln!("memor_check requires macOS MLX");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 mod mac {
     use barz_memor::mlx::{Dtype, GeometryDecoderMlx, GroundingDecoderMlx, TrackingDecoderMlx, load_stage1};
     use barz_memor::{
@@ -582,7 +582,7 @@ mod mac {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     mac::run()
 }

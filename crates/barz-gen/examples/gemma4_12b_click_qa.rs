@@ -13,7 +13,10 @@
 //!
 //! macOS only.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_gen::causal_lm::CausalLm;
     use barz_gen::chat::{Content, Conversation, Message, Part, Role};
@@ -375,7 +378,10 @@ fn main() {
     }
 }
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("gemma4_12b_click_qa runs on macOS with --features mlx");
     std::process::exit(1);

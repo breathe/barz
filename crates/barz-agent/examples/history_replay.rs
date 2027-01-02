@@ -25,7 +25,10 @@
 //! written, how often the likeliest token is the same, and the first token it is not. macOS
 //! only.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_agent::assistant::Family;
     use barz_gen::causal_lm::CausalLm;
@@ -312,7 +315,10 @@ fn main() {
     }
 }
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("history_replay runs a model on MLX, on macOS");
 }

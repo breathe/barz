@@ -7,7 +7,7 @@
 //!
 //! Linked against the MLX that `MLX_LIB_DIR` names (see `build.rs`).
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 #![allow(
     non_camel_case_types,
     non_snake_case,

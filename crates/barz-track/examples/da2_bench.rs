@@ -1,5 +1,8 @@
 //! Measure the complete synchronous DA2 path at two source resolutions with a 630×350 grid.
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_mlx::{Device, dtype, peak_memory, reset_peak_memory};
     use barz_track::{Rgb8, da2::Da2};
@@ -94,7 +97,10 @@ fn main() {
         );
     }
 }
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("requires macOS and --features mlx")
 }

@@ -18,7 +18,10 @@
 //! Model acknowledgement: benchmarks Meta AI's DINOv3 ViT-S/16 pretrained on LVD-1689M
 //! (`facebook/dinov3-vits16-pretrain-lvd1689m`, Meta DINOv3 License). Built with DINO.
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() {
     use barz_mlx::Device;
     use barz_track::dinov3::mlx::{Dinov3Mlx, Dtype};
@@ -223,7 +226,10 @@ fn main() {
     }
 }
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("dinov3_bench runs on MLX, on macOS");
     std::process::exit(1);

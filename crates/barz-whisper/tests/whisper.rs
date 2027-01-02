@@ -166,7 +166,10 @@ fn repeated_punctuation_detector_flags_degeneracy_only() {
     assert!(has_repeated_punctuation("........", 5));
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mlx_tests {
     use super::*;
     use barz_mlx::{Array, Device};

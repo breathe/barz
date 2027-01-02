@@ -7,7 +7,10 @@
 //!
 //! macOS only, on the GPU. The data is the checks' only; a plain `cargo test` skips this.
 //! `--nocapture` prints the tables.
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 mod chat_cases;
 mod reference;
@@ -100,6 +103,8 @@ fn assert_within(c: &Conversed, min_top1: f64, max_kl: f64, min_opened: usize, m
 // depth 1.000, 1.000, 0.980, 0.992, mean KL at most 0.0033; 14 calls opened, 13 the same.
 // With no indexer, every position attended to: top-1 0.956 and 0.955 in the last two, mean
 // KL 0.014 and 0.022, which these bounds refuse.
+// Whole-model float32 (~140 GB) exceeds Linux gfx1151's 62.5 GiB GPU pool.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_long_conversation_in_float32_on_the_gpu_follows_the_reference() {
     if let Some(c) = measured(Weights::Float32) {

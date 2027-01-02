@@ -30,7 +30,11 @@
 
 use barz_track::{By, Features, Point, Rect, Settings, Tracker};
 use serde_json::Value;
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -42,11 +46,23 @@ use std::path::Path;
 /// 6 train clips, tied with `min_sim=0.50` and preferred as the stricter similarity cutoff;
 /// both `inlier_px=32` and `min_inliers=3` were at the edge of the 3×3×3 grid; not retuned
 /// after the first `val` run).
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 const DEFAULT_DINO_MIN_SIM: f64 = 0.60;
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 const DEFAULT_DINO_INLIER_PX: f64 = 32.0;
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 const DEFAULT_DINO_MIN_INLIERS: usize = 3;
 
 /// Frozen Step-1 LiftFeat-Tuned RANSAC defaults (added after the first `val` run and chosen
@@ -55,11 +71,23 @@ const DEFAULT_DINO_MIN_INLIERS: usize = 3;
 /// the matched 27-point grid and the 90-point widened edge-check, where `inlier_px=24.0` gave
 /// `0.4910` and `48.0` gave `0.4893` — interior in `inlier_px`, tied with `min_sim=0.40/0.50`
 /// and chosen as strictest, at the 3-inlier consensus floor).
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 const DEFAULT_LF_TUNED_MIN_SIM: f64 = 0.60;
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 const DEFAULT_LF_TUNED_INLIER_PX: f64 = 32.0;
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 const DEFAULT_LF_TUNED_MIN_INLIERS: usize = 3;
 
 /// Number of sequence-level bootstrap resamples for 95% confidence intervals.
@@ -97,7 +125,11 @@ impl Letterbox {
         })
     }
 
-    #[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+    #[cfg(all(
+        feature = "litert",
+        feature = "mlx",
+        any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+    ))]
     fn to_json(self) -> Value {
         json!({
             "src_w": self.src_w,
@@ -166,7 +198,11 @@ impl Letterbox {
 
     /// True if canvas pixel `(x, y)` is inside content but within `margin` px of a non-zero
     /// letterbox border seam.
-    #[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+    #[cfg(all(
+        feature = "litert",
+        feature = "mlx",
+        any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+    ))]
     fn near_letterbox_seam_px(self, x: f64, y: f64, margin: f64) -> bool {
         if !self.in_content_px(x, y) {
             return false;
@@ -233,7 +269,11 @@ fn sim_ceiling_iou(b0: Rect, gt: Rect, src_w: usize, src_h: usize) -> f64 {
     best
 }
 
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn rect_to_json(r: Rect) -> Value {
     json!([r.x0, r.y0, r.x1, r.y1])
 }
@@ -252,7 +292,14 @@ fn rect_from_json(v: &Value) -> Option<Rect> {
 }
 
 /// Raw nearest-neighbour point match (argmax cosine over valid descriptors; no refinement).
-#[cfg_attr(not(all(feature = "litert", feature = "mlx", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(
+    not(all(
+        feature = "litert",
+        feature = "mlx",
+        any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+    )),
+    allow(dead_code)
+)]
 fn match_point_raw(query: &[f64], live_points: &[Point], live_descs: &[f64], channels: usize) -> Point {
     let mut best_i = 0usize;
     let mut best_s = f64::NEG_INFINITY;
@@ -1282,7 +1329,11 @@ fn run_self_check() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "litert",
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod gpu {
     use super::*;
     use barz_mlx::Device;
@@ -2107,20 +2158,32 @@ fn main() {
             score_jsonl(Path::new(&args[1]))
         }
         "--synthetic-gpu" => {
-            #[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+            #[cfg(all(
+                feature = "litert",
+                feature = "mlx",
+                any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+            ))]
             {
                 if args.len() != 4 {
                     usage();
                 }
                 gpu::run_synthetic_gpu(Path::new(&args[1]), Path::new(&args[2]), Path::new(&args[3]))
             }
-            #[cfg(not(all(feature = "litert", feature = "mlx", target_os = "macos")))]
+            #[cfg(not(all(
+                feature = "litert",
+                feature = "mlx",
+                any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+            )))]
             {
                 Err("--synthetic-gpu requires macOS with `--features litert,mlx`".into())
             }
         }
         "--record" => {
-            #[cfg(all(feature = "litert", feature = "mlx", target_os = "macos"))]
+            #[cfg(all(
+                feature = "litert",
+                feature = "mlx",
+                any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+            ))]
             {
                 if args.len() < 6 {
                     usage();
@@ -2188,7 +2251,11 @@ fn main() {
                     sweep_train,
                 )
             }
-            #[cfg(not(all(feature = "litert", feature = "mlx", target_os = "macos")))]
+            #[cfg(not(all(
+                feature = "litert",
+                feature = "mlx",
+                any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+            )))]
             {
                 Err("--record requires macOS with `--features litert,mlx`".into())
             }

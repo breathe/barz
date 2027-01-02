@@ -439,7 +439,10 @@ floor\n";
     assert_eq!(scaled_back.scale, Some(1.5));
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mlx_gpu_tests {
     use super::make_rgb;
     use barz_memor::mlx::{

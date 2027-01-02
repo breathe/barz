@@ -1,0 +1,84 @@
+Adapt mlx-c 0.8.0 C++ call sites to upstream MLX de54280a (v0.33.0+) with AMD ROCm:
+- private/io.h: add missing `#include <format>` (needed with GCC 16 libstdc++)
+- fast.cpp: route `mlx_fast_cuda_kernel_new` to `fast::hip_kernel` (ROCm custom HIP kernels)
+- fast::gated_delta_update gained `state_at` and `intermediate_states` before `StreamOrDevice`
+- fast::scaled_dot_product_attention gained `window_size` before `mask_mode`
+- quantized_matmul gained `global_scale` before `StreamOrDevice`
+- qqmm / gather_qqmm replaced `(group_size, bits, mode)` with `(mode_x, mode_w)`
+
+Preserves the exact mlx-c 0.8.0 C ABI so barz-mlx-sys bindings stay identical on macOS and Linux.
+
+--- a/mlx/c/private/io.h
++++ b/mlx/c/private/io.h
+@@ -1,6 +1,7 @@
+ #ifndef MLX_IO_PRIVATE_H
+ #define MLX_IO_PRIVATE_H
+ 
++#include <format>
+ #include <iostream>
+ #include <streambuf>
+ 
+--- a/mlx/c/fast.cpp
++++ b/mlx/c/fast.cpp
+@@ -192,7 +192,7 @@
+     bool ensure_row_contiguous,
+     int shared_memory) {
+   return mlx_fast_cuda_kernel({new mlx_fast_cuda_kernel_cpp_(
+-      mlx::core::fast::cuda_kernel(
++      mlx::core::fast::hip_kernel(
+           name,
+           input_names,
+           output_names,
+@@ -294,6 +294,8 @@
+                  : std::nullopt),
+             (mask.ctx ? std::make_optional(mlx_array_get_(mask))
+                       : std::nullopt),
++            std::nullopt,
++            false,
+             mlx_stream_get_(s)));
+   } catch (std::exception& e) {
+     mlx_error(e.what());
+@@ -670,6 +672,7 @@
+             mlx_array_get_(keys),
+             mlx_array_get_(values),
+             scale,
++            -1,
+             std::string(mask_mode),
+             (mask_arr.ctx ? std::make_optional(mlx_array_get_(mask_arr))
+                           : std::nullopt),
+--- a/mlx/c/ops.cpp
++++ b/mlx/c/ops.cpp
+@@ -1745,11 +1745,8 @@
+                              : std::nullopt),
+             (rhs_indices.ctx ? std::make_optional(mlx_array_get_(rhs_indices))
+                              : std::nullopt),
+-            (group_size.has_value ? std::make_optional<int>(group_size.value)
+-                                  : std::nullopt),
+-            (bits.has_value ? std::make_optional<int>(bits.value)
+-                            : std::nullopt),
+             std::string(mode),
++            std::nullopt,
+             (global_scale_x.ctx
+                  ? std::make_optional(mlx_array_get_(global_scale_x))
+                  : std::nullopt),
+@@ -2920,11 +2917,8 @@
+             mlx_array_get_(w),
+             (w_scales.ctx ? std::make_optional(mlx_array_get_(w_scales))
+                           : std::nullopt),
+-            (group_size.has_value ? std::make_optional<int>(group_size.value)
+-                                  : std::nullopt),
+-            (bits.has_value ? std::make_optional<int>(bits.value)
+-                            : std::nullopt),
+             std::string(mode),
++            std::nullopt,
+             (global_scale_x.ctx
+                  ? std::make_optional(mlx_array_get_(global_scale_x))
+                  : std::nullopt),
+@@ -2991,6 +2985,7 @@
+             (bits.has_value ? std::make_optional<int>(bits.value)
+                             : std::nullopt),
+             std::string(mode),
++            std::nullopt,
+             mlx_stream_get_(s)));
+   } catch (std::exception& e) {
+     mlx_error(e.what());

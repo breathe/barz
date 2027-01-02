@@ -230,7 +230,10 @@ impl Source {
             let tokenizer = Tokenizer::from_bundle(&bundle).map_err(|e| e.to_string())?;
             return Ok((Source::Bundle(bundle), tokenizer));
         }
-        if !cfg!(all(feature = "mlx", target_os = "macos")) {
+        if !cfg!(all(
+            feature = "mlx",
+            any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+        )) {
             return Err(at(
                 model,
                 "a folder is a model for MLX, which this barz does not have (macOS only)".into(),
@@ -431,7 +434,10 @@ impl Assistant {
 
     /// The model in the folder `config` names, on MLX: Gemma 4, with its vision models if they
     /// are there, or Qwen4 with its own, likewise.
-    #[cfg(all(feature = "mlx", target_os = "macos"))]
+    #[cfg(all(
+        feature = "mlx",
+        any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+    ))]
     fn on_mlx(config: &Config, events: &Events, tokenizer: Tokenizer, family: Family) -> Result<Loaded, String> {
         use barz_gen::models::gemma4::mlx::audio::{self as gemma4_audio, Gemma4MlxAudio};
         use barz_gen::models::gemma4::mlx::vision::{self, Gemma4MlxVision};
@@ -511,7 +517,10 @@ impl Assistant {
         }
     }
 
-    #[cfg(not(all(feature = "mlx", target_os = "macos")))]
+    #[cfg(not(all(
+        feature = "mlx",
+        any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+    )))]
     fn on_mlx(_: &Config, _: &Events, _: Tokenizer, _: Family) -> Result<Loaded, String> {
         unreachable!("Source::open refuses a folder here")
     }

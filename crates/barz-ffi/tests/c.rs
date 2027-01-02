@@ -400,7 +400,7 @@ fn a_tool_of_the_applications_on_qwen4() {
 }
 
 /// Another runtime: Gemma 4 on MLX, the model a folder.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn a_tool_of_the_applications_on_mlx_on_the_gpu() {
     if absent("BARZ_GEMMA4_MLX_QAT") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
@@ -411,7 +411,7 @@ fn a_tool_of_the_applications_on_mlx_on_the_gpu() {
 }
 
 /// Both at once: Qwen4 on MLX, from the weights as published, rounded to 8 bits as they load.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn a_tool_of_the_applications_on_qwen4_on_mlx_on_the_gpu() {
     if absent("BARZ_QWEN4_HF") || absent("BARZ_GEMMA4_VISION_REFERENCE_TESTDATA") {
@@ -845,7 +845,11 @@ fn a_tracker_reports_dense_and_absent_boxes_over_c() {
 /// turn 1 emits `loading` and `loaded` for `"audio"` once between `turn_start` and `prompt`;
 /// a text follow-up reuses the cached audio prefix; and a second audio clip emits no further
 /// audio load events.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 fn an_audio_clip_on_gemma4(
     config_json: Value,
     audio_dir_var: &str,
@@ -975,7 +979,7 @@ fn an_audio_clip_on_gemma4(
     unsafe { barz_close(barz) };
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 fn an_audio_clip_on_gemma4_mlx(model_var: &str, expected_audio_device: &str, reject_160_samples: bool) {
     if absent(model_var) || absent("BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA") || !barz_testing::gpu_present() {
         return;
@@ -993,7 +997,11 @@ fn an_audio_clip_on_gemma4_mlx(model_var: &str, expected_audio_device: &str, rej
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 fn an_audio_clip_on_gemma4_litert(on_gpu: bool) {
     if absent("BARZ_GEMMA4_BUNDLE")
         || absent("BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA")
@@ -1024,28 +1032,36 @@ fn an_audio_clip_on_gemma4_litert(on_gpu: bool) {
 }
 
 /// Gemma 4 12B on MLX through the C interface (`barz_send_audio`): lazy CPU audio load.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn an_audio_clip_on_gemma4_12b_mlx_on_the_gpu() {
     an_audio_clip_on_gemma4_mlx("BARZ_GEMMA4_12B_MLX_8BIT", "cpu", false);
 }
 
 /// Gemma 4 E2B QAT on MLX through the C interface (`barz_send_audio`): lazy GPU Conformer load.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
 fn an_audio_clip_on_gemma4_e2b_mlx_on_the_gpu() {
     an_audio_clip_on_gemma4_mlx("BARZ_GEMMA4_MLX_QAT", "gpu", true);
 }
 
 /// Gemma 4 E2B on LiteRT CPU through the C interface (`barz_send_audio`): lazy CPU audio load.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[test]
 fn an_audio_clip_on_gemma4_litert_on_the_cpu() {
     an_audio_clip_on_gemma4_litert(false);
 }
 
 /// Gemma 4 E2B on LiteRT GPU through the C interface (`barz_send_audio`): lazy GPU audio load.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[test]
 fn an_audio_clip_on_gemma4_litert_on_the_gpu() {
     an_audio_clip_on_gemma4_litert(true);
@@ -1055,7 +1071,11 @@ fn an_audio_clip_on_gemma4_litert_on_the_gpu() {
 /// LiftFeat tracking loaded simultaneously while running a 3 s clip (cold lazy load), a 30 s
 /// clip, and a 3 s clip (warm), reporting memory footprint and `os_proc_available_memory`
 /// (asserting >= 1.5 GiB available on iOS).
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "linux", target_arch = "x86_64")
+))]
 #[test]
 fn an_audio_clip_with_tracker_headroom_on_the_gpu() {
     if absent("BARZ_GEMMA4_BUNDLE")

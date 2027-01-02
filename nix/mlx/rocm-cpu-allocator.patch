@@ -1,0 +1,110 @@
+Fall back to host CPU allocation (`posix_memalign` / `std::free`, tagged `device = -2`)
+when no ROCm device is present (e.g. GPU-less CPU test sandboxes or non-AMD Linux hosts).
+Preserves MLX's buffer cache, memory limits, and zero HIP calls on CPU-only runs while
+keeping GPU allocations (`device >= 0` or `rocm_available()`) unchanged.
+
+--- a/mlx/backend/rocm/allocator.cpp
++++ b/mlx/backend/rocm/allocator.cpp
+@@ -329,6 +329,14 @@
+       active_memory_(0),
+       peak_memory_(0) {
+   if (!rocm_available()) {
++#ifndef _WIN32
++    size_t sys_ram = static_cast<size_t>(sysconf(_SC_PHYS_PAGES)) *
++        static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
++    total_memory_ = sys_ram;
++    memory_limit_ = static_cast<size_t>(sys_ram * 0.8);
++    free_limit_ = total_memory_ - memory_limit_;
++    max_pool_size_ = memory_limit_;
++#endif
+     return;
+   }
+ 
+@@ -423,7 +431,9 @@
+   if (!buf.data) {
+     return;
+   }
+-  if (buf.device == -1) {
++  if (buf.device == -2) {
++    std::free(buf.data);
++  } else if (buf.device == -1) {
+     unified_free(buf.data, buf.is_managed);
+   } else if (
+       buf.device >= 0 && buf.device < static_cast<int>(mem_pools_.size()) &&
+@@ -477,11 +487,6 @@
+ 
+ // CUDA: Buffer malloc(size) { return malloc_async(size, -1, nullptr); }
+ Buffer RocmAllocator::malloc(size_t size) {
+-  if (!rocm_available()) {
+-    throw std::runtime_error(
+-        "Cannot allocate ROCm memory: no ROCm-capable device detected. "
+-        "Please use CPU backend instead.");
+-  }
+   if (decode_arena_.active && size > 0) {
+     std::lock_guard lock(mutex_);
+     if (RocmBuffer* b = arena_alloc(size)) {
+@@ -561,6 +566,18 @@
+     lock.unlock();
+ 
+     auto try_device_alloc = [&]() -> RocmBuffer* {
++      if (!rocm_available()) {
++        if (device >= 0) {
++          throw std::runtime_error(
++              "Cannot allocate ROCm device memory: no ROCm-capable device detected.");
++        }
++        void* data = nullptr;
++        if (posix_memalign(&data, 64, size) != 0 || !data) {
++          return nullptr;
++        }
++        return new RocmBuffer{
++            data, size, /*is_managed=*/true, /*device=*/-2, nullptr, false, nullptr};
++      }
+       void* data = nullptr;
+       bool is_managed = true;
+       if (device == -1) {
+@@ -802,7 +819,7 @@
+       ptr,
+       size,
+       /*is_managed=*/true,
+-      /*device=*/-1,
++      /*device=*/rocm_available() ? -1 : -2,
+       nullptr,
+       false,
+       reinterpret_cast<void*>(static_cast<uintptr_t>(1))}; // alien sentinel
+@@ -1156,6 +1173,9 @@
+ // and host_read_ptr (read-only). Both wait for the device, since the caller
+ // is about to dereference memory a kernel may still be writing.
+ void* host_access(RocmBuffer& cbuf, bool for_write) {
++  if (cbuf.device == -2 || !rocm_available()) {
++    return cbuf.data;
++  }
+   if (cbuf.device == -1 && device_memory_host_visible()) {
+     // The null-stream query creates the null stream's queue on first use, and
+     // a host read can come before rocm::device() ever runs. Flag the device
+--- a/mlx/backend/rocm/event.hip
++++ b/mlx/backend/rocm/event.hip
+@@ -3,6 +3,7 @@
+ #include "mlx/backend/rocm/allocator.h"
+ #include "mlx/backend/rocm/device.h"
+ #include "mlx/backend/rocm/event.h"
++#include "mlx/backend/rocm/rocm.h"
+ #include "mlx/event.h"
+ #include "mlx/scheduler.h"
+ 
+@@ -239,9 +240,13 @@
+       }
+     }
+     void* p = nullptr;
+-    CHECK_HIP_ERROR(hipHostMalloc(
+-        &p, sizeof(std::atomic<uint64_t>),
+-        hipHostMallocMapped | hipHostMallocCoherent));
++    if (is_available()) {
++      CHECK_HIP_ERROR(hipHostMalloc(
++          &p, sizeof(std::atomic<uint64_t>),
++          hipHostMallocMapped | hipHostMallocCoherent));
++    } else {
++      p = new std::atomic<uint64_t>(0);
++    }
+     return p;
+   }
+ 

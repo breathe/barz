@@ -287,7 +287,10 @@ fn invalid_inputs_are_refused() {
     assert!(prepare_crop(&[0u8; 10], 16, 16, bbox, 1.25, [32, 32], [0.0; 3], [1.0; 3]).is_err());
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mlx_synthetic {
     use super::sample_config_json;
     use barz_body::npz::{DType as NpyDType, encode_npy, encode_npz};

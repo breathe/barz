@@ -20,7 +20,7 @@ serde_json = "1"
 barz-testing.workspace = true
 png = "0.18"
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dev-dependencies]
 barz-sam3d-body = { path = ".", features = ["mlx"] }
 
 [lints]

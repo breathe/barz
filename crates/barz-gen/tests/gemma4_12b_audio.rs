@@ -5,7 +5,10 @@
 //! Gate tests run the 8-bit converted model (`BARZ_GEMMA4_12B_MLX_8BIT`, ~12-15 GiB peak);
 //! the whole-model float32 check (`BARZ_GEMMA4_12B_HF`, ~48 GiB peak) is `#[ignore]` and run
 //! by hand with `MLX_ENABLE_TF32=0`.
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 use barz_gen::causal_lm::{CausalLm, Input};
 use barz_gen::chat::{Content, Conversation, Message, Part, Role};

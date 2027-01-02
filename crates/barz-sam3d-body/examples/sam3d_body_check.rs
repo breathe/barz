@@ -17,18 +17,27 @@
 //!       --image /path/to/person.png --bbox 100,40,500,720 \
 //!       --lod 1 --dtype f16 --mode body --out-obj /tmp/person.obj
 
-#[cfg(not(all(feature = "mlx", target_os = "macos")))]
+#[cfg(not(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+)))]
 fn main() {
     eprintln!("sam3d_body_check requires macOS with `--features mlx`");
     std::process::exit(1);
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     mac::run()
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mac {
     use barz_mlx::{Device, Stream};
     use barz_sam3d_body::mlx::{Dtype, Sam3dBodyMlx};

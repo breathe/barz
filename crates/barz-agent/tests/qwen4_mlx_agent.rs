@@ -5,7 +5,10 @@
 //!
 //! `BARZ_QWEN4_HF` and `BARZ_GEMMA4_VISION_REFERENCE_TESTDATA` are test data of the checks
 //! only (flake.nix, `testEnv`); a plain `cargo test` skips this test.
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 use barz_agent::qwen4::Qwen4;
 use barz_agent::retrieval::{Expiry, Retriever};

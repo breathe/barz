@@ -4,7 +4,7 @@
 //! `nix/testdata/gemma4-e2b-audio-reference.nix` (including real speech and all 2,999 frames
 //! of the 480,000-sample 30 s clip). macOS only, where the flake computes that reference; the
 //! front end's own tests run everywhere.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))]
 
 use barz_gen::models::gemma4::audio::{self, MEL_BINS};
 use barz_testing::absent;

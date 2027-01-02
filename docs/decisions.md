@@ -3343,6 +3343,68 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
   --example gemma4_12b_click_qa -- --model BARZ_GEMMA4_12B_MLX_8BIT --cases click_qa_cases.json
   --frames click_qa_frames --baseline click_qa_gemma4_12b_mlx8.jsonl --budget 280` (with and
   without `--dino-input-size`).
+- **2027-01-01 — MLX runs on `x86_64-linux` over AMD ROCm (`gfx1151`, TheRock 10.2.0), beside
+  LiteRT WebGPU, without altering macOS's MLX build.**
+  - **Toolchain & overlay (`nix/rocm/default.nix`, `nix/mlx/rocm.nix`):** Pins AMD's official
+    self-contained TheRock ROCm 10.2.0 tarball for `gfx1151` (Strix Halo, Radeon 8060S),
+    removing unused `rocgdb-py*` / `rocgcore-py*` binaries so `libxcrypt-legacy` and `libpython`
+    stay out of the closure, and skipping `autoPatchelf` on `.hip_fatbin` shared libraries
+    (`libhipblaslt`, `librocblas`, `librocfft`, `librocrand`, `librocsolver`, `libhiptensor`,
+    `librccl`, `librocalution_hip`) because `patchelf` corrupts their `PHDR` tables and causes
+    `ld-linux` to SIGSEGV on load. Builds upstream `ml-explore/mlx` (`de54280a`) with the
+    MIT-licensed ROCm backend overlay from `lablup/mlxcel` (`80332016`,
+    `src/lib/mlxcelverse/overlays/rocm/`), linked by `ml-explore/mlx-c` `v0.8.0` via
+    `nix/mlx/mlxc-v0.33-compat.patch`, keeping the exact `v0.8.0` C ABI and leaving macOS's
+    `nix/mlx/default.nix` untouched. `nix/mlx/rocm-cpu-allocator.patch` adds a host
+    `posix_memalign`/`std::free` allocator fallback (`device = -2`) and host `AtomicEvent`
+    counter when `!rocm::is_available()` so CPU-only MLX checks run cleanly in GPU-less
+    `provable` sandboxes and on non-AMD Linux hosts.
+  - **Custom HIP kernels (`barz_mlx::Kernel`):** `nix/mlx/mlxc-v0.33-compat.patch` routes
+    `mlx_fast_cuda_kernel_new` to `mlx::core::fast::hip_kernel`, allowing `barz_mlx::Kernel`
+    to JIT-compile custom HIP kernels via `hipRTC` with the same total-threads grid/group
+    convention as Metal. Qwen4's gated delta rule (`DELTA_RULE` in `models/qwen4/mlx.rs`) uses
+    a 50-line HIP wave32 kernel (`__shfl_xor(..., 32)`) matching Metal's `simd_sum`; a pure
+    MLX-op per-token recurrence was tried first and verified accurate (`KL 0.0116`, top-1
+    `0.969` at 8-bit over 25,543 tokens) but took `456–524 s` vs. LiteRT WebGPU's `145 s`,
+    motivating the fused HIP kernel.
+  - **Whole-model Qwen4 >62.5 GiB GPU pool:** `max-framework` exposes a 62.5 GiB KFD GPU pool
+    (125 GiB host RAM), so whole-model Qwen4-35B-A3B in BF16 (~70 GB) and float32 (~140 GB)
+    stay macOS-only while all 4-bit (~19 GiB) and 8-bit (~36 GiB) Qwen4 text, vision, long,
+    agent, and FFI suites plus float32 vision-tower embeddings run on `x86_64-linux`.
+  - **Cross-runtime PyTorch float32 parity on `max-framework` (AMD Radeon 8060S `gfx1151`):**
+    - DA2 Small (`barz-track::da2`): 4/4 passed; F32 Pearson `>= 0.999999` (`2.85 s`).
+    - Gemma 4 E2B text (`gemma4_mlx`, 3,090 tok): F32 top-1 `1.000`, KL `0.0000` (`173.5 s`);
+      4-bit QAT top-1 `0.852`, KL `0.2256` (`52.6 s`); 4-bit top-1 `0.750`, KL `0.5982` (`46.4 s`).
+    - Gemma 4 E2B 26k long (`gemma4_long`, 1,413 pos, 13 calls): MLX ROCm F32 top-1 `1.000`,
+      KL `0.0000`, 13/13 calls (`145.2 s`); MLX ROCm 4-bit QAT top-1 `0.892`, KL `0.1484`,
+      9/13 calls (`46.3 s`); MLX ROCm 4-bit top-1 `0.838`, KL `0.3410`, 6/13 calls (`42.3 s`);
+      LiteRT WebGPU top-1 `0.825`, KL `0.4117`, 5/13 calls (`60.1 s`).
+    - Gemma 4 E2B vision (`gemma4_vision_reference`): MLX F32 row cos `1.000000` (`27.9 s`);
+      MLX 4-bit QAT top-1 `0.830`, KL `0.1868` (`8.1 s`) vs. LiteRT WebGPU top-1 `0.816`,
+      KL `0.3709` (`7.4 s`).
+    - Gemma 4 E2B audio (`gemma4_e2b_audio` / `gemma4_litert_audio`): MLX F32 top-1 `1.0000`,
+      KL `0.0000036`; MLX 4-bit QAT + BF16 Conformer top-1 `0.9191`, KL `0.11755` (`275.6 ms`
+      for 30 s clip); LiteRT WebGPU top-1 `0.9007`, KL `0.26681` (`203.8 ms` for 30 s clip).
+    - Gemma 4 12B (`gemma4_12b_mlx`, `gemma4_12b_vision`, `gemma4_12b_mlx_agent`): 8-bit text
+      top-1 `0.923`, KL `0.0521`, ppl `0.9679` (`380.3 s`); BF16 vision embedder worst row
+      cos `0.999887`, post-image top-1 `0.9697`, KL `0.00230` (`109.7 s`).
+    - Qwen4-35B-A3B (`qwen4_reference`, `qwen4_mlx`, `qwen4_mlx_vision`, `qwen4_litert_long`,
+      `qwen4_long`, `qwen4_mlx_agent`): short text (3,074 tok) LiteRT WebGPU top-1 `0.843`,
+      KL `0.1710` (`316.1 s`) vs. MLX ROCm 4-bit top-1 `0.866`, KL `0.1189` (`447.8 s`) vs.
+      MLX ROCm 8-bit top-1 `0.937`, KL `0.0277` (`329.5 s`); vision embeddings worst cos
+      `0.9999998–1.0000000`; 25.5k long LiteRT WebGPU top-1 `0.915`, KL `0.0913`, 11/14 calls
+      (`145 s`) vs. MLX ROCm 4-bit top-1 `0.919`, KL `0.0657`, 10/14 calls vs. MLX ROCm 8-bit
+      top-1 `0.969`, KL `0.0116`.
+  - **Linux float32/BF16 test bounds & `barz-avspeech` synthetic scale:** `gemma4_e2b_audio`
+    Conformer F32 `rel_rms` bounds widen slightly on Linux for ROCm FMA / OpenBLAS rounding
+    (`5e-5` isolated, `1.5e-4` non-sine, `2.5e-3` pure-sine L11; `cos >= 0.9999999`);
+    `gemma4_12b_mlx` cut-back allows `0.15` KL at cuts `513`/`700` for `hipBLASLt` BF16
+    second-chunk GEMM tiling (`one == other` bit-exact and `cut 899 = 0.0e0`); and
+    `barz-avspeech`'s `synthetic_tensors` raises the 4-stage ResNet conv scale from `0.05` to
+    `0.25` because `0.05^3` shrunk visual features `16,000x` below LayerNorm'd audio, making
+    exact float32 `DelayFrames(10)` vs. `AdvanceFrames(10)` round to `0` (`< 1 ULP` of `f32`).
+  Measured at the commit adding this entry (`git log -S 'AMD ROCm (gfx1151, TheRock 10.2.0)' -- docs/decisions.md`)
+  on `max-framework`: `provable prove --brief --staged`.
 
 ## Quantization and conversion
 

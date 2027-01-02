@@ -8,7 +8,10 @@
 //!
 //! macOS only, on the GPU (MLX's CPU would take minutes). The data is the checks'
 //! only; a plain `cargo test` skips this. `--nocapture` prints the tables.
-#![cfg(all(feature = "mlx", target_os = "macos"))]
+#![cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 
 mod cut_back;
 mod reference;

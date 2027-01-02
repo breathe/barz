@@ -76,6 +76,8 @@
           CC_aarch64_linux_android = "${tools}/aarch64-linux-android${toString androidApi}-clang";
           AR_aarch64_linux_android = "${tools}/llvm-ar";
         };
+      # MLX runs on macOS (Metal, ./nix/mlx/default.nix) and x86_64-linux (AMD ROCm, ./nix/mlx/rocm.nix).
+      hasMlx = pkgs: pkgs.stdenv.hostPlatform.isDarwin || system pkgs == "x86_64-linux";
       # MLX with its C interface, on a Mac: a second runtime under barz, being tried
       # (nix/mlx, crates/barz-mlx-sys).
       mlx = pkgs: pkgs.callPackage ./nix/mlx { };
@@ -122,9 +124,17 @@
           # barz-mlx-sys links against this MLX (its build.rs reads the variable).
           MLX_LIB_DIR = "${mlx pkgs}/lib";
         }
+        // pkgs.lib.optionalAttrs (system pkgs == "x86_64-linux") {
+          # barz-mlx-sys links against MLX with AMD ROCm on x86_64-linux.
+          MLX_LIB_DIR = "${self.packages.${system pkgs}.mlx-rocm}/lib";
+        }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-          # Every binary finds libLiteRt at run time. (macOS: by its absolute install name.)
-          RUSTFLAGS = "-C link-arg=-Wl,-rpath,${litert pkgs}/lib";
+          # Every binary finds libLiteRt (and on x86_64-linux, libmlxc) at run time.
+          # (macOS: by its absolute install name.)
+          RUSTFLAGS =
+            "-C link-arg=-Wl,-rpath,${litert pkgs}/lib"
+            + pkgs.lib.optionalString (system pkgs == "x86_64-linux")
+              " -C link-arg=-Wl,-rpath,${self.packages.${system pkgs}.mlx-rocm}/lib";
         };
 
       # Test data light enough for the development shell too.
@@ -209,7 +219,7 @@
           BARZ_TRANSFORMERS_PYTHON = "${(converters pkgs).litert-torch}/bin/python3";
           BARZ_GEMMA4_HF = pkgs.callPackage ./models/sources/gemma-4-e2b-it.nix { };
         }
-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+        // pkgs.lib.optionalAttrs (hasMlx pkgs) {
           # Gemma 4 E2B rounded to 4 bits for MLX, read by the tests of barz on MLX.
           BARZ_GEMMA4_MLX = self.packages.${system pkgs}.gemma-4-e2b-it-mlx-4bit;
           # The same from the quantization-aware trained weights, exactly.
@@ -284,7 +294,7 @@
       testVariables =
         pkgs:
         let
-          mac = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin;
+          withMlx = pkgs.lib.optionals (hasMlx pkgs);
           reads =
             {
               "barz-gen.sentencepiece" = [ "BARZ_SPM_TESTDATA" ];
@@ -302,12 +312,12 @@
                 "BARZ_QWEN4_BUNDLE"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
               ];
-              "barz-agent.gemma4_12b_mlx_agent" = mac [
+              "barz-agent.gemma4_12b_mlx_agent" = withMlx [
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
                 "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
               ];
-              "barz-agent.qwen4_mlx_agent" = mac [
+              "barz-agent.qwen4_mlx_agent" = withMlx [
                 "BARZ_QWEN4_HF"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
               ];
@@ -323,7 +333,7 @@
                 "BARZ_LIFTFEAT_TESTDATA"
                 "BARZ_QWEN4_BUNDLE"
               ]
-              ++ mac [
+              ++ withMlx [
                 "BARZ_GEMMA4_MLX_QAT"
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
@@ -346,19 +356,19 @@
               "barz-gen.gemma4_litert_audio" = [
                 "BARZ_GEMMA4_BUNDLE"
               ]
-              ++ mac [
+              ++ withMlx [
                 "BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA"
               ];
               "barz-gen.gemma4_long" = [
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_LONG_REFERENCE_TESTDATA"
               ]
-              ++ mac [
+              ++ withMlx [
                 "BARZ_GEMMA4_HF"
                 "BARZ_GEMMA4_MLX"
                 "BARZ_GEMMA4_MLX_QAT"
               ];
-              "barz-gen.gemma4_mlx" = mac [
+              "barz-gen.gemma4_mlx" = withMlx [
                 "BARZ_GEMMA4_HF"
                 "BARZ_GEMMA4_MLX"
                 "BARZ_GEMMA4_MLX_QAT"
@@ -368,23 +378,23 @@
               ];
               # Gate runs 8-bit only (~15.2 GiB peak); whole-model float32 (~48 GiB) is #[ignore]
               # and run by hand with BARZ_GEMMA4_12B_HF.
-              "barz-gen.gemma4_12b_mlx" = mac [
+              "barz-gen.gemma4_12b_mlx" = withMlx [
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_12B_REFERENCE_TESTDATA"
                 "BARZ_GEMMA4_12B_SLIDING_REFERENCE_TESTDATA"
               ];
-              "barz-gen.gemma4_12b_vision" = mac [
+              "barz-gen.gemma4_12b_vision" = withMlx [
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_12B_VISION_REFERENCE_TESTDATA"
               ];
-              "barz-gen.gemma4_12b_audio" = mac [
+              "barz-gen.gemma4_12b_audio" = withMlx [
                 "BARZ_GEMMA4_12B_MLX_8BIT"
                 "BARZ_GEMMA4_12B_AUDIO_REFERENCE_TESTDATA"
               ];
-              "barz-gen.gemma4_e2b_mel_reference" = mac [
+              "barz-gen.gemma4_e2b_mel_reference" = withMlx [
                 "BARZ_GEMMA4_E2B_AUDIO_REFERENCE_TESTDATA"
               ];
-              "barz-gen.gemma4_e2b_audio" = mac [
+              "barz-gen.gemma4_e2b_audio" = withMlx [
                 "BARZ_GEMMA4_HF"
                 "BARZ_GEMMA4_MLX"
                 "BARZ_GEMMA4_MLX_QAT"
@@ -405,22 +415,22 @@
                 "BARZ_GEMMA4_BUNDLE"
                 "BARZ_GEMMA4_VISION_REFERENCE_TESTDATA"
               ]
-              ++ mac [
+              ++ withMlx [
                 "BARZ_GEMMA4_HF"
                 "BARZ_GEMMA4_MLX"
                 "BARZ_GEMMA4_MLX_QAT"
               ];
               "barz-gen.qwen4" = [ "BARZ_QWEN4_TOKENIZER_TESTDATA" ];
               "barz-gen.qwen4_chat" = [ "BARZ_QWEN4_CHAT_TESTDATA" ];
-              "barz-gen.qwen4_mlx" = mac [
+              "barz-gen.qwen4_mlx" = withMlx [
                 "BARZ_QWEN4_HF"
                 "BARZ_QWEN4_REFERENCE_TESTDATA"
               ];
-              "barz-gen.qwen4_long" = mac [
+              "barz-gen.qwen4_long" = withMlx [
                 "BARZ_QWEN4_HF"
                 "BARZ_QWEN4_LONG_REFERENCE_TESTDATA"
               ];
-              "barz-gen.qwen4_mlx_vision" = mac [
+              "barz-gen.qwen4_mlx_vision" = withMlx [
                 "BARZ_QWEN4_HF"
                 "BARZ_QWEN4_VISION_REFERENCE_TESTDATA"
               ];
@@ -428,11 +438,11 @@
                 "BARZ_QWEN4_BUNDLE"
                 "BARZ_QWEN4_TOKENIZER_TESTDATA"
               ];
-              "barz-gen.qwen4_reference" = mac [
+              "barz-gen.qwen4_reference" = withMlx [
                 "BARZ_QWEN4_BUNDLE"
                 "BARZ_QWEN4_REFERENCE_TESTDATA"
               ];
-              "barz-gen.qwen4_litert_long" = mac [
+              "barz-gen.qwen4_litert_long" = withMlx [
                 "BARZ_QWEN4_BUNDLE"
                 "BARZ_QWEN4_LONG_REFERENCE_TESTDATA"
               ];
@@ -449,11 +459,11 @@
               "barz-vad.stream" = [ "BARZ_SILERO_TESTDATA" ];
               "barz-track" = [ "BARZ_LIFTFEAT_TESTDATA" ];
               "barz-track.liftfeat" = [ "BARZ_LIFTFEAT_TESTDATA" ];
-              "barz-track.liftfeat_mlx" = mac [
+              "barz-track.liftfeat_mlx" = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
                 "BARZ_LIFTFEAT_MLX"
                 "BARZ_LIFTFEAT_TESTDATA"
               ];
-              "barz-track.da2" = mac [
+              "barz-track.da2" = withMlx [
                 "BARZ_DA2_SMALL"
                 "BARZ_DA2_REFERENCE"
               ];
@@ -596,8 +606,22 @@
           litert = litert pkgs;
           barz-dev = barzDev pkgs;
         }
+        // pkgs.lib.optionalAttrs (system pkgs == "x86_64-linux") {
+          rocm-therock = pkgs.callPackage ./nix/rocm { };
+          mlx-rocm = pkgs.callPackage ./nix/mlx/rocm.nix {
+            inherit (self.packages.${system pkgs}) rocm-therock;
+          };
+        }
         // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
           mlx = mlx pkgs;
+          # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
+          # (scripts/ios).
+          rust-ios = rust pkgs [
+            "aarch64-apple-ios"
+            "aarch64-apple-ios-sim"
+          ];
+        }
+        // pkgs.lib.optionalAttrs (hasMlx pkgs) {
           # Gemma 4 E2B's text model rounded to 4 bits as MLX holds it, for barz on MLX.
           gemma-4-e2b-it-mlx-4bit = pkgs.callPackage ./models/conversions/gemma-4-e2b-it-mlx.nix {
             name = "gemma-4-e2b-it-mlx-4bit";
@@ -642,12 +666,6 @@
             gemma-4-e2b-it-hf = self.packages.${system pkgs}.gemma-4-e2b-it-hf;
             inherit (self.packages.${system pkgs}) gemma4-e2b-audio-clips;
           };
-          # Rust with iOS's standard libraries, device and simulator, for barz built for iOS
-          # (scripts/ios).
-          rust-ios = rust pkgs [
-            "aarch64-apple-ios"
-            "aarch64-apple-ios-sim"
-          ];
         }
         // {
           # The flatc LiteRT is built with, which also generates barz's FlatBuffers readers.
@@ -1168,19 +1186,30 @@
         }
         // converters pkgs
         // android pkgs
-        # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
-        # rooted here like the rest, so a collection does not take them between builds. Qwen4's
-        # original weights too, which only barz on MLX reads.
-        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+        # MLX models and converted weights, rooted on macOS and x86_64-linux alike so GC does
+        # not collect and re-fetch/re-convert them between builds.
+        // pkgs.lib.optionalAttrs (hasMlx pkgs) {
           inherit (self.packages.${system pkgs})
-            rust-ios
             da2-small
-            mlx
             gemma-4-e2b-it-mlx-4bit
             gemma-4-e2b-it-qat-mlx-4bit
             gemma-4-12b-it-hf
             gemma-4-12b-it-mlx-8bit
             qwen4-35b-a3b-hf
+            ;
+        }
+        // pkgs.lib.optionalAttrs (system pkgs == "x86_64-linux") {
+          inherit (self.packages.${system pkgs})
+            rocm-therock
+            mlx-rocm
+            ;
+        }
+        # What barz is built for iOS from on the Mac (scripts/ios, nix/litert/build-ios.sh):
+        # rooted here like the rest, so a collection does not take them between builds.
+        // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          inherit (self.packages.${system pkgs})
+            rust-ios
+            mlx
             ;
           litert-ios-source = (litert pkgs).iosSource;
           litert-ios-accelerator = (litert pkgs).sources.iosAccelerators.iphoneos;

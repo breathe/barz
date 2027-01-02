@@ -370,7 +370,10 @@ fn stream_reset_bounded_memory_flush_and_distinct_coverage() {
     assert_eq!(c3.len(), 2 * 4 * 4 * 2);
 }
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 mod mlx_tests {
     use super::{make_audio, make_patch, tiny_config_json};
     use barz_avspeech::mlx::{Dtype, IncrementalAvSpeechMlx, synthetic_tensors};

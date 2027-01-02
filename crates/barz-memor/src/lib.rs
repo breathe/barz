@@ -25,7 +25,10 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
-#[cfg(all(feature = "mlx", target_os = "macos"))]
+#[cfg(all(
+    feature = "mlx",
+    any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64"))
+))]
 pub mod mlx;
 
 /// Maximum cumulative view count supported by Stage 1 dense attention routing.
