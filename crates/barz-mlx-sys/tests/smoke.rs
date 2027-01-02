@@ -36,5 +36,12 @@ fn matmul_on_the_cpu() {
 
 #[test]
 fn matmul_on_the_gpu() {
-    assert_eq!(product_sum(unsafe { mlx_default_gpu_stream_new() }), 30.0);
+    unsafe {
+        let cpu = mlx_default_cpu_stream_new();
+        assert!(!is_metal_stream(cpu));
+        mlx_stream_free(cpu);
+        let gpu = mlx_default_gpu_stream_new();
+        assert!(is_metal_stream(gpu));
+        assert_eq!(product_sum(gpu), 30.0);
+    }
 }

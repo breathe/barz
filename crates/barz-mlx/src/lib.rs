@@ -535,10 +535,18 @@ macro_rules! binary {
 impl Stream {
     pub fn new(device: Device) -> Stream {
         set_up();
-        Stream(match device {
+        let stream = Stream(match device {
             Device::Cpu => unsafe { sys::mlx_default_cpu_stream_new() },
             Device::Gpu => unsafe { sys::mlx_default_gpu_stream_new() },
-        })
+        });
+        if device == Device::Gpu && std::env::var_os("BARZ_GPU_REQUIRED").is_some() {
+            // SAFETY: stream owns the newly created MLX stream.
+            assert!(
+                unsafe { sys::is_metal_stream(stream.0) },
+                "MLX did not select a Metal GPU stream"
+            );
+        }
+        stream
     }
 
     unary! {

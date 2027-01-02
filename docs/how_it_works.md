@@ -1675,10 +1675,13 @@ compared, since they part at the first differing token and hide where it came fr
 
 ### On the GPU and on devices
 
-GPU tests prove they ran on the GPU: `barz_testing::on_gpu_hardware` captures the delegate's
-log and requires a hardware adapter, and the `tests-gpu` and `tests-float32` checks are given
-the machine's GPU (`gpu = true`) with `BARZ_GPU_REQUIRED` set. On iOS the tests run on the
-phone through the test host above; on Android they are built for a device.
+The GPU checks request Metal on macOS and Vulkan on Linux. The weekly float32 tests
+and named Qwen4 history recording also request Metal. These checks set
+`BARZ_GPU_REQUIRED`. LiteRT tests inspect delegate logs for a hardware adapter.
+On macOS, Barz checks that MLX GPU streams belong to an available GPU with Metal
+enabled. The raw MLX smoke test rejects a CPU stream before evaluating a matrix
+product on the verified GPU stream. On iOS the tests run on the phone through the
+test host above. On Android they are built for a device.
 
 ## How barz is built and checked
 
@@ -1702,7 +1705,7 @@ phone through the test host above; on Android they are built for a device.
   iOS, in Rust or in Swift, does not land.
 - **`tests-float32` and `float32-split`**, on the Mac: the three whole-model Qwen4 float32
   GPU tests (`qwen4_long`, `qwen4_mlx`, `qwen4_mlx_vision`) split out of `tests-gpu` into a
-  scheduled family (`on.every` = one week, `gpu = true`, `exclusive = [ "gpu" ]`), excluded
+  scheduled family (`on.every` = one week, `gpu = [ "metal" ]`, `exclusive = [ "gpu" ]`), excluded
   from `main` and run via `provable prove tests-float32` or `provable prove --due`
   (`provable status` flags when overdue; policy in `docs/decisions.md`). `float32-split` is
   a fast CPU check required in `main` (and a `needs` of `tests-float32`) that checks

@@ -97,6 +97,12 @@ mlx_softmax_axis
 mlx_sqrt
 mlx_square
 mlx_stream_free
+mlx_stream_get_device
+mlx_device_new
+mlx_device_free
+mlx_device_get_type
+mlx_device_is_available
+mlx_metal_is_available
 mlx_subtract
 mlx_sum
 mlx_sum_axis

@@ -761,14 +761,14 @@
             apart = {
               gpu = {
                 filter = gpuFilter;
-                gpu = true;
+                gpu = if isDarwin then [ "metal" ] else [ "vulkan" ];
                 env.BARZ_GPU_REQUIRED = "1";
               };
             }
             // pkgs.lib.optionalAttrs isDarwin {
               float32 = {
                 filter = float32Filter;
-                gpu = true;
+                gpu = [ "metal" ];
                 env.BARZ_GPU_REQUIRED = "1";
               };
             };
@@ -1015,7 +1015,8 @@
                     );
                   };
                   env.BARZ_QWEN4_HF = (testEnv pkgs).BARZ_QWEN4_HF;
-                  gpu = true;
+                  gpu = [ "metal" ];
+                  env.BARZ_GPU_REQUIRED = "1";
                   exclusive = [ "gpu" ];
                   outputs = "OUT";
                   timeout = 7200;

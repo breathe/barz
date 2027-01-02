@@ -8,6 +8,7 @@ pub type mlx_map_string_to_string = mlx_map_string_to_string_;
 pub type mlx_optional_int = mlx_optional_int_;
 pub type mlx_optional_float = mlx_optional_float_;
 pub type mlx_optional_dtype = mlx_optional_dtype_;
+pub type mlx_device = mlx_device_;
 pub type mlx_vector_string = mlx_vector_string_;
 pub type mlx_stream = mlx_stream_;
 pub type mlx_vector_array = mlx_vector_array_;
@@ -54,6 +55,11 @@ pub struct mlx_optional_float_ {
 pub struct mlx_optional_dtype_ {
     pub value: mlx_dtype,
     pub has_value: bool,
+}
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct mlx_device_ {
+    pub ctx: *mut ::core::ffi::c_void,
 }
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -140,6 +146,12 @@ const _: () = {
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
+    ["Size of mlx_device_"][::core::mem::size_of::<mlx_device_>() - 8usize];
+    ["Alignment of mlx_device_"][::core::mem::align_of::<mlx_device_>() - 8usize];
+    ["Offset of field: mlx_device_::ctx"][::core::mem::offset_of!(mlx_device_, ctx) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
     ["Size of mlx_stream_"][::core::mem::size_of::<mlx_stream_>() - 8usize];
     ["Alignment of mlx_stream_"][::core::mem::align_of::<mlx_stream_>() - 8usize];
     ["Offset of field: mlx_stream_::ctx"][::core::mem::offset_of!(mlx_stream_, ctx) - 0usize];
@@ -192,6 +204,12 @@ pub mod mlx_dtype_ {
     pub const MLX_BFLOAT16: Type = 12;
     pub const MLX_COMPLEX64: Type = 13;
 }
+pub mod mlx_device_type_ {
+    pub type Type = ::core::ffi::c_uint;
+    pub const MLX_CPU: Type = 0;
+    pub const MLX_GPU: Type = 1;
+}
+pub use self::mlx_device_type_::Type as mlx_device_type;
 pub use self::mlx_dtype_::Type as mlx_dtype;
 unsafe extern "C" {
     pub fn mlx_array_new() -> mlx_array;
@@ -224,7 +242,12 @@ unsafe extern "C" {
     ) -> ::core::ffi::c_int;
     pub fn mlx_map_string_to_string_new() -> mlx_map_string_to_string;
     pub fn mlx_map_string_to_string_free(map: mlx_map_string_to_string) -> ::core::ffi::c_int;
+    pub fn mlx_device_new() -> mlx_device;
+    pub fn mlx_device_free(dev: mlx_device) -> ::core::ffi::c_int;
+    pub fn mlx_device_get_type(type_: *mut mlx_device_type, dev: mlx_device) -> ::core::ffi::c_int;
+    pub fn mlx_device_is_available(avail: *mut bool, dev: mlx_device) -> ::core::ffi::c_int;
     pub fn mlx_stream_free(stream: mlx_stream) -> ::core::ffi::c_int;
+    pub fn mlx_stream_get_device(dev: *mut mlx_device, stream: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_default_cpu_stream_new() -> mlx_stream;
     pub fn mlx_default_gpu_stream_new() -> mlx_stream;
     pub fn mlx_vector_array_new() -> mlx_vector_array;
@@ -365,6 +388,7 @@ unsafe extern "C" {
     pub fn mlx_reset_peak_memory() -> ::core::ffi::c_int;
     pub fn mlx_set_cache_limit(res: *mut usize, limit: usize) -> ::core::ffi::c_int;
     pub fn mlx_set_wired_limit(res: *mut usize, limit: usize) -> ::core::ffi::c_int;
+    pub fn mlx_metal_is_available(res: *mut bool) -> ::core::ffi::c_int;
     pub fn mlx_abs(res: *mut mlx_array, a: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_add(res: *mut mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) -> ::core::ffi::c_int;
     pub fn mlx_arange(
