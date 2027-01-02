@@ -99,14 +99,20 @@ pub fn net_input(rgb: &[u8], width: usize, height: usize, lie: Lie) -> Vec<f32> 
 /// `rgb` (`height` rows of `width` pixels, a byte a channel) resampled bilinearly directly to
 /// grayscale `[NET_HEIGHT, NET_WIDTH]` in `0..1` (`(R + G + B) / (3 * 255)`), matching
 /// `net_input(...).mean(dim=1)` while allocating 3× less host memory.
-pub fn gray_input(rgb: &[u8], width: usize, height: usize, lie: Lie) -> Vec<f32> {
+pub fn gray_input(rgb: &[u8], width: usize, height: usize, lie: Lie) -> Result<Vec<f32>, String> {
+    if !sized(rgb, width, height) {
+        return Err(format!(
+            "an image of {} bytes is not {width} by {height} RGB",
+            rgb.len()
+        ));
+    }
     let mut out = vec![0f32; NET_HEIGHT * NET_WIDTH];
     let inv = 1.0f32 / (3.0 * 255.0);
     if !lie.transposed && width == NET_WIDTH && height == NET_HEIGHT {
         for (dst, px) in out.iter_mut().zip(rgb.as_chunks::<3>().0) {
             *dst = (px[0] as f32 + px[1] as f32 + px[2] as f32) * inv;
         }
-        return out;
+        return Ok(out);
     }
     let (along_x, along_y) = if lie.transposed {
         (height, width)
@@ -132,11 +138,10 @@ pub fn gray_input(rgb: &[u8], width: usize, height: usize, lie: Lie) -> Vec<f32>
             out[y * NET_WIDTH + x] = (top * (1.0 - fy) + bottom * fy) * inv;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Whether `rgb` is `height` rows of `width` RGB pixels, and there are some.
-#[cfg(any(feature = "litert", all(feature = "mlx", target_os = "macos")))]
 fn sized(rgb: &[u8], width: usize, height: usize) -> bool {
     width > 0 && height > 0 && Some(rgb.len()) == width.checked_mul(height).and_then(|n| n.checked_mul(3))
 }

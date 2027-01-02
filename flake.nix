@@ -103,7 +103,7 @@
             inherit litert-torch;
             liftfeat-source = pkgs.callPackage ./models/sources/liftfeat.nix { };
           };
-          # LiftFeat inference weights exported to safetensors (~2.2 MB) for native macOS MLX
+          # LiftFeat inference weights exported to safetensors (~4.3 MiB) for native macOS MLX
           # inference without requiring LiteRT.
           liftfeat-mlx = pkgs.callPackage ./models/converters/liftfeat/mlx.nix {
             inherit litert-torch;

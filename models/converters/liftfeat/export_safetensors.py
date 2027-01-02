@@ -6,10 +6,11 @@ Usage: export_safetensors.py LIFTFEAT_SOURCE OUT_DIR
 Reads `weights/LiftFeat.pth` strictly through `LiftFeatSPModel(featureboost_config)` so any
 unexpected or missing key fails immediately, drops unused training/matcher keys
 (`fine_matcher.*` and `*.num_batches_tracked`), and writes `liftfeat.safetensors` with all
-169 inference tensors in exact float32 (PyTorch layouts; BatchNorm folding is performed in
+155 inference tensors in exact float32 (PyTorch layouts; BatchNorm folding is performed in
 float64 at Rust load time).
 """
 
+import json
 import shutil
 import sys
 import types
@@ -39,12 +40,13 @@ def main(source: Path, out: Path) -> None:
     save_file(
         exported,
         str(out / "liftfeat.safetensors"),
-        metadata={
+        # One metadata value avoids nondeterministic map ordering in safetensors.
+        metadata={"provenance": json.dumps({
             "source_repo": "lyp-deeplearning/LiftFeat",
             "source_commit": "ec73fa69b1b5a32d0153ef883c9613a9de1eaa5c",
             "source_weights_sha256": "0da33b2216bde964989f3d13e9b9c9cbdd65c98fb05fb4d4771b7d2f3a807c8b",
             "readme_license": "Apache-2.0 (no LICENSE file in pinned repo)",
-        },
+        }, sort_keys=True)},
     )
     shutil.copyfile(source / "README.md", out / "README.md")
 

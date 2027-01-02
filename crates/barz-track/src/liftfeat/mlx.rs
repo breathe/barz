@@ -1292,7 +1292,7 @@ impl LiftFeatMlx {
         height: usize,
         lie: Lie,
     ) -> Result<(Vec<f32>, Vec<f32>, f64), String> {
-        let mut gray = gray_input(rgb, width, height, lie);
+        let mut gray = gray_input(rgb, width, height, lie)?;
         instance_norm_inplace(&mut gray);
         self.forward_norm_gray(&gray)
     }
@@ -1331,7 +1331,7 @@ impl LiftFeatMlx {
         height: usize,
         lie: Lie,
     ) -> Result<(Vec<f32>, usize, usize, f64), String> {
-        let mut gray = gray_input(rgb, width, height, lie);
+        let mut gray = gray_input(rgb, width, height, lie)?;
         instance_norm_inplace(&mut gray);
         let start = Instant::now();
         let x = Array::from_f32(&gray, &[1, NET_HEIGHT as i32, NET_WIDTH as i32, 1]);

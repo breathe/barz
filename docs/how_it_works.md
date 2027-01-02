@@ -838,7 +838,9 @@ tracking stack:
 - **Native macOS MLX (`mlx` feature, zero LiteRT dependency):**
   `models/converters/liftfeat/export_safetensors.py` (Nix package `.#liftfeat-mlx`) exports
   the 155 active inference tensors from the pinned checkpoint to `liftfeat.safetensors`
-  (`4.3 MiB`). `barz_track::liftfeat::mlx::LiftFeatMlx` (wrapped by `LiftFeat::load_mlx` and
+  (`4.3 MiB`) with a single sorted JSON provenance record for deterministic export.
+  Both MLX RGB paths validate dimensions and byte length before resampling.
+  `barz_track::liftfeat::mlx::LiftFeatMlx` (wrapped by `LiftFeat::load_mlx` and
   `ImageTracker::load_mlx`, supporting `LiftFeatDtype::Float32` and `LiftFeatDtype::Float16`)
   folds all Conv2d+BatchNorm2d pairs and the 4-layer activationless linear `NormalEncoder` in
   float64 at load time, zero-pads the 24-channel backbone stages (`conv1..conv2`, `conv3a`)

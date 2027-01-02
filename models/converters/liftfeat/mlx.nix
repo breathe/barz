@@ -1,5 +1,5 @@
 # LiftFeat inference weights exported cleanly from the pinned PyTorch checkpoint
-# (`models/sources/liftfeat.nix`) to `liftfeat.safetensors` (~2.2 MB, 169 float32 tensors,
+# (`models/sources/liftfeat.nix`) to `liftfeat.safetensors` (~4.3 MiB, 155 float32 tensors,
 # excluding unused `fine_matcher.*` and `*.num_batches_tracked`) for native macOS MLX
 # inference (`barz_track::liftfeat::mlx`) without requiring LiteRT.
 {

@@ -2540,7 +2540,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     built as `.#liftfeat-mlx`, marked uncompressed in `provable.binaryCache.uncompressed`)
     exports the 155 active FP32 inference tensors (dropping unused `fine_matcher.*` and
     `*.num_batches_tracked`) to `liftfeat.safetensors` (`4.3 MiB`, SHA-256
-    `b02d8b6213c661addd36b40abfcd43c75de05353533c023bdb5e0f5b666afab4`).
+    `9e367fda0d677121a9dca5165c1460c8f33ff51fa2a5deed986065ee7c7972c5`).
   - **Architecture & portability:** `barz_track::liftfeat` is now always compiled, with
     `LiftFeat::load_mlx` / `ImageTracker::load_mlx` behind `feature = "mlx"` (macOS) and
     `LiftFeat::load` / `ImageTracker::load` preserved behind `feature = "litert"`.
@@ -2594,8 +2594,7 @@ rewritten; one that a later one supersedes says so. A measured result ends with 
     Replacing those hotspots with small compiled `bias_relu` / `bias_lrelu` epilogues,
     32-channel backbone padding, and 6 gated Metal kernels cut FP32 latency by more than `2×`
     while keeping `barz-mlx` untouched.
-  Measured at the commit adding this entry (`git log -S 'Native macOS MLX LiftFeat' --
-  docs/decisions.md`) on the M5 Max Mac:
+  Measured at `54fba85` on the M5 Max Mac (same tensor payload, before metadata ordering was fixed):
   `BARZ_LIFTFEAT_MLX=$(nix build --no-link --print-out-paths .#liftfeat-mlx)
   BARZ_LIFTFEAT_TESTDATA=$(nix build --no-link --print-out-paths .#liftfeat-litert)
   cargo nextest run -p barz-track --features litert,mlx --test liftfeat_mlx --no-capture`

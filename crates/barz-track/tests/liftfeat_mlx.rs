@@ -94,6 +94,8 @@ fn liftfeat_mlx_gpu_synthetic_fp32_fp16_and_pooled_parity() {
         }
     }
     let lie_land = Lie::of(NET_WIDTH, NET_HEIGHT);
+    assert!(m_f32.forward_rgb(&rgb[1..], NET_WIDTH, NET_HEIGHT, lie_land).is_err());
+    assert!(m_f32.forward_pooled_heatmap_rgb(&[], 0, 1, lie_land).is_err());
     let (g32, h32, _) = m_f32.forward_rgb(&rgb, NET_WIDTH, NET_HEIGHT, lie_land).unwrap();
     let (gp, hp, _) = m_port.forward_rgb(&rgb, NET_WIDTH, NET_HEIGHT, lie_land).unwrap();
     let (g16, h16, _) = m_f16.forward_rgb(&rgb, NET_WIDTH, NET_HEIGHT, lie_land).unwrap();
