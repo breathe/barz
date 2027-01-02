@@ -779,14 +779,23 @@
             apart = {
               gpu = {
                 filter = gpuFilter;
-                gpu = true;
+                gpu =
+                  if isDarwin then
+                    [ "metal" ]
+                  else if hasMlx pkgs then
+                    [
+                      "vulkan"
+                      "rocm"
+                    ]
+                  else
+                    [ "vulkan" ];
                 env.BARZ_GPU_REQUIRED = "1";
               };
             }
             // pkgs.lib.optionalAttrs isDarwin {
               float32 = {
                 filter = float32Filter;
-                gpu = true;
+                gpu = [ "metal" ];
                 env.BARZ_GPU_REQUIRED = "1";
               };
             };
