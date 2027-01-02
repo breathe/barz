@@ -17,10 +17,9 @@
 # under ~/.cache/barz/ios, since it takes ten minutes to build and changes only with the
 # flake's pin.
 #
-# The pinned inputs are the flake's, each built now with `nix build` (CMake and Ninja are
-# the PATH's, the development shell's). Where there is no Nix to ask, as in a check, they
-# are the links of the folder `--pinned DIR`, before the command, names (the flake's
-# `ios-pinned`): `rust`,
+# --pinned DIR supplies all tools in checks. Otherwise use the declared ios-pinned
+# build when Provable is installed. With Nix alone, build individual inputs and
+# find CMake and Ninja on PATH. The pinned folder contains rust,
 # `litert-source`, `accelerator-iphoneos`, `accelerator-iphonesimulator`, `xcodegen`,
 # `cmake` and `ninja`.
 set -euo pipefail
@@ -196,6 +195,10 @@ app_sim() {
 # under `set -e` (e.g. `command -v cmake`).
 require_tools() {
   local need_litert=$1 missing=()
+  if [ -z "${BARZ_IOS_PINNED:-}" ] && command -v provable >/dev/null 2>&1; then
+    BARZ_IOS_PINNED=$("$root/scripts/build-path.sh" ios-pinned) || exit $?
+    export BARZ_IOS_PINNED
+  fi
   x /usr/bin/xcodebuild -version >/dev/null 2>&1 || missing+=("xcodebuild (install Xcode and select it with xcode-select)")
   if [ -n "${BARZ_IOS_PINNED:-}" ]; then
     [ -d "$BARZ_IOS_PINNED" ] || missing+=("pinned directory $BARZ_IOS_PINNED (pass --pinned DIR from the flake's ios-pinned)")

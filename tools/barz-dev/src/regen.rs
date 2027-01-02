@@ -1,4 +1,4 @@
-use crate::{capture, err, nix_build, repo_root, run_ok, usage, Ctx, Result};
+use crate::{build_entry, capture, err, nix_build, repo_root, run_ok, usage, Ctx, Result};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -56,7 +56,7 @@ fn bindgen(
 ) -> Result<()> {
     let root = repo_root()?;
     let crate_dir = root.join(crate_rel);
-    let pkg = nix_build(&root, &format!("{}#{attr}", root.display()))?;
+    let pkg = build_entry(&root, attr)?;
     let ver = store_version(&pkg, skip_dashes)?;
     let header = match local_header {
         Some(rel) => crate_dir.join(rel),

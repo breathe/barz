@@ -939,6 +939,8 @@ checks.
 
 ### Streaming voice activity detection
 
+Run `provable run tests.barz-vad.stream` for the reference check with its fixtures.
+For standalone use, the weights are a separate Nix package outside `provable.builds`.
 Build the weights with `nix build --no-link --print-out-paths .#silero-vad`. Pass
 `silero.bin` in the resulting directory to `barz_vad::Model::load`. Keep its MIT
 `LICENSE` alongside any distributed copy. Nix extracts the pinned v6.3 archive's
@@ -1691,6 +1693,12 @@ test host above. On Android they are built for a device.
   and the platforms' (`ios-build`, `xcode`, `android-build`, `ios-tests`). `main`
   requires them of `aarch64-darwin`, the ones declared `on.named` or `on.every` excepted,
   and of `x86_64-linux` those that are not macOS/iOS's.
+- **Local builds**: `provable build ENTRY` holds a declared output against garbage
+  collection. `scripts/build-path.sh ENTRY` extracts the path from a successful JSON
+  report. With Nix alone it builds the package without a link. The iOS script uses
+  explicit pins first, then the local `ios-pinned` build, then individual inputs only
+  when Provable is absent. `provable prove --builds` publishes shared assets and writes
+  a lock. The Mac gate takes dependency updates and runs scheduled checks.
 - **How a commit lands** (`provable admit main`, on the Mac): the gate proves the Mac's part,
   asks for x86_64-linux's by a signed ref on `origin` (`refs/provable/wanted/main`), and waits.
   max-framework finds the request, runs the checks in a checkout of its own and puts its

@@ -1,4 +1,4 @@
-use crate::{clean_cmd, copy_dir_all, err, nix_build, read_team, repo_root, run_ok, usage, Ctx, Result, TempDir};
+use crate::{build_entry, clean_cmd, copy_dir_all, err, read_team, repo_root, run_ok, usage, Ctx, Result, TempDir};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -214,14 +214,8 @@ fn app_install(dev: &str) -> Result<()> {
 fn app_data(dev: &str, raw: &[&str]) -> Result<()> {
     if raw.is_empty() {
         let root = repo_root()?;
-        let gemma = nix_build(
-            &root,
-            &format!("{}#packages.aarch64-darwin.gemma-4-e2b-it-litertlm", root.display()),
-        )?;
-        let liftfeat = nix_build(
-            &root,
-            &format!("{}#packages.aarch64-darwin.liftfeat-litert", root.display()),
-        )?;
+        let gemma = build_entry(&root, "gemma-4-e2b-it-litertlm")?;
+        let liftfeat = build_entry(&root, "liftfeat-litert")?;
         let pairs = vec![
             (
                 gemma.join("model.litertlm").to_string_lossy().into(),

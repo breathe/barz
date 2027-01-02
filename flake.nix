@@ -697,6 +697,7 @@
             // lightTestEnv pkgs
             // {
               inputsFrom = [ (toolchain pkgs) ];
+              BARZ_JQ = pkgs.lib.getExe pkgs.jq;
               packages = [
                 provable.packages.${system pkgs}.provable
                 pkgs.rust-analyzer
@@ -1151,11 +1152,9 @@
         ];
       };
 
-      # Built once per change, pushed to the binary cache and read back; at a clean commit
-      # provable's lock holds their outputs as the store's garbage-collection roots. Every root
-      # barz keeps is provable's: these, the shells it loads, and the outputs of passes. The
-      # Gemma 4 sources (10 GB of weights), Qwen4's (114 GB) and the bundle are here so that
-      # none is collected and fetched or converted again.
+      # Local use: `provable build ENTRY` holds the output without publishing it.
+      # For sharing, `provable prove --builds` publishes and locks the outputs.
+      # Retain the large models to avoid another download or conversion.
       provable.builds = forSystems (
         pkgs:
         {

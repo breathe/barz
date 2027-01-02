@@ -18,7 +18,7 @@ Convert once using the pinned Python environment. Only the converter needs Pytho
 
 ```sh
 export SAM_OUT="$HOME/.cache/barz/sam3d-local"
-python_env=$(nix build --no-link --print-out-paths .#litert-torch)
+python_env=$(scripts/build-path.sh litert-torch)
 "$python_env/bin/python3" crates/barz-sam3d-body/tools/convert_sam3d_body.py \
   --src-dir "$SAM_DIR" --out-dir "$SAM_OUT"
 ```

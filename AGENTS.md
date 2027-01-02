@@ -58,15 +58,15 @@
   bundles, `.tflite` with weights) barely compress, and xz, Nix's default, spends tens of
   minutes on each push and again on each fetch. Every model `provable.builds` pushes is
   marked to go uncompressed.
-- Garbage-collection roots come only from provable: the lock `provable prove --builds` writes for
-  `provable.builds` (pushed to the private binary cache first), the shells it loads, and the
-  outputs of passes. Never `nix build` with an out-link or `--add-root`; an output nothing
-  of provable's holds is collected (the Gemma 4 weights were, and took a 10 GB fetch to get
-  back). `nix build --no-link` is fine for looking at something.
-- After a commit that changes `provable.builds` (or what they build from) passes its check,
-  run `provable prove --builds` (outside the sandbox, at the clean commit): its lock is the new root.
-  Nothing does it in the background while barz has no gate. Tell the user first: the cache's
-  credentials may ask for Touch ID.
+- For local use, `provable build ENTRY` holds a declared build without publication or
+  credentials. Use `scripts/build-path.sh ENTRY` for its output path. For test fixtures
+  use `provable run CHECK`. Use `nix build --no-link` for raw inspection or bootstrap,
+  never an out-link or `--add-root`. Keep restricted inputs outside Nix.
+- For intentional sharing of new or changed cache assets, run `provable prove --builds`
+  outside the sandbox at the clean, checked commit. Tell the user first because cache
+  credentials may ask for Touch ID. Local retention alone needs no publication.
+- The Mac gate takes Provable updates and runs scheduled checks. Fetch origin before
+  landing your own changes because the gate can advance main independently.
 - iOS: `scripts/ios/build.sh check` is what the `ios-build` check runs (the XCFrameworks,
   the camera app unsigned, every test binary for a device); `provable prove ios-tests` runs
   the tests on the iPhone named in `~/.barz/device`, and says "not now" without one. Both

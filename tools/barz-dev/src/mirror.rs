@@ -1,4 +1,4 @@
-use crate::{clean_cmd, err, home_dir, nix_build, read_team, repo_root, run_ok, usage, Ctx, Result};
+use crate::{build_entry, clean_cmd, err, home_dir, nix_build, read_team, repo_root, run_ok, usage, Ctx, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -27,8 +27,8 @@ fn built_app(root: &Path) -> (PathBuf, PathBuf) {
 fn build(unsigned: bool) -> Result<PathBuf> {
     let root = repo_root()?;
     let (app_dir, (derived, built)) = (root.join("apps/macos/BarzMirror"), built_app(&root));
-    let mlx_lib = nix_build(&root, &format!("{}#packages.aarch64-darwin.mlx", root.display()))?.join("lib");
-    let litert_lib = nix_build(&root, &format!("{}#packages.aarch64-darwin.litert", root.display()))?.join("lib");
+    let mlx_lib = build_entry(&root, "mlx")?.join("lib");
+    let litert_lib = build_entry(&root, "litert")?.join("lib");
     if !(mlx_lib.join("libmlxc.dylib").is_file() && mlx_lib.join("libmlx.dylib").is_file()) {
         return Err(err(format!("missing MLX libraries in {}", mlx_lib.display())));
     }

@@ -1,8 +1,8 @@
 //! Side-by-side parity and warm latency benchmark (including host readback) for LiftFeat
 //! on macOS MLX (`Float32` and `Float16`) vs LiteRT (`GPU FP32` and `CPU FP32`).
 //!
-//!   BARZ_LIFTFEAT_MLX=$(nix build --no-link --print-out-paths .#liftfeat-mlx) \
-//!   BARZ_LIFTFEAT_TESTDATA=$(nix build --no-link --print-out-paths .#liftfeat-litert) \
+//!   BARZ_LIFTFEAT_MLX=$(scripts/build-path.sh liftfeat-mlx) \
+//!   BARZ_LIFTFEAT_TESTDATA=$(scripts/build-path.sh liftfeat-litert) \
 //!   cargo run --release -p barz-track --features litert,mlx --example liftfeat_mlx_bench
 
 #[cfg(not(all(feature = "mlx", target_os = "macos")))]

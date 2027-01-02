@@ -118,6 +118,11 @@ pub(crate) fn capture(cmd: &mut Command) -> Result<String> {
         .ctx(format!("non-UTF-8 output from {:?}", cmd.get_program()))
 }
 
+pub(crate) fn build_entry(root: &Path, entry: &str) -> Result<PathBuf> {
+    let path = capture(Command::new(root.join("scripts/build-path.sh")).arg(entry))?;
+    Ok(PathBuf::from(path))
+}
+
 pub(crate) fn nix_build(root: &Path, attr: &str) -> Result<PathBuf> {
     let out = capture(Command::new("nix").args(["build", "--inputs-from"]).arg(root).args([
         "--no-link",

@@ -11,7 +11,7 @@ The exact revisions and checksums are in the notice.
 
 ```sh
 OUT="$HOME/.cache/barz/dinotxt"
-env_dir=$(nix build --no-link --print-out-paths .#litert-torch)
+env_dir=$(scripts/build-path.sh litert-torch)
 "$env_dir/bin/python3" crates/barz-dinotxt/tools/convert_dinotxt.py \
   --backbone-dir "$BACKBONE" --dinotxt-pth "$HEAD_PTH" --vocab "$VOCAB" --out-dir "$OUT"
 cargo run --release -p barz-dinotxt --features mlx --example dinotxt_check -- \

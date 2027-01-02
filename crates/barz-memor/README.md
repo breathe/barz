@@ -50,7 +50,7 @@ Run from the Barz repository root in the development shell:
 
 ```sh
 # 1. Generate local exact_eager reference tensors (2 and 4 views, offline + online; add --with-tracking / --with-grounding for Stages 2–3):
-PY=$(nix build --no-link --print-out-paths .#litert-torch)/bin/python3
+PY=$(scripts/build-path.sh litert-torch)/bin/python3
 "$PY" crates/barz-memor/tools/memor_reference.py \
   --memor-src "$MEMOR_SRC" \
   --model-dir "$MEMOR_HF_DIR" \
