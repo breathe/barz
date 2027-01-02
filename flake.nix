@@ -904,7 +904,7 @@
           tests-gpu = checks.tests-gpu // { exclusive = [ "gpu" ]; };
           # Host developer tool (`tools/barz-dev`): its Nix derivation checks rustfmt, clippy
           # and unit tests before installing the binary.
-          barz-dev = provable.lib.check {
+          barz-dev = {
             command = [
               "${barzDev pkgs}/bin/barz-dev"
               "--version"
@@ -916,17 +916,14 @@
         // pkgs.lib.optionalAttrs isDarwin {
           # The three whole-model Qwen4 float32 GPU tests run on a weekly schedule (`on.every`)
           # and before MLX/float32 landings, outside the `main` gate (docs/decisions.md).
-          tests-float32 = provable.lib.check (
-            checks.tests-float32
-            // {
-              exclusive = [ "gpu" ];
-              on.every = 7 * 86400;
-              needs = [ "float32-split" ];
-            }
-          );
+          tests-float32 = checks.tests-float32 // {
+            exclusive = [ "gpu" ];
+            on.every = 7 * 86400;
+            needs = [ "float32-split" ];
+          };
           # Proves the `tests` / `tests-gpu` / `tests-float32` split on the compiled test
           # binaries so a misspelt or renamed test fails in the gate instead of disappearing.
-          float32-split = provable.lib.check {
+          float32-split = {
             shell = self.devShells.${system pkgs}.checks;
             inputs = testData;
             consumes.COMPILED = "compile";
@@ -942,7 +939,7 @@
             let
               crates = cargoSources pkgs;
             in
-            provable.lib.check {
+            {
               shell = self.devShells.${system pkgs}.android;
               command = [
                 (pkgs.writeShellScript "barz-android-build" ''
@@ -967,23 +964,21 @@
             crates = cargoSources pkgs;
             history =
               script: more:
-              provable.lib.check (
-                {
-                  shell = self.devShells.${system pkgs}.checks;
-                  command = [
-                    (pkgs.writeShellScript "barz-history" ''
-                      set -euo pipefail
-                      example() {
-                        cargo build --release --config ${crates} --offline -p barz-agent --example "$1"
-                      }
-                      ${script}
-                    '')
-                  ];
-                  cache = [ "CARGO_TARGET_DIR" ];
-                  on.named = true;
-                }
-                // more
-              );
+              {
+                shell = self.devShells.${system pkgs}.checks;
+                command = [
+                  (pkgs.writeShellScript "barz-history" ''
+                    set -euo pipefail
+                    example() {
+                      cargo build --release --config ${crates} --offline -p barz-agent --example "$1"
+                    }
+                    ${script}
+                  '')
+                ];
+                cache = [ "CARGO_TARGET_DIR" ];
+                on.named = true;
+              }
+              // more;
           in
           {
             history-recording =
@@ -1042,7 +1037,7 @@
           # Everything of barz that is built for iOS, built: the libraries for a device and
           # the simulator as XCFrameworks, the camera app from them (unsigned), and every
           # test binary for a device. A commit that breaks any of it does not land.
-          ios-build = provable.lib.check {
+          ios-build = {
             host = true;
             command = [
               "/bin/bash"
@@ -1059,7 +1054,7 @@
           # Zero-model BarzCamera synthetic-event and label-layout checks on a fresh
           # ephemeral iOS Simulator (isolated CoreSimulator --set under BARZ_IOS_OUT/sim-sets,
           # deleted once verified empty or retained with a warning on uncertain cleanup).
-          ios-sim-tests = provable.lib.check {
+          ios-sim-tests = {
             host = true;
             command = [
               "/bin/bash"
@@ -1076,7 +1071,7 @@
           # The tests themselves, on the attached iPhone (~/.barz/device): run when named
           # (`provable prove ios-tests`), since it needs the phone attached and unlocked,
           # and "not now" without it. One at a time on a machine: there is one phone.
-          ios-tests = provable.lib.check {
+          ios-tests = {
             host = true;
             command = [
               "${barzDev pkgs}/bin/barz-dev"
@@ -1190,21 +1185,15 @@
           "aarch64-darwin"
           "x86_64-linux"
         ];
-        channelAuthority = "this-machine";
-        channelCosigner = "this-machine-pq";
-        channelKeys = import ./nix/channel-keys.nix;
-        # Where the gate asks for x86_64-linux's part, and max-framework looks.
-        channelRemote = "origin";
-        passAuthority = "this-machine-pq";
+        # Ask max-framework for Linux checks and push admitted commits to the same remote.
+        remote = "origin";
+        land = "main";
+        # Sign requests without publishing a channel.
+        channel.keys = import ./nix/channel-keys.nix;
         passKeys = import ./nix/pass-keys.nix;
         # Seconds. x86_64-linux with nothing to reuse has taken 37 to 66 minutes, and
         # max-framework proves for other repositories at the same time.
         wait = 7200;
-        # An admitted commit is pushed here by the gate, never forced.
-        land = {
-          remote = "origin";
-          branch = "main";
-        };
       };
     };
 }
